@@ -62,11 +62,18 @@
             return data;
         }
 
-        function modelInfo(status) {
+        function modelInfo(status, preferredModelId = null) {
             const models = (status && status.models) || {};
             const asr = (models.asr && models.asr['qwen3-asr']) || {};
-            const mt = (models.translation && models.translation.hymt2) || {};
-            return { asr, mt };
+            const translationMap = models.translation || {};
+            const selectedId = preferredModelId
+                || (status && status.config && status.config.translation_model)
+                || (models.translation_selected && models.translation_selected.engine)
+                || 'hymt2';
+            const mt = translationMap[selectedId] || models.translation_selected || translationMap.hymt2 || {};
+            const mtId = mt.engine || selectedId || 'hymt2';
+            const mtDownloadable = mt.downloadable !== undefined ? !!mt.downloadable : (mtId === 'hymt2');
+            return { asr, mt, mtId, mtDownloadable };
         }
 
         function element(tag, className, text) {
@@ -108,15 +115,24 @@
             return node;
         }
 
-        function modelRow(name, model) {
+        function modelRow(name, model, { downloadable = true } = {}) {
             const row = element('div', 'local-model-dialog-row');
             const head = element('div', 'local-model-dialog-row-head');
             head.appendChild(element('strong', '', name));
-            head.appendChild(element('span', 'field-hint', t('local_dialog_model_meta', {
-                download: formatGb(model.estimated_bytes),
-                vram: formatGb(model.estimated_vram_bytes),
-            })));
+            head.appendChild(element('span', 'field-hint', downloadable
+                ? t('local_dialog_model_meta', {
+                    download: formatGb(model.estimated_bytes),
+                    vram: formatGb(model.estimated_vram_bytes),
+                })
+                : t('local_dialog_local_only_meta', {
+                    vram: formatGb(model.estimated_vram_bytes),
+                })));
             row.appendChild(head);
+            if (!downloadable && model.install_dir) {
+                row.appendChild(element('p', 'field-hint', t('local_translation_manual_path', {
+                    path: model.install_dir,
+                })));
+            }
             return row;
         }
 
@@ -264,7 +280,7 @@
         //   { ok: true, skippedTranslation: bool } switch; skippedTranslation means
         //                                          Hy-MT2 is still missing by choice
         async function confirmLocalProvider({
-            llmAvailable, needsTranslation, startup = false,
+            llmAvailable, needsTranslation, startup = false, modelId = null,
         } = {}) {
             let status;
             try {
@@ -272,38 +288,46 @@
             } catch (error) {
                 return { ok: true, skippedTranslation: false };
             }
-            const { asr, mt } = modelInfo(status);
+            const { asr, mt, mtId, mtDownloadable } = modelInfo(status, modelId);
             const asrMissing = !asr.ready;
             const mtMissing = startup
                 ? needsTranslation !== false && !mt.ready
                 : !mt.model_ready && needsTranslation !== false;
-            const missing = asrMissing && mtMissing ? 'both' : (asrMissing ? 'qwen3-asr' : 'hymt2');
+            const missing = asrMissing && mtMissing ? 'both' : (asrMissing ? 'qwen3-asr' : mtId);
             if (!asrMissing && !mtMissing) return { ok: true, skippedTranslation: false };
 
+            const mtLabel = mt.display_name || t('local_dialog_mt_name');
             const view = open(asrMissing ? t('local_dialog_title') : t('local_dialog_mt_title'));
             const intro = [];
             if (asrMissing) intro.push(modelRow(t('local_dialog_asr_name'), asr));
-            if (mtMissing) intro.push(modelRow(t('local_dialog_mt_name'), mt));
+            if (mtMissing) intro.push(modelRow(mtLabel, mt, { downloadable: mtDownloadable }));
             intro.push(...resourceWarnings(status,
                 (asrMissing ? Number(asr.estimated_bytes) || 0 : 0)
-                + (mtMissing ? Number(mt.estimated_bytes) || 0 : 0)));
+                + (mtMissing && mtDownloadable ? Number(mt.estimated_bytes) || 0 : 0)));
             view.body.replaceChildren(...intro);
 
             const choice = await new Promise((resolve) => {
                 const buttons = [button(t('local_dialog_cancel'), 'secondary-button', () => resolve(null))];
                 if (asrMissing && mtMissing) {
-                    buttons.push(button(t('local_dialog_download_asr'), 'secondary-button',
-                        () => resolve(['qwen3-asr'])));
-                    buttons.push(button(t('local_dialog_download_both'), 'primary-button',
-                        () => resolve(['qwen3-asr', 'hymt2'])));
+                    if (mtDownloadable) {
+                        buttons.push(button(t('local_dialog_download_asr'), 'secondary-button',
+                            () => resolve(['qwen3-asr'])));
+                        buttons.push(button(t('local_dialog_download_both'), 'primary-button',
+                            () => resolve(['qwen3-asr', mtId])));
+                    } else {
+                        buttons.push(button(t('local_dialog_download_asr'), 'primary-button',
+                            () => resolve(['qwen3-asr'])));
+                    }
                 } else if (asrMissing) {
                     buttons.push(button(t('local_dialog_download'), 'primary-button', () => resolve(['qwen3-asr'])));
                 } else {
-                    // Without Hy-MT2 the LLM translates (准确), or translation turns off.
+                    // Without local MT the LLM translates (准确), or translation turns off.
                     buttons.push(button(t(
                         llmAvailable ? 'local_dialog_skip_mt_llm' : 'local_dialog_skip_mt_no_llm',
-                    ), 'secondary-button', () => resolve([])));
-                    buttons.push(button(t('local_dialog_download'), 'primary-button', () => resolve(['hymt2'])));
+                    ), mtDownloadable ? 'secondary-button' : 'primary-button', () => resolve([])));
+                    if (mtDownloadable) {
+                        buttons.push(button(t('local_dialog_download'), 'primary-button', () => resolve([mtId])));
+                    }
                 }
                 view.actions.replaceChildren(...buttons);
             });
@@ -314,7 +338,7 @@
             const finished = choice.length ? await runDownloads(view, choice) : true;
             close();
             if (!finished) return startup ? { ok: false, missing } : { ok: false };
-            return { ok: true, skippedTranslation: mtMissing && !choice.includes('hymt2') };
+            return { ok: true, skippedTranslation: mtMissing && !choice.includes(mtId) };
         }
 
         // Restoring local mode at startup reuses the same model dialog as a
@@ -324,27 +348,39 @@
         }
 
         // Before selecting 快速 / 混合 on the local provider. Resolves true when
-        // Hy-MT2 is (now) downloaded.
-        async function confirmTranslationModel() {
+        // the selected translation model is (now) ready.
+        async function confirmTranslationModel({ modelId = null } = {}) {
             let status;
             try {
                 status = await fetchStatus();
             } catch (error) {
                 return true;
             }
-            const { mt } = modelInfo(status);
+            const { mt, mtId, mtDownloadable } = modelInfo(status, modelId);
             if (mt.model_ready) return true;
+            const mtLabel = mt.display_name || t('local_dialog_mt_name');
             const view = open(t('local_dialog_mt_title'));
-            const intro = [modelRow(t('local_dialog_mt_name'), mt)];
-            intro.push(...resourceWarnings(status, Number(mt.estimated_bytes) || 0));
+            const intro = [modelRow(mtLabel, mt, { downloadable: mtDownloadable })];
+            if (mtDownloadable) {
+                intro.push(...resourceWarnings(status, Number(mt.estimated_bytes) || 0));
+            }
             view.body.replaceChildren(...intro);
+            if (!mtDownloadable) {
+                await new Promise((resolve) => {
+                    view.actions.replaceChildren(
+                        button(t('local_dialog_close'), 'primary-button', () => resolve(false)),
+                    );
+                });
+                close();
+                return false;
+            }
             const confirmed = await new Promise((resolve) => {
                 view.actions.replaceChildren(
                     button(t('local_dialog_cancel'), 'secondary-button', () => resolve(false)),
                     button(t('local_dialog_download'), 'primary-button', () => resolve(true)),
                 );
             });
-            const finished = confirmed ? await runDownloads(view, ['hymt2']) : false;
+            const finished = confirmed ? await runDownloads(view, [mtId]) : false;
             close();
             return finished;
         }

@@ -4,9 +4,12 @@ import importlib.util
 from typing import Dict, List
 
 LOCAL_INFERENCE_ENGINES = ("qwen3-asr",)
-LOCAL_MT_ENGINES = ("hymt2",)
+LOCAL_MT_ENGINES = ("hymt3-7b", "hymt3-1.8b", "index-translate", "hymt2")
 LOCAL_INFERENCE_DISPLAY_NAMES: Dict[str, str] = {
     "qwen3-asr": "Qwen3-ASR 1.7B",
+    "hymt3-7b": "Hy-MT3 7B (StreamRevise)",
+    "hymt3-1.8b": "Hy-MT3 1.8B (StreamRevise)",
+    "index-translate": "Index-Translate 2B (StreamRevise)",
     "hymt2": "Hy-MT2 1.8B",
 }
 

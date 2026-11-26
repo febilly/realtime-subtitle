@@ -45,9 +45,17 @@
             asrDevice: null,
             encoderDevice: null,
             translationDevice: null,
+            translationModel: null,
         };
+        const DEFAULT_TRANSLATION_MODELS = [
+            { value: 'hymt3-7b', label: 'Hy-MT3 7B (StreamRevise)' },
+            { value: 'hymt3-1.8b', label: 'Hy-MT3 1.8B (StreamRevise)' },
+            { value: 'index-translate', label: 'Index-Translate 2B (StreamRevise)' },
+            { value: 'hymt2', label: 'Hy-MT2 1.8B' },
+        ];
         const mirroredSelectHosts = new WeakSet();
         let lastLocalDevices = [];
+        let lastLocalModels = {};
         let localStatusLoaded = false;
         let localDraftDirty = false;
         let lastLocalConfig = {};
@@ -467,10 +475,93 @@
             }
         }
 
+        function translationModelOptions(models = lastLocalModels) {
+            const translationMap = (models && models.translation) || {};
+            const seen = new Set();
+            const options = [];
+            for (const item of DEFAULT_TRANSLATION_MODELS) {
+                const entry = translationMap[item.value];
+                options.push({
+                    value: item.value,
+                    label: (entry && entry.display_name) || item.label,
+                });
+                seen.add(item.value);
+            }
+            for (const [id, entry] of Object.entries(translationMap)) {
+                if (seen.has(id) || !entry || typeof entry !== 'object') continue;
+                options.push({ value: id, label: entry.display_name || id });
+            }
+            return options;
+        }
+
+        function getSelectedTranslationModelId(config = lastLocalConfig) {
+            if (elements.localTranslationModel && elements.localTranslationModel.value) {
+                return elements.localTranslationModel.value;
+            }
+            if (config && config.translation_model) return config.translation_model;
+            if (lastLocalModels.translation_selected && lastLocalModels.translation_selected.engine) {
+                return lastLocalModels.translation_selected.engine;
+            }
+            return 'hymt2';
+        }
+
+        function renderLocalTranslationModelPicker(models = lastLocalModels, selectedId = null) {
+            if (!elements.localTranslationModel) return null;
+            const options = translationModelOptions(models);
+            const selected = selectedId
+                || (lastLocalConfig && lastLocalConfig.translation_model)
+                || (models && models.translation_selected && models.translation_selected.engine)
+                || 'hymt2';
+            return populateLocalSelect(
+                elements.localTranslationModel,
+                'translationModel',
+                options,
+                selected,
+                {
+                    onChange: () => {
+                        localDraftDirty = true;
+                        updateTranslationModelDisplay();
+                    },
+                },
+            );
+        }
+
+        function updateTranslationModelDisplay() {
+            const models = lastLocalModels || {};
+            const translationMap = models.translation || {};
+            const selectedId = getSelectedTranslationModelId();
+            const translation = translationMap[selectedId]
+                || models.translation_selected
+                || translationMap.hymt2
+                || {};
+            const downloadable = translation.downloadable !== undefined
+                ? !!translation.downloadable
+                : (selectedId === 'hymt2');
+            renderModelState(elements.localTranslationStatus, !!translation.ready);
+            if (elements.localTranslationPath) {
+                if (translation.model_path) {
+                    elements.localTranslationPath.textContent = translation.model_path;
+                } else if (!downloadable) {
+                    elements.localTranslationPath.textContent = t('local_translation_manual_path', {
+                        path: translation.install_dir || '',
+                    });
+                } else {
+                    elements.localTranslationPath.textContent = t('local_hymt_install_path', {
+                        path: translation.install_dir || '',
+                    });
+                }
+            }
+            if (elements.localTranslationDownloadButton) {
+                elements.localTranslationDownloadButton.hidden = !downloadable || !!translation.ready;
+            }
+        }
+
         function applyLocalInferenceConfig(config = {}) {
             applyLocalTimingConfig(config);
             const backend = normalizeLocalBackend(config.backend);
             renderLocalBackendPicker(backend);
+            renderLocalTranslationModelPicker(lastLocalModels, config.translation_model);
+            updateTranslationModelDisplay();
             renderLocalDevicePickers(lastLocalDevices, {
                 asrDevice: config.asr_device,
                 encoderDevice: config.encoder_device,
@@ -496,27 +587,27 @@
                 const data = await response.json();
                 if (!response.ok) throw new Error(data.message || 'status failed');
                 const models = data.models || {};
+                lastLocalModels = models;
                 const asr = models.asr && models.asr['qwen3-asr'] || {};
-                const translation = models.translation && models.translation.hymt2 || {};
                 renderModelState(elements.localAsrStatus, !!asr.ready);
-                renderModelState(elements.localTranslationStatus, !!translation.ready);
                 if (elements.localAsrPath) {
                     elements.localAsrPath.textContent = asr.model_path || models.models_dir || '';
-                }
-                if (elements.localTranslationPath) {
-                    elements.localTranslationPath.textContent = translation.model_path
-                        || t('local_hymt_install_path', { path: translation.install_dir || '' });
                 }
                 if (elements.localAsrDownloadButton) {
                     elements.localAsrDownloadButton.hidden = !!asr.ready;
                 }
-                if (elements.localTranslationDownloadButton) {
-                    elements.localTranslationDownloadButton.hidden = !!translation.ready;
-                }
                 renderLegacyCleanup(models.legacy);
                 lastLocalConfig = data.config || {};
                 const localConfig = { ...lastLocalConfig, ...(loadProviderSettings().localConfig || {}) };
-                if (!localDraftDirty) applyLocalInferenceConfig(localConfig);
+                if (!localDraftDirty) {
+                    applyLocalInferenceConfig(localConfig);
+                } else {
+                    renderLocalTranslationModelPicker(
+                        lastLocalModels,
+                        getSelectedTranslationModelId(localConfig),
+                    );
+                    updateTranslationModelDisplay();
+                }
                 renderRemoteStatus(data.remote_status);
                 renderLocalDevicePickers(data.devices, localDraftDirty ? {
                     asrDevice: elements.localAsrDevice && elements.localAsrDevice.value,
@@ -678,6 +769,9 @@
                         ? elements.localTranslationDevice.value
                         : 'auto',
                 };
+                if (elements.localTranslationModel && elements.localTranslationModel.value) {
+                    draft.localConfig.translation_model = elements.localTranslationModel.value;
+                }
                 for (const [key, slider] of localTimingSliders()) {
                     const value = Number(slider && slider.value);
                     if (slider && Number.isFinite(value)) draft.localConfig[key] = value;
@@ -733,6 +827,7 @@
                     asr_device: draft.localConfig.asr_device || 'auto',
                     encoder_device: draft.localConfig.encoder_device || 'auto',
                     translation_device: draft.localConfig.translation_device || 'auto',
+                    translation_model: draft.localConfig.translation_model || null,
                     vad_silence_duration: draft.localConfig.vad_silence_duration ?? null,
                     incremental_max_update_interval: draft.localConfig.incremental_max_update_interval ?? null,
                     server_url: draft.localConfig.server_url || '',
@@ -749,6 +844,7 @@
                 && a.asr_device === b.asr_device
                 && a.encoder_device === b.encoder_device
                 && a.translation_device === b.translation_device
+                && (a.translation_model || null) === (b.translation_model || null)
                 && a.vad_silence_duration === b.vad_silence_duration
                 && a.incremental_max_update_interval === b.incremental_max_update_interval
                 && a.server_url === b.server_url
@@ -843,11 +939,14 @@
             setText('localRemoteTimeoutLabel', 'local_remote_timeout');
             setText('localRemoteProbeButton', 'local_remote_probe');
             setText('localAsrDownloadButton', 'local_asr_download');
+            setText('localTranslationCardTitle', 'local_translation_model_card');
+            setText('localTranslationModelLabel', 'local_translation_model');
             setText('localTranslationDownloadButton', 'local_hymt_download');
             setText('localAsrDeviceLabel', 'local_asr_device');
             setText('localEncoderDeviceLabel', 'local_encoder_device');
             setText('localEncoderDeviceAutoOption', 'local_encoder_device_auto');
             setText('localTranslationDeviceLabel', 'local_translation_device');
+            if (localStatusLoaded) updateTranslationModelDisplay();
             setText('localVadSilenceLabel', 'local_vad_silence_duration');
             setText('localMaxUpdateIntervalLabel', 'local_max_update_interval');
             for (const [, slider, output, mark] of localTimingSliders()) {
@@ -1023,6 +1122,10 @@
             bind(elements.localInferenceBackend, 'change', () => {
                 localDraftDirty = true;
                 updateLocalBackendVisibility();
+            });
+            bind(elements.localTranslationModel, 'change', () => {
+                localDraftDirty = true;
+                updateTranslationModelDisplay();
             });
             for (const select of [
                 elements.localAsrDevice,

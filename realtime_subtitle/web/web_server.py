@@ -709,6 +709,20 @@ class WebServer:
     def _supports_segment_mode(self) -> bool:
         return hasattr(self.session, "get_segment_mode")
 
+    @staticmethod
+    def _selected_translation_status(models: dict) -> dict:
+        selected = models.get("translation_selected")
+        if isinstance(selected, dict):
+            return selected
+        translation = models.get("translation") or {}
+        if isinstance(translation, dict):
+            if "hymt2" in translation and isinstance(translation["hymt2"], dict):
+                return translation["hymt2"]
+            for value in translation.values():
+                if isinstance(value, dict):
+                    return value
+        return {}
+
     async def ui_config_handler(self, request):
         """前端 UI 配置下发"""
         # Read provider-dependent values dynamically so runtime hot-switches are
@@ -799,7 +813,7 @@ class WebServer:
             models = get_all_local_models_status()
             payload["offline_models"] = {
                 "asr": bool(models["asr"]["qwen3-asr"]["ready"]),
-                "translation": bool(models["translation"]["hymt2"]["ready"]),
+                "translation": bool(self._selected_translation_status(models).get("ready")),
             }
             payload["llm_refine_available"] = False
 
@@ -811,7 +825,7 @@ class WebServer:
                 models = get_all_local_models_status()
                 payload["offline_models"] = {
                     "asr": bool(models["asr"]["qwen3-asr"]["ready"]),
-                    "translation": bool(models["translation"]["hymt2"]["ready"]),
+                    "translation": bool(self._selected_translation_status(models).get("ready")),
                 }
             if status == 200 and isinstance(public_settings, dict):
                 payload["credits_purchase_url"] = str(
@@ -935,7 +949,9 @@ class WebServer:
                 models = get_all_local_models_status()
                 if not models["asr"]["qwen3-asr"]["ready"]:
                     return web.json_response({"status": "error", "message": "Local ASR model unavailable"}, status=400)
-                manager.ui_translation_mode = "fast" if models["translation"]["hymt2"]["ready"] else "off"
+                manager.ui_translation_mode = (
+                    "fast" if self._selected_translation_status(models).get("ready") else "off"
+                )
                 if manager.translation_mode == "none":
                     manager.translation_mode = "one_way"
             if payload.get("local_config") is not None and not isinstance(payload["local_config"], dict):
@@ -964,6 +980,7 @@ class WebServer:
                     asr_device=local_config.get("asr_device"),
                     encoder_device=local_config.get("encoder_device"),
                     translation_device=local_config.get("translation_device"),
+                    translation_model=local_config.get("translation_model"),
                     vad_silence_duration=local_config.get("vad_silence_duration"),
                     incremental_max_update_interval=local_config.get("incremental_max_update_interval"),
                 )
@@ -1016,7 +1033,7 @@ class WebServer:
                     return web.json_response(
                         {"status": "error", "message": error or "Hosted server unavailable", "hosted_unreachable": True,
                          "offline_models": {"asr": bool(models["asr"]["qwen3-asr"]["ready"]),
-                                            "translation": bool(models["translation"]["hymt2"]["ready"])}},
+                                            "translation": bool(self._selected_translation_status(models).get("ready"))}},
                         status=503,
                     )
                 # On a transient validation failure (server unreachable / 5xx)
@@ -1176,6 +1193,7 @@ class WebServer:
                 "asr_device": config.LOCAL_INFERENCE_DEVICE,
                 "encoder_device": config.LOCAL_QWEN_ENCODER_DEVICE,
                 "translation_device": config.LOCAL_TRANSLATION_DEVICE,
+                "translation_model": config.get_local_translation_model(),
                 "vad_silence_duration": config.LOCAL_VAD_SILENCE_DURATION,
                 "incremental_max_update_interval": config.LOCAL_INCREMENTAL_MAX_UPDATE_INTERVAL,
             },
@@ -2126,7 +2144,8 @@ class WebServer:
             return web.json_response({"status": "error", "message": "Translation mode unavailable offline"}, status=400)
         if getattr(self, "offline_mode", False) and mode == "fast":
             from realtime_subtitle.local_inference.model_manager import get_all_local_models_status
-            if not get_all_local_models_status()["translation"]["hymt2"]["ready"]:
+            models = get_all_local_models_status()
+            if not self._selected_translation_status(models).get("ready"):
                 return web.json_response({"status": "error", "message": "Local translation model unavailable"}, status=400)
         # A settings save can change provider and translation mode together.
         # Keep the mode for the upcoming rebuild without touching the old

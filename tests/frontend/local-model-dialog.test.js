@@ -332,4 +332,51 @@ describe('LocalModelDialog', () => {
         expect(page.dialog.isOpen()).toBe(false);
         page.dom.window.close();
     });
+
+    it('hides download button and shows local path hint for non-downloadable translation models', async () => {
+        const localOnlyStatus = {
+            status: 'ok',
+            config: { translation_model: 'hymt3-7b' },
+            models: {
+                models_dir: 'D:/models',
+                disk_free_bytes: 500e9,
+                asr: { 'qwen3-asr': { ready: true, estimated_bytes: 1.5e9, estimated_vram_bytes: 2e9 } },
+                translation: {
+                    'hymt3-7b': {
+                        engine: 'hymt3-7b',
+                        display_name: 'Hy-MT3 7B (StreamRevise)',
+                        ready: false,
+                        model_ready: false,
+                        downloadable: false,
+                        install_dir: 'D:/models/hymt3-7b',
+                        estimated_bytes: 4.6e9,
+                        estimated_vram_bytes: 4.7e9,
+                    },
+                },
+            },
+            devices: [],
+            selected_device: null,
+        };
+        const page = setup({ '/local-inference/status': response(localOnlyStatus) });
+        const pending = page.dialog.confirmLocalProvider({ llmAvailable: true });
+        await vi.waitFor(() => expect(page.dialog.isOpen()).toBe(true));
+        const text = page.document.querySelector('.local-model-dialog').textContent;
+        expect(text).toContain('Hy-MT3 7B (StreamRevise)');
+        expect(text).toContain('D:/models/hymt3-7b');
+        expect(buttons(page.document).map((button) => button.textContent)).toEqual([
+            'local_dialog_cancel',
+            'local_dialog_skip_mt_llm',
+        ]);
+        await clickButton(page.document, 'local_dialog_skip_mt_llm');
+        await expect(pending).resolves.toEqual({ ok: true, skippedTranslation: true });
+        expect(page.calls.some((call) => call.url === '/local-inference/download')).toBe(false);
+
+        const confirmMt = page.dialog.confirmTranslationModel({ modelId: 'hymt3-7b' });
+        await vi.waitFor(() => expect(page.dialog.isOpen()).toBe(true));
+        expect(buttons(page.document).map((button) => button.textContent)).toEqual(['local_dialog_close']);
+        await clickButton(page.document, 'local_dialog_close');
+        await expect(confirmMt).resolves.toBe(false);
+        expect(page.calls.some((call) => call.url === '/local-inference/download')).toBe(false);
+        page.dom.window.close();
+    });
 });

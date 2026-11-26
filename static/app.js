@@ -1666,6 +1666,7 @@ const settingsPanelController = SettingsPanel.create({
         localAsrStatus: document.getElementById('localAsrStatus'),
         localAsrPath: document.getElementById('localAsrPath'),
         localAsrDownloadButton: document.getElementById('localAsrDownloadButton'),
+        localTranslationModel: document.getElementById('localTranslationModel'),
         localTranslationStatus: document.getElementById('localTranslationStatus'),
         localTranslationPath: document.getElementById('localTranslationPath'),
         localTranslationDownloadButton: document.getElementById('localTranslationDownloadButton'),
@@ -1692,6 +1693,7 @@ async function confirmLocalProviderSwitch() {
     const llmAvailable = translationModeController.isAvailable();
     const translationUiMode = settingsRuntime.getDraft().translationUiMode
         || translationModeController.getTranslationUiMode();
+    const localConfig = settingsPanelController.getDraft().localConfig || {};
     const result = await localModelDialog.confirmLocalProvider({
         llmAvailable,
         needsTranslation: LocalModelDialog.needsMachineTranslation({
@@ -1699,6 +1701,7 @@ async function confirmLocalProviderSwitch() {
             translationUiMode,
             llmAvailable,
         }),
+        modelId: localConfig.translation_model,
     });
     if (result.ok && result.skippedTranslation) {
         if (llmAvailable) {
@@ -1720,7 +1723,10 @@ function confirmLocalTranslationModel(args = {}) {
     const localConfig = settingsPanelController.getDraft().localConfig || {};
     // A remote inference server runs Hy-MT2 itself.
     if (localConfig.backend === 'remote') return Promise.resolve(true);
-    return localModelDialog.confirmTranslationModel(args);
+    return localModelDialog.confirmTranslationModel({
+        ...args,
+        modelId: localConfig.translation_model,
+    });
 }
 
 function shouldCheckStartupLocalModels() {

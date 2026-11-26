@@ -290,12 +290,23 @@ class LocalInferenceSession(SonioxSession):
         if not asr_status["ready"]:
             issues = ", ".join(asr_status.get("runtime_issues") or [])
             raise RuntimeError("Qwen3-ASR 未就绪" + (f"（缺少: {issues}）" if issues else ""))
-        if translation_enabled and not status["translation"]["hymt2"]["ready"]:
-            hymt = status["translation"]["hymt2"]
-            issues = ", ".join(hymt.get("runtime_issues") or [])
-            if not hymt.get("model_ready"):
-                raise RuntimeError("Hy-MT2 翻译模型未下载；请在设置里下载，或改用准确模式")
-            raise RuntimeError("Hy-MT2 未就绪" + (f"（缺少: {issues}）" if issues else ""))
+        if translation_enabled:
+            mt = (
+                status.get("translation_selected")
+                or (status.get("translation") or {}).get("hymt2")
+                or {}
+            )
+            if not mt.get("ready"):
+                mt_name = mt.get("display_name") or "Hy-MT2"
+                issues = ", ".join(mt.get("runtime_issues") or [])
+                if not mt.get("model_ready"):
+                    if mt.get("downloadable", True):
+                        raise RuntimeError(f"{mt_name} 翻译模型未下载；请在设置里下载，或改用准确模式")
+                    install_dir = mt.get("install_dir") or ""
+                    raise RuntimeError(
+                        f"{mt_name} 本地翻译模型文件未找到（请将 GGUF 放入 {install_dir}），或切换模型/改用准确模式"
+                    )
+                raise RuntimeError(f"{mt_name} 未就绪" + (f"（缺少: {issues}）" if issues else ""))
 
     def _local_row_tokens(self, row: dict) -> list[dict]:
         source = self._token(

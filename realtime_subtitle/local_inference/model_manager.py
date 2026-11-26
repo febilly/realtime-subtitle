@@ -44,6 +44,56 @@ FIRERED_VAD_MODEL_DIR_NAME = "Stream-VAD"
 FIRERED_VAD_ONNX_NAME = "fireredvad_stream_vad_with_cache.onnx"
 FIRERED_VAD_CMVN_NAME = "cmvn.ark"
 HYMT2_DIR_NAME = "hymt2"
+HYMT3_7B_DIR_NAME = "hymt3-7b"
+HYMT3_1_8B_DIR_NAME = "hymt3-1.8b"
+INDEX_TRANSLATE_DIR_NAME = "index-translate"
+TRANSLATION_MODEL_ORDER = ("hymt3-7b", "hymt3-1.8b", "index-translate", "hymt2")
+TRANSLATION_MODEL_SPECS = {
+    "hymt3-7b": {
+        "dir_name": HYMT3_7B_DIR_NAME,
+        "downloadable": False,
+        "estimated_bytes": 4_624_649_312,
+        "estimated_vram_bytes": 4_700_000_000,
+        "env_var": "HYMT3_7B_GGUF",
+        "preferred": (
+            lambda p: "streamrevise" in p.name.lower() and "q4_k_m" in p.name.lower(),
+            lambda p: "streamrevise" in p.name.lower(),
+            lambda _p: True,
+        ),
+    },
+    "hymt3-1.8b": {
+        "dir_name": HYMT3_1_8B_DIR_NAME,
+        "downloadable": False,
+        "estimated_bytes": 1_474_785_568,
+        "estimated_vram_bytes": 1_600_000_000,
+        "env_var": "HYMT3_1_8B_GGUF",
+        "preferred": (
+            lambda p: "streamrevise" in p.name.lower() and "q6_k" in p.name.lower(),
+            lambda p: "streamrevise" in p.name.lower(),
+            lambda _p: True,
+        ),
+    },
+    "index-translate": {
+        "dir_name": INDEX_TRANSLATE_DIR_NAME,
+        "downloadable": False,
+        "estimated_bytes": 1_556_390_944,
+        "estimated_vram_bytes": 1_700_000_000,
+        "env_var": "INDEX_TRANSLATE_GGUF",
+        "preferred": (
+            lambda p: "streamrevise" in p.name.lower() and "q6_k" in p.name.lower(),
+            lambda p: "streamrevise" in p.name.lower(),
+            lambda _p: True,
+        ),
+    },
+    "hymt2": {
+        "dir_name": HYMT2_DIR_NAME,
+        "downloadable": True,
+        "estimated_bytes": 1_100_000_000,
+        "estimated_vram_bytes": 1_300_000_000,
+        "env_var": "",
+        "preferred": (),
+    },
+}
 NEMOTRON_BOUNDARY_DIR_NAME = (
     "sherpa-onnx-nemotron-3.5-asr-streaming-0.6b-560ms-int8-2026-06-11"
 )
@@ -327,6 +377,86 @@ def get_hymt2_model_path() -> Path | None:
 
 def is_hymt2_cached() -> bool:
     return get_hymt2_model_path() is not None and _runtime_ready(qwen_llama_bin_dir())
+
+
+_TRANSLATION_MODEL_ALIASES = {
+    "hymt3-7b": "hymt3-7b",
+    "hy-mt3-7b": "hymt3-7b",
+    "hymt3_7b": "hymt3-7b",
+    "7b": "hymt3-7b",
+    "hymt3-1.8b": "hymt3-1.8b",
+    "hy-mt3-1.8b": "hymt3-1.8b",
+    "hymt3_1.8b": "hymt3-1.8b",
+    "hymt3-1_8b": "hymt3-1.8b",
+    "1.8b": "hymt3-1.8b",
+    "index": "index-translate",
+    "index-translate": "index-translate",
+    "index_translate": "index-translate",
+    "streamrevise": "index-translate",
+    "hymt2": "hymt2",
+    "hy-mt2": "hymt2",
+    "v4": "hymt2",
+}
+
+
+def normalize_translation_model(value: str | None) -> str | None:
+    raw = str(value or "").strip().lower()
+    if not raw:
+        return None
+    return _TRANSLATION_MODEL_ALIASES.get(raw)
+
+
+def get_translation_model_path(model_id: str) -> Path | None:
+    normalized = normalize_translation_model(model_id) or model_id
+    if normalized == "hymt2":
+        return get_hymt2_model_path()
+    spec = TRANSLATION_MODEL_SPECS.get(normalized)
+    if spec is None:
+        return None
+    env_var = spec.get("env_var") or ""
+    if env_var:
+        configured = os.environ.get(env_var, "").strip()
+        if configured:
+            explicit = Path(configured).expanduser()
+            if explicit.is_file():
+                return explicit
+    model_dir = MODELS_DIR.resolve() / spec["dir_name"]
+    if not model_dir.is_dir():
+        return None
+    ggufs = sorted(
+        path for path in model_dir.glob("*.gguf") if ".imatrix." not in path.name
+    )
+    for predicate in spec["preferred"]:
+        matches = [path for path in ggufs if predicate(path)]
+        if matches:
+            return matches[0]
+    return None
+
+
+def is_translation_model_cached(model_id: str) -> bool:
+    return get_translation_model_path(model_id) is not None and _runtime_ready(qwen_llama_bin_dir())
+
+
+def get_selected_translation_model() -> str:
+    env_override = normalize_translation_model(os.environ.get("LOCAL_MT_MODEL"))
+    if env_override is not None:
+        return env_override
+    try:
+        import realtime_subtitle.core.config as config
+        configured = normalize_translation_model(getattr(config, "LOCAL_TRANSLATION_MODEL", ""))
+        if configured is not None:
+            return configured
+    except Exception:
+        pass
+    if os.environ.get("INDEX_TRANSLATE_GGUF", "").strip():
+        return "index-translate"
+    for candidate in ("hymt3-1.8b", "hymt3-7b", "index-translate", "hymt2"):
+        path = get_translation_model_path(candidate)
+        if path is not None:
+            if candidate == "index-translate" and "streamrevise" not in path.name.lower():
+                continue
+            return candidate
+    return "hymt2"
 
 
 class DownloadCancelled(RuntimeError):
@@ -792,21 +922,36 @@ def get_engine_status(engine: str) -> dict:
     }
 
 
-def get_hymt2_status() -> dict:
-    path = get_hymt2_model_path()
+def get_translation_model_status(model_id: str) -> dict:
+    normalized = normalize_translation_model(model_id) or model_id
+    spec = TRANSLATION_MODEL_SPECS.get(normalized)
+    if spec is None:
+        raise ValueError(f"Unknown local translation model: {model_id}")
+    path = get_translation_model_path(normalized)
+    runtime_path = qwen_llama_bin_dir()
     return {
-        "engine": "hymt2",
-        "display_name": LOCAL_INFERENCE_DISPLAY_NAMES["hymt2"],
-        "ready": is_hymt2_cached(),
+        "engine": normalized,
+        "display_name": LOCAL_INFERENCE_DISPLAY_NAMES[normalized],
+        "ready": path is not None and _runtime_ready(runtime_path),
         "model_ready": path is not None,
         "model_path": str(path) if path else None,
-        "runtime_ready": _runtime_ready(qwen_llama_bin_dir()),
-        "runtime_path": str(qwen_llama_bin_dir()),
+        "runtime_ready": _runtime_ready(runtime_path),
+        "runtime_path": str(runtime_path),
         "runtime_issues": get_common_runtime_issues(),
-        "install_dir": str((MODELS_DIR / HYMT2_DIR_NAME).resolve()),
-        "estimated_bytes": _MODEL_SIZE_BYTES["hymt2"],
-        "estimated_vram_bytes": _MODEL_VRAM_BYTES["hymt2"],
+        "install_dir": str((MODELS_DIR / spec["dir_name"]).resolve()),
+        "downloadable": bool(spec["downloadable"]),
+        "estimated_bytes": spec["estimated_bytes"],
+        "estimated_vram_bytes": spec["estimated_vram_bytes"],
     }
+
+
+def get_hymt2_status() -> dict:
+    return get_translation_model_status("hymt2")
+
+
+def get_selected_translation_status(model_id: str | None = None) -> dict:
+    selected = normalize_translation_model(model_id) if model_id else None
+    return get_translation_model_status(selected or get_selected_translation_model())
 
 
 def _legacy_files() -> list[Path]:
@@ -873,10 +1018,16 @@ def models_dir_free_bytes() -> int | None:
 
 
 def get_all_local_models_status() -> dict:
+    translation = {
+        model_id: get_translation_model_status(model_id)
+        for model_id in TRANSLATION_MODEL_ORDER
+    }
+    selected_id = get_selected_translation_model()
     return {
         "models_dir": str(MODELS_DIR.resolve()),
         "disk_free_bytes": models_dir_free_bytes(),
         "asr": {"qwen3-asr": get_engine_status("qwen3-asr")},
-        "translation": {"hymt2": get_hymt2_status()},
+        "translation": translation,
+        "translation_selected": translation[selected_id],
         "legacy": get_legacy_files_status(),
     }
