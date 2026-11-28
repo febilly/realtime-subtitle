@@ -2,11 +2,12 @@
     'use strict';
 
     // Local model downloads asked for before a switch: the first switch to the
-    // local provider, and a switch to 快速 / 混合 while Hy-MT2 is missing.
-    // A switch only goes through once every chosen download has finished;
-    // cancel or failure keeps the previous provider / mode.
+    // local provider, and a switch to 快速 / 混合 while the selected local
+    // translation model is missing. Also provides the dedicated Local Model
+    // Management dialog opened from Settings.
 
     const PROGRESS_POLL_MS = 500;
+    const DEFAULT_TRANSLATION_MODEL = 'hymt3-1.8b';
     // VRAM thresholds in GiB (what drivers report), each a little under the
     // round number so a nominal 8 / 16 GB card still passes.
     const GIB = 1024 ** 3;
@@ -22,7 +23,14 @@
     // The runtime and VAD are a few MB: "0.0 GB / 0.0 GB" says nothing.
     function formatProgress(bytes) {
         const value = Number(bytes) || 0;
-        return value < 1e9 ? `${Math.round(value / 1e6)} MB` : formatGb(value);
+        return value < 1e9 ? `${Math.max(0, Math.round(value / 1e6))} MB` : formatGb(value);
+    }
+
+    function formatDiskSize(bytes) {
+        const value = Number(bytes) || 0;
+        if (value <= 0) return '0 MB';
+        const mb = value / (1024 * 1024);
+        return mb >= 1024 ? `${(mb / 1024).toFixed(1)} GB` : `${Math.max(1, Math.round(mb))} MB`;
     }
 
     // VRAM in GiB, labelled GB like Task Manager does.
@@ -31,8 +39,9 @@
         return `${(value / GIB).toFixed(1)} GB`;
     }
 
-    // Whether the local provider runs Hy-MT2 with this UI state: 准确 needs no
-    // local model, but only while an LLM is there to do the translating.
+    // Whether the local provider runs a local translation model with this UI
+    // state: 准确 needs no local model, but only while an LLM is there to do
+    // the translating.
     function needsMachineTranslation({ uiTranslationMode, translationUiMode, llmAvailable }) {
         if (uiTranslationMode === 'none' || translationUiMode === 'off') return false;
         return !(llmAvailable && translationUiMode === 'accurate');
@@ -46,11 +55,20 @@
         const t = typeof options.t === 'function' ? options.t : (key) => key;
         const setTimer = options.setTimeout || root.setTimeout.bind(root);
         const clearTimer = options.clearTimeout || root.clearTimeout.bind(root);
+        const showConfirm = typeof options.showConfirm === 'function'
+            ? options.showConfirm
+            : () => Promise.resolve(true);
+        const showToast = typeof options.showToast === 'function'
+            ? options.showToast
+            : () => {};
         // Called after every download attempt (done, cancelled or failed) so
         // other views of the model status can refresh.
         const onDownloadsEnded = typeof options.onDownloadsEnded === 'function'
             ? options.onDownloadsEnded
             : () => {};
+        const onModelsChanged = typeof options.onModelsChanged === 'function'
+            ? options.onModelsChanged
+            : () => { onDownloadsEnded(); };
         let overlay = null;
         let dialog = null;
         let pollTimer = null;
@@ -66,14 +84,33 @@
             const models = (status && status.models) || {};
             const asr = (models.asr && models.asr['qwen3-asr']) || {};
             const translationMap = models.translation || {};
+            const fallbackDefault = models.default_translation_model
+                || (translationMap[DEFAULT_TRANSLATION_MODEL] ? DEFAULT_TRANSLATION_MODEL : null)
+                || (translationMap.hymt2 ? 'hymt2' : DEFAULT_TRANSLATION_MODEL);
             const selectedId = preferredModelId
                 || (status && status.config && status.config.translation_model)
                 || (models.translation_selected && models.translation_selected.engine)
-                || 'hymt2';
-            const mt = translationMap[selectedId] || models.translation_selected || translationMap.hymt2 || {};
-            const mtId = mt.engine || selectedId || 'hymt2';
+                || fallbackDefault;
+            const mt = translationMap[selectedId]
+                || models.translation_selected
+                || translationMap[fallbackDefault]
+                || translationMap.hymt2
+                || {};
+            const mtId = mt.engine || selectedId || fallbackDefault;
             const mtDownloadable = mt.downloadable !== undefined ? !!mt.downloadable : (mtId === 'hymt2');
             return { asr, mt, mtId, mtDownloadable };
+        }
+
+        function hasAnyInstalledModels(status) {
+            const models = (status && status.models) || {};
+            if (typeof models.has_any_models === 'boolean') return models.has_any_models;
+            const asr = (models.asr && models.asr['qwen3-asr']) || {};
+            if (asr.ready || asr.model_ready) return true;
+            const translationMap = models.translation || {};
+            if (Object.values(translationMap).some((entry) => entry && (entry.ready || entry.model_ready))) {
+                return true;
+            }
+            return !!(models.legacy && models.legacy.count > 0);
         }
 
         function element(tag, className, text) {
@@ -92,20 +129,36 @@
             dialog = null;
         }
 
-        function open(title) {
+        function open(title, { dialogClass = '', closable = false, onClose = null } = {}) {
             close();
             overlay = element('div', 'confirm-overlay');
-            dialog = element('div', 'confirm-dialog local-model-dialog');
+            dialog = element('div', `confirm-dialog local-model-dialog${dialogClass ? ` ${dialogClass}` : ''}`);
             dialog.setAttribute('role', 'dialog');
             dialog.setAttribute('aria-modal', 'true');
-            dialog.appendChild(element('h2', 'local-model-dialog-title', title));
+            let closeBtn = null;
+            if (closable) {
+                const header = element('div', 'local-model-dialog-header');
+                header.appendChild(element('h2', 'local-model-dialog-title', title));
+                closeBtn = element('button', 'panel-close-button', '×');
+                closeBtn.type = 'button';
+                closeBtn.title = t('close');
+                closeBtn.setAttribute('aria-label', t('close'));
+                if (typeof onClose === 'function') {
+                    closeBtn.addEventListener('click', onClose);
+                    overlay.addEventListener('click', onClose);
+                }
+                header.appendChild(closeBtn);
+                dialog.appendChild(header);
+            } else {
+                dialog.appendChild(element('h2', 'local-model-dialog-title', title));
+            }
             const body = element('div', 'local-model-dialog-body');
             const actions = element('div', 'confirm-actions local-model-dialog-actions');
             dialog.appendChild(body);
             dialog.appendChild(actions);
             documentRef.body.appendChild(overlay);
             documentRef.body.appendChild(dialog);
-            return { body, actions };
+            return { body, actions, closeBtn, overlay, dialog };
         }
 
         function button(label, className, onClick) {
@@ -113,6 +166,71 @@
             node.type = 'button';
             node.addEventListener('click', onClick);
             return node;
+        }
+
+        // Lightweight path-input modal used as fallback when running in a
+        // browser without the native desktop folder picker.
+        function promptDirectoryPath({ title = '', initialValue = '' } = {}) {
+            return new Promise((resolve) => {
+                const promptOverlay = element('div', 'confirm-overlay');
+                promptOverlay.style.zIndex = '10025';
+                const promptDialog = element('div', 'confirm-dialog local-model-dialog');
+                promptDialog.style.zIndex = '10026';
+                promptDialog.setAttribute('role', 'dialog');
+                promptDialog.setAttribute('aria-modal', 'true');
+                promptDialog.appendChild(element(
+                    'h2',
+                    'local-model-dialog-title',
+                    title || t('local_models_dir_input_title'),
+                ));
+                const body = element('div', 'local-model-dialog-body');
+                body.appendChild(element('p', 'field-hint', t('local_models_dir_input_hint')));
+                const input = element('input', 'local-model-path-input');
+                input.type = 'text';
+                input.value = String(initialValue || '');
+                input.spellcheck = false;
+                body.appendChild(input);
+                const actions = element('div', 'confirm-actions local-model-dialog-actions');
+                const cleanup = (value) => {
+                    promptOverlay.remove();
+                    promptDialog.remove();
+                    resolve(value);
+                };
+                const submit = () => {
+                    const value = input.value.trim();
+                    cleanup(value || null);
+                };
+                input.addEventListener('keydown', (event) => {
+                    if (event.key === 'Enter') {
+                        event.preventDefault();
+                        submit();
+                    } else if (event.key === 'Escape') {
+                        event.preventDefault();
+                        cleanup(null);
+                    }
+                });
+                promptOverlay.addEventListener('click', () => cleanup(null));
+                actions.appendChild(button(t('cancel'), 'secondary-button', () => cleanup(null)));
+                actions.appendChild(button(t('confirm'), 'primary-button', submit));
+                promptDialog.appendChild(body);
+                promptDialog.appendChild(actions);
+                documentRef.body.appendChild(promptOverlay);
+                documentRef.body.appendChild(promptDialog);
+                input.focus();
+                if (typeof input.select === 'function') input.select();
+            });
+        }
+
+        async function pickDirectory(status, { title = '' } = {}) {
+            const currentDir = (status && status.models && status.models.models_dir) || '';
+            if (status && status.desktop_folder_picker_available && fetchRef) {
+                const response = await fetchRef('/local-inference/models-dir/pick', { method: 'POST' });
+                const data = await response.json().catch(() => ({}));
+                if (!response.ok) throw new Error(data.message || 'folder picker failed');
+                if (data.cancelled || !data.directory) return null;
+                return String(data.directory).trim() || null;
+            }
+            return promptDirectoryPath({ title, initialValue: currentDir });
         }
 
         function modelRow(name, model, { downloadable = true } = {}) {
@@ -136,6 +254,25 @@
             return row;
         }
 
+        function directoryPickerRow(status, onChangeDir) {
+            const models = (status && status.models) || {};
+            const box = element('div', 'local-model-dir-picker');
+            const head = element('div', 'local-model-dir-picker-head');
+            head.appendChild(element('strong', '', t('local_models_dir_download_label')));
+            const changeBtn = button(t('local_models_dir_change'), 'secondary-button', () => {
+                void onChangeDir(changeBtn);
+            });
+            head.appendChild(changeBtn);
+            box.appendChild(head);
+            box.appendChild(element('div', 'field-hint local-models-dir-path', models.models_dir || ''));
+            if (typeof models.disk_free_bytes === 'number') {
+                box.appendChild(element('div', 'field-hint', t('local_models_dir_meta_free', {
+                    free: formatGb(models.disk_free_bytes),
+                })));
+            }
+            return box;
+        }
+
         // The card the models will load on; older servers send no
         // selected_device, so fall back to the first card with free memory.
         function selectedGpu(status) {
@@ -154,7 +291,7 @@
             const warnings = [];
             const models = (status && status.models) || {};
             const diskFree = models.disk_free_bytes;
-            if (typeof diskFree === 'number' && diskFree < downloadBytes) {
+            if (typeof diskFree === 'number' && downloadBytes > 0 && diskFree < downloadBytes) {
                 warnings.push(element('p', 'local-model-dialog-warning', t('local_dialog_disk_low', {
                     need: formatGb(downloadBytes),
                     free: formatGb(diskFree),
@@ -177,15 +314,23 @@
             return warnings;
         }
 
-        function stageLabel(stage) {
+        function stageLabel(stage, status = null) {
             if (!stage) return t('local_download_preparing');
-            return t(`local_download_stage_${String(stage).replace(/-/g, '_')}`);
+            const normalized = String(stage).replace(/[.-]/g, '_');
+            const key = `local_download_stage_${normalized}`;
+            const translated = t(key);
+            if (translated !== key) return translated;
+            const translationMap = (status && status.models && status.models.translation) || {};
+            if (translationMap[stage] && translationMap[stage].display_name) {
+                return translationMap[stage].display_name;
+            }
+            return translated;
         }
 
         // Runs the downloads in order inside the open dialog. Resolves true
         // when all finished, false when the user cancelled; failures show a
         // retry / close choice and resolve false on close.
-        function runDownloads(view, components) {
+        function runDownloads(view, components, status = null) {
             return new Promise((resolve) => {
                 let cancelled = false;
                 const progressText = element('p', 'local-model-dialog-progress', t('local_download_preparing'));
@@ -211,7 +356,7 @@
                             if (download.active) {
                                 const total = Number(download.total) || 0;
                                 const done = Number(download.done) || 0;
-                                let text = stageLabel(download.stage);
+                                let text = stageLabel(download.stage, status);
                                 if (total > 0) {
                                     bar.value = Math.min(1, done / total);
                                     text += ` · ${formatProgress(done)} / ${formatProgress(total)}`;
@@ -278,7 +423,7 @@
         // ready). Resolves
         //   { ok: false }                          cancelled / failed: keep the old provider
         //   { ok: true, skippedTranslation: bool } switch; skippedTranslation means
-        //                                          Hy-MT2 is still missing by choice
+        //                                          local translation is still missing by choice
         async function confirmLocalProvider({
             llmAvailable, needsTranslation, startup = false, modelId = null,
         } = {}) {
@@ -288,57 +433,112 @@
             } catch (error) {
                 return { ok: true, skippedTranslation: false };
             }
-            const { asr, mt, mtId, mtDownloadable } = modelInfo(status, modelId);
-            const asrMissing = !asr.ready;
-            const mtMissing = startup
-                ? needsTranslation !== false && !mt.ready
-                : !mt.model_ready && needsTranslation !== false;
-            const missing = asrMissing && mtMissing ? 'both' : (asrMissing ? 'qwen3-asr' : mtId);
-            if (!asrMissing && !mtMissing) return { ok: true, skippedTranslation: false };
 
-            const mtLabel = mt.display_name || t('local_dialog_mt_name');
-            const view = open(asrMissing ? t('local_dialog_title') : t('local_dialog_mt_title'));
-            const intro = [];
-            if (asrMissing) intro.push(modelRow(t('local_dialog_asr_name'), asr));
-            if (mtMissing) intro.push(modelRow(mtLabel, mt, { downloadable: mtDownloadable }));
-            intro.push(...resourceWarnings(status,
-                (asrMissing ? Number(asr.estimated_bytes) || 0 : 0)
-                + (mtMissing && mtDownloadable ? Number(mt.estimated_bytes) || 0 : 0)));
-            view.body.replaceChildren(...intro);
+            const computeMissing = (currentStatus) => {
+                const info = modelInfo(currentStatus, modelId);
+                const asrMissing = !info.asr.ready;
+                const mtMissing = startup
+                    ? needsTranslation !== false && !info.mt.ready
+                    : !info.mt.model_ready && needsTranslation !== false;
+                const missing = asrMissing && mtMissing ? 'both' : (asrMissing ? 'qwen3-asr' : info.mtId);
+                return { ...info, asrMissing, mtMissing, missing };
+            };
+
+            let state = computeMissing(status);
+            if (!state.asrMissing && !state.mtMissing) return { ok: true, skippedTranslation: false };
+
+            const view = open(state.asrMissing ? t('local_dialog_title') : t('local_dialog_mt_title'));
+            let dirError = '';
 
             const choice = await new Promise((resolve) => {
-                const buttons = [button(t('local_dialog_cancel'), 'secondary-button', () => resolve(null))];
-                if (asrMissing && mtMissing) {
-                    if (mtDownloadable) {
-                        buttons.push(button(t('local_dialog_download_asr'), 'secondary-button',
-                            () => resolve(['qwen3-asr'])));
-                        buttons.push(button(t('local_dialog_download_both'), 'primary-button',
-                            () => resolve(['qwen3-asr', mtId])));
+                const renderPrompt = () => {
+                    const models = (status && status.models) || {};
+                    const mtLabel = state.mt.display_name || (
+                        state.mtId === 'hymt2' ? t('local_dialog_mt_name') : t('local_dialog_mt_default_name')
+                    );
+                    const intro = [];
+                    if (state.asrMissing) intro.push(modelRow(t('local_dialog_asr_name'), state.asr));
+                    if (state.mtMissing) intro.push(modelRow(mtLabel, state.mt, { downloadable: state.mtDownloadable }));
+                    if (models.models_dir && !hasAnyInstalledModels(status) && !models.models_dir_env_override) {
+                        intro.push(directoryPickerRow(status, async (btn) => {
+                            btn.disabled = true;
+                            dirError = '';
+                            try {
+                                const picked = await pickDirectory(status, {
+                                    title: t('local_models_dir_input_title'),
+                                });
+                                if (!picked) return;
+                                const response = await fetchRef('/local-inference/models-dir', {
+                                    method: 'POST',
+                                    headers: { 'Content-Type': 'application/json' },
+                                    body: JSON.stringify({ directory: picked }),
+                                });
+                                const data = await response.json().catch(() => ({}));
+                                if (!response.ok) throw new Error(data.message || 'failed to change directory');
+                                status = await fetchStatus().catch(() => ({
+                                    ...status,
+                                    models: data.models || status.models,
+                                    config: data.config || status.config,
+                                }));
+                                onModelsChanged(data);
+                                state = computeMissing(status);
+                                if (!state.asrMissing && !state.mtMissing) {
+                                    resolve([]);
+                                    return;
+                                }
+                            } catch (error) {
+                                dirError = String(error && error.message ? error.message : error);
+                            } finally {
+                                btn.disabled = false;
+                            }
+                            renderPrompt();
+                        }));
+                    }
+                    if (dirError) {
+                        intro.push(element('p', 'local-model-dialog-error', dirError));
+                    }
+                    intro.push(...resourceWarnings(status,
+                        (state.asrMissing ? Number(state.asr.estimated_bytes) || 0 : 0)
+                        + (state.mtMissing && state.mtDownloadable ? Number(state.mt.estimated_bytes) || 0 : 0)));
+                    view.body.replaceChildren(...intro);
+
+                    const buttons = [button(t('local_dialog_cancel'), 'secondary-button', () => resolve(null))];
+                    if (state.asrMissing && state.mtMissing) {
+                        if (state.mtDownloadable) {
+                            buttons.push(button(t('local_dialog_download_asr'), 'secondary-button',
+                                () => resolve(['qwen3-asr'])));
+                            buttons.push(button(t('local_dialog_download_both'), 'primary-button',
+                                () => resolve(['qwen3-asr', state.mtId])));
+                        } else {
+                            buttons.push(button(t('local_dialog_download_asr'), 'primary-button',
+                                () => resolve(['qwen3-asr'])));
+                        }
+                    } else if (state.asrMissing) {
+                        buttons.push(button(t('local_dialog_download'), 'primary-button', () => resolve(['qwen3-asr'])));
                     } else {
-                        buttons.push(button(t('local_dialog_download_asr'), 'primary-button',
-                            () => resolve(['qwen3-asr'])));
+                        // Without local MT the LLM translates (准确), or translation turns off.
+                        buttons.push(button(t(
+                            llmAvailable ? 'local_dialog_skip_mt_llm' : 'local_dialog_skip_mt_no_llm',
+                        ), state.mtDownloadable ? 'secondary-button' : 'primary-button', () => resolve([])));
+                        if (state.mtDownloadable) {
+                            buttons.push(button(t('local_dialog_download'), 'primary-button',
+                                () => resolve([state.mtId])));
+                        }
                     }
-                } else if (asrMissing) {
-                    buttons.push(button(t('local_dialog_download'), 'primary-button', () => resolve(['qwen3-asr'])));
-                } else {
-                    // Without local MT the LLM translates (准确), or translation turns off.
-                    buttons.push(button(t(
-                        llmAvailable ? 'local_dialog_skip_mt_llm' : 'local_dialog_skip_mt_no_llm',
-                    ), mtDownloadable ? 'secondary-button' : 'primary-button', () => resolve([])));
-                    if (mtDownloadable) {
-                        buttons.push(button(t('local_dialog_download'), 'primary-button', () => resolve([mtId])));
-                    }
-                }
-                view.actions.replaceChildren(...buttons);
+                    view.actions.replaceChildren(...buttons);
+                };
+
+                renderPrompt();
             });
+
             if (choice === null) {
                 close();
-                return startup ? { ok: false, missing } : { ok: false };
+                return startup ? { ok: false, missing: state.missing } : { ok: false };
             }
-            const finished = choice.length ? await runDownloads(view, choice) : true;
+            const finished = choice.length ? await runDownloads(view, choice, status) : true;
             close();
-            if (!finished) return startup ? { ok: false, missing } : { ok: false };
-            return { ok: true, skippedTranslation: mtMissing && !choice.includes(mtId) };
+            if (!finished) return startup ? { ok: false, missing: state.missing } : { ok: false };
+            return { ok: true, skippedTranslation: state.mtMissing && !choice.includes(state.mtId) };
         }
 
         // Restoring local mode at startup reuses the same model dialog as a
@@ -356,33 +556,645 @@
             } catch (error) {
                 return true;
             }
-            const { mt, mtId, mtDownloadable } = modelInfo(status, modelId);
-            if (mt.model_ready) return true;
-            const mtLabel = mt.display_name || t('local_dialog_mt_name');
+            let info = modelInfo(status, modelId);
+            if (info.mt.model_ready) return true;
             const view = open(t('local_dialog_mt_title'));
-            const intro = [modelRow(mtLabel, mt, { downloadable: mtDownloadable })];
-            if (mtDownloadable) {
-                intro.push(...resourceWarnings(status, Number(mt.estimated_bytes) || 0));
-            }
-            view.body.replaceChildren(...intro);
-            if (!mtDownloadable) {
-                await new Promise((resolve) => {
-                    view.actions.replaceChildren(
-                        button(t('local_dialog_close'), 'primary-button', () => resolve(false)),
-                    );
-                });
-                close();
-                return false;
-            }
+            let dirError = '';
+
             const confirmed = await new Promise((resolve) => {
-                view.actions.replaceChildren(
-                    button(t('local_dialog_cancel'), 'secondary-button', () => resolve(false)),
-                    button(t('local_dialog_download'), 'primary-button', () => resolve(true)),
-                );
+                const renderPrompt = () => {
+                    const models = (status && status.models) || {};
+                    const mtLabel = info.mt.display_name || (
+                        info.mtId === 'hymt2' ? t('local_dialog_mt_name') : t('local_dialog_mt_default_name')
+                    );
+                    const intro = [modelRow(mtLabel, info.mt, { downloadable: info.mtDownloadable })];
+                    if (models.models_dir && !hasAnyInstalledModels(status) && !models.models_dir_env_override) {
+                        intro.push(directoryPickerRow(status, async (btn) => {
+                            btn.disabled = true;
+                            dirError = '';
+                            try {
+                                const picked = await pickDirectory(status, {
+                                    title: t('local_models_dir_input_title'),
+                                });
+                                if (!picked) return;
+                                const response = await fetchRef('/local-inference/models-dir', {
+                                    method: 'POST',
+                                    headers: { 'Content-Type': 'application/json' },
+                                    body: JSON.stringify({ directory: picked }),
+                                });
+                                const data = await response.json().catch(() => ({}));
+                                if (!response.ok) throw new Error(data.message || 'failed to change directory');
+                                status = await fetchStatus().catch(() => ({
+                                    ...status,
+                                    models: data.models || status.models,
+                                    config: data.config || status.config,
+                                }));
+                                onModelsChanged(data);
+                                info = modelInfo(status, modelId);
+                                if (info.mt.model_ready) {
+                                    resolve('already_ready');
+                                    return;
+                                }
+                            } catch (error) {
+                                dirError = String(error && error.message ? error.message : error);
+                            } finally {
+                                btn.disabled = false;
+                            }
+                            renderPrompt();
+                        }));
+                    }
+                    if (dirError) {
+                        intro.push(element('p', 'local-model-dialog-error', dirError));
+                    }
+                    if (info.mtDownloadable) {
+                        intro.push(...resourceWarnings(status, Number(info.mt.estimated_bytes) || 0));
+                    }
+                    view.body.replaceChildren(...intro);
+                    if (!info.mtDownloadable) {
+                        view.actions.replaceChildren(
+                            button(t('local_dialog_close'), 'primary-button', () => resolve(false)),
+                        );
+                        return;
+                    }
+                    view.actions.replaceChildren(
+                        button(t('local_dialog_cancel'), 'secondary-button', () => resolve(false)),
+                        button(t('local_dialog_download'), 'primary-button', () => resolve(true)),
+                    );
+                };
+
+                renderPrompt();
             });
-            const finished = confirmed ? await runDownloads(view, [mtId]) : false;
+
+            if (confirmed === 'already_ready') {
+                close();
+                return true;
+            }
+            const finished = confirmed ? await runDownloads(view, [info.mtId], status) : false;
             close();
             return finished;
+        }
+
+        // Dedicated Local Model Management dialog opened from Settings.
+        // Lists ASR, all built-in translation models, and any legacy files;
+        // lets the user select which translation model to use, download new
+        // models, or delete existing ones.
+        async function openManager() {
+            let status;
+            try {
+                status = await fetchStatus();
+            } catch (error) {
+                showToast(String(error && error.message ? error.message : error), true);
+                return false;
+            }
+
+            let busy = false;
+            let movingDir = false;
+            let downloadingComponent = null;
+            let downloadCancelled = false;
+            let errorMessage = '';
+            let resolveClose = null;
+            let progressTextNode = null;
+            let progressBarNode = null;
+
+            const requestClose = () => {
+                if (busy) return;
+                close();
+                if (resolveClose) {
+                    const done = resolveClose;
+                    resolveClose = null;
+                    done(true);
+                }
+            };
+
+            const view = open(t('local_manager_title'), {
+                dialogClass: 'local-model-manager-dialog',
+                closable: true,
+                onClose: requestClose,
+            });
+            view.body.classList.add('local-model-manager-body');
+
+            function stopPolling() {
+                if (pollTimer !== null) clearTimer(pollTimer);
+                pollTimer = null;
+            }
+
+            function pollManagerProgress() {
+                pollTimer = setTimer(async () => {
+                    pollTimer = null;
+                    try {
+                        const response = await fetchRef('/local-inference/download/progress');
+                        const data = await response.json();
+                        const download = (data && data.download) || {};
+                        if (download.active && progressTextNode && progressBarNode) {
+                            const total = Number(download.total) || 0;
+                            const done = Number(download.done) || 0;
+                            let text = stageLabel(download.stage, status);
+                            if (total > 0) {
+                                progressBarNode.value = Math.min(1, done / total);
+                                text += ` · ${formatProgress(done)} / ${formatProgress(total)}`;
+                            } else {
+                                progressBarNode.removeAttribute('value');
+                            }
+                            progressTextNode.textContent = text;
+                        }
+                    } catch (_) {
+                        // Progress is display only.
+                    }
+                    if (dialog && downloadingComponent) pollManagerProgress();
+                }, PROGRESS_POLL_MS);
+            }
+
+            async function refreshManagerStatus() {
+                status = await fetchStatus();
+            }
+
+            async function startDownload(component) {
+                if (busy) return;
+                busy = true;
+                downloadingComponent = component;
+                downloadCancelled = false;
+                errorMessage = '';
+                render();
+                pollManagerProgress();
+                try {
+                    const response = await fetchRef('/local-inference/download', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ component }),
+                    });
+                    const data = await response.json().catch(() => ({}));
+                    if (!response.ok) {
+                        if (data.code !== 'download_cancelled' && !downloadCancelled) {
+                            throw new Error(data.message || 'download failed');
+                        }
+                    } else {
+                        status = {
+                            ...status,
+                            models: data.models || status.models,
+                            config: data.config || status.config,
+                        };
+                        onModelsChanged(data);
+                    }
+                    await refreshManagerStatus().catch(() => {});
+                } catch (error) {
+                    errorMessage = t('local_dialog_failed', {
+                        error: String(error && error.message ? error.message : error),
+                    });
+                } finally {
+                    stopPolling();
+                    downloadingComponent = null;
+                    busy = false;
+                    onDownloadsEnded();
+                    if (dialog) render();
+                }
+            }
+
+            async function selectTranslationModel(modelId) {
+                if (busy) return;
+                busy = true;
+                errorMessage = '';
+                render();
+                try {
+                    const response = await fetchRef('/local-inference/models/select', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ translation_model: modelId }),
+                    });
+                    const data = await response.json().catch(() => ({}));
+                    if (!response.ok) throw new Error(data.message || 'select failed');
+                    status = {
+                        ...status,
+                        models: data.models || status.models,
+                        config: data.config || status.config,
+                    };
+                    onModelsChanged(data);
+                } catch (error) {
+                    errorMessage = String(error && error.message ? error.message : error);
+                } finally {
+                    busy = false;
+                    if (dialog) render();
+                }
+            }
+
+            async function deleteModel(component, name, sizeBytes) {
+                if (busy) return;
+                const isLegacy = component === 'legacy';
+                const models = (status && status.models) || {};
+                const confirmText = isLegacy
+                    ? t('local_legacy_cleanup_confirm', {
+                        size: formatDiskSize(sizeBytes),
+                        path: models.models_dir || '',
+                    })
+                    : t('local_manager_delete_confirm', {
+                        name,
+                        size: formatDiskSize(sizeBytes),
+                    });
+                const confirmed = await showConfirm(confirmText, {
+                    okLabel: t('local_manager_delete'),
+                    danger: true,
+                });
+                if (!confirmed) return;
+
+                busy = true;
+                errorMessage = '';
+                render();
+                try {
+                    const response = await fetchRef('/local-inference/models/delete', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ component }),
+                    });
+                    const data = await response.json().catch(() => ({}));
+                    if (!response.ok) {
+                        if (data.code === 'model_in_use') {
+                            throw new Error(t('local_manager_delete_in_use'));
+                        }
+                        throw new Error(data.message || 'delete failed');
+                    }
+                    if (data.failed && data.failed.length) {
+                        errorMessage = isLegacy
+                            ? t('local_legacy_cleanup_partial', { count: data.failed.length })
+                            : t('local_manager_delete_partial', { count: data.failed.length });
+                    }
+                    status = {
+                        ...status,
+                        models: data.models || status.models,
+                        config: data.config || status.config,
+                    };
+                    onModelsChanged(data);
+                } catch (error) {
+                    errorMessage = String(error && error.message ? error.message : error);
+                } finally {
+                    busy = false;
+                    if (dialog) render();
+                }
+            }
+
+            async function changeFolder() {
+                const models = (status && status.models) || {};
+                if (busy || models.models_dir_env_override) return;
+                errorMessage = '';
+                try {
+                    const picked = await pickDirectory(status, {
+                        title: t('local_models_dir_input_title'),
+                    });
+                    if (!picked) return;
+                    if (models.has_movable_files) {
+                        const confirmed = await showConfirm(
+                            t('local_models_dir_change_confirm', { path: picked }),
+                            { okLabel: t('confirm') },
+                        );
+                        if (!confirmed) return;
+                    }
+                    busy = true;
+                    render();
+                    const response = await fetchRef('/local-inference/models-dir', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ directory: picked }),
+                    });
+                    const data = await response.json().catch(() => ({}));
+                    if (!response.ok) throw new Error(data.message || 'failed to change directory');
+                    status = {
+                        ...status,
+                        models: data.models || status.models,
+                        config: data.config || status.config,
+                    };
+                    onModelsChanged(data);
+                    showToast(t('local_models_dir_changed', { path: data.models_dir || picked }), false);
+                } catch (error) {
+                    errorMessage = String(error && error.message ? error.message : error);
+                } finally {
+                    busy = false;
+                    if (dialog) render();
+                }
+            }
+
+            async function moveFolder() {
+                const models = (status && status.models) || {};
+                if (busy || models.models_dir_env_override) return;
+                errorMessage = '';
+                try {
+                    const picked = await pickDirectory(status, {
+                        title: t('local_models_dir_input_move_title'),
+                    });
+                    if (!picked) return;
+                    const managedBytes = Number(models.managed_bytes) || 0;
+                    const confirmed = await showConfirm(
+                        t('local_models_dir_move_confirm', {
+                            size: formatDiskSize(managedBytes),
+                            path: picked,
+                        }),
+                        { okLabel: t('local_models_dir_move_ok') },
+                    );
+                    if (!confirmed) return;
+                    busy = true;
+                    movingDir = true;
+                    render();
+                    const response = await fetchRef('/local-inference/models-dir/move', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ directory: picked }),
+                    });
+                    const data = await response.json().catch(() => ({}));
+                    if (!response.ok) {
+                        if (data.code === 'session_running') {
+                            throw new Error(t('local_models_dir_session_running'));
+                        }
+                        throw new Error(data.message || 'failed to move directory');
+                    }
+                    status = {
+                        ...status,
+                        models: data.models || status.models,
+                        config: data.config || status.config,
+                    };
+                    onModelsChanged(data);
+                    if (data.failed && data.failed.length) {
+                        showToast(t('local_models_dir_moved_partial', {
+                            path: data.models_dir || picked,
+                            count: data.failed.length,
+                        }), true);
+                    } else {
+                        showToast(t('local_models_dir_moved', { path: data.models_dir || picked }), false);
+                    }
+                } catch (error) {
+                    errorMessage = String(error && error.message ? error.message : error);
+                } finally {
+                    movingDir = false;
+                    busy = false;
+                    if (dialog) render();
+                }
+            }
+
+            async function openFolder() {
+                if (busy) return;
+                try {
+                    const response = await fetchRef('/local-inference/models-dir/open', { method: 'POST' });
+                    const data = await response.json().catch(() => ({}));
+                    if (!response.ok) throw new Error(data.message || 'open folder failed');
+                } catch (error) {
+                    errorMessage = String(error && error.message ? error.message : error);
+                    if (dialog) render();
+                }
+            }
+
+            function badge(text, variant = '') {
+                return element('span', `local-model-badge${variant ? ` ${variant}` : ''}`, text);
+            }
+
+            function render() {
+                const models = (status && status.models) || {};
+                const asr = (models.asr && models.asr['qwen3-asr']) || {};
+                const translationMap = models.translation || {};
+                const translationOrder = Array.isArray(models.translation_order) && models.translation_order.length
+                    ? models.translation_order
+                    : Object.keys(translationMap);
+                const selectedTranslationId = (status && status.config && status.config.translation_model)
+                    || (models.translation_selected && models.translation_selected.engine)
+                    || models.default_translation_model
+                    || DEFAULT_TRANSLATION_MODEL;
+                const legacy = models.legacy && models.legacy.count > 0 ? models.legacy : null;
+                const envLocked = !!models.models_dir_env_override;
+                const hasMovable = !!models.has_movable_files;
+
+                const nodes = [];
+
+                // Model directory management card
+                const storageBar = element('div', 'local-model-manager-storage');
+                storageBar.appendChild(element('div', 'local-model-manager-storage-title', t('local_models_dir')));
+                storageBar.appendChild(element('div', 'local-models-dir-path', models.models_dir || ''));
+                const usedBytes = Number(models.managed_bytes) || 0;
+                const freeBytes = models.disk_free_bytes;
+                if (typeof freeBytes === 'number') {
+                    storageBar.appendChild(element('div', 'field-hint', usedBytes > 0
+                        ? t('local_models_dir_meta_used_free', {
+                            used: formatDiskSize(usedBytes),
+                            free: formatGb(freeBytes),
+                        })
+                        : t('local_models_dir_meta_free', { free: formatGb(freeBytes) })));
+                }
+                if (envLocked) {
+                    storageBar.appendChild(element('div', 'field-hint', t('local_models_dir_env_locked')));
+                }
+                const dirActions = element('div', 'local-models-dir-actions');
+                const changeBtn = button(t('local_models_dir_change'), 'secondary-button', () => {
+                    void changeFolder();
+                });
+                changeBtn.disabled = busy || envLocked;
+                dirActions.appendChild(changeBtn);
+                if (hasMovable) {
+                    const moveBtn = button(
+                        t(movingDir ? 'local_models_dir_moving' : 'local_models_dir_move'),
+                        'secondary-button',
+                        () => { void moveFolder(); },
+                    );
+                    moveBtn.disabled = busy || envLocked;
+                    dirActions.appendChild(moveBtn);
+                }
+                const openBtn = button(t('local_models_dir_open'), 'secondary-button', () => { void openFolder(); });
+                openBtn.disabled = busy;
+                dirActions.appendChild(openBtn);
+                storageBar.appendChild(dirActions);
+                nodes.push(storageBar);
+
+                // Active download progress box
+                if (downloadingComponent) {
+                    const dlBox = element('div', 'local-model-manager-download-box');
+                    const dlHead = element('div', 'local-model-manager-download-head');
+                    progressTextNode = element('p', 'local-model-dialog-progress', t('local_download_preparing'));
+                    const cancelDlBtn = button(t('local_dialog_cancel_download'), 'secondary-button', () => {
+                        downloadCancelled = true;
+                        cancelDlBtn.disabled = true;
+                        void fetchRef('/local-inference/download/cancel', { method: 'POST' }).catch(() => {});
+                    });
+                    dlHead.appendChild(progressTextNode);
+                    dlHead.appendChild(cancelDlBtn);
+                    progressBarNode = element('progress', 'local-model-dialog-bar');
+                    progressBarNode.max = 1;
+                    progressBarNode.removeAttribute('value');
+                    dlBox.appendChild(dlHead);
+                    dlBox.appendChild(progressBarNode);
+                    nodes.push(dlBox);
+                } else {
+                    progressTextNode = null;
+                    progressBarNode = null;
+                }
+
+                if (errorMessage) {
+                    nodes.push(element('p', 'local-model-dialog-error', errorMessage));
+                }
+
+                // Section 1: ASR
+                const asrSection = element('div', 'local-model-manager-section');
+                asrSection.appendChild(element('h3', 'local-model-manager-section-title', t('local_manager_section_asr')));
+                const asrItem = element('div', `local-model-manager-item${asr.ready ? ' is-active' : ''}`);
+                const asrHead = element('div', 'local-model-manager-item-head');
+                asrHead.appendChild(element('span', 'local-model-manager-item-name', asr.display_name || 'Qwen3-ASR 1.7B'));
+                const asrBadges = element('div', 'local-model-manager-item-badges');
+                if (asr.ready) {
+                    asrBadges.appendChild(badge(t('local_manager_in_use'), 'is-active'));
+                } else if (asr.model_ready) {
+                    asrBadges.appendChild(badge(t('local_manager_downloaded'), 'is-ready'));
+                } else {
+                    asrBadges.appendChild(badge(t('local_manager_not_downloaded')));
+                }
+                asrHead.appendChild(asrBadges);
+                asrItem.appendChild(asrHead);
+
+                const asrFoot = element('div', 'local-model-manager-item-foot');
+                const asrMetaText = asr.model_ready
+                    ? t('local_dialog_model_meta', {
+                        download: formatDiskSize(asr.disk_bytes || asr.estimated_bytes),
+                        vram: formatGb(asr.estimated_vram_bytes),
+                    })
+                    : t('local_dialog_model_meta', {
+                        download: formatGb(asr.estimated_bytes),
+                        vram: formatGb(asr.estimated_vram_bytes),
+                    });
+                asrFoot.appendChild(element('div', 'field-hint', asrMetaText));
+
+                const asrActions = element('div', 'local-model-manager-item-actions');
+                if (!asr.ready) {
+                    const dlBtn = button(t('local_dialog_download'), 'primary-button', () => {
+                        void startDownload('qwen3-asr');
+                    });
+                    dlBtn.disabled = busy;
+                    asrActions.appendChild(dlBtn);
+                }
+                if (asr.model_ready || Number(asr.disk_bytes) > 0) {
+                    const delBtn = button(t('local_manager_delete'), 'danger-button', () => {
+                        void deleteModel('qwen3-asr', asr.display_name || 'Qwen3-ASR 1.7B', asr.disk_bytes || asr.estimated_bytes);
+                    });
+                    delBtn.disabled = busy;
+                    asrActions.appendChild(delBtn);
+                }
+                if (asrActions.childElementCount) asrFoot.appendChild(asrActions);
+                asrItem.appendChild(asrFoot);
+                asrSection.appendChild(asrItem);
+                nodes.push(asrSection);
+
+                // Section 2: Translation models
+                const mtSection = element('div', 'local-model-manager-section');
+                mtSection.appendChild(element('h3', 'local-model-manager-section-title', t('local_manager_section_translation')));
+
+                for (const id of translationOrder) {
+                    const entry = translationMap[id];
+                    if (!entry) continue;
+                    const isSelected = id === selectedTranslationId;
+                    const isDownloaded = !!entry.model_ready;
+                    const isDownloadable = entry.downloadable !== undefined ? !!entry.downloadable : (id === 'hymt2');
+                    const displayName = entry.display_name || id;
+
+                    const item = element('div', `local-model-manager-item${isSelected ? ' is-active' : ''}`);
+                    item.dataset.modelId = id;
+                    const head = element('div', 'local-model-manager-item-head');
+                    head.appendChild(element('span', 'local-model-manager-item-name', displayName));
+                    const badges = element('div', 'local-model-manager-item-badges');
+                    if (isSelected) {
+                        badges.appendChild(badge(t('local_manager_in_use'), 'is-active'));
+                    }
+                    if (entry.default) {
+                        badges.appendChild(badge(t('local_manager_default_badge')));
+                    }
+                    if (isDownloaded) {
+                        badges.appendChild(badge(t('local_manager_downloaded'), 'is-ready'));
+                    } else if (isDownloadable) {
+                        badges.appendChild(badge(t('local_manager_not_downloaded')));
+                    } else {
+                        badges.appendChild(badge(t('local_manager_manual_only')));
+                    }
+                    head.appendChild(badges);
+                    item.appendChild(head);
+
+                    const foot = element('div', 'local-model-manager-item-foot');
+                    const metaText = isDownloaded
+                        ? t('local_dialog_model_meta', {
+                            download: formatDiskSize(entry.disk_bytes || entry.estimated_bytes),
+                            vram: formatGb(entry.estimated_vram_bytes),
+                        })
+                        : (isDownloadable
+                            ? t('local_dialog_model_meta', {
+                                download: formatGb(entry.estimated_bytes),
+                                vram: formatGb(entry.estimated_vram_bytes),
+                            })
+                            : t('local_dialog_local_only_meta', {
+                                vram: formatGb(entry.estimated_vram_bytes),
+                            }));
+                    foot.appendChild(element('div', 'field-hint', metaText));
+
+                    const itemActions = element('div', 'local-model-manager-item-actions');
+                    if (isDownloaded && !isSelected) {
+                        const useBtn = button(t('local_manager_use'), 'primary-button', () => {
+                            void selectTranslationModel(id);
+                        });
+                        useBtn.disabled = busy;
+                        itemActions.appendChild(useBtn);
+                    }
+                    if (!entry.ready && isDownloadable) {
+                        const dlBtn = button(t('local_dialog_download'), isDownloaded ? 'secondary-button' : 'primary-button', () => {
+                            void startDownload(id);
+                        });
+                        dlBtn.disabled = busy;
+                        itemActions.appendChild(dlBtn);
+                    }
+                    if (isDownloaded || Number(entry.disk_bytes) > 0) {
+                        const delBtn = button(t('local_manager_delete'), 'danger-button', () => {
+                            void deleteModel(id, displayName, entry.disk_bytes || entry.estimated_bytes);
+                        });
+                        delBtn.disabled = busy;
+                        itemActions.appendChild(delBtn);
+                    }
+                    if (itemActions.childElementCount) foot.appendChild(itemActions);
+                    item.appendChild(foot);
+
+                    if (!isDownloaded && !isDownloadable && entry.install_dir) {
+                        item.appendChild(element('div', 'field-hint local-models-dir-path', t('local_translation_manual_path', {
+                            path: entry.install_dir,
+                        })));
+                    }
+                    mtSection.appendChild(item);
+                }
+                nodes.push(mtSection);
+
+                // Section 3: Legacy files (only when present)
+                if (legacy) {
+                    const legacySection = element('div', 'local-model-manager-section');
+                    legacySection.appendChild(element(
+                        'h3',
+                        'local-model-manager-section-title',
+                        t('local_manager_section_legacy'),
+                    ));
+                    const legacyItem = element('div', 'local-model-manager-item');
+                    legacyItem.dataset.modelId = 'legacy';
+                    const foot = element('div', 'local-model-manager-item-foot');
+                    foot.appendChild(element('span', 'field-hint', t('local_manager_legacy_desc', {
+                        count: legacy.count,
+                        size: formatDiskSize(legacy.bytes),
+                    })));
+                    const actionsDiv = element('div', 'local-model-manager-item-actions');
+                    const delBtn = button(t('local_manager_delete'), 'danger-button', () => {
+                        void deleteModel('legacy', t('local_manager_section_legacy'), legacy.bytes);
+                    });
+                    delBtn.disabled = busy;
+                    actionsDiv.appendChild(delBtn);
+                    foot.appendChild(actionsDiv);
+                    legacyItem.appendChild(foot);
+                    legacySection.appendChild(legacyItem);
+                    nodes.push(legacySection);
+                }
+
+                view.body.replaceChildren(...nodes);
+
+                if (view.closeBtn) view.closeBtn.disabled = busy;
+                const footerCloseBtn = button(t('close'), 'secondary-button', requestClose);
+                footerCloseBtn.disabled = busy;
+                view.actions.replaceChildren(footerCloseBtn);
+            }
+
+            render();
+            return new Promise((resolve) => {
+                resolveClose = resolve;
+            });
         }
 
         return {
@@ -390,11 +1202,13 @@
             confirmLocalProvider,
             confirmStartupModels,
             confirmTranslationModel,
+            openManager,
+            promptDirectoryPath,
             isOpen: () => !!dialog,
         };
     }
 
-    const api = { create, formatGb, needsMachineTranslation };
+    const api = { create, formatGb, formatDiskSize, needsMachineTranslation };
     root.LocalModelDialog = api;
     if (typeof module !== 'undefined') module.exports = api;
 })(typeof window !== 'undefined' ? window : globalThis);

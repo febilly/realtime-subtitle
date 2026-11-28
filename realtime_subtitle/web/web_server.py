@@ -1158,6 +1158,37 @@ class WebServer:
         except Exception as error:
             return False, str(error)
 
+    def _is_local_session_running(self) -> bool:
+        return bool(
+            config.TRANSLATION_PROVIDER == "local"
+            and getattr(self.session, "thread", None)
+            and self.session.thread.is_alive()
+            and not getattr(self.session, "is_paused", False)
+        )
+
+    def _local_inference_config_payload(self) -> dict:
+        return {
+            "backend": config.LOCAL_INFERENCE_BACKEND,
+            "server_url": config.LOCAL_INFERENCE_SERVER_URL,
+            "remote_timeout_seconds": config.LOCAL_INFERENCE_REMOTE_TIMEOUT_SECONDS,
+            "asr_device": config.LOCAL_INFERENCE_DEVICE,
+            "encoder_device": config.LOCAL_QWEN_ENCODER_DEVICE,
+            "translation_device": config.LOCAL_TRANSLATION_DEVICE,
+            "translation_model": config.get_local_translation_model(),
+            "vad_silence_duration": config.LOCAL_VAD_SILENCE_DURATION,
+            "incremental_max_update_interval": config.LOCAL_INCREMENTAL_MAX_UPDATE_INTERVAL,
+        }
+
+    def _check_local_management_access(self, request):
+        if LOCK_MANUAL_CONTROLS:
+            return web.json_response(
+                {"status": "error", "message": "Configuration is locked by server config"},
+                status=403,
+            )
+        if not self._is_loopback_request(request):
+            return web.json_response({"status": "error", "message": "localhost only"}, status=403)
+        return None
+
     async def local_inference_status_handler(self, request):
         """Return model/runtime/device state without loading either model."""
         from realtime_subtitle.local_inference.gpu_devices import probe_gpu_devices, resolve_device
@@ -1175,28 +1206,18 @@ class WebServer:
         return web.json_response({
             "status": "ok",
             "models": get_all_local_models_status(),
+            "desktop_folder_picker_available": bool(
+                self._is_loopback_request(request)
+                and callable(getattr(self, "transcript_folder_dialog_callback", None))
+            ),
             "runtime": {
                 "translation": get_local_engine_runtime_status(),
-                "session_running": bool(
-                    config.TRANSLATION_PROVIDER == "local"
-                    and getattr(self.session, "thread", None)
-                    and self.session.thread.is_alive()
-                ),
+                "session_running": self._is_local_session_running(),
             },
             "devices": devices,
             "selected_device": selected_device,
             "remote_status": None,
-            "config": {
-                "backend": config.LOCAL_INFERENCE_BACKEND,
-                "server_url": config.LOCAL_INFERENCE_SERVER_URL,
-                "remote_timeout_seconds": config.LOCAL_INFERENCE_REMOTE_TIMEOUT_SECONDS,
-                "asr_device": config.LOCAL_INFERENCE_DEVICE,
-                "encoder_device": config.LOCAL_QWEN_ENCODER_DEVICE,
-                "translation_device": config.LOCAL_TRANSLATION_DEVICE,
-                "translation_model": config.get_local_translation_model(),
-                "vad_silence_duration": config.LOCAL_VAD_SILENCE_DURATION,
-                "incremental_max_update_interval": config.LOCAL_INCREMENTAL_MAX_UPDATE_INTERVAL,
-            },
+            "config": self._local_inference_config_payload(),
         })
 
     async def local_inference_probe_handler(self, request):
@@ -1221,29 +1242,41 @@ class WebServer:
         return web.json_response({"status": "ok", "remote_status": result})
 
     async def local_inference_download_handler(self, request):
-        """Download the redistributable Qwen3-ASR (or Hy-MT2) and the llama runtime."""
-        if LOCK_MANUAL_CONTROLS:
-            return web.json_response(
-                {"status": "error", "message": "Configuration is locked by server config"},
-                status=403,
-            )
-        if not self._is_loopback_request(request):
-            return web.json_response({"status": "error", "message": "localhost only"}, status=403)
+        """Download any supported local ASR or translation model and the llama runtime."""
+        denied = self._check_local_management_access(request)
+        if denied is not None:
+            return denied
         try:
             payload = await request.json()
         except Exception:
             payload = {}
         component = str((payload or {}).get("component") or "qwen3-asr").strip().lower()
-        if component not in ("qwen3-asr", "hymt2"):
+        from realtime_subtitle.local_inference.model_manager import (
+            DownloadBusy,
+            DownloadCancelled,
+            ModelNotDownloadable,
+            TRANSLATION_MODEL_SPECS,
+            get_all_local_models_status,
+            normalize_translation_model,
+            run_download,
+        )
+        canonical = "qwen3-asr" if component == "qwen3-asr" else normalize_translation_model(component)
+        if canonical != "qwen3-asr" and canonical not in TRANSLATION_MODEL_SPECS:
             return web.json_response(
                 {"status": "error", "message": f"Unknown component: {component}"}, status=400,
             )
-        from realtime_subtitle.local_inference.model_manager import (
-            DownloadBusy, DownloadCancelled, get_all_local_models_status, run_download,
-        )
         try:
-            await asyncio.to_thread(run_download, component)
-            return web.json_response({"status": "ok", "models": get_all_local_models_status()})
+            await asyncio.to_thread(run_download, canonical)
+            return web.json_response({
+                "status": "ok",
+                "models": get_all_local_models_status(),
+                "config": self._local_inference_config_payload(),
+            })
+        except ModelNotDownloadable as error:
+            return web.json_response(
+                {"status": "error", "code": "model_not_downloadable", "message": str(error)},
+                status=400,
+            )
         except DownloadBusy:
             return web.json_response(
                 {"status": "error", "code": "download_busy", "message": "Another model download is running"},
@@ -1275,6 +1308,240 @@ class WebServer:
         from realtime_subtitle.local_inference.model_manager import get_all_local_models_status, remove_legacy_files
         result = await asyncio.to_thread(remove_legacy_files)
         return web.json_response({"status": "ok", **result, "models": get_all_local_models_status()})
+
+    async def local_inference_delete_model_handler(self, request):
+        """Delete downloaded weights for one local model or legacy files."""
+        denied = self._check_local_management_access(request)
+        if denied is not None:
+            return denied
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = {}
+        component = str((payload or {}).get("component") or "").strip().lower()
+        if not component:
+            return web.json_response({"status": "error", "message": "Missing component"}, status=400)
+        from realtime_subtitle.local_inference.model_manager import (
+            DownloadBusy,
+            TRANSLATION_MODEL_SPECS,
+            delete_local_model,
+            get_all_local_models_status,
+            get_selected_translation_model,
+            normalize_translation_model,
+        )
+        if component == "legacy":
+            canonical = "legacy"
+        elif component == "qwen3-asr":
+            canonical = "qwen3-asr"
+        else:
+            canonical = normalize_translation_model(component) or ""
+            if canonical not in TRANSLATION_MODEL_SPECS:
+                return web.json_response(
+                    {"status": "error", "message": f"Unknown component: {component}"}, status=400,
+                )
+
+        if canonical != "legacy" and self._is_local_session_running():
+            active_mt = get_selected_translation_model()
+            if canonical == "qwen3-asr" or canonical == active_mt:
+                return web.json_response(
+                    {
+                        "status": "error",
+                        "code": "model_in_use",
+                        "message": "Stop local recognition before deleting an active model",
+                    },
+                    status=409,
+                )
+
+        try:
+            result = await asyncio.to_thread(delete_local_model, canonical)
+        except DownloadBusy:
+            return web.json_response(
+                {"status": "error", "code": "download_busy", "message": "Another model download is running"},
+                status=409,
+            )
+        except Exception as error:
+            return web.json_response({"status": "error", "message": str(error)}, status=500)
+
+        if canonical in TRANSLATION_MODEL_SPECS and config.LOCAL_TRANSLATION_MODEL == canonical:
+            config.set_local_inference_config(translation_model="")
+
+        return web.json_response({
+            "status": "ok",
+            **result,
+            "models": get_all_local_models_status(),
+            "config": self._local_inference_config_payload(),
+        })
+
+    async def local_inference_select_model_handler(self, request):
+        """Select which local translation model to use."""
+        denied = self._check_local_management_access(request)
+        if denied is not None:
+            return denied
+        try:
+            payload = await request.json()
+            if not isinstance(payload, dict):
+                raise ValueError("Invalid payload")
+            model_id = str(payload.get("translation_model") or "").strip()
+            if not model_id:
+                raise ValueError("Missing translation_model")
+            updated = config.set_local_inference_config(translation_model=model_id)
+        except (ValueError, TypeError) as error:
+            return web.json_response({"status": "error", "message": str(error)}, status=400)
+
+        if (
+            config.TRANSLATION_PROVIDER == "local"
+            and self._is_local_session_running()
+            and hasattr(self.session, "reload_machine_translation")
+        ):
+            try:
+                self.session.reload_machine_translation()
+            except Exception as error:
+                logger.warning("Failed to reload local translation model in place: %s", error)
+
+        from realtime_subtitle.local_inference.model_manager import get_all_local_models_status
+        return web.json_response({
+            "status": "ok",
+            "config": updated,
+            "models": get_all_local_models_status(),
+        })
+
+    async def local_inference_pick_models_dir_handler(self, request):
+        """Open native Folder dialog and return the chosen path without mutating MODELS_DIR."""
+        denied = self._check_local_management_access(request)
+        if denied is not None:
+            return denied
+        folder_callback = getattr(self, "transcript_folder_dialog_callback", None)
+        if not callable(folder_callback):
+            return web.json_response(
+                {"status": "error", "message": "Desktop folder dialog unavailable"},
+                status=403,
+            )
+        from realtime_subtitle.local_inference.model_manager import nearest_existing_models_dir
+
+        default_dir = str(nearest_existing_models_dir())
+        loop = asyncio.get_running_loop()
+        try:
+            chosen = await loop.run_in_executor(
+                None,
+                folder_callback,
+                default_dir,
+            )
+        except Exception as error:
+            return web.json_response({"status": "error", "message": str(error)}, status=500)
+
+        if isinstance(chosen, (list, tuple)):
+            chosen = chosen[0] if chosen else None
+        chosen_dir = str(chosen or "").strip()
+        return web.json_response({
+            "status": "ok",
+            "cancelled": not bool(chosen_dir),
+            "directory": chosen_dir or None,
+        })
+
+    async def local_inference_set_models_dir_handler(self, request):
+        """Change MODELS_DIR without moving existing files."""
+        denied = self._check_local_management_access(request)
+        if denied is not None:
+            return denied
+        try:
+            payload = await request.json()
+            if not isinstance(payload, dict):
+                raise ValueError("Invalid payload")
+            directory = str(payload.get("directory") or "").strip()
+            if not directory:
+                raise ValueError("Missing directory")
+        except (ValueError, TypeError) as error:
+            return web.json_response({"status": "error", "message": str(error)}, status=400)
+
+        from realtime_subtitle.local_inference.model_manager import (
+            DownloadBusy,
+            get_all_local_models_status,
+            set_models_dir,
+        )
+        try:
+            result = await asyncio.to_thread(set_models_dir, directory)
+        except DownloadBusy:
+            return web.json_response(
+                {"status": "error", "code": "download_busy", "message": "Another model download is running"},
+                status=409,
+            )
+        except (ValueError, RuntimeError) as error:
+            return web.json_response({"status": "error", "message": str(error)}, status=400)
+        except OSError as error:
+            return web.json_response({"status": "error", "message": str(error)}, status=500)
+
+        return web.json_response({
+            "status": "ok",
+            **result,
+            "models": get_all_local_models_status(),
+            "config": self._local_inference_config_payload(),
+        })
+
+    async def local_inference_move_models_dir_handler(self, request):
+        """Move managed local model files into a new directory and switch MODELS_DIR."""
+        denied = self._check_local_management_access(request)
+        if denied is not None:
+            return denied
+        if self._is_local_session_running():
+            return web.json_response(
+                {
+                    "status": "error",
+                    "code": "session_running",
+                    "message": "Stop local recognition before moving the model directory",
+                },
+                status=409,
+            )
+        try:
+            payload = await request.json()
+            if not isinstance(payload, dict):
+                raise ValueError("Invalid payload")
+            directory = str(payload.get("directory") or "").strip()
+            if not directory:
+                raise ValueError("Missing directory")
+        except (ValueError, TypeError) as error:
+            return web.json_response({"status": "error", "message": str(error)}, status=400)
+
+        from realtime_subtitle.local_inference.model_manager import (
+            DownloadBusy,
+            get_all_local_models_status,
+            move_models_dir,
+        )
+        try:
+            result = await asyncio.to_thread(move_models_dir, directory)
+        except DownloadBusy:
+            return web.json_response(
+                {"status": "error", "code": "download_busy", "message": "Another model download is running"},
+                status=409,
+            )
+        except (ValueError, RuntimeError) as error:
+            return web.json_response({"status": "error", "message": str(error)}, status=400)
+        except OSError as error:
+            return web.json_response({"status": "error", "message": str(error)}, status=500)
+
+        return web.json_response({
+            "status": "ok",
+            **result,
+            "models": get_all_local_models_status(),
+            "config": self._local_inference_config_payload(),
+        })
+
+    async def local_inference_open_models_dir_handler(self, request):
+        """Open the configured local models directory in the OS file explorer."""
+        if not self._is_loopback_request(request):
+            return web.json_response({"status": "error", "message": "localhost only"}, status=403)
+        from realtime_subtitle.local_inference.model_manager import get_models_dir
+
+        target_dir = str(get_models_dir())
+        try:
+            open_callback = getattr(self, "transcript_open_folder_callback", None)
+            if callable(open_callback):
+                await asyncio.to_thread(os.makedirs, target_dir, exist_ok=True)
+                await asyncio.to_thread(open_callback, target_dir)
+            else:
+                await asyncio.to_thread(self._open_directory_in_os, target_dir)
+            return web.json_response({"status": "ok", "directory": target_dir})
+        except Exception as error:
+            return web.json_response({"status": "error", "message": str(error)}, status=500)
 
     # ===================== Subtitle-server relay (hosted) =====================
 
@@ -3169,9 +3436,10 @@ class WebServer:
 
         target_dir = self.transcript_recorder.get_settings()["directory"]
         try:
-            if callable(self.transcript_open_folder_callback):
+            open_callback = getattr(self, "transcript_open_folder_callback", None)
+            if callable(open_callback):
                 await asyncio.to_thread(os.makedirs, target_dir, exist_ok=True)
-                await asyncio.to_thread(self.transcript_open_folder_callback, target_dir)
+                await asyncio.to_thread(open_callback, target_dir)
             else:
                 await asyncio.to_thread(self._open_directory_in_os, target_dir)
             return web.json_response({"status": "ok", "directory": target_dir})
@@ -3862,6 +4130,12 @@ class WebServer:
         app.router.add_get('/local-inference/download/progress', self.local_inference_download_progress_handler)
         app.router.add_post('/local-inference/download/cancel', self.local_inference_download_cancel_handler)
         app.router.add_post('/local-inference/legacy-cleanup', self.local_inference_legacy_cleanup_handler)
+        app.router.add_post('/local-inference/models/delete', self.local_inference_delete_model_handler)
+        app.router.add_post('/local-inference/models/select', self.local_inference_select_model_handler)
+        app.router.add_post('/local-inference/models-dir/pick', self.local_inference_pick_models_dir_handler)
+        app.router.add_post('/local-inference/models-dir', self.local_inference_set_models_dir_handler)
+        app.router.add_post('/local-inference/models-dir/move', self.local_inference_move_models_dir_handler)
+        app.router.add_post('/local-inference/models-dir/open', self.local_inference_open_models_dir_handler)
         # Subtitle-server relay (hosted mode) account endpoints.
         app.router.add_post('/account/login-code', self.account_login_code_handler)
         app.router.add_post('/account/login-begin', self.account_login_begin_handler)

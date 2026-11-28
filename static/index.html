@@ -222,32 +222,23 @@
                             </div>
                         </div>
                         <div id="localNativeControls">
-                            <div class="local-model-card">
-                                <div class="local-model-header">
-                                    <strong>Qwen3-ASR 1.7B</strong>
+                            <div class="local-model-card local-models-summary-card">
+                                <div class="local-model-summary-row">
+                                    <div class="local-model-summary-text">
+                                        <span class="local-model-summary-role" id="localAsrLabel">Speech recognition</span>
+                                        <strong id="localAsrName">Qwen3-ASR 1.7B</strong>
+                                    </div>
                                     <span class="local-model-status" id="localAsrStatus">Checking…</span>
                                 </div>
-                                <p class="field-hint" id="localAsrPath"></p>
-                                <button class="secondary-button" id="localAsrDownloadButton" type="button">Download Qwen3-ASR</button>
-                            </div>
-                            <div class="local-model-card">
-                                <div class="local-model-header">
-                                    <strong id="localTranslationCardTitle">Local translation model</strong>
+                                <div class="local-model-summary-row">
+                                    <div class="local-model-summary-text">
+                                        <span class="local-model-summary-role" id="localTranslationLabel">Local translation</span>
+                                        <strong id="localTranslationName">Hy-MT3 1.8B (StreamRevise)</strong>
+                                    </div>
                                     <span class="local-model-status" id="localTranslationStatus">Checking…</span>
                                 </div>
-                                <label class="form-field" for="localTranslationModel">
-                                    <span id="localTranslationModelLabel">Translation model</span>
-                                    <select id="localTranslationModel">
-                                        <option value="hymt3-7b">Hy-MT3 7B (StreamRevise)</option>
-                                        <option value="hymt3-1.8b">Hy-MT3 1.8B (StreamRevise)</option>
-                                        <option value="index-translate">Index-Translate 2B (StreamRevise)</option>
-                                        <option value="hymt2">Hy-MT2 1.8B</option>
-                                    </select>
-                                </label>
-                                <p class="field-hint" id="localTranslationPath"></p>
-                                <button class="secondary-button" id="localTranslationDownloadButton" type="button" hidden>Download Hy-MT2</button>
+                                <button class="secondary-button local-manage-models-button" id="localManageModelsButton" type="button">Manage local models</button>
                             </div>
-                            <button class="secondary-button" id="localLegacyCleanupButton" type="button" hidden>Delete old local model files</button>
                             <div class="form-field">
                                 <span id="localAsrDeviceLabel">Qwen decoder device</span>
                                 <div id="localAsrDevice"></div>
@@ -257,7 +248,7 @@
                                 <div id="localEncoderDevice"></div>
                             </div>
                             <div class="form-field">
-                                <span id="localTranslationDeviceLabel">Hy-MT2 device</span>
+                                <span id="localTranslationDeviceLabel">Translation model device</span>
                                 <div id="localTranslationDevice"></div>
                             </div>
                         </div>

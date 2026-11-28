@@ -142,6 +142,29 @@ class LocalInferenceSession(SonioxSession):
             name="LocalTranslationLoad", daemon=True,
         ).start()
 
+    def reload_machine_translation(self) -> None:
+        """Reload the local translation model in place when the selected model changes."""
+        pipeline = self._subtitle_pipeline
+        if pipeline is None or self._local_stop_event is None:
+            return
+        wanted = self._machine_translation_wanted()
+        with self._mt_lock:
+            self._mt_generation += 1
+            generation = self._mt_generation
+            translator = self._translator
+            self._translator = None
+        if translator is not None:
+            try:
+                translator.close()
+            except Exception:
+                pass
+        if not wanted:
+            return
+        threading.Thread(
+            target=self._load_machine_translation, args=(generation,),
+            name="LocalTranslationLoad", daemon=True,
+        ).start()
+
     def _load_machine_translation(self, generation: int) -> None:
         try:
             self._check_models(True)

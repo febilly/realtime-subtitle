@@ -23,16 +23,9 @@ function setup(overrides = {}) {
                     <div id="localNativeControls"></div><div id="localRemoteControls"></div>
                     <input id="localRemoteServerUrl"><input id="localRemoteTimeoutSeconds">
                     <span id="localRemoteStatus"></span><button id="localRemoteProbeButton"></button>
-                    <span id="localAsrStatus"></span><span id="localTranslationStatus"></span>
-                    <select id="localTranslationModel">
-                        <option value="hymt3-7b">Hy-MT3 7B (StreamRevise)</option>
-                        <option value="hymt3-1.8b">Hy-MT3 1.8B (StreamRevise)</option>
-                        <option value="index-translate">Index-Translate 2B (StreamRevise)</option>
-                        <option value="hymt2">Hy-MT2 1.8B</option>
-                    </select>
-                    <span id="localAsrPath"></span><span id="localTranslationPath"></span>
-                    <button id="localAsrDownloadButton"></button>
-                    <button id="localTranslationDownloadButton" hidden></button>
+                    <strong id="localAsrName"></strong><span id="localAsrStatus"></span>
+                    <strong id="localTranslationName"></strong><span id="localTranslationStatus"></span>
+                    <button id="localManageModelsButton" type="button"></button>
                     <select id="localAsrDevice"></select><select id="localEncoderDevice"><option value="auto">Auto</option></select>
                     <select id="localTranslationDevice"></select>
                 </section>
@@ -109,6 +102,7 @@ function setup(overrides = {}) {
         freePoolsSummary,
         getState: () => state,
         actions,
+        showConfirm: overrides.showConfirm,
         elements: {
             settingsButton: document.getElementById('settingsButton'),
             overlayButton: document.getElementById('overlayButton'),
@@ -139,13 +133,11 @@ function setup(overrides = {}) {
             localRemoteTimeoutSeconds: document.getElementById('localRemoteTimeoutSeconds'),
             localRemoteStatus: document.getElementById('localRemoteStatus'),
             localRemoteProbeButton: document.getElementById('localRemoteProbeButton'),
+            localAsrName: document.getElementById('localAsrName'),
             localAsrStatus: document.getElementById('localAsrStatus'),
-            localAsrPath: document.getElementById('localAsrPath'),
-            localAsrDownloadButton: document.getElementById('localAsrDownloadButton'),
-            localTranslationModel: document.getElementById('localTranslationModel'),
+            localTranslationName: document.getElementById('localTranslationName'),
             localTranslationStatus: document.getElementById('localTranslationStatus'),
-            localTranslationPath: document.getElementById('localTranslationPath'),
-            localTranslationDownloadButton: document.getElementById('localTranslationDownloadButton'),
+            localManageModelsButton: document.getElementById('localManageModelsButton'),
             localAsrDevice: document.getElementById('localAsrDevice'),
             localEncoderDevice: document.getElementById('localEncoderDevice'),
             localTranslationDevice: document.getElementById('localTranslationDevice'),
@@ -519,12 +511,18 @@ describe('SettingsPanel pricing and lifecycle', () => {
         page.dom.window.close();
     });
 
-    it('switches translation models, updates status/path, and hides download for local-only models', async () => {
-        const fetch = vi.fn().mockResolvedValueOnce(response({
+    it('renders active local models summary and opens model manager', async () => {
+        const statusPayload = {
             config: { backend: 'local', translation_model: 'hymt3-7b' },
             models: {
                 models_dir: 'D:/models',
-                asr: { 'qwen3-asr': { ready: true, model_path: 'D:/models/qwen3-asr' } },
+                asr: {
+                    'qwen3-asr': {
+                        display_name: 'Qwen3-ASR 1.7B',
+                        ready: true,
+                        model_path: 'D:/models/qwen3-asr-gguf',
+                    },
+                },
                 translation: {
                     'hymt3-7b': {
                         engine: 'hymt3-7b',
@@ -534,61 +532,29 @@ describe('SettingsPanel pricing and lifecycle', () => {
                         install_dir: 'D:/models/hymt3-7b',
                         downloadable: false,
                     },
-                    'hymt3-1.8b': {
-                        engine: 'hymt3-1.8b',
-                        display_name: 'Hy-MT3 1.8B (StreamRevise)',
-                        ready: false,
-                        model_path: null,
-                        install_dir: 'D:/models/hymt3-1.8b',
-                        downloadable: false,
-                    },
-                    'index-translate': {
-                        engine: 'index-translate',
-                        display_name: 'Index-Translate 2B (StreamRevise)',
-                        ready: false,
-                        model_path: null,
-                        install_dir: 'D:/models/index-translate',
-                        downloadable: false,
-                    },
-                    hymt2: {
-                        engine: 'hymt2',
-                        display_name: 'Hy-MT2 1.8B',
-                        ready: false,
-                        model_path: null,
-                        install_dir: 'D:/models/hymt2',
-                        downloadable: true,
-                    },
                 },
             },
             devices: [],
-        }));
-        const page = setup({ fetch });
+        };
+        const fetch = vi.fn().mockResolvedValueOnce(response(statusPayload));
+        const openLocalModelManager = vi.fn();
+        const page = setup({
+            fetch,
+            actions: { openLocalModelManager },
+        });
         page.controller.init();
         page.controller.setProvider('local');
         await expect(page.controller.refreshLocalInferenceStatus()).resolves.toBe(true);
 
-        const select = page.document.getElementById('localTranslationModel');
-        const statusEl = page.document.getElementById('localTranslationStatus');
-        const pathEl = page.document.getElementById('localTranslationPath');
-        const dlBtn = page.document.getElementById('localTranslationDownloadButton');
+        expect(page.document.getElementById('localAsrName').textContent).toBe('Qwen3-ASR 1.7B');
+        expect(page.document.getElementById('localAsrStatus').textContent).toBe('local_model_ready');
+        expect(page.document.getElementById('localTranslationName').textContent).toBe('Hy-MT3 7B (StreamRevise)');
+        expect(page.document.getElementById('localTranslationStatus').textContent).toBe('local_model_ready');
+        expect(page.controller.getDraft().localConfig.translation_model).toBe('hymt3-7b');
 
-        expect(select.value).toBe('hymt3-7b');
-        expect(statusEl.textContent).toBe('local_model_ready');
-        expect(pathEl.textContent).toBe('D:/models/hymt3-7b/7b.gguf');
-        expect(dlBtn.hidden).toBe(true);
-
-        select.value = 'hymt3-1.8b';
-        select.dispatchEvent(new page.dom.window.Event('change'));
-        expect(statusEl.textContent).toBe('local_model_missing');
-        expect(pathEl.textContent).toBe('local_translation_manual_path|path=D:/models/hymt3-1.8b');
-        expect(dlBtn.hidden).toBe(true);
-
-        select.value = 'hymt2';
-        select.dispatchEvent(new page.dom.window.Event('change'));
-        expect(statusEl.textContent).toBe('local_model_missing');
-        expect(pathEl.textContent).toBe('local_hymt_install_path|path=D:/models/hymt2');
-        expect(dlBtn.hidden).toBe(false);
-        expect(page.controller.getDraft().localConfig.translation_model).toBe('hymt2');
+        // Manage models button opens the dedicated manager dialog.
+        page.document.getElementById('localManageModelsButton').click();
+        expect(openLocalModelManager).toHaveBeenCalledOnce();
         page.dom.window.close();
     });
 });

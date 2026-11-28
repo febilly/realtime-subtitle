@@ -1210,12 +1210,22 @@ body.dark-theme .checkbox-field {
     display: none;
 }
 
+#localNativeControls {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+
+#localNativeControls[hidden] {
+    display: none;
+}
+
 .local-model-card {
     display: flex;
     flex-direction: column;
-    gap: 7px;
+    gap: 8px;
     min-width: 0;
-    padding: 10px;
+    padding: 10px 12px;
     border: 1px solid rgba(0, 0, 0, 0.10);
     border-radius: 10px;
     background: rgba(255, 255, 255, 0.45);
@@ -1224,6 +1234,66 @@ body.dark-theme .checkbox-field {
 body.dark-theme .local-model-card {
     border-color: rgba(255, 255, 255, 0.12);
     background: rgba(255, 255, 255, 0.04);
+}
+
+.local-model-summary-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    font-size: 13px;
+}
+
+.local-model-summary-text {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    min-width: 0;
+}
+
+.local-model-summary-role {
+    font-size: 11px;
+    color: #6b7280;
+}
+
+body.dark-theme .local-model-summary-role {
+    color: #9ca3af;
+}
+
+.local-model-summary-text strong {
+    font-size: 13px;
+    font-weight: 600;
+    overflow-wrap: anywhere;
+}
+
+.local-manage-models-button {
+    margin-top: 2px;
+    width: 100%;
+    min-height: 34px;
+    font-size: 13px;
+}
+
+.local-models-dir-path {
+    margin: 0;
+    word-break: break-all;
+    overflow-wrap: anywhere;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 12px;
+}
+
+.local-models-dir-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 2px;
+}
+
+.local-models-dir-actions .secondary-button {
+    flex: 0 1 auto;
+    min-width: 0;
+    min-height: 30px;
+    padding: 5px 10px;
+    font-size: 12.5px;
 }
 
 .local-model-header {
@@ -1653,20 +1723,81 @@ body.dark-theme .confirm-dialog {
     gap: 10px;
 }
 
+#confirmOverlay {
+    z-index: 10020;
+}
+
+#confirmDialog {
+    z-index: 10021;
+}
+
 .local-model-dialog {
-    width: min(460px, calc(100vw - 32px));
+    width: min(460px, calc(100vw - 48px));
+    max-height: calc(100vh - 32px);
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
 }
 
 .local-model-dialog-title {
     margin: 0 0 10px;
-    font-size: 16px;
+    font-size: 15px;
+    line-height: 1.3;
+}
+
+.local-model-dialog-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 10px;
+    flex: 0 0 auto;
+}
+
+.local-model-dialog-header .local-model-dialog-title {
+    margin: 0;
 }
 
 .local-model-dialog-body {
     display: flex;
     flex-direction: column;
     gap: 8px;
-    margin-bottom: 18px;
+    margin-bottom: 14px;
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    padding-right: 4px;
+    scrollbar-width: thin;
+    scrollbar-color: rgba(0, 0, 0, 0.22) transparent;
+}
+
+body.dark-theme .local-model-dialog-body {
+    scrollbar-color: rgba(255, 255, 255, 0.22) transparent;
+}
+
+.local-model-dialog-body::-webkit-scrollbar {
+    width: 6px;
+}
+
+.local-model-dialog-body::-webkit-scrollbar-track {
+    background: transparent;
+}
+
+.local-model-dialog-body::-webkit-scrollbar-thumb {
+    background: rgba(0, 0, 0, 0.20);
+    border-radius: 999px;
+}
+
+.local-model-dialog-body::-webkit-scrollbar-thumb:hover {
+    background: rgba(0, 0, 0, 0.34);
+}
+
+body.dark-theme .local-model-dialog-body::-webkit-scrollbar-thumb {
+    background: rgba(255, 255, 255, 0.20);
+}
+
+body.dark-theme .local-model-dialog-body::-webkit-scrollbar-thumb:hover {
+    background: rgba(255, 255, 255, 0.34);
 }
 
 .local-model-dialog-body .confirm-message,
@@ -1675,7 +1806,10 @@ body.dark-theme .confirm-dialog {
 }
 
 .local-model-dialog-row {
-    padding: 8px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 9px 10px;
     border-radius: 8px;
     background: rgba(0, 0, 0, 0.04);
 }
@@ -1688,22 +1822,269 @@ body.dark-theme .local-model-dialog-row {
     display: flex;
     justify-content: space-between;
     align-items: baseline;
-    gap: 8px;
-    font-size: 14px;
+    flex-wrap: wrap;
+    gap: 2px 10px;
+    font-size: 13.5px;
 }
 
 /* .field-hint's negative top margin would lift the size line above the name. */
 .local-model-dialog-row-head .field-hint {
     margin: 0;
+    white-space: nowrap;
+}
+
+.local-model-dialog-row > .field-hint {
+    word-break: break-all;
+    overflow-wrap: anywhere;
+}
+
+.local-model-dir-picker {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    padding: 9px 10px;
+    border-radius: 8px;
+    border: 1px solid rgba(0, 0, 0, 0.10);
+    background: rgba(0, 0, 0, 0.02);
+}
+
+body.dark-theme .local-model-dir-picker {
+    border-color: rgba(255, 255, 255, 0.12);
+    background: rgba(255, 255, 255, 0.03);
+}
+
+.local-model-dir-picker-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 13px;
+}
+
+.local-model-dir-picker-head .secondary-button {
+    min-height: 26px;
+    min-width: 0;
+    padding: 3px 9px;
+    font-size: 12px;
+}
+
+.local-model-manager-dialog {
+    width: min(480px, calc(100vw - 48px));
+    max-height: min(88vh, calc(100vh - 32px), 680px);
+}
+
+.local-model-manager-body {
+    margin-bottom: 12px;
+}
+
+.local-model-manager-storage {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 9px 10px;
+    border-radius: 8px;
+    background: rgba(0, 0, 0, 0.04);
+}
+
+body.dark-theme .local-model-manager-storage {
+    background: rgba(255, 255, 255, 0.06);
+}
+
+.local-model-manager-storage-title {
+    font-size: 12px;
+    font-weight: 600;
+}
+
+.local-model-manager-storage .local-models-dir-actions .secondary-button {
+    min-height: 26px;
+    padding: 3px 9px;
+    font-size: 12px;
+}
+
+.local-model-manager-section {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin-top: 4px;
+}
+
+.local-model-manager-section-title {
+    margin: 0;
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: #6b7280;
+}
+
+body.dark-theme .local-model-manager-section-title {
+    color: #9ca3af;
+}
+
+.local-model-manager-item {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 9px 11px;
+    border-radius: 10px;
+    border: 1px solid rgba(0, 0, 0, 0.09);
+    background: rgba(0, 0, 0, 0.02);
+}
+
+body.dark-theme .local-model-manager-item {
+    border-color: rgba(255, 255, 255, 0.11);
+    background: rgba(255, 255, 255, 0.04);
+}
+
+.local-model-manager-item.is-active {
+    border-color: rgba(59, 130, 246, 0.55);
+    background: rgba(59, 130, 246, 0.05);
+}
+
+body.dark-theme .local-model-manager-item.is-active {
+    border-color: rgba(96, 165, 250, 0.55);
+    background: rgba(59, 130, 246, 0.10);
+}
+
+.local-model-manager-item-head {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+}
+
+.local-model-manager-item-name {
+    font-size: 13.5px;
+    font-weight: 600;
+    line-height: 1.3;
+    overflow-wrap: anywhere;
+}
+
+.local-model-manager-item-badges {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 5px;
+}
+
+.local-model-manager-item-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 6px 8px;
+}
+
+.local-model-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 7px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 500;
+    line-height: 1.45;
+    background: rgba(0, 0, 0, 0.07);
+    color: #4b5563;
+    white-space: nowrap;
+}
+
+body.dark-theme .local-model-badge {
+    background: rgba(255, 255, 255, 0.11);
+    color: #d1d5db;
+}
+
+.local-model-badge.is-active {
+    background: rgba(59, 130, 246, 0.15);
+    color: #2563eb;
+}
+
+body.dark-theme .local-model-badge.is-active {
+    background: rgba(59, 130, 246, 0.28);
+    color: #93c5fd;
+}
+
+.local-model-badge.is-ready {
+    background: rgba(22, 163, 74, 0.14);
+    color: #15803d;
+}
+
+body.dark-theme .local-model-badge.is-ready {
+    background: rgba(34, 197, 94, 0.22);
+    color: #86efac;
+}
+
+.local-model-manager-item-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    flex: 0 0 auto;
+    margin-left: auto;
+}
+
+.local-model-manager-item-actions .primary-button,
+.local-model-manager-item-actions .secondary-button,
+.local-model-manager-item-actions .danger-button {
+    min-height: 28px;
+    min-width: 0;
+    padding: 3px 10px;
+    font-size: 12px;
+}
+
+.local-model-manager-download-box {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 8px 10px;
+    border-radius: 8px;
+    background: rgba(59, 130, 246, 0.08);
+}
+
+body.dark-theme .local-model-manager-download-box {
+    background: rgba(59, 130, 246, 0.14);
+}
+
+.local-model-manager-download-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+
+.local-model-path-input {
+    width: 100%;
+    box-sizing: border-box;
+    min-height: 36px;
+    padding: 8px 10px;
+    border-radius: 8px;
+    border: 1px solid rgba(0, 0, 0, 0.18);
+    background: #ffffff;
+    color: #1f2937;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 12px;
+}
+
+body.dark-theme .local-model-path-input {
+    border-color: rgba(255, 255, 255, 0.18);
+    background: rgba(255, 255, 255, 0.06);
+    color: #f3f4f6;
 }
 
 .local-model-dialog-actions {
     flex-wrap: wrap;
+    flex: 0 0 auto;
+    gap: 8px;
+}
+
+.local-model-dialog-actions .primary-button,
+.local-model-dialog-actions .secondary-button {
+    min-height: 34px;
+    padding: 6px 12px;
+    font-size: 13px;
 }
 
 .local-model-dialog-progress {
     margin: 0;
-    font-size: 14px;
+    font-size: 13px;
 }
 
 .local-model-dialog-bar {
@@ -1712,14 +2093,14 @@ body.dark-theme .local-model-dialog-row {
 
 .local-model-dialog-error {
     margin: 0;
-    font-size: 14px;
+    font-size: 13px;
     color: #dc2626;
     word-break: break-word;
 }
 
 .local-model-dialog-warning {
     margin: 0;
-    font-size: 14px;
+    font-size: 13px;
     color: #d97706;
     word-break: break-word;
 }

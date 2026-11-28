@@ -204,7 +204,7 @@ def test_model_registry_status_and_selection(tmp_path, monkeypatch):
     assert status["translation"]["hymt3-7b"]["downloadable"] is False
     assert status["translation"]["hymt3-7b"]["ready"] is True
     assert status["translation"]["hymt3-7b"]["estimated_vram_bytes"] == 4_700_000_000
-    assert status["translation"]["hymt3-1.8b"]["downloadable"] is False
+    assert status["translation"]["hymt3-1.8b"]["downloadable"] is True
     assert status["translation"]["hymt3-1.8b"]["ready"] is True
     assert status["translation"]["index-translate"]["downloadable"] is False
     assert status["translation"]["index-translate"]["ready"] is False
@@ -314,11 +314,11 @@ def test_web_server_status_config_and_download_rejection(tmp_path, monkeypatch):
         assert status_code == 200
         assert status_data["config"]["translation_model"] == "hymt3-7b"
         assert status_data["models"]["translation"]["hymt3-7b"]["downloadable"] is False
-        assert status_data["models"]["translation"]["hymt3-1.8b"]["downloadable"] is False
+        assert status_data["models"]["translation"]["hymt3-1.8b"]["downloadable"] is True
         assert status_data["models"]["translation"]["index-translate"]["downloadable"] is False
         assert status_data["models"]["translation"]["hymt2"]["downloadable"] is True
 
-        for blocked in ("hymt3-7b", "hymt3-1.8b", "index-translate"):
+        for blocked in ("hymt3-7b", "index-translate"):
             req = SimpleNamespace(json=AsyncMock(return_value={"component": blocked}))
             dl_data, dl_code = asyncio.run(srv.local_inference_download_handler(req))
             assert dl_code == 400
