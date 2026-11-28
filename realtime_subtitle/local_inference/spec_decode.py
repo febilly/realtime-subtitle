@@ -45,6 +45,15 @@ DEFAULT_WINDOW = 8
 BATCH_CAPACITY = (MAX_DRAFT_CHUNK + 1) * 4
 
 
+def choose_draft_token(logits: np.ndarray, expected: int | None, bias: float) -> tuple[int, bool]:
+    """Keep a near-tie draft token; a clearly better token always wins."""
+    best = int(logits.argmax())
+    if (expected is not None and 0 <= expected < len(logits) and expected != best
+            and logits[best] - logits[expected] <= bias):
+        return int(expected), True
+    return best, False
+
+
 class DraftTracker:
     """Tracks where the model's output currently sits inside the draft.
 

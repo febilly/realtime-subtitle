@@ -272,6 +272,23 @@ def _runtime_ready(path: Path) -> bool:
     return path.is_dir() and all((path / name).is_file() for name in _runtime_names())
 
 
+def llama_runtime_required_paths(models_root: Path | None = None) -> list[Path]:
+    root = Path(models_root).resolve() if models_root is not None else MODELS_DIR.resolve()
+    rt_dir = root / QWEN_LLAMA_VULKAN_BIN_DIR_NAME
+    return [rt_dir / name for name in _runtime_names()]
+
+
+def qwen3_required_paths(models_root: Path | None = None) -> list[Path]:
+    root = Path(models_root).resolve() if models_root is not None else MODELS_DIR.resolve()
+    variant = qwen3_asr_variant()
+    model_dir = root / QWEN3_ASR_DIR_NAME
+    return [
+        model_dir / variant["decoder"],
+        model_dir / variant["mmproj"],
+        *llama_runtime_required_paths(root),
+    ]
+
+
 def qwen_llama_bin_dir() -> Path:
     configured = os.environ.get("REALTIME_SUBTITLE_LLAMA_BIN_DIR", "").strip()
     if configured:

@@ -24,11 +24,13 @@ class MtmdQwenASR:
                  n_gpu_layers: int = 99, main_gpu: int = 0, encoder_on_gpu: bool = True,
                  kv_q8: bool = False) -> None:
         self.llama_mod = llama
+        self._n_ctx = n_ctx
+        self._kv_type = _GGML_TYPE_Q8_0 if kv_q8 else None
         self.model = llama.LlamaModel(decoder_path, n_gpu_layers=n_gpu_layers, main_gpu=main_gpu)
         self.embedding_table = llama.get_token_embeddings_gguf(decoder_path)
         self.ctx = llama.LlamaContext(
             self.model, n_ctx=n_ctx, n_batch=4096, embeddings=False,
-            type_kv=_GGML_TYPE_Q8_0 if kv_q8 else None,
+            type_kv=self._kv_type,
             # prefill keeps only the last row; a draft pass needs one per drafted token
             n_outputs_max=MAX_DRAFT_CHUNK + 1,
         )
@@ -47,7 +49,25 @@ class MtmdQwenASR:
         self.ID_AUDIO_END = self.model.token_to_id("<|audio_end|>")
         self.ID_ASR_TEXT = self.model.token_to_id("<asr_text>")
 
+    def create_context_worker(self):
+        """Share weights/encoder; each connection owns its KV and decode state."""
+        worker = object.__new__(type(self))
+        worker.__dict__ = self.__dict__.copy()
+        worker.ctx = llama.LlamaContext(
+            self.model, n_ctx=self._n_ctx, n_batch=4096, embeddings=False,
+            type_kv=self._kv_type, n_outputs_max=MAX_DRAFT_CHUNK + 1,
+        )
+        worker._shared_owner = self
+        return worker
+
     def shutdown(self) -> None:
+        if getattr(self, "_shared_owner", None) is not None:
+            self.ctx = None
+            self.model = None
+            self.encoder = None
+            self.embedding_table = None
+            self._shared_owner = None
+            return
         # The encoder holds a pointer to the text model; free it first.
         if getattr(self, "encoder", None) is not None:
             self.encoder.close()
