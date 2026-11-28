@@ -234,6 +234,7 @@ def test_local_device_config_is_normalized(monkeypatch):
         "asr_device": "vulkan:2",
         "encoder_device": "gpu",
         "translation_device": "auto",
+        "translation_model": config.get_local_translation_model(),
         "vad_silence_duration": config.LOCAL_VAD_SILENCE_DURATION,
         "incremental_max_update_interval": config.LOCAL_INCREMENTAL_MAX_UPDATE_INTERVAL,
     }

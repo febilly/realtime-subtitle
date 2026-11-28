@@ -170,9 +170,9 @@ class SpeculativeDecoder:
 
     # -- memory -----------------------------------------------------------------
 
-    def seq_rm(self, p0: int, p1: int = -1) -> None:
+    def seq_rm(self, p0: int, p1: int = -1) -> bool:
         """Drop KV entries in [p0, p1); p1 < 0 means "to the end"."""
-        self._seq_rm(self._mem, 0, int(p0), int(p1))
+        return bool(self._seq_rm(self._mem, 0, int(p0), int(p1)))
 
     def clear(self) -> None:
         self._ctx.clear_kv_cache()
@@ -275,6 +275,7 @@ class SpeculativeDecoder:
         draft: Optional[Sequence[int]] = None,
         planes: int = 1,
         window: int = DEFAULT_WINDOW,
+        max_chunk: int = MAX_DRAFT_CHUNK,
         on_token: Optional[Callable[[list[int]], bool]] = None,
         draft_bias: float = 0.0,
         bias_tail: int = 0,
@@ -299,7 +300,7 @@ class SpeculativeDecoder:
         re-pick reads raw logits, so it skips any repeat penalty in ``sampler`` for that one position.
         """
         res = GenerationResult()
-        tracker = DraftTracker(draft, window=window)
+        tracker = DraftTracker(draft, window=window, max_chunk=max_chunk)
         emitted = res.tokens
         pos0 = pos
         clock = time.perf_counter

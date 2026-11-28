@@ -332,4 +332,277 @@ describe('LocalModelDialog', () => {
         expect(page.dialog.isOpen()).toBe(false);
         page.dom.window.close();
     });
+
+    it('hides download button and shows local path hint for non-downloadable translation models', async () => {
+        const localOnlyStatus = {
+            status: 'ok',
+            config: { translation_model: 'hymt3-7b' },
+            models: {
+                models_dir: 'D:/models',
+                disk_free_bytes: 500e9,
+                asr: { 'qwen3-asr': { ready: true, estimated_bytes: 1.5e9, estimated_vram_bytes: 2e9 } },
+                translation: {
+                    'hymt3-7b': {
+                        engine: 'hymt3-7b',
+                        display_name: 'Hy-MT3 7B (StreamRevise)',
+                        ready: false,
+                        model_ready: false,
+                        downloadable: false,
+                        install_dir: 'D:/models/hymt3-7b',
+                        estimated_bytes: 4.6e9,
+                        estimated_vram_bytes: 4.7e9,
+                    },
+                },
+            },
+            devices: [],
+            selected_device: null,
+        };
+        const page = setup({ '/local-inference/status': response(localOnlyStatus) });
+        const pending = page.dialog.confirmLocalProvider({ llmAvailable: true });
+        await vi.waitFor(() => expect(page.dialog.isOpen()).toBe(true));
+        const text = page.document.querySelector('.local-model-dialog').textContent;
+        expect(text).toContain('Hy-MT3 7B (StreamRevise)');
+        expect(text).toContain('D:/models/hymt3-7b');
+        expect(buttons(page.document).map((button) => button.textContent)).toEqual([
+            'local_dialog_cancel',
+            'local_dialog_skip_mt_llm',
+        ]);
+        await clickButton(page.document, 'local_dialog_skip_mt_llm');
+        await expect(pending).resolves.toEqual({ ok: true, skippedTranslation: true });
+        expect(page.calls.some((call) => call.url === '/local-inference/download')).toBe(false);
+
+        const confirmMt = page.dialog.confirmTranslationModel({ modelId: 'hymt3-7b' });
+        await vi.waitFor(() => expect(page.dialog.isOpen()).toBe(true));
+        expect(buttons(page.document).map((button) => button.textContent)).toEqual(['local_dialog_close']);
+        await clickButton(page.document, 'local_dialog_close');
+        await expect(confirmMt).resolves.toBe(false);
+        expect(page.calls.some((call) => call.url === '/local-inference/download')).toBe(false);
+        page.dom.window.close();
+    });
+
+    it('lets the user choose download directory only when no local models exist yet', async () => {
+        let currentDir = 'C:/app/local_models';
+        let modelsFoundInDir = false;
+        const makeStatus = () => ({
+            status: 'ok',
+            desktop_folder_picker_available: true,
+            config: { translation_model: 'hymt3-1.8b' },
+            models: {
+                models_dir: currentDir,
+                has_any_models: modelsFoundInDir,
+                models_dir_env_override: false,
+                default_translation_model: 'hymt3-1.8b',
+                disk_free_bytes: 500e9,
+                asr: { 'qwen3-asr': { ready: modelsFoundInDir, model_ready: modelsFoundInDir, estimated_bytes: 2e9, estimated_vram_bytes: 2.1e9 } },
+                translation: {
+                    'hymt3-1.8b': {
+                        engine: 'hymt3-1.8b',
+                        display_name: 'Hy-MT3 1.8B (StreamRevise)',
+                        ready: modelsFoundInDir,
+                        model_ready: modelsFoundInDir,
+                        downloadable: true,
+                        estimated_bytes: 1.5e9,
+                        estimated_vram_bytes: 1.6e9,
+                    },
+                },
+            },
+            devices: [],
+            selected_device: null,
+        });
+        const page = setup({
+            '/local-inference/status': () => response(makeStatus()),
+            '/local-inference/models-dir/pick': () => response({ status: 'ok', cancelled: false, directory: 'D:/existing_models' }),
+            '/local-inference/models-dir': (body) => {
+                currentDir = body.directory;
+                modelsFoundInDir = true;
+                return response({ status: 'ok', models_dir: currentDir, models: makeStatus().models });
+            },
+        });
+        const pending = page.dialog.confirmLocalProvider({ llmAvailable: true });
+        await vi.waitFor(() => expect(page.dialog.isOpen()).toBe(true));
+
+        const dirPicker = page.document.querySelector('.local-model-dir-picker');
+        expect(dirPicker).not.toBeNull();
+        expect(dirPicker.textContent).toContain('C:/app/local_models');
+
+        // Choosing a directory that already contains the models completes immediately without downloading!
+        dirPicker.querySelector('button').click();
+        await expect(pending).resolves.toEqual({ ok: true, skippedTranslation: false });
+        expect(page.calls.some((call) => call.url === '/local-inference/models-dir')).toBe(true);
+        expect(page.calls.some((call) => call.url === '/local-inference/download')).toBe(false);
+        page.dom.window.close();
+
+        // When models already exist (e.g. ASR ready, MT missing), do NOT show the directory picker in download dialog.
+        const pageWithAsr = setup({
+            '/local-inference/status': response({
+                ...makeStatus(),
+                models: {
+                    ...makeStatus().models,
+                    has_any_models: true,
+                    asr: { 'qwen3-asr': { ready: true, model_ready: true, estimated_bytes: 2e9, estimated_vram_bytes: 2.1e9 } },
+                    translation: {
+                        'hymt3-1.8b': {
+                            engine: 'hymt3-1.8b',
+                            display_name: 'Hy-MT3 1.8B (StreamRevise)',
+                            ready: false,
+                            model_ready: false,
+                            downloadable: true,
+                            estimated_bytes: 1.5e9,
+                            estimated_vram_bytes: 1.6e9,
+                        },
+                    },
+                },
+            }),
+        });
+        const pending2 = pageWithAsr.dialog.confirmLocalProvider({ llmAvailable: true });
+        await vi.waitFor(() => expect(pageWithAsr.dialog.isOpen()).toBe(true));
+        expect(pageWithAsr.document.querySelector('.local-model-dir-picker')).toBeNull();
+        await clickButton(pageWithAsr.document, 'local_dialog_cancel');
+        await expect(pending2).resolves.toEqual({ ok: false });
+        pageWithAsr.dom.window.close();
+    });
+
+    it('manages local models: lists, switches active model, downloads, deletes, moves directory, and cleans legacy files', async () => {
+        let selectedMt = 'hymt3-1.8b';
+        let hymt2Ready = false;
+        let legacyCount = 2;
+        let modelsDir = 'D:/models';
+        const makeStatus = () => ({
+            status: 'ok',
+            desktop_folder_picker_available: true,
+            config: { translation_model: selectedMt },
+            models: {
+                models_dir: modelsDir,
+                has_movable_files: true,
+                managed_bytes: 3.5e9,
+                disk_free_bytes: 200e9,
+                default_translation_model: 'hymt3-1.8b',
+                translation_order: ['hymt3-1.8b', 'hymt2'],
+                asr: {
+                    'qwen3-asr': {
+                        engine: 'qwen3-asr',
+                        display_name: 'Qwen3-ASR 1.7B',
+                        ready: true,
+                        model_ready: true,
+                        disk_bytes: 2e9,
+                        estimated_bytes: 2e9,
+                        estimated_vram_bytes: 2.1e9,
+                    },
+                },
+                translation: {
+                    'hymt3-1.8b': {
+                        engine: 'hymt3-1.8b',
+                        display_name: 'Hy-MT3 1.8B (StreamRevise)',
+                        ready: true,
+                        model_ready: true,
+                        default: true,
+                        downloadable: false,
+                        disk_bytes: 1.5e9,
+                        estimated_bytes: 1.5e9,
+                        estimated_vram_bytes: 1.6e9,
+                    },
+                    hymt2: {
+                        engine: 'hymt2',
+                        display_name: 'Hy-MT2 1.8B',
+                        ready: hymt2Ready,
+                        model_ready: hymt2Ready,
+                        default: false,
+                        downloadable: true,
+                        disk_bytes: hymt2Ready ? 1.1e9 : 0,
+                        estimated_bytes: 1.1e9,
+                        estimated_vram_bytes: 1.3e9,
+                    },
+                },
+                legacy: { count: legacyCount, bytes: legacyCount ? 500e6 : 0, models_dir: modelsDir },
+            },
+        });
+        const onModelsChanged = vi.fn();
+        const showConfirm = vi.fn().mockResolvedValue(true);
+        const showToast = vi.fn();
+        const page = setup({
+            '/local-inference/status': () => response(makeStatus()),
+            '/local-inference/download': (body) => {
+                if (body.component === 'hymt2') hymt2Ready = true;
+                const s = makeStatus();
+                return response({ status: 'ok', models: s.models, config: s.config });
+            },
+            '/local-inference/models/select': (body) => {
+                selectedMt = body.translation_model;
+                const s = makeStatus();
+                return response({ status: 'ok', models: s.models, config: s.config });
+            },
+            '/local-inference/models/delete': (body) => {
+                if (body.component === 'hymt2') hymt2Ready = false;
+                if (body.component === 'legacy') legacyCount = 0;
+                const s = makeStatus();
+                return response({ status: 'ok', removed_bytes: 100, failed: [], models: s.models, config: s.config });
+            },
+            '/local-inference/models-dir/pick': () => response({ status: 'ok', cancelled: false, directory: 'E:/moved_models' }),
+            '/local-inference/models-dir/move': (body) => {
+                modelsDir = body.directory;
+                const s = makeStatus();
+                return response({ status: 'ok', models_dir: modelsDir, failed: [], models: s.models, config: s.config });
+            },
+            '/local-inference/models-dir/open': () => response({ status: 'ok' }),
+        }, { onModelsChanged, showConfirm, showToast });
+
+        const managerPromise = page.dialog.openManager();
+        await vi.waitFor(() => expect(page.dialog.isOpen()).toBe(true));
+        const closeBtn = page.document.querySelector('.local-model-dialog-header .panel-close-button');
+        expect(closeBtn).not.toBeNull();
+        expect(closeBtn.querySelector('svg.panel-close-icon')).not.toBeNull();
+        expect(closeBtn.textContent).toBe('');
+
+        // Move model directory inside manager
+        const storage = () => page.document.querySelector('.local-model-manager-storage');
+        expect(storage().textContent).toContain('D:/models');
+        [...storage().querySelectorAll('button')].find((b) => b.textContent === 'local_models_dir_move').click();
+        await vi.waitFor(() => {
+            expect(storage().textContent).toContain('E:/moved_models');
+        });
+        expect(showToast).toHaveBeenCalled();
+
+        // Open folder inside manager
+        [...storage().querySelectorAll('button')].find((b) => b.textContent === 'local_models_dir_open').click();
+        await vi.waitFor(() => {
+            expect(page.calls.some((call) => call.url === '/local-inference/models-dir/open')).toBe(true);
+        });
+
+        // Download Hy-MT2 inside the manager
+        const hymt2Item = () => page.document.querySelector('[data-model-id="hymt2"]');
+        expect(hymt2Item()).not.toBeNull();
+        [...hymt2Item().querySelectorAll('button')].find((b) => b.textContent === 'local_dialog_download').click();
+        await vi.waitFor(() => {
+            expect([...hymt2Item().querySelectorAll('button')].some((b) => b.textContent === 'local_manager_use')).toBe(true);
+        });
+
+        // Switch active translation model to Hy-MT2
+        [...hymt2Item().querySelectorAll('button')].find((b) => b.textContent === 'local_manager_use').click();
+        await vi.waitFor(() => {
+            expect(hymt2Item().classList.contains('is-active')).toBe(true);
+        });
+
+        // Delete legacy files inside the manager
+        const legacyItem = page.document.querySelector('[data-model-id="legacy"]');
+        expect(legacyItem).not.toBeNull();
+        legacyItem.querySelector('button').click();
+        await vi.waitFor(() => {
+            expect(page.document.querySelector('[data-model-id="legacy"]')).toBeNull();
+        });
+
+        // Delete Hy-MT2 inside the manager
+        [...hymt2Item().querySelectorAll('button')].find((b) => b.textContent === 'local_manager_delete').click();
+        await vi.waitFor(() => {
+            expect([...hymt2Item().querySelectorAll('button')].some((b) => b.textContent === 'local_dialog_download')).toBe(true);
+        });
+
+        expect(showConfirm).toHaveBeenCalledTimes(3);
+        expect(onModelsChanged).toHaveBeenCalled();
+
+        // Close manager
+        await clickButton(page.document, 'close');
+        await expect(managerPromise).resolves.toBe(true);
+        expect(page.dialog.isOpen()).toBe(false);
+        page.dom.window.close();
+    });
 });

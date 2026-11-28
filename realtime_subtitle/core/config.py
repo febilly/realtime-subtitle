@@ -435,6 +435,7 @@ LOCAL_QWEN_ENCODER_DEVICE = (
     _env_str("LOCAL_QWEN_ENCODER_DEVICE", "auto").strip().lower() or "auto"
 )
 LOCAL_TRANSLATION_DEVICE = _env_str("LOCAL_TRANSLATION_DEVICE", "auto").strip().lower() or "auto"
+LOCAL_TRANSLATION_MODEL = _env_str("LOCAL_MT_MODEL", "").strip().lower()
 LOCAL_INFERENCE_BACKEND = "remote" if _env_str("LOCAL_INFERENCE_BACKEND", "local").strip().lower() == "remote" else "local"
 LOCAL_INFERENCE_SERVER_URL = _env_str("LOCAL_INFERENCE_SERVER_URL", "ws://127.0.0.1:18775").strip()
 LOCAL_INFERENCE_REMOTE_TIMEOUT_SECONDS = max(1.0, _env_float("LOCAL_INFERENCE_REMOTE_TIMEOUT_SECONDS", 60.0))
@@ -567,6 +568,24 @@ def sanitize_local_device(value: str) -> str:
     return sanitize_device(value)
 
 
+def sanitize_local_translation_model(value: str | None) -> str:
+    """Normalize a local translation model id; empty/'auto' clears explicit selection."""
+    raw = str(value or "").strip().lower()
+    if not raw or raw == "auto":
+        return ""
+    from realtime_subtitle.local_inference.model_manager import normalize_translation_model
+    normalized = normalize_translation_model(raw)
+    if normalized is None:
+        raise ValueError(f"Unsupported local translation model: {value}")
+    return normalized
+
+
+def get_local_translation_model() -> str:
+    """Return the active local translation model id (env override > config > auto)."""
+    from realtime_subtitle.local_inference.model_manager import get_selected_translation_model
+    return get_selected_translation_model()
+
+
 def sanitize_qwen_encoder_device(value: str) -> str:
     """Normalize the ONNX encoder execution-provider selector."""
     normalized = str(value or "auto").strip().lower()
@@ -596,11 +615,13 @@ def set_local_inference_config(
     asr_device: str | None = None,
     encoder_device: str | None = None,
     translation_device: str | None = None,
+    translation_model: str | None = None,
     vad_silence_duration: float | None = None,
     incremental_max_update_interval: float | None = None,
 ) -> dict:
     """Apply inference location, device and timing choices for the next session."""
     global LOCAL_INFERENCE_DEVICE, LOCAL_QWEN_ENCODER_DEVICE, LOCAL_TRANSLATION_DEVICE
+    global LOCAL_TRANSLATION_MODEL
     global LOCAL_INFERENCE_BACKEND, LOCAL_INFERENCE_SERVER_URL, LOCAL_INFERENCE_REMOTE_TIMEOUT_SECONDS
     global LOCAL_VAD_SILENCE_DURATION, LOCAL_INCREMENTAL_MAX_UPDATE_INTERVAL
     silence = (None if vad_silence_duration is None
@@ -619,6 +640,11 @@ def set_local_inference_config(
                         else float(remote_timeout_seconds))
     if not 1 <= selected_timeout <= 600:
         raise ValueError("远程推理超时须在 1–600 秒之间")
+    selected_translation_model = (
+        LOCAL_TRANSLATION_MODEL
+        if translation_model is None
+        else sanitize_local_translation_model(translation_model)
+    )
     LOCAL_INFERENCE_BACKEND = selected_backend
     LOCAL_INFERENCE_SERVER_URL = selected_url
     LOCAL_INFERENCE_REMOTE_TIMEOUT_SECONDS = selected_timeout
@@ -628,6 +654,8 @@ def set_local_inference_config(
         LOCAL_QWEN_ENCODER_DEVICE = sanitize_qwen_encoder_device(encoder_device)
     if translation_device is not None:
         LOCAL_TRANSLATION_DEVICE = sanitize_local_device(translation_device)
+    if translation_model is not None:
+        LOCAL_TRANSLATION_MODEL = selected_translation_model
     if silence is not None:
         LOCAL_VAD_SILENCE_DURATION = silence
     if max_interval is not None:
@@ -639,6 +667,7 @@ def set_local_inference_config(
         "asr_device": LOCAL_INFERENCE_DEVICE,
         "encoder_device": LOCAL_QWEN_ENCODER_DEVICE,
         "translation_device": LOCAL_TRANSLATION_DEVICE,
+        "translation_model": get_local_translation_model(),
         "vad_silence_duration": LOCAL_VAD_SILENCE_DURATION,
         "incremental_max_update_interval": LOCAL_INCREMENTAL_MAX_UPDATE_INTERVAL,
     }

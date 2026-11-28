@@ -436,3 +436,157 @@ def test_linux_runtime_downloads_official_tarball(models_dir, monkeypatch):
     assert model_manager._runtime_ready(runtime_dir) is True
     assert (runtime_dir / "libggml.so").is_symlink()
     assert (runtime_dir / "libggml-vulkan.so").is_file()
+
+
+def test_default_translation_model_is_hymt3_1_8b(models_dir, monkeypatch):
+    monkeypatch.delenv("LOCAL_MT_MODEL", raising=False)
+    monkeypatch.delenv("INDEX_TRANSLATE_GGUF", raising=False)
+    monkeypatch.setattr(config, "LOCAL_TRANSLATION_MODEL", "")
+    assert model_manager.DEFAULT_TRANSLATION_MODEL == "hymt3-1.8b"
+    assert model_manager.get_selected_translation_model() == "hymt3-1.8b"
+    status = model_manager.get_all_local_models_status()
+    assert status["default_translation_model"] == "hymt3-1.8b"
+    assert status["translation_selected"]["engine"] == "hymt3-1.8b"
+    assert status["has_any_models"] is False
+    assert status["has_movable_files"] is False
+
+
+def test_common_translation_downloader_handles_configured_and_unconfigured_models(models_dir, monkeypatch):
+    # Unconfigured built-in model raises ModelNotDownloadable cleanly.
+    with pytest.raises(model_manager.ModelNotDownloadable):
+        model_manager.run_download("hymt3-7b")
+
+    # Hy-MT3 1.8B uses the common downloader with its built-in Hugging Face repo.
+    body = b"GGUF" + b"\0" * 64
+    requested = []
+    monkeypatch.setattr(
+        model_manager,
+        "urlopen",
+        lambda req, timeout=None: (requested.append(req.full_url), FakeResponse(body))[1],
+    )
+    monkeypatch.setattr(model_manager, "_ordered_hf_endpoints", lambda *a: ["https://huggingface.co"])
+
+    assert model_manager.is_translation_model_downloadable("hymt3-1.8b") is True
+    model_manager.run_download("hymt3-1.8b")
+
+    expected = models_dir / "hymt3-1.8b" / model_manager.HYMT3_1_8B_MODEL_FILE
+    assert expected.is_file()
+    assert requested == [
+        f"https://huggingface.co/{model_manager.HYMT3_1_8B_REPO_ID}/resolve/main/{model_manager.HYMT3_1_8B_MODEL_FILE}"
+    ]
+    assert model_manager.get_translation_model_path("hymt3-1.8b") == expected
+
+
+def test_set_and_move_models_dir_and_delete_models(models_dir, tmp_path, monkeypatch):
+    src_dir = tmp_path / "src_models"
+    src_dir.mkdir()
+    monkeypatch.setattr(model_manager, "MODELS_DIR", src_dir)
+    monkeypatch.delenv("REALTIME_SUBTITLE_LOCAL_MODELS_DIR", raising=False)
+    monkeypatch.setattr(config, "LOCAL_SETTINGS_FILE", str(tmp_path / "settings.json"))
+
+    # Seed managed models + unrelated user file in the source directory.
+    asr_dir = src_dir / model_manager.QWEN3_ASR_DIR_NAME
+    asr_dir.mkdir(parents=True)
+    variant = model_manager.qwen3_asr_variant()
+    (asr_dir / variant["decoder"]).write_bytes(b"GGUF" + b"a" * 20)
+    (asr_dir / variant["mmproj"]).write_bytes(b"GGUF" + b"b" * 10)
+    mt_dir = src_dir / model_manager.HYMT3_1_8B_DIR_NAME
+    mt_dir.mkdir(parents=True)
+    (mt_dir / "Hy-MT3-1.8B-StreamRevise.Q6_K.gguf").write_bytes(b"GGUF" + b"c" * 30)
+    unrelated = src_dir / "keep_me.txt"
+    unrelated.write_text("user note", encoding="utf-8")
+
+    # Reject moving into a subdirectory of itself.
+    with pytest.raises(ValueError, match="inside the current model directory"):
+        model_manager.move_models_dir(src_dir / "nested")
+
+    # Move managed models to a new directory; unrelated files stay behind.
+    dest_dir = tmp_path / "moved_models"
+    move_res = model_manager.move_models_dir(dest_dir)
+    assert Path(move_res["models_dir"]) == dest_dir.resolve()
+    assert move_res["failed"] == []
+    assert move_res["moved_bytes"] == 24 + 14 + 34
+    assert model_manager.MODELS_DIR == dest_dir.resolve()
+    assert unrelated.is_file()
+    assert not (dest_dir / "keep_me.txt").exists()
+    assert (dest_dir / model_manager.HYMT3_1_8B_DIR_NAME / "Hy-MT3-1.8B-StreamRevise.Q6_K.gguf").is_file()
+
+    # Delete one translation model and ASR model.
+    del_mt = model_manager.delete_local_model("hymt3-1.8b")
+    assert del_mt == {"component": "hymt3-1.8b", "removed_bytes": 34, "failed": []}
+    assert model_manager.get_translation_model_path("hymt3-1.8b") is None
+
+    del_asr = model_manager.delete_local_model("qwen3-asr")
+    assert del_asr == {"component": "qwen3-asr", "removed_bytes": 38, "failed": []}
+    assert model_manager.get_local_model_path("qwen3-asr") is None
+    assert model_manager.get_all_local_models_status()["has_any_models"] is False
+
+    # Switch directory without moving files.
+    other_dir = tmp_path / "other_models"
+    set_res = model_manager.set_models_dir(other_dir)
+    assert Path(set_res["models_dir"]) == other_dir.resolve()
+    assert model_manager.MODELS_DIR == other_dir.resolve()
+
+
+def test_web_server_local_model_management_endpoints(models_dir, tmp_path, monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from module_stubs import patch_modules, pop_module
+
+    src_dir = tmp_path / "src_models"
+    src_dir.mkdir()
+    monkeypatch.setattr(model_manager, "MODELS_DIR", src_dir)
+    monkeypatch.delenv("REALTIME_SUBTITLE_LOCAL_MODELS_DIR", raising=False)
+    monkeypatch.delenv("LOCAL_MT_MODEL", raising=False)
+    monkeypatch.setattr(config, "LOCAL_SETTINGS_FILE", str(tmp_path / "settings.json"))
+    monkeypatch.setattr(config, "LOCAL_TRANSLATION_MODEL", "")
+    monkeypatch.setattr(config, "TRANSLATION_PROVIDER", "local")
+
+    mt_dir = src_dir / model_manager.HYMT2_DIR_NAME
+    mt_dir.mkdir(parents=True)
+    (mt_dir / model_manager.HYMT2_MODEL_FILE).write_bytes(b"GGUF" + b"0" * 16)
+
+    with patch_modules({"realtime_subtitle.core.config": config}):
+        pop_module("realtime_subtitle.web.web_server")
+        import realtime_subtitle.web.web_server as web_server
+
+        monkeypatch.setattr(web_server, "LOCK_MANUAL_CONTROLS", False)
+        monkeypatch.setattr(
+            web_server, "web", SimpleNamespace(json_response=lambda data, status=200: (data, status))
+        )
+
+        srv = web_server.WebServer.__new__(web_server.WebServer)
+        srv.session = SimpleNamespace(thread=SimpleNamespace(is_alive=lambda: False), is_paused=True)
+        srv._is_loopback_request = lambda req: True
+        srv.transcript_folder_dialog_callback = lambda default_dir: str(tmp_path / "picked")
+
+        async def make_req(payload=None):
+            return SimpleNamespace(json=lambda: asyncio.sleep(0, result=payload))
+
+        # Pick directory
+        pick_data, pick_code = asyncio.run(srv.local_inference_pick_models_dir_handler(SimpleNamespace()))
+        assert pick_code == 200 and pick_data["directory"] == str(tmp_path / "picked")
+
+        # Select model
+        req = SimpleNamespace(json=lambda: asyncio.sleep(0, result={"translation_model": "hymt2"}))
+        sel_data, sel_code = asyncio.run(srv.local_inference_select_model_handler(req))
+        assert sel_code == 200 and sel_data["config"]["translation_model"] == "hymt2"
+
+        # Running session blocks moving directory and deleting active model
+        srv.session = SimpleNamespace(thread=SimpleNamespace(is_alive=lambda: True), is_paused=False)
+        req_move = SimpleNamespace(json=lambda: asyncio.sleep(0, result={"directory": str(tmp_path / "moved")}))
+        busy_data, busy_code = asyncio.run(srv.local_inference_move_models_dir_handler(req_move))
+        assert busy_code == 409 and busy_data["code"] == "session_running"
+
+        req_del = SimpleNamespace(json=lambda: asyncio.sleep(0, result={"component": "hymt2"}))
+        del_busy_data, del_busy_code = asyncio.run(srv.local_inference_delete_model_handler(req_del))
+        assert del_busy_code == 409 and del_busy_data["code"] == "model_in_use"
+
+        # Once paused, move and delete succeed
+        srv.session = SimpleNamespace(thread=SimpleNamespace(is_alive=lambda: True), is_paused=True)
+        move_data, move_code = asyncio.run(srv.local_inference_move_models_dir_handler(req_move))
+        assert move_code == 200 and Path(move_data["models_dir"]) == (tmp_path / "moved").resolve()
+
+        del_data, del_code = asyncio.run(srv.local_inference_delete_model_handler(req_del))
+        assert del_code == 200 and del_data["removed_bytes"] == 20
+        assert del_data["config"]["translation_model"] == "hymt3-1.8b"

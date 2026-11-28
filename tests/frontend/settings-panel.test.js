@@ -23,9 +23,9 @@ function setup(overrides = {}) {
                     <div id="localNativeControls"></div><div id="localRemoteControls"></div>
                     <input id="localRemoteServerUrl"><input id="localRemoteTimeoutSeconds">
                     <span id="localRemoteStatus"></span><button id="localRemoteProbeButton"></button>
-                    <span id="localAsrStatus"></span><span id="localTranslationStatus"></span>
-                    <span id="localAsrPath"></span><span id="localTranslationPath"></span>
-                    <button id="localAsrDownloadButton"></button>
+                    <strong id="localAsrName"></strong><span id="localAsrStatus"></span>
+                    <strong id="localTranslationName"></strong><span id="localTranslationStatus"></span>
+                    <button id="localManageModelsButton" type="button"></button>
                     <select id="localAsrDevice"></select><select id="localEncoderDevice"><option value="auto">Auto</option></select>
                     <select id="localTranslationDevice"></select>
                 </section>
@@ -102,6 +102,7 @@ function setup(overrides = {}) {
         freePoolsSummary,
         getState: () => state,
         actions,
+        showConfirm: overrides.showConfirm,
         elements: {
             settingsButton: document.getElementById('settingsButton'),
             overlayButton: document.getElementById('overlayButton'),
@@ -132,11 +133,11 @@ function setup(overrides = {}) {
             localRemoteTimeoutSeconds: document.getElementById('localRemoteTimeoutSeconds'),
             localRemoteStatus: document.getElementById('localRemoteStatus'),
             localRemoteProbeButton: document.getElementById('localRemoteProbeButton'),
+            localAsrName: document.getElementById('localAsrName'),
             localAsrStatus: document.getElementById('localAsrStatus'),
-            localAsrPath: document.getElementById('localAsrPath'),
-            localAsrDownloadButton: document.getElementById('localAsrDownloadButton'),
+            localTranslationName: document.getElementById('localTranslationName'),
             localTranslationStatus: document.getElementById('localTranslationStatus'),
-            localTranslationPath: document.getElementById('localTranslationPath'),
+            localManageModelsButton: document.getElementById('localManageModelsButton'),
             localAsrDevice: document.getElementById('localAsrDevice'),
             localEncoderDevice: document.getElementById('localEncoderDevice'),
             localTranslationDevice: document.getElementById('localTranslationDevice'),
@@ -507,6 +508,53 @@ describe('SettingsPanel pricing and lifecycle', () => {
         page.controller.destroy();
         gemini.dispatchEvent(new page.dom.window.Event('change', { bubbles: true }));
         expect(page.actions.renderRuntimeSettingsPickers).toHaveBeenCalledOnce();
+        page.dom.window.close();
+    });
+
+    it('renders active local models summary and opens model manager', async () => {
+        const statusPayload = {
+            config: { backend: 'local', translation_model: 'hymt3-7b' },
+            models: {
+                models_dir: 'D:/models',
+                asr: {
+                    'qwen3-asr': {
+                        display_name: 'Qwen3-ASR 1.7B',
+                        ready: true,
+                        model_path: 'D:/models/qwen3-asr-gguf',
+                    },
+                },
+                translation: {
+                    'hymt3-7b': {
+                        engine: 'hymt3-7b',
+                        display_name: 'Hy-MT3 7B (StreamRevise)',
+                        ready: true,
+                        model_path: 'D:/models/hymt3-7b/7b.gguf',
+                        install_dir: 'D:/models/hymt3-7b',
+                        downloadable: false,
+                    },
+                },
+            },
+            devices: [],
+        };
+        const fetch = vi.fn().mockResolvedValueOnce(response(statusPayload));
+        const openLocalModelManager = vi.fn();
+        const page = setup({
+            fetch,
+            actions: { openLocalModelManager },
+        });
+        page.controller.init();
+        page.controller.setProvider('local');
+        await expect(page.controller.refreshLocalInferenceStatus()).resolves.toBe(true);
+
+        expect(page.document.getElementById('localAsrName').textContent).toBe('Qwen3-ASR 1.7B');
+        expect(page.document.getElementById('localAsrStatus').textContent).toBe('local_model_ready');
+        expect(page.document.getElementById('localTranslationName').textContent).toBe('Hy-MT3 7B (StreamRevise)');
+        expect(page.document.getElementById('localTranslationStatus').textContent).toBe('local_model_ready');
+        expect(page.controller.getDraft().localConfig.translation_model).toBe('hymt3-7b');
+
+        // Manage models button opens the dedicated manager dialog.
+        page.document.getElementById('localManageModelsButton').click();
+        expect(openLocalModelManager).toHaveBeenCalledOnce();
         page.dom.window.close();
     });
 });

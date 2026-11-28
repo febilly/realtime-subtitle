@@ -44,6 +44,87 @@ FIRERED_VAD_MODEL_DIR_NAME = "Stream-VAD"
 FIRERED_VAD_ONNX_NAME = "fireredvad_stream_vad_with_cache.onnx"
 FIRERED_VAD_CMVN_NAME = "cmvn.ark"
 HYMT2_DIR_NAME = "hymt2"
+HYMT3_7B_DIR_NAME = "hymt3-7b"
+HYMT3_1_8B_DIR_NAME = "hymt3-1.8b"
+INDEX_TRANSLATE_DIR_NAME = "index-translate"
+DEFAULT_TRANSLATION_MODEL = "hymt3-1.8b"
+TRANSLATION_MODEL_ORDER = ("hymt3-1.8b", "hymt3-7b", "index-translate", "hymt2")
+HYMT2_REPO_ID = "febilly/Hy-MT2-1.8B-StreamRevise-v4-GGUF"
+# The repo also carries an .imatrix.gguf (quantization calibration data);
+# inference needs only this weight file.
+HYMT2_MODEL_FILE = "Hy-MT2-1.8B-StreamRevise-v4-Q4_K_M.gguf"
+HYMT3_1_8B_REPO_ID = "febilly/Hy-MT3-1.8B-StreamRevise-GGUF"
+HYMT3_1_8B_MODEL_FILE = "Hy-MT3-1.8B-StreamRevise-Q4_K_M.gguf"
+# Built-in local translation model registry.
+# To enable automatic download for a model once its Hugging Face repo is public,
+# fill in hf_repo and hf_filename (and optionally hf_revision / hf_sha256) below.
+TRANSLATION_MODEL_SPECS = {
+    "hymt3-1.8b": {
+        "dir_name": HYMT3_1_8B_DIR_NAME,
+        "hf_repo": HYMT3_1_8B_REPO_ID,
+        "hf_filename": HYMT3_1_8B_MODEL_FILE,
+        "hf_revision": "main",
+        "hf_sha256": None,
+        "default": True,
+        "estimated_bytes": 1_133_080_672,
+        # Measured RTX 3080 Vulkan (llama.cpp b11985, n_ctx=2048, FP16 KV): 1,290 MiB peak (~1.353 GB).
+        "estimated_vram_bytes": 1_353_000_000,
+        "env_var": "HYMT3_1_8B_GGUF",
+        "preferred": (
+            lambda p: "streamrevise" in p.name.lower() and "q6_k" in p.name.lower(),
+            lambda p: p.name == HYMT3_1_8B_MODEL_FILE,
+            lambda p: "streamrevise" in p.name.lower(),
+            lambda _p: True,
+        ),
+    },
+    "hymt3-7b": {
+        "dir_name": HYMT3_7B_DIR_NAME,
+        "hf_repo": "",
+        "hf_filename": "",
+        "hf_revision": "main",
+        "hf_sha256": None,
+        "default": False,
+        "estimated_bytes": 4_624_649_312,
+        "estimated_vram_bytes": 4_700_000_000,
+        "env_var": "HYMT3_7B_GGUF",
+        "preferred": (
+            lambda p: "streamrevise" in p.name.lower() and "q4_k_m" in p.name.lower(),
+            lambda p: "streamrevise" in p.name.lower(),
+            lambda _p: True,
+        ),
+    },
+    "index-translate": {
+        "dir_name": INDEX_TRANSLATE_DIR_NAME,
+        "hf_repo": "",
+        "hf_filename": "",
+        "hf_revision": "main",
+        "hf_sha256": None,
+        "default": False,
+        "estimated_bytes": 1_556_390_944,
+        "estimated_vram_bytes": 1_700_000_000,
+        "env_var": "INDEX_TRANSLATE_GGUF",
+        "preferred": (
+            lambda p: "streamrevise" in p.name.lower() and "q6_k" in p.name.lower(),
+            lambda p: "streamrevise" in p.name.lower(),
+            lambda _p: True,
+        ),
+    },
+    "hymt2": {
+        "dir_name": HYMT2_DIR_NAME,
+        "hf_repo": HYMT2_REPO_ID,
+        "hf_filename": HYMT2_MODEL_FILE,
+        "hf_revision": "main",
+        "hf_sha256": None,
+        "default": False,
+        "estimated_bytes": 1_100_000_000,
+        "estimated_vram_bytes": 1_300_000_000,
+        "env_var": "",
+        "preferred": (
+            lambda p: p.name == HYMT2_MODEL_FILE,
+            lambda _p: True,
+        ),
+    },
+}
 NEMOTRON_BOUNDARY_DIR_NAME = (
     "sherpa-onnx-nemotron-3.5-asr-streaming-0.6b-560ms-int8-2026-06-11"
 )
@@ -87,10 +168,6 @@ _MODEL_SIZE_BYTES = {"qwen3-asr": 2_030_000_000, "hymt2": 1_100_000_000}
 # Rough VRAM while loaded (weights + KV cache + runtime), shown before download.
 _MODEL_VRAM_BYTES = {"qwen3-asr": 2_100_000_000, "hymt2": 1_300_000_000}
 
-HYMT2_REPO_ID = "febilly/Hy-MT2-1.8B-StreamRevise-v4-GGUF"
-# The repo also carries an .imatrix.gguf (quantization calibration data);
-# inference needs only this weight file.
-HYMT2_MODEL_FILE = "Hy-MT2-1.8B-StreamRevise-v4-Q4_K_M.gguf"
 # A copy of the llama.cpp runtime so it downloads through HF and its mirrors
 # too; the upstream GitHub URL above stays as the last resort.
 LOCAL_RUNTIME_REPO = "febilly/realtime-subtitle-local-runtime"
@@ -102,6 +179,7 @@ HF_ENDPOINT_OFFICIAL = "https://huggingface.co"
 # HF's file CDNs are not, and the mirror redirects there: it resolves, the CDN serves.
 HF_ENDPOINT_MIRROR = "https://hf-mirror.com"
 HF_PROBE_TIMEOUT_SECONDS = 5.0
+MODELS_DIR_STORE_KEY = "localModelsDir"
 
 
 def _default_models_dir() -> Path:
@@ -116,7 +194,44 @@ def _default_models_dir() -> Path:
     return PROJECT_ROOT / "local_models"
 
 
-MODELS_DIR = _default_models_dir()
+def is_models_dir_env_override() -> bool:
+    return bool(os.environ.get("REALTIME_SUBTITLE_LOCAL_MODELS_DIR", "").strip())
+
+
+def _load_saved_models_dir() -> Path | None:
+    try:
+        import realtime_subtitle.core.local_store as local_store
+        raw = str(local_store.load().get(MODELS_DIR_STORE_KEY) or "").strip()
+        if raw:
+            return Path(os.path.expandvars(os.path.expanduser(raw)))
+    except Exception:
+        logger.debug("Could not read saved local models directory", exc_info=True)
+    return None
+
+
+def _initial_models_dir() -> Path:
+    if is_models_dir_env_override():
+        return _default_models_dir()
+    saved = _load_saved_models_dir()
+    if saved is not None:
+        return saved
+    return _default_models_dir()
+
+
+MODELS_DIR = _initial_models_dir()
+
+
+def get_models_dir() -> Path:
+    return MODELS_DIR.resolve()
+
+
+def nearest_existing_models_dir() -> Path:
+    """Existing directory closest to MODELS_DIR, for initializing a folder picker
+    without prematurely creating MODELS_DIR on disk."""
+    path = MODELS_DIR.resolve()
+    while not path.is_dir() and path.parent != path:
+        path = path.parent
+    return path
 
 
 def apply_cache_env() -> None:
@@ -329,12 +444,96 @@ def is_hymt2_cached() -> bool:
     return get_hymt2_model_path() is not None and _runtime_ready(qwen_llama_bin_dir())
 
 
+_TRANSLATION_MODEL_ALIASES = {
+    "hymt3-7b": "hymt3-7b",
+    "hy-mt3-7b": "hymt3-7b",
+    "hymt3_7b": "hymt3-7b",
+    "7b": "hymt3-7b",
+    "hymt3-1.8b": "hymt3-1.8b",
+    "hy-mt3-1.8b": "hymt3-1.8b",
+    "hymt3_1.8b": "hymt3-1.8b",
+    "hymt3-1_8b": "hymt3-1.8b",
+    "1.8b": "hymt3-1.8b",
+    "index": "index-translate",
+    "index-translate": "index-translate",
+    "index_translate": "index-translate",
+    "streamrevise": "index-translate",
+    "hymt2": "hymt2",
+    "hy-mt2": "hymt2",
+    "v4": "hymt2",
+}
+
+
+def normalize_translation_model(value: str | None) -> str | None:
+    raw = str(value or "").strip().lower()
+    if not raw:
+        return None
+    return _TRANSLATION_MODEL_ALIASES.get(raw)
+
+
+def get_translation_model_path(model_id: str) -> Path | None:
+    normalized = normalize_translation_model(model_id) or model_id
+    if normalized == "hymt2":
+        return get_hymt2_model_path()
+    spec = TRANSLATION_MODEL_SPECS.get(normalized)
+    if spec is None:
+        return None
+    env_var = spec.get("env_var") or ""
+    if env_var:
+        configured = os.environ.get(env_var, "").strip()
+        if configured:
+            explicit = Path(configured).expanduser()
+            if explicit.is_file():
+                return explicit
+    model_dir = MODELS_DIR.resolve() / spec["dir_name"]
+    if not model_dir.is_dir():
+        return None
+    ggufs = sorted(
+        path for path in model_dir.glob("*.gguf") if ".imatrix." not in path.name
+    )
+    for predicate in spec["preferred"]:
+        matches = [path for path in ggufs if predicate(path)]
+        if matches:
+            return matches[0]
+    return None
+
+
+def is_translation_model_cached(model_id: str) -> bool:
+    return get_translation_model_path(model_id) is not None and _runtime_ready(qwen_llama_bin_dir())
+
+
+def get_selected_translation_model() -> str:
+    env_override = normalize_translation_model(os.environ.get("LOCAL_MT_MODEL"))
+    if env_override is not None:
+        return env_override
+    try:
+        import realtime_subtitle.core.config as config
+        configured = normalize_translation_model(getattr(config, "LOCAL_TRANSLATION_MODEL", ""))
+        if configured is not None:
+            return configured
+    except Exception:
+        pass
+    if os.environ.get("INDEX_TRANSLATE_GGUF", "").strip():
+        return "index-translate"
+    for candidate in ("hymt3-1.8b", "hymt3-7b", "index-translate", "hymt2"):
+        path = get_translation_model_path(candidate)
+        if path is not None:
+            if candidate == "index-translate" and "streamrevise" not in path.name.lower():
+                continue
+            return candidate
+    return DEFAULT_TRANSLATION_MODEL
+
+
 class DownloadCancelled(RuntimeError):
     """The user cancelled a model download; partial files are kept for resume."""
 
 
 class DownloadBusy(RuntimeError):
     """Another model download is already running."""
+
+
+class ModelNotDownloadable(ValueError):
+    """The requested built-in model has no download URL configured yet."""
 
 
 _DOWNLOAD_CHUNK_BYTES = 1024 * 1024
@@ -707,34 +906,52 @@ def prepare_engine(engine: str, progress_callback=None) -> None:
         download_qwen3_asr(progress_callback)
 
 
-def download_hymt2(progress_callback=None) -> None:
-    """Download the Hy-MT2 GGUF from the endpoint the source probe picked."""
-    if get_hymt2_model_path() is None:
-        dest = MODELS_DIR / HYMT2_DIR_NAME / HYMT2_MODEL_FILE
-        failures: list[str] = []
-        for endpoint in _ordered_hf_endpoints(HYMT2_REPO_ID, HYMT2_MODEL_FILE, progress_callback):
-            host = urlparse(endpoint).netloc or endpoint
-            try:
-                logger.info("Downloading Hy-MT2 (%s) from %s", HYMT2_MODEL_FILE, host)
-                _stream_download(
-                    _hf_file_url(endpoint, HYMT2_REPO_ID, HYMT2_MODEL_FILE),
-                    dest, "hymt2", progress_callback,
-                )
-                break
-            except DownloadCancelled:
-                raise
-            except Exception as exc:
-                logger.warning("Hy-MT2 download from %s failed: %s", host, exc)
-                failures.append(f"{host}: {exc}")
-        else:
-            raise RuntimeError("Hy-MT2 download failed (" + "; ".join(failures) + ")")
+def is_translation_model_downloadable(model_id: str) -> bool:
+    normalized = normalize_translation_model(model_id) or model_id
+    spec = TRANSLATION_MODEL_SPECS.get(normalized)
+    if spec is None:
+        return False
+    return bool(str(spec.get("hf_repo") or "").strip() and str(spec.get("hf_filename") or "").strip())
+
+
+def download_translation_model(model_id: str, progress_callback=None) -> None:
+    """Common downloader for any built-in local translation model."""
+    normalized = normalize_translation_model(model_id) or model_id
+    spec = TRANSLATION_MODEL_SPECS.get(normalized)
+    if spec is None:
+        raise ValueError(f"Unknown local translation model: {model_id}")
+    if get_translation_model_path(normalized) is None:
+        hf_repo = str(spec.get("hf_repo") or "").strip()
+        hf_filename = str(spec.get("hf_filename") or "").strip()
+        if not hf_repo or not hf_filename:
+            display_name = LOCAL_INFERENCE_DISPLAY_NAMES.get(normalized, normalized)
+            raise ModelNotDownloadable(f"{display_name} download is not available yet")
+        dest = MODELS_DIR / spec["dir_name"] / hf_filename
+        _download_hf_file(
+            hf_repo,
+            hf_filename,
+            dest,
+            normalized,
+            progress_callback,
+            revision=str(spec.get("hf_revision") or "main"),
+            sha256=spec.get("hf_sha256"),
+        )
     _ensure_llama_runtime(progress_callback)
 
 
-_DOWNLOADERS = {
-    "qwen3-asr": lambda progress: prepare_engine("qwen3-asr", progress),
-    "hymt2": download_hymt2,
-}
+def download_hymt2(progress_callback=None) -> None:
+    """Download the Hy-MT2 GGUF from the endpoint the source probe picked."""
+    download_translation_model("hymt2", progress_callback)
+
+
+def _resolve_component(component: str) -> tuple[str, str]:
+    raw = str(component or "").strip().lower()
+    if raw == "qwen3-asr":
+        return ("asr", "qwen3-asr")
+    normalized = normalize_translation_model(raw)
+    if normalized and normalized in TRANSLATION_MODEL_SPECS:
+        return ("translation", normalized)
+    raise ValueError(f"Unknown local model component: {component}")
 
 
 def run_download(component: str) -> None:
@@ -742,15 +959,17 @@ def run_download(component: str) -> None:
 
     Only one download runs at a time; raises DownloadBusy otherwise.
     """
-    downloader = _DOWNLOADERS.get(component)
-    if downloader is None:
-        raise ValueError(f"Unknown local model component: {component}")
+    kind, canonical = _resolve_component(component)
+    if kind == "translation" and get_translation_model_path(canonical) is None:
+        if not is_translation_model_downloadable(canonical):
+            display_name = LOCAL_INFERENCE_DISPLAY_NAMES.get(canonical, canonical)
+            raise ModelNotDownloadable(f"{display_name} download is not available yet")
     if not _download_lock.acquire(blocking=False):
         raise DownloadBusy(get_download_progress().get("component") or "")
     try:
         _download_cancel.clear()
         _set_download_state(
-            active=True, component=component, stage=None, done=0, total=None,
+            active=True, component=canonical, stage=None, done=0, total=None,
             error=None, cancelled=False,
         )
 
@@ -758,7 +977,10 @@ def run_download(component: str) -> None:
             _set_download_state(stage=stage, done=int(done), total=total)
 
         try:
-            downloader(progress)
+            if kind == "asr":
+                prepare_engine(canonical, progress)
+            else:
+                download_translation_model(canonical, progress)
         except DownloadCancelled:
             _set_download_state(cancelled=True)
             raise
@@ -771,17 +993,284 @@ def run_download(component: str) -> None:
         _download_lock.release()
 
 
+def _dir_size_bytes(path: Path) -> int:
+    if not path.exists():
+        return 0
+    if path.is_file():
+        try:
+            return path.stat().st_size
+        except OSError:
+            return 0
+    total = 0
+    for root_dir, _dirs, files in os.walk(path):
+        for name in files:
+            file_path = Path(root_dir) / name
+            try:
+                if not file_path.is_symlink():
+                    total += file_path.stat().st_size
+            except OSError:
+                continue
+    return total
+
+
+def _managed_dir_names() -> tuple[str, ...]:
+    names = [
+        QWEN3_ASR_DIR_NAME,
+        QWEN_LLAMA_VULKAN_BIN_DIR_NAME,
+        LEGACY_QWEN3_ASR_DIR_NAME,
+        LEGACY_RUNTIME_DIR_NAME,
+        NEMOTRON_BOUNDARY_DIR_NAME,
+        "huggingface",
+    ]
+    for spec in TRANSLATION_MODEL_SPECS.values():
+        dir_name = spec["dir_name"]
+        if dir_name not in names:
+            names.append(dir_name)
+    return tuple(names)
+
+
+def _managed_top_level_files(base_dir: Path) -> list[Path]:
+    if not base_dir.is_dir():
+        return []
+    found: list[Path] = []
+    seen: set[Path] = set()
+    patterns = (*LEGACY_ARCHIVE_PATTERNS, f"{LLAMA_RUNTIME_ZIP}*")
+    for pattern in patterns:
+        for path in base_dir.glob(pattern):
+            if path.is_file() and not path.is_symlink() and path not in seen:
+                seen.add(path)
+                found.append(path)
+    return found
+
+
+def _managed_entries(base_dir: Path) -> list[Path]:
+    entries: list[Path] = []
+    for name in _managed_dir_names():
+        candidate = base_dir / name
+        if candidate.is_dir():
+            entries.append(candidate)
+    entries.extend(_managed_top_level_files(base_dir))
+    return entries
+
+
+def _managed_bytes(base_dir: Path | None = None) -> int:
+    root = (base_dir or MODELS_DIR).resolve()
+    return sum(_dir_size_bytes(entry) for entry in _managed_entries(root))
+
+
+def _persist_models_dir(target: Path) -> None:
+    import realtime_subtitle.core.local_store as local_store
+
+    default_dir = _default_models_dir().resolve()
+    if target.resolve() == default_dir:
+        local_store.merge(removals=[MODELS_DIR_STORE_KEY])
+    else:
+        local_store.merge(updates={MODELS_DIR_STORE_KEY: str(target.resolve())})
+
+
+def _validate_target_models_dir(new_dir: str | Path) -> Path:
+    raw = str(new_dir or "").strip()
+    if not raw:
+        raise ValueError("Model directory path cannot be empty")
+    target = Path(os.path.expandvars(os.path.expanduser(raw))).resolve()
+    if target.exists() and not target.is_dir():
+        raise ValueError(f"Path is not a directory: {target}")
+    return target
+
+
+def set_models_dir(new_dir: str | Path, *, persist: bool = True) -> dict:
+    """Switch MODELS_DIR without moving existing files."""
+    global MODELS_DIR
+    if _download_lock.locked():
+        raise DownloadBusy("Cannot change model directory while a download is running")
+    if is_models_dir_env_override():
+        raise RuntimeError("Model directory is locked by REALTIME_SUBTITLE_LOCAL_MODELS_DIR")
+    target = _validate_target_models_dir(new_dir)
+    target.mkdir(parents=True, exist_ok=True)
+    previous = MODELS_DIR.resolve()
+    MODELS_DIR = target
+    old_hf = str((previous / "huggingface").resolve())
+    if not os.environ.get("HF_HOME") or os.environ.get("HF_HOME") == old_hf:
+        os.environ["HF_HOME"] = str((target / "huggingface").resolve())
+    if persist:
+        _persist_models_dir(target)
+    return {"models_dir": str(target)}
+
+
+def _move_file_preserving(src_file: Path, dst_file: Path) -> tuple[int, str | None]:
+    """Move one file across same or different drives.
+
+    If copying succeeds but unlinking the source fails (e.g. a loaded DLL on
+    Windows), keeps the copy at dst_file and reports the source filename.
+    """
+    dst_file.parent.mkdir(parents=True, exist_ok=True)
+    size = src_file.stat().st_size
+    try:
+        os.replace(src_file, dst_file)
+        return size, None
+    except OSError:
+        # Cross-device link or locked source file: copy to temp then replace.
+        tmp_dst = dst_file.with_name(dst_file.name + ".moving")
+        try:
+            shutil.copy2(src_file, tmp_dst)
+            os.replace(tmp_dst, dst_file)
+        finally:
+            if tmp_dst.exists():
+                tmp_dst.unlink(missing_ok=True)
+        try:
+            src_file.unlink()
+            return size, None
+        except OSError as exc:
+            logger.warning("Copied %s to %s but could not remove original: %s", src_file, dst_file, exc)
+            return size, src_file.name
+
+
+def move_models_dir(new_dir: str | Path, *, persist: bool = True) -> dict:
+    """Move all managed local model/runtime files from MODELS_DIR to new_dir and switch to it."""
+    global MODELS_DIR
+    if _download_lock.locked():
+        raise DownloadBusy("Cannot move model directory while a download is running")
+    if is_models_dir_env_override():
+        raise RuntimeError("Model directory is locked by REALTIME_SUBTITLE_LOCAL_MODELS_DIR")
+    src = MODELS_DIR.resolve()
+    dst = _validate_target_models_dir(new_dir)
+    if src == dst:
+        return {"models_dir": str(dst), "moved_bytes": 0, "moved_items": [], "failed": []}
+    if dst.is_relative_to(src):
+        raise ValueError("Target directory cannot be inside the current model directory")
+
+    entries = _managed_entries(src)
+    needed_bytes = sum(_dir_size_bytes(entry) for entry in entries)
+    dst_probe = dst
+    while not dst_probe.exists() and dst_probe.parent != dst_probe:
+        dst_probe = dst_probe.parent
+    same_device = False
+    try:
+        same_device = src.exists() and os.stat(src).st_dev == os.stat(dst_probe).st_dev
+    except OSError:
+        same_device = False
+    if not same_device and needed_bytes > 0:
+        try:
+            free = int(shutil.disk_usage(dst_probe).free)
+            if free < needed_bytes:
+                raise OSError(
+                    f"Not enough free disk space at destination (need {needed_bytes} bytes, free {free} bytes)"
+                )
+        except OSError:
+            raise
+
+    dst.mkdir(parents=True, exist_ok=True)
+    moved_bytes = 0
+    moved_items: list[str] = []
+    failed: list[str] = []
+
+    for entry in entries:
+        if entry.is_file():
+            try:
+                size, leftover = _move_file_preserving(entry, dst / entry.name)
+                moved_bytes += size
+                moved_items.append(entry.name)
+                if leftover:
+                    failed.append(leftover)
+            except OSError as exc:
+                logger.warning("Failed to move %s: %s", entry, exc)
+                failed.append(entry.name)
+            continue
+
+        item_moved = False
+        for root_dir, _dirs, files in os.walk(entry):
+            rel_dir = Path(root_dir).relative_to(src)
+            for name in files:
+                src_file = Path(root_dir) / name
+                if src_file.is_symlink():
+                    continue
+                dst_file = dst / rel_dir / name
+                try:
+                    size, leftover = _move_file_preserving(src_file, dst_file)
+                    moved_bytes += size
+                    item_moved = True
+                    if leftover:
+                        failed.append(leftover)
+                except OSError as exc:
+                    logger.warning("Failed to move %s: %s", src_file, exc)
+                    failed.append(src_file.name)
+        if item_moved:
+            moved_items.append(entry.name)
+        # Clean up emptied subdirectories inside the moved managed folder.
+        for root_dir, _dirs, _files in os.walk(entry, topdown=False):
+            try:
+                Path(root_dir).rmdir()
+            except OSError:
+                pass
+
+    MODELS_DIR = dst
+    old_hf = str((src / "huggingface").resolve())
+    if not os.environ.get("HF_HOME") or os.environ.get("HF_HOME") == old_hf:
+        os.environ["HF_HOME"] = str((dst / "huggingface").resolve())
+    if persist:
+        _persist_models_dir(dst)
+    return {
+        "models_dir": str(dst),
+        "moved_bytes": moved_bytes,
+        "moved_items": moved_items,
+        "failed": failed,
+    }
+
+
+def delete_local_model(component: str) -> dict:
+    """Delete downloaded weights for one local model (or legacy files)."""
+    if _download_lock.locked():
+        raise DownloadBusy("Cannot delete models while a download is running")
+    raw = str(component or "").strip().lower()
+    if raw == "legacy":
+        result = remove_legacy_files()
+        return {"component": "legacy", **result}
+
+    kind, canonical = _resolve_component(raw)
+    if kind == "asr":
+        target_dir = MODELS_DIR.resolve() / QWEN3_ASR_DIR_NAME
+    else:
+        target_dir = MODELS_DIR.resolve() / TRANSLATION_MODEL_SPECS[canonical]["dir_name"]
+
+    removed_bytes = 0
+    failed: list[str] = []
+    if target_dir.is_dir():
+        for path in sorted(target_dir.iterdir()):
+            if not path.is_file() or path.is_symlink():
+                continue
+            name_lower = path.name.lower()
+            if not (name_lower.endswith(".gguf") or name_lower.endswith(".part") or name_lower.endswith(".onnx")):
+                continue
+            try:
+                size = path.stat().st_size
+                path.unlink()
+                removed_bytes += size
+            except OSError as exc:
+                logger.warning("Could not delete %s: %s", path, exc)
+                failed.append(path.name)
+        try:
+            target_dir.rmdir()
+        except OSError:
+            pass
+    return {"component": canonical, "removed_bytes": removed_bytes, "failed": failed}
+
+
 def get_engine_status(engine: str) -> dict:
     if engine != "qwen3-asr":
         raise ValueError(f"Unknown local ASR engine: {engine}")
     model_path = get_local_model_path(engine)
     runtime_path = qwen_llama_bin_dir()
+    install_dir = (MODELS_DIR / QWEN3_ASR_DIR_NAME).resolve()
     return {
         "engine": engine,
         "display_name": LOCAL_INFERENCE_DISPLAY_NAMES[engine],
         "ready": is_asr_cached(engine),
         "model_ready": bool(model_path),
         "model_path": model_path,
+        "install_dir": str(install_dir),
+        "disk_bytes": _dir_size_bytes(install_dir),
+        "downloadable": True,
+        "default": True,
         "runtime_ready": _runtime_ready(runtime_path),
         "runtime_path": str(runtime_path),
         "vad_ready": is_firered_vad_cached(),
@@ -792,21 +1281,45 @@ def get_engine_status(engine: str) -> dict:
     }
 
 
-def get_hymt2_status() -> dict:
-    path = get_hymt2_model_path()
+def get_translation_model_status(model_id: str) -> dict:
+    normalized = normalize_translation_model(model_id) or model_id
+    spec = TRANSLATION_MODEL_SPECS.get(normalized)
+    if spec is None:
+        raise ValueError(f"Unknown local translation model: {model_id}")
+    path = get_translation_model_path(normalized)
+    runtime_path = qwen_llama_bin_dir()
+    install_dir = (MODELS_DIR / spec["dir_name"]).resolve()
+    disk_bytes = _dir_size_bytes(install_dir)
+    if disk_bytes == 0 and path is not None and path.is_file():
+        try:
+            disk_bytes = path.stat().st_size
+        except OSError:
+            disk_bytes = 0
     return {
-        "engine": "hymt2",
-        "display_name": LOCAL_INFERENCE_DISPLAY_NAMES["hymt2"],
-        "ready": is_hymt2_cached(),
+        "engine": normalized,
+        "display_name": LOCAL_INFERENCE_DISPLAY_NAMES[normalized],
+        "ready": path is not None and _runtime_ready(runtime_path),
         "model_ready": path is not None,
         "model_path": str(path) if path else None,
-        "runtime_ready": _runtime_ready(qwen_llama_bin_dir()),
-        "runtime_path": str(qwen_llama_bin_dir()),
+        "runtime_ready": _runtime_ready(runtime_path),
+        "runtime_path": str(runtime_path),
         "runtime_issues": get_common_runtime_issues(),
-        "install_dir": str((MODELS_DIR / HYMT2_DIR_NAME).resolve()),
-        "estimated_bytes": _MODEL_SIZE_BYTES["hymt2"],
-        "estimated_vram_bytes": _MODEL_VRAM_BYTES["hymt2"],
+        "install_dir": str(install_dir),
+        "disk_bytes": disk_bytes,
+        "downloadable": is_translation_model_downloadable(normalized),
+        "default": bool(spec.get("default", False)),
+        "estimated_bytes": spec["estimated_bytes"],
+        "estimated_vram_bytes": spec["estimated_vram_bytes"],
     }
+
+
+def get_hymt2_status() -> dict:
+    return get_translation_model_status("hymt2")
+
+
+def get_selected_translation_status(model_id: str | None = None) -> dict:
+    selected = normalize_translation_model(model_id) if model_id else None
+    return get_translation_model_status(selected or get_selected_translation_model())
 
 
 def _legacy_files() -> list[Path]:
@@ -873,10 +1386,31 @@ def models_dir_free_bytes() -> int | None:
 
 
 def get_all_local_models_status() -> dict:
+    asr = {"qwen3-asr": get_engine_status("qwen3-asr")}
+    translation = {
+        model_id: get_translation_model_status(model_id)
+        for model_id in TRANSLATION_MODEL_ORDER
+    }
+    selected_id = get_selected_translation_model()
+    legacy = get_legacy_files_status()
+    managed = _managed_bytes()
+    has_any_models = bool(
+        any(entry.get("model_ready") for entry in asr.values())
+        or any(entry.get("model_ready") for entry in translation.values())
+        or legacy.get("count", 0) > 0
+    )
     return {
         "models_dir": str(MODELS_DIR.resolve()),
+        "default_models_dir": str(_default_models_dir().resolve()),
+        "models_dir_env_override": is_models_dir_env_override(),
+        "has_any_models": has_any_models,
+        "has_movable_files": managed > 0,
+        "managed_bytes": managed,
         "disk_free_bytes": models_dir_free_bytes(),
-        "asr": {"qwen3-asr": get_engine_status("qwen3-asr")},
-        "translation": {"hymt2": get_hymt2_status()},
-        "legacy": get_legacy_files_status(),
+        "default_translation_model": DEFAULT_TRANSLATION_MODEL,
+        "translation_order": list(TRANSLATION_MODEL_ORDER),
+        "asr": asr,
+        "translation": translation,
+        "translation_selected": translation[selected_id],
+        "legacy": legacy,
     }

@@ -93,8 +93,21 @@ const localModelDialog = LocalModelDialog.create({
     document,
     fetch,
     t,
-    // The settings panel shows each model's status; refresh it after a download.
+    showConfirm: confirmController.show,
+    showToast: (...args) => showToast(...args),
+    // Refresh settings & persist model selection whenever models change.
     onDownloadsEnded: () => { void settingsPanelController.refreshLocalInferenceStatus(); },
+    onModelsChanged: (data = {}) => {
+        if (data && data.config && data.config.translation_model) {
+            const saved = settingsPorts.loadProviderSettings();
+            saved.localConfig = {
+                ...(saved.localConfig || {}),
+                translation_model: data.config.translation_model,
+            };
+            settingsPorts.saveProviderSettings(saved);
+        }
+        void settingsPanelController.refreshLocalInferenceStatus();
+    },
 });
 const resetAllController = ResetAllController.create({
     document,
@@ -1632,6 +1645,7 @@ const settingsPanelController = SettingsPanel.create({
             settingsRuntime.closeOpenPickers();
             if (transcriptController) transcriptController.closeOpenPickers();
         },
+        openLocalModelManager: () => localModelDialog.openManager(),
     },
     elements: {
         settingsButton,
@@ -1663,13 +1677,11 @@ const settingsPanelController = SettingsPanel.create({
         localRemoteTimeoutSeconds: document.getElementById('localRemoteTimeoutSeconds'),
         localRemoteStatus: document.getElementById('localRemoteStatus'),
         localRemoteProbeButton: document.getElementById('localRemoteProbeButton'),
+        localAsrName: document.getElementById('localAsrName'),
         localAsrStatus: document.getElementById('localAsrStatus'),
-        localAsrPath: document.getElementById('localAsrPath'),
-        localAsrDownloadButton: document.getElementById('localAsrDownloadButton'),
+        localTranslationName: document.getElementById('localTranslationName'),
         localTranslationStatus: document.getElementById('localTranslationStatus'),
-        localTranslationPath: document.getElementById('localTranslationPath'),
-        localTranslationDownloadButton: document.getElementById('localTranslationDownloadButton'),
-        localLegacyCleanupButton: document.getElementById('localLegacyCleanupButton'),
+        localManageModelsButton: document.getElementById('localManageModelsButton'),
         localAsrDevice: document.getElementById('localAsrDevice'),
         localEncoderDevice: document.getElementById('localEncoderDevice'),
         localTranslationDevice: document.getElementById('localTranslationDevice'),
@@ -1692,6 +1704,7 @@ async function confirmLocalProviderSwitch() {
     const llmAvailable = translationModeController.isAvailable();
     const translationUiMode = settingsRuntime.getDraft().translationUiMode
         || translationModeController.getTranslationUiMode();
+    const localConfig = settingsPanelController.getDraft().localConfig || {};
     const result = await localModelDialog.confirmLocalProvider({
         llmAvailable,
         needsTranslation: LocalModelDialog.needsMachineTranslation({
@@ -1699,6 +1712,7 @@ async function confirmLocalProviderSwitch() {
             translationUiMode,
             llmAvailable,
         }),
+        modelId: localConfig.translation_model,
     });
     if (result.ok && result.skippedTranslation) {
         if (llmAvailable) {
@@ -1720,7 +1734,10 @@ function confirmLocalTranslationModel(args = {}) {
     const localConfig = settingsPanelController.getDraft().localConfig || {};
     // A remote inference server runs Hy-MT2 itself.
     if (localConfig.backend === 'remote') return Promise.resolve(true);
-    return localModelDialog.confirmTranslationModel(args);
+    return localModelDialog.confirmTranslationModel({
+        ...args,
+        modelId: localConfig.translation_model,
+    });
 }
 
 function shouldCheckStartupLocalModels() {

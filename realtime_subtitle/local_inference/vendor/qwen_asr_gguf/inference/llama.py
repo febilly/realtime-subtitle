@@ -220,6 +220,9 @@ def init_llama_lib():
     if llama is not None:
         return
 
+    # Windows WDDM demotes >4 GiB host-visible ReBAR allocations (e.g. Hy-MT3 7B)
+    # into shared system RAM unless device-local memory is forced before ggml-vulkan loads.
+    os.environ.setdefault("GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM", "1")
     lib_dir = _resolve_llama_lib_dir()
 
     # DLL 命名处理
@@ -553,12 +556,14 @@ class LlamaContext:
     def __init__(self, model, n_ctx=2048, n_batch=2048, n_ubatch=512, n_seq_max=1, 
                  embeddings=False, pooling_type=0, flash_attn=True, 
                  offload_kqv=True, no_perf=True, n_threads=None, n_threads_batch=None,
-                 type_kv=None, n_outputs_max=0):
+                 type_kv=None, n_outputs_max=0, n_rs_seq=0):
         self.model = model # 保持模型引用防止被释放
         params = llama_context_default_params()
         # Rows of logits one ubatch may return (0 = n_batch). The logits buffer on the
         # GPU is sized for this, ~0.6 MB per row with a 150k vocab.
         params.n_outputs_max = n_outputs_max
+        if n_rs_seq:
+            params.n_rs_seq = int(n_rs_seq)
         if type_kv is not None:  # ggml_type, e.g. 8 = Q8_0 (needs flash attention for V)
             params.type_k = type_kv
             params.type_v = type_kv

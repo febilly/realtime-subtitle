@@ -22,6 +22,7 @@ from __future__ import annotations
 import gc
 import json
 import logging
+import os
 from pathlib import Path
 import re
 import threading
@@ -98,10 +99,18 @@ def source_was_cut(previous_source: Optional[str], source: str) -> bool:
     """本地分行把一行切短（后半句分给了下一行）时，旧版本里装着下一行的内容。
 
     训练数据里的"上一版原文"都是同一句更早、更短的中间结果；拿更长的旧版本当参考，
-    模型会按稳定性规则把下一行的译文留在这一行里。短到旧版本的 80% 以下就当新句子翻。
+    模型会按稳定性规则把下一行的译文留在这一行里。短到旧版本的 80% 以下，或者长句
+    被严格裁掉末尾 ≥4 个实义字符时，都当新句子翻。
     """
     previous = (previous_source or "").strip()
-    return bool(previous) and len(source.strip()) < 0.8 * len(previous)
+    current = (source or "").strip()
+    if not previous:
+        return False
+    if len(current) < 0.8 * len(previous):
+        return True
+    prev_c = text_content(previous)
+    curr_c = text_content(current)
+    return bool(curr_c) and (len(prev_c) - len(curr_c) >= 4) and prev_c.startswith(curr_c)
 
 
 def trained_history(pairs) -> List[List[str]]:
@@ -157,6 +166,281 @@ def clean_output(raw: str) -> str:
     return clean
 
 
+INDEX_TRANSLATE_DIR_NAME = "index-translate"
+HYMT3_7B_DIR_NAME = "hymt3-7b"
+HYMT3_1_8B_DIR_NAME = "hymt3-1.8b"
+
+INDEX_LANG_NAMES_ZH: Dict[str, str] = {
+    "zh": "中文",
+    "zh-hant": "繁体中文",
+    "zh-Hant": "繁体中文",
+    "en": "英语",
+    "ja": "日语",
+    "ko": "韩语",
+    "fr": "法语",
+    "de": "德语",
+    "es": "西班牙语",
+    "ru": "俄语",
+    "pt": "葡萄牙语",
+    "it": "意大利语",
+    "ar": "阿拉伯语",
+    "th": "泰语",
+    "vi": "越南语",
+    "id": "印尼语",
+    "tr": "土耳其语",
+    "nl": "荷兰语",
+    "pl": "波兰语",
+    "uk": "乌克兰语",
+    "yue": "粤语",
+}
+
+INDEX_STREAM_INSTRUCTION = (
+    "这是实时语音字幕翻译：结合上下文与上一版译文，尽量沿用仍然正确的前缀；"
+    "进行中可输出半句且不猜后文，本句结束时补全结尾。"
+)
+
+HYMT3_BOS = "<|startoftext|>"
+HYMT3_USER_END = "<|extra_0|>"
+HYMT3_EOS = "<|eos|>"
+HYMT3_7B_STOP_IDS = {127960, 127967}
+HYMT3_1_8B_STOP_IDS = {120020}
+
+
+def lang_name_zh(code: str, fallback: Optional[str] = None) -> str:
+    raw = str(code or "").strip()
+    if raw in INDEX_LANG_NAMES_ZH:
+        return INDEX_LANG_NAMES_ZH[raw]
+    low = raw.lower()
+    if low in INDEX_LANG_NAMES_ZH:
+        return INDEX_LANG_NAMES_ZH[low]
+    return fallback if fallback is not None else raw
+
+
+def _model_kind_from_path(model_path: str) -> str:
+    low = str(model_path).lower()
+    if "hy-mt3-7b" in low or "hymt3-7b" in low or "hymt3_7b" in low:
+        return "hymt3-7b"
+    if "hy-mt3-1.8b" in low or "hymt3-1.8b" in low or "hymt3_1.8b" in low or "hymt3-1_8b" in low:
+        return "hymt3-1.8b"
+    if "index-translate" in low or "index_translate" in low:
+        return "index-translate"
+    return "hymt2"
+
+
+def detect_translation_model_kind(
+    model_path: Optional[str] = None,
+    *,
+    model_id: Optional[str] = None,
+) -> str:
+    if model_path:
+        return _model_kind_from_path(model_path)
+    try:
+        from realtime_subtitle.local_inference.model_manager import (
+            get_selected_translation_model,
+            normalize_translation_model,
+        )
+        if model_id:
+            normalized = normalize_translation_model(model_id)
+            if normalized is not None:
+                return normalized
+        return get_selected_translation_model()
+    except Exception:  # pragma: no cover - non-local fallback
+        env = os.environ.get("LOCAL_MT_MODEL", "").strip().lower()
+        if env in ("hymt3-7b", "hy-mt3-7b", "hymt3_7b", "7b"):
+            return "hymt3-7b"
+        if env in ("hymt3-1.8b", "hy-mt3-1.8b", "hymt3_1.8b", "hymt3-1_8b", "1.8b"):
+            return "hymt3-1.8b"
+        if env in ("index", "index-translate", "index_translate", "streamrevise"):
+            return "index-translate"
+        if env in ("hymt2", "hy-mt2", "v4"):
+            return "hymt2"
+        if os.environ.get("INDEX_TRANSLATE_GGUF", "").strip():
+            return "index-translate"
+        return "hymt2"
+
+
+def index_translate_model_path() -> Optional[Path]:
+    """定位本地 Index-Translate-2B StreamRevise GGUF（优先 6-bit Q6_K）。"""
+    try:
+        from realtime_subtitle.local_inference.model_manager import get_translation_model_path
+        return get_translation_model_path("index-translate")
+    except Exception:
+        configured = os.environ.get("INDEX_TRANSLATE_GGUF", "").strip()
+        if configured:
+            explicit = Path(configured).expanduser()
+            if explicit.is_file():
+                return explicit
+        return None
+
+
+def index_translate_enabled(model_path: Optional[str] = None) -> bool:
+    """本地翻译是否启用 Index-Translate-2B StreamRevise。"""
+    return detect_translation_model_kind(model_path) == "index-translate"
+
+
+def _resolve_local_model_path(
+    model_path: Optional[str] = None,
+    *,
+    model_id: Optional[str] = None,
+) -> tuple[Optional[Path], str]:
+    kind = detect_translation_model_kind(model_path, model_id=model_id)
+    if model_path:
+        return Path(model_path), kind
+    try:
+        from realtime_subtitle.local_inference.model_manager import get_translation_model_path
+        return get_translation_model_path(kind), kind
+    except Exception:  # pragma: no cover - 非本地构建
+        return None, kind
+
+
+def render_index_streamrevise_user(
+    *,
+    target_name: str,
+    current_source: str,
+    is_partial: bool,
+    history: List[str],
+    previous_translation: str,
+) -> str:
+    """严格对齐 Index-Translate-2B StreamRevise 训练模板（noprev + src_only）。"""
+    header = (
+        f"请将以下文本翻译为{target_name}，直接输出翻译结果，不要进行任何解释。\n"
+        f"{INDEX_STREAM_INSTRUCTION}"
+    )
+    sections: List[str] = []
+    hist_lines = [str(line).strip() for line in history if str(line or "").strip()]
+    if hist_lines:
+        sections.append("【前文上下文】\n" + "\n".join(hist_lines))
+    prev_tgt_clean = (previous_translation or "").strip()
+    if prev_tgt_clean:
+        sections.append(f"【上一版译文】\n{prev_tgt_clean}")
+    state_label = "进行中" if is_partial else "本句结束"
+    sections.append(f"【状态】{state_label}")
+    sections.append(f"【当前原文】\n{current_source}")
+    return header + "\n\n" + "\n".join(sections)
+
+
+def wrap_index_chat(user_content: str) -> str:
+    return (
+        f"<|im_start|>user\n{user_content}<|im_end|>\n"
+        "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+    )
+
+
+_TERMINAL_PUNCT_RE = re.compile(r"([。！？.!?]+[\"”’」』）\)]*)\s*$")
+_TRAILING_DANGLING_RE = re.compile(r"[,，、;；:：]+\s*$")
+
+
+def stabilize_index_final(
+    *,
+    previous_source: Optional[str],
+    previous_translation: Optional[str],
+    current_source: str,
+    candidate_translation: str,
+    context_unchanged: bool = True,
+) -> str:
+    """抑制 Index-Translate final pass 在原文未变时的无意义改词/重排抖动。
+
+    仅在同时满足以下条件时触发保护：
+    1. 历史上下文未变化，且当前终句原文与上一次中间原文去标点后内容完全一致；
+    2. 终句模型输出既不是对上一版译文的纯后缀补全（如补回漏译的句尾谓语），
+       也没有发生显著长度变化（[0.85, 1.20] 内），属于纯重排/删语气词/同义改词。
+    命中时原样保留上一版译文文字，仅迁移终句模型判定出的语义句末标点（。/？/！/./?/!）。
+    """
+    if os.environ.get("INDEX_FINAL_ANTI_JITTER", "1").strip().lower() in ("0", "false", "off", "no"):
+        return candidate_translation
+    prev_src = (previous_source or "").strip()
+    prev_tgt = (previous_translation or "").strip()
+    cand = (candidate_translation or "").strip()
+    if not (context_unchanged and prev_src and prev_tgt and cand):
+        return candidate_translation
+    if text_content(prev_src) != text_content(current_source):
+        return candidate_translation
+
+    old_c = text_content(prev_tgt)
+    new_c = text_content(cand)
+    if not old_c or not new_c or new_c == old_c:
+        return candidate_translation
+    # 纯后缀补全（如补回漏译谓语）：零前缀抖动且提升完整性，直接放行。
+    if new_c.startswith(old_c):
+        return candidate_translation
+    # 显著增删（补全长句段或清理残留尾巴）：放行。
+    ratio = len(new_c) / len(old_c)
+    if ratio < 0.85 or ratio > 1.20:
+        return candidate_translation
+
+    # 同长度区间的非前缀改写：保留上一版译文正文，仅补齐终句语义标点。
+    src_ends_comma = current_source.rstrip().endswith((",", "，", "、"))
+    if src_ends_comma and cand.rstrip().endswith("，"):
+        if prev_tgt.rstrip().endswith("，"):
+            return prev_tgt
+        base = _TERMINAL_PUNCT_RE.sub("", prev_tgt).strip()
+        base = _TRAILING_DANGLING_RE.sub("", base).strip()
+        return f"{base}，" if base else prev_tgt
+    if _TERMINAL_PUNCT_RE.search(prev_tgt):
+        return prev_tgt
+    m = _TERMINAL_PUNCT_RE.search(cand)
+    punct = m.group(1) if m else ""
+    base = _TRAILING_DANGLING_RE.sub("", prev_tgt).strip()
+    return f"{base}{punct}" if punct else prev_tgt
+
+
+def clean_index_output(raw: str) -> str:
+    text = raw or ""
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.S)
+    text = re.split(r"<\|im_end\|>|<\|endoftext\|>|<\|im_start\|>", text)[0]
+    text = text.strip().split("\n\n")[0].strip()
+    for prefix in ("Translation:", "翻译：", "译文：", "【译文】"):
+        if text.startswith(prefix):
+            text = text[len(prefix) :].strip()
+    return text
+
+
+def render_hymt3_streaming_user(
+    *,
+    target_name: str,
+    current_source: str,
+    is_partial: bool,
+    history: List[str],
+    previous_translation: str,
+) -> str:
+    """严格对齐 Hy-MT3 StreamRevise 训练模板（templates.py:render_hymt3_streaming_user, noprev + src_only）。"""
+    bg_parts: List[str] = [INDEX_STREAM_INSTRUCTION]
+    hist_lines = [str(line).strip() for line in history if str(line or "").strip()]
+    if hist_lines:
+        bg_parts.append("前文上下文：\n" + "\n".join(hist_lines))
+    prev_tgt_clean = (previous_translation or "").strip()
+    if prev_tgt_clean:
+        bg_parts.append("上一版译文：\n" + prev_tgt_clean)
+    state_label = "进行中" if is_partial else "本句结束"
+    bg_parts.append(f"状态：{state_label}")
+    return (
+        "【背景信息】\n"
+        + "\n\n".join(bg_parts)
+        + f"\n\n请结合背景信息将以下文本翻译为{target_name}，注意只需要输出翻译后的结果，不要额外解释。\n\n"
+        + f"【待翻译文本】\n{current_source}"
+    )
+
+
+def wrap_hymt3_chat(user_content: str, *, model_kind: str = "hymt3-7b") -> str:
+    if model_kind == "hymt3-1.8b":
+        return f"<｜hy_begin▁of▁sentence｜><｜hy_User｜>{user_content}<｜hy_Assistant｜>"
+    return f"{HYMT3_BOS}{user_content}{HYMT3_USER_END}"
+
+
+def clean_hymt3_output(raw: str) -> str:
+    text = raw or ""
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.S)
+    text = re.split(
+        r"<\|eos\|>|<\|extra_4\|>|<\|extra_0\|>|<\|extra_5\|>|<\|startoftext\|>|<｜hy_place▁holder▁no▁2｜>|<｜hy_end▁of▁sentence｜>|<｜.*?｜>",
+        text,
+    )[0]
+    text = text.strip().split("\n\n")[0].strip()
+    for prefix in ("Translation:", "翻译：", "译文：", "【译文】", "【待翻译文本】"):
+        if text.startswith(prefix):
+            text = text[len(prefix) :].strip()
+    return text
+
+
 def source_grew(previous_source: Optional[str], source: str) -> bool:
     previous = (previous_source or "").strip()
     return bool(previous) and len(source.strip()) > len(previous)
@@ -184,19 +468,28 @@ def added_content_units(previous_source: Optional[str], source: str, source_lang
 
 
 class HyMT2LocalEngine:
-    """本地 Hy-MT2 GGUF 推理引擎（基于 llama.cpp / LlamaModel）。"""
+    """本地 Hy-MT / Index-Translate GGUF 推理引擎（基于 llama.cpp / LlamaModel）。"""
 
-    def __init__(self, model_path: Optional[str] = None, device: str = "auto"):
+    _LABELS = {
+        "hymt3-7b": "Hy-MT3-7B",
+        "hymt3-1.8b": "Hy-MT3-1.8B",
+        "index-translate": "Index-Translate",
+        "hymt2": "Hy-MT2",
+    }
+
+    def __init__(self, model_path: Optional[str] = None, device: str = "auto", model_id: Optional[str] = None):
         from realtime_subtitle.local_inference.gpu_devices import describe_device, resolve_device
         from realtime_subtitle.local_inference.model_manager import (
-            get_hymt2_model_path,
             prepare_qwen_llama_runtime_env,
         )
 
         prepare_qwen_llama_runtime_env()
-        path = model_path or get_hymt2_model_path()
+        path, self.model_kind = _resolve_local_model_path(model_path, model_id=model_id)
+        self.is_index = self.model_kind == "index-translate"
+        self.is_hymt3 = self.model_kind in ("hymt3-7b", "hymt3-1.8b")
+        label = self._LABELS.get(self.model_kind, "Hy-MT2")
         if not path or not Path(path).is_file():
-            raise FileNotFoundError(f"Hy-MT2 本地模型文件未找到: {path}")
+            raise FileNotFoundError(f"{label} 本地模型文件未找到: {path}")
 
         from realtime_subtitle.local_inference.vendor.qwen_asr_gguf.inference import llama as llama_mod
         from realtime_subtitle.local_inference.vendor.qwen_asr_gguf.inference.llama import (
@@ -213,9 +506,11 @@ class HyMT2LocalEngine:
         # （load_model 已固定 split_mode = NONE，不会把层切到核显上）
         n_gpu_layers, main_gpu, self.device = resolve_device(device)
         logger.info(
-            "Hy-MT2 本地引擎运行位置: %s -> %s",
+            "%s 本地引擎运行位置: %s -> %s (%s)",
+            label,
             self.device,
             describe_device(self.device),
+            Path(path).name,
         )
 
         self._LlamaSampler = LlamaSampler
@@ -224,27 +519,55 @@ class HyMT2LocalEngine:
         import realtime_subtitle.core.config as _config
         from realtime_subtitle.local_inference.spec_decode import MAX_DRAFT_CHUNK
 
+        # Qwen3.5 (Index-Translate-2B) 含 18 层线性注意力 GatedDeltaNet，llama.cpp-b11985
+        # 支持按 token 保留最近 n_rs_seq 份循环状态快照，从而安全启用上一版译文推测解码回滚。
+        # 实测 n_rs_seq=8（单次验证 6 tok）为显存与速度双重最优甜点（~1.73 GB 总显存，~106 ms）。
+        self._rs_seq = (
+            max(0, int(os.environ.get("INDEX_SPEC_RS_SEQ", "8")))
+            if self.is_index
+            else 0
+        )
+        n_outputs_max = (
+            (self._rs_seq + 1 if self._rs_seq > 0 else 1)
+            if self.is_index
+            else MAX_DRAFT_CHUNK + 1
+        )
         self.ctx = LlamaContext(
             self.model,
             n_ctx=self._n_ctx,
             type_kv=GGML_TYPE_Q8_0 if getattr(_config, "LOCAL_MT_KV_Q8", False) else None,
             # 只有草稿验证需要逐 token 的 logits，上限就是一段草稿的长度
-            n_outputs_max=MAX_DRAFT_CHUNK + 1,
+            n_outputs_max=n_outputs_max,
+            n_rs_seq=self._rs_seq,
         )
         self.eos_token = self.model.token_eos()
         self.stop_ids = set()
         for s in (
             self.model.token_to_piece(self.eos_token),
+            "<|eos|>",
+            "<|extra_4|>",
+            "<|extra_0|>",
+            "<|startoftext|>",
             "<｜hy_place▁holder▁no▁2｜>",
+            "<｜hy_end▁of▁sentence｜>",
             "<｜hy_User｜>",
             "<｜hy_Assistant｜>",
             "<|im_end|>",
             "<|endoftext|>",
+            "<|im_start|>",
             "</s>",
         ):
             tid = self._special_token_id(s)
             if tid >= 0:
                 self.stop_ids.add(tid)
+        if self.model_kind == "hymt3-7b":
+            self.stop_ids.update(
+                tid for tid in HYMT3_7B_STOP_IDS if 0 <= tid < self.model.n_vocab
+            )
+        elif self.model_kind == "hymt3-1.8b":
+            self.stop_ids.update(
+                tid for tid in HYMT3_1_8B_STOP_IDS if 0 <= tid < self.model.n_vocab
+            )
         self._engine_lock = threading.Lock()
 
         from realtime_subtitle.local_inference.spec_decode import SpeculativeDecoder
@@ -252,6 +575,7 @@ class HyMT2LocalEngine:
         self._spec = SpeculativeDecoder(llama_mod, self.ctx, self.model)
         # KV 里当前装着哪串 token（prompt + 已生成），供下一次比公共前缀
         self._cached_tokens: List[int] = []
+        self._last_gen_stats: tuple[int, int, int, int] = (0, 0, 0, 0)
 
     def _special_token_id(self, text: str) -> int:
         """词表里真正的特殊 token 才能当停止符，普通文本返回 -1。
@@ -283,7 +607,7 @@ class HyMT2LocalEngine:
         from realtime_subtitle.local_inference.spec_decode import common_prefix_len
 
         reuse = 0
-        if self._prompt_cache_enabled() and cached:
+        if not getattr(self, "is_index", False) and self._prompt_cache_enabled() and cached:
             reuse = common_prefix_len(cached, tokens)
             # 末位必须重算：要拿它的 logits 起头
             reuse = min(reuse, n - 1)
@@ -333,13 +657,17 @@ class HyMT2LocalEngine:
                 return False
             return bool(tail_repeats(text_units(self.model.detokenize(toks)), RUNAWAY_REPEATS))
 
+        is_index = bool(getattr(self, "is_index", False))
+        is_hymt3 = bool(getattr(self, "is_hymt3", False)) or getattr(self, "model_kind", None) in ("hymt3-7b", "hymt3-1.8b")
+        clean_fn = clean_index_output if is_index else (clean_hymt3_output if is_hymt3 else clean_output)
+
         hold_ids = list(hold_tokens or [])
         hold_clean = (hold_text or "").strip()
 
         def stops_on_previous(toks: List[int]) -> bool:
             if hold_ids and toks == hold_ids:
                 return True
-            return bool(hold_clean) and clean_output(self.model.detokenize(toks)) == hold_clean
+            return bool(hold_clean) and clean_fn(self.model.detokenize(toks)) == hold_clean
 
         use_eos_guard = eos_penalty > 0 and bool(hold_ids or hold_clean)
         # 被压住 EOS 的模型有时没东西可写，就把整段上一版译文再写一遍；这时退回上一版。
@@ -355,7 +683,7 @@ class HyMT2LocalEngine:
         def restarts_previous(toks: List[int]) -> bool:
             if not held["pushed"] or len(probe) < MIN_REPEAT_PROBE_CHARS:
                 return False
-            text = clean_output(self.model.detokenize(toks))
+            text = clean_fn(self.model.detokenize(toks))
             if text.startswith(hold_clean) and probe in text[len(hold_clean):]:
                 held["repeated"] = True
                 return True
@@ -376,7 +704,16 @@ class HyMT2LocalEngine:
                 temperature=0.0, repeat_penalty=repeat_penalty, n_vocab=self.model.n_vocab
             )
             try:
-                use_draft = bool(getattr(_config, "LOCAL_SPECULATIVE_DECODE", True))
+                from realtime_subtitle.local_inference.spec_decode import MAX_DRAFT_CHUNK
+
+                rs_seq = int(getattr(self, "_rs_seq", 0))
+                spec_enabled = bool(getattr(_config, "LOCAL_SPECULATIVE_DECODE", True))
+                spec_extra = {}
+                if is_index:
+                    use_draft = spec_enabled and rs_seq >= 2
+                    spec_extra["max_chunk"] = min(MAX_DRAFT_CHUNK, max(1, rs_seq - 2))
+                else:
+                    use_draft = spec_enabled
                 gen = self._spec.generate(
                     sampler,
                     len(tokens),
@@ -387,15 +724,19 @@ class HyMT2LocalEngine:
                     on_token=on_token if (stop_on_runaway or use_eos_guard) else None,
                     stop_penalty=eos_penalty if use_eos_guard else 0.0,
                     avoid_stop=guarded_stop if use_eos_guard else None,
+                    **spec_extra,
                 )
             finally:
                 del sampler
 
             # KV 现在正好是 prompt + 生成的 token，下一次可以拿它比前缀
-            self._cached_tokens = list(tokens) + list(gen.tokens)
+            self._cached_tokens = [] if is_index else (list(tokens) + list(gen.tokens))
+            self._last_gen_stats = (len(gen.tokens), gen.n_passes, gen.n_accepted, gen.n_drafted)
 
+            model_kind = getattr(self, "model_kind", "index-translate" if is_index else "hymt2")
             logger.debug(
-                "Hy-MT2 本地生成: %s token / %s 次前向 (草稿 %s/%s), prompt 复用 %s/%s",
+                "%s 本地生成: %s token / %s 次前向 (草稿 %s/%s), prompt 复用 %s/%s",
+                self._LABELS.get(model_kind, "Hy-MT2"),
                 len(gen.tokens), gen.n_passes, gen.n_accepted, gen.n_drafted,
                 len(tokens) - n_new, len(tokens),
             )
@@ -406,7 +747,7 @@ class HyMT2LocalEngine:
             if getattr(gen, "n_stop_vetoed", 0):
                 print("[Hy-MT2 本地] 原文变长但译文停在上一版，压低 EOS 继续生成")
 
-            return clean_output(self.model.detokenize(gen.tokens)), list(gen.tokens)
+            return clean_fn(self.model.detokenize(gen.tokens)), list(gen.tokens)
 
 
 # ── 进程内共享本地引擎注册表（引用计数） ─────────────────────────────────
@@ -419,17 +760,10 @@ _local_engine_registry_lock = threading.Lock()
 
 
 def _local_engine_key(
-    model_path: Optional[str], device: str
+    model_path: Optional[str], device: str, model_id: Optional[str] = None
 ) -> tuple:
     """按 (模型文件, 运行位置) 归并共享实例：同一路径同一设备只加载一次。"""
-    path = model_path
-    if not path:
-        try:
-            from realtime_subtitle.local_inference.model_manager import get_hymt2_model_path
-
-            path = get_hymt2_model_path()
-        except Exception:  # pragma: no cover - 非本地构建
-            path = None
+    path, _kind = _resolve_local_model_path(model_path, model_id=model_id)
     return (str(path) if path else "", _sanitize_local_device(device))
 
 
@@ -444,14 +778,14 @@ def _new_engine_entry() -> Dict:
 
 
 def acquire_local_engine(
-    model_path: Optional[str] = None, device: str = "auto"
+    model_path: Optional[str] = None, device: str = "auto", model_id: Optional[str] = None
 ) -> HyMT2LocalEngine:
     """获取一个本地引擎引用；尚无实例时负责加载（同参数并发调用只会加载一次）。
 
     调用成功即持有 1 个引用，必须配对的 :func:`release_local_engine`。
     等待中的调用方会按 key 重新检查最新状态（等待期间实例可能被释放后重建）。
     """
-    key = _local_engine_key(model_path, device)
+    key = _local_engine_key(model_path, device, model_id=model_id)
     while True:
         with _local_engine_registry_lock:
             entry = _local_engine_registry.get(key)
@@ -480,7 +814,7 @@ def acquire_local_engine(
             continue
 
         try:
-            engine = HyMT2LocalEngine(model_path, device=device)
+            engine = HyMT2LocalEngine(model_path, device=device, model_id=model_id)
         except Exception as exc:
             with _local_engine_registry_lock:
                 entry["engine"] = None
@@ -584,6 +918,7 @@ class HyMT2API(BaseTranslationAPI):
         backend: str = "api",
         model_path: Optional[str] = None,
         local_device: str = "auto",
+        model_id: Optional[str] = None,
     ):
         self.backend = (backend or "api").lower().strip()
         if self.backend == "local" and not _local_backend_available():
@@ -596,8 +931,10 @@ class HyMT2API(BaseTranslationAPI):
         self.max_retries = int(max_retries if max_retries is not None else 3)
         self._proxy_url = proxy_url
         self._model_path = model_path
+        self._model_id = model_id
         self.local_device = _sanitize_local_device(local_device)
         self._local_engine: Optional[HyMT2LocalEngine] = None
+        self._loaded_engine_key: Optional[tuple] = None
 
         self._lock = threading.Lock()
         self._ws = None
@@ -648,15 +985,22 @@ class HyMT2API(BaseTranslationAPI):
     # ── Local engine lifecycle ─────────────────────────────────────────
 
     def load_local_engine(self) -> bool:
-        """立即加载（或复用）本地模型；非 local 后端或已加载时直接返回。
+        """立即加载（或复用）本地模型；非 local 后端直接返回。
 
-        服务启动 / 切换为本地后端时由宿主调用，避免首次请求才加载。
+        若配置中的目标模型或设备已发生变化，会先释放旧引用再加载新模型。
         """
-        if self.backend != "local" or self._local_engine is not None:
-            return self._local_engine is not None
+        if self.backend != "local":
+            return False
+        target_key = _local_engine_key(self._model_path, self.local_device, model_id=self._model_id)
+        if self._local_engine is not None:
+            if self._loaded_engine_key is not None and self._loaded_engine_key != target_key:
+                self.unload_local_engine()
+            else:
+                return True
         self._local_engine = acquire_local_engine(
-            self._model_path, device=self.local_device,
+            self._model_path, device=self.local_device, model_id=self._model_id,
         )
+        self._loaded_engine_key = target_key
         return True
 
     def unload_local_engine(self) -> bool:
@@ -665,6 +1009,7 @@ class HyMT2API(BaseTranslationAPI):
         返回是否成功释放了本实例持有的引用（是否真正卸载取决于引用计数）。
         """
         engine, self._local_engine = self._local_engine, None
+        self._loaded_engine_key = None
         if engine is None:
             return False
         try:
@@ -840,6 +1185,30 @@ class HyMT2API(BaseTranslationAPI):
             self._last_final = True
             return display
 
+    def _local_model_kind(self) -> str:
+        if self.backend != "local":
+            return "hymt2"
+        if self._local_engine is not None:
+            explicit_kind = getattr(self._local_engine, "model_kind", None)
+            if explicit_kind:
+                return str(explicit_kind)
+            if getattr(self._local_engine, "is_index", False):
+                return "index-translate"
+            if getattr(self._local_engine, "is_hymt3", False):
+                return str(getattr(self._local_engine, "hymt3_variant", "hymt3-7b"))
+            return "hymt2"
+        return detect_translation_model_kind(self._model_path, model_id=self._model_id)
+
+    def _uses_index_engine(self) -> bool:
+        return self.backend == "local" and self._local_model_kind() == "index-translate"
+
+    def _uses_streamrevise_final_pass(self) -> bool:
+        return self.backend == "local" and self._local_model_kind() in (
+            "index-translate",
+            "hymt3-7b",
+            "hymt3-1.8b",
+        )
+
     def translate(
         self,
         text: str,
@@ -863,7 +1232,9 @@ class HyMT2API(BaseTranslationAPI):
         if self.backend in {"local", "remote"}:
             local_context_signature = self._local_context_signature(history)
 
-        if not is_partial:
+        # StreamRevise 模型（Index-Translate / Hy-MT3）的 partial 与 final 使用不同的【状态】位，
+        # partial -> final 即使原文未变也要走一次终句推理以补全句末标点与收尾。
+        if not is_partial and not self._uses_streamrevise_final_pass():
             reused = self._try_reuse_final(
                 text,
                 source_lang,
@@ -875,11 +1246,7 @@ class HyMT2API(BaseTranslationAPI):
 
         if self.backend == "local":
             try:
-                if self._local_engine is None:
-                    # 兜底：宿主未预载时首次请求仍可用（走共享注册表）
-                    self._local_engine = acquire_local_engine(
-                        self._model_path, device=self.local_device,
-                    )
+                self.load_local_engine()
                 return self._translate_local(
                     text=text,
                     source_lang=source_lang,
@@ -964,24 +1331,59 @@ class HyMT2API(BaseTranslationAPI):
 
             source_name = LANGUAGE_NAMES.get(source_lang, source_lang)
             target_name = LANGUAGE_NAMES.get(target_lang, target_lang)
+            model_kind = self._local_model_kind()
+            is_index = model_kind == "index-translate"
+            is_hymt3 = model_kind in ("hymt3-7b", "hymt3-1.8b")
+            is_streamrevise = is_index or is_hymt3
 
-            content = render_trained_prompt(
-                source_name=source_name,
-                target_name=target_name,
-                history=recent_history,
-                previous_source=prev_src or "",
-                previous_translation=prev_trans or "",
-                current_source=text,
-            )
-
-            prompt = f"<｜hy_begin▁of▁sentence｜><｜hy_User｜>{content}<｜hy_Assistant｜>"
+            if is_streamrevise:
+                src_history = history if history else self._history
+                src_only_history = [
+                    str(pair[0]).strip()
+                    for pair in src_history
+                    if pair and str(pair[0] or "").strip()
+                ][-TRAINED_HISTORY_PAIRS:]
+                target_name_zh = lang_name_zh(target_lang, fallback=target_name)
+                if is_hymt3:
+                    content = render_hymt3_streaming_user(
+                        target_name=target_name_zh,
+                        current_source=text,
+                        is_partial=is_partial,
+                        history=src_only_history,
+                        previous_translation=prev_trans or "",
+                    )
+                    prompt = wrap_hymt3_chat(content, model_kind=model_kind)
+                else:
+                    content = render_index_streamrevise_user(
+                        target_name=target_name_zh,
+                        current_source=text,
+                        is_partial=is_partial,
+                        history=src_only_history,
+                        previous_translation=prev_trans or "",
+                    )
+                    prompt = wrap_index_chat(content)
+            else:
+                content = render_trained_prompt(
+                    source_name=source_name,
+                    target_name=target_name,
+                    history=recent_history,
+                    previous_source=prev_src or "",
+                    previous_translation=prev_trans or "",
+                    current_source=text,
+                )
+                prompt = f"<｜hy_begin▁of▁sentence｜><｜hy_User｜>{content}<｜hy_Assistant｜>"
             if self._local_engine is None:
                 display = ""
             else:
                 inference_started = time.monotonic()
                 guard = not source_is_repetitive(text)
                 max_tokens = max_translation_tokens(text)
-                eos_kwargs = self._eos_guard_kwargs(prev_src, prev_trans, text)
+                if is_hymt3:
+                    eos_kwargs = {}
+                elif is_index:
+                    eos_kwargs = self._index_eos_guard_kwargs(prev_src, prev_trans, text)
+                else:
+                    eos_kwargs = self._eos_guard_kwargs(prev_src, prev_trans, text)
                 display, out_tokens = self._local_engine.generate(
                     prompt,
                     max_tokens=max_tokens,
@@ -989,9 +1391,10 @@ class HyMT2API(BaseTranslationAPI):
                     stop_on_runaway=guard,
                     **eos_kwargs,
                 )
+                tag = HyMT2LocalEngine._LABELS.get(model_kind, "Hy-MT2") + " 本地"
                 if guard and is_runaway(display):
                     # 复读跑飞：加一点重复惩罚重跑一次；还复读就照用，不再重试。
-                    print("[Hy-MT2 本地] 译文末尾复读，加重复惩罚重跑一次")
+                    print(f"[{tag}] 译文末尾复读，加重复惩罚重跑一次")
                     display, out_tokens = self._local_engine.generate(
                         prompt,
                         max_tokens=max_tokens,
@@ -999,7 +1402,7 @@ class HyMT2API(BaseTranslationAPI):
                         stop_on_runaway=True,
                         **eos_kwargs,
                     )
-                if self._needs_fresh_retry(eos_kwargs, display, prev_src, prev_trans, text, source_lang):
+                if not is_streamrevise and self._needs_fresh_retry(eos_kwargs, display, prev_src, prev_trans, text, source_lang):
                     # 压低 EOS 也没让它往下写：模型被上一版译文牵着走了。去掉上一版原文/译文
                     # （保留历史）重翻一次，确实写出更多内容才用。
                     fresh_prompt = (
@@ -1022,13 +1425,36 @@ class HyMT2API(BaseTranslationAPI):
                     ) * FRESH_MIN_GROWTH:
                         print("[Hy-MT2 本地] 原文变长但译文照抄上一版，去掉上一版重翻")
                         display, out_tokens = fresh, fresh_tokens
+                if is_streamrevise and not is_partial and prev_src and prev_trans:
+                    display = stabilize_index_final(
+                        previous_source=prev_src,
+                        previous_translation=prev_trans,
+                        current_source=text,
+                        candidate_translation=display,
+                        context_unchanged=(self._prev_local_context_signature == context_signature),
+                    )
                 # 同一句的下一次修订拿这次的结果当草稿；整句定稿后这一句就翻篇了。
                 self._prev_tokens = [] if not is_partial else out_tokens
-                # 临时：本地模型每次推理后输出一行日志，记录本次耗时（毫秒）
-                print(
-                    f"[Hy-MT2 本地] 推理完成（{'最终' if not is_partial else '中间'}）: "
-                    f"耗时 {(time.monotonic() - inference_started) * 1000.0:.0f}ms"
-                )
+                elapsed_ms = (time.monotonic() - inference_started) * 1000.0
+                if is_streamrevise:
+                    stats = getattr(self._local_engine, "_last_gen_stats", None)
+                    if stats:
+                        n_tok, n_pass, n_acc, n_draft = stats
+                        print(
+                            f"[{tag}] 推理完成（{'最终' if not is_partial else '中间'}）: "
+                            f"耗时 {elapsed_ms:.0f}ms ({n_tok} tok / {n_pass} pass, 草稿 {n_acc}/{n_draft})"
+                        )
+                    else:
+                        print(
+                            f"[{tag}] 推理完成（{'最终' if not is_partial else '中间'}）: "
+                            f"耗时 {elapsed_ms:.0f}ms"
+                        )
+                else:
+                    # 临时：本地模型每次推理后输出一行日志，记录本次耗时（毫秒）
+                    print(
+                        f"[Hy-MT2 本地] 推理完成（{'最终' if not is_partial else '中间'}）: "
+                        f"耗时 {elapsed_ms:.0f}ms"
+                    )
 
             self._prev_source = text
             self._prev_translation = display
@@ -1058,6 +1484,17 @@ class HyMT2API(BaseTranslationAPI):
             return {}
         return {
             "eos_penalty": self._eos_penalty(),
+            "hold_text": prev_trans,
+            "hold_tokens": list(self._prev_tokens),
+        }
+
+    def _index_eos_guard_kwargs(self, prev_src: Optional[str], prev_trans: Optional[str], text: str) -> Dict:
+        """Index-Translate StreamRevise 默认关闭 EOS 惩罚（仅显式设置 INDEX_MT_EOS_PENALTY 时启用）。"""
+        penalty = max(0.0, float(os.environ.get("INDEX_MT_EOS_PENALTY", "0") or 0.0))
+        if penalty <= 0.0 or not prev_trans or not source_grew(prev_src, text):
+            return {}
+        return {
+            "eos_penalty": penalty,
             "hold_text": prev_trans,
             "hold_tokens": list(self._prev_tokens),
         }

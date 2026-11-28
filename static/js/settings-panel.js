@@ -31,7 +31,6 @@
         const showConfirm = typeof options.showConfirm === 'function'
             ? options.showConfirm
             : () => Promise.resolve(false);
-        let legacyFiles = null;
         const elements = options.elements || {};
         const listeners = [];
         let initialized = false;
@@ -48,6 +47,8 @@
         };
         const mirroredSelectHosts = new WeakSet();
         let lastLocalDevices = [];
+        let lastLocalModels = {};
+        let selectedTranslationModel = '';
         let localStatusLoaded = false;
         let localDraftDirty = false;
         let lastLocalConfig = {};
@@ -467,10 +468,44 @@
             }
         }
 
+        function getSelectedTranslationModelId(config = lastLocalConfig) {
+            if (config && config.translation_model) return config.translation_model;
+            if (selectedTranslationModel) return selectedTranslationModel;
+            if (lastLocalModels.translation_selected && lastLocalModels.translation_selected.engine) {
+                return lastLocalModels.translation_selected.engine;
+            }
+            return lastLocalModels.default_translation_model || 'hymt3-1.8b';
+        }
+
+        function updateLocalModelsSummary() {
+            const models = lastLocalModels || {};
+            const asr = (models.asr && models.asr['qwen3-asr']) || {};
+            if (elements.localAsrName) {
+                elements.localAsrName.textContent = asr.display_name || 'Qwen3-ASR 1.7B';
+            }
+            renderModelState(elements.localAsrStatus, !!asr.ready);
+
+            const translationMap = models.translation || {};
+            const activeId = getSelectedTranslationModelId();
+            const translation = translationMap[activeId]
+                || models.translation_selected
+                || translationMap['hymt3-1.8b']
+                || translationMap.hymt2
+                || {};
+            if (elements.localTranslationName) {
+                elements.localTranslationName.textContent = translation.display_name || activeId;
+            }
+            renderModelState(elements.localTranslationStatus, !!translation.ready);
+        }
+
         function applyLocalInferenceConfig(config = {}) {
             applyLocalTimingConfig(config);
             const backend = normalizeLocalBackend(config.backend);
             renderLocalBackendPicker(backend);
+            if (config.translation_model) {
+                selectedTranslationModel = config.translation_model;
+            }
+            updateLocalModelsSummary();
             renderLocalDevicePickers(lastLocalDevices, {
                 asrDevice: config.asr_device,
                 encoderDevice: config.encoder_device,
@@ -496,27 +531,25 @@
                 const data = await response.json();
                 if (!response.ok) throw new Error(data.message || 'status failed');
                 const models = data.models || {};
-                const asr = models.asr && models.asr['qwen3-asr'] || {};
-                const translation = models.translation && models.translation.hymt2 || {};
-                renderModelState(elements.localAsrStatus, !!asr.ready);
-                renderModelState(elements.localTranslationStatus, !!translation.ready);
-                if (elements.localAsrPath) {
-                    elements.localAsrPath.textContent = asr.model_path || models.models_dir || '';
-                }
-                if (elements.localTranslationPath) {
-                    elements.localTranslationPath.textContent = translation.model_path
-                        || t('local_hymt_install_path', { path: translation.install_dir || '' });
-                }
-                if (elements.localAsrDownloadButton) {
-                    elements.localAsrDownloadButton.hidden = !!asr.ready;
-                }
-                if (elements.localTranslationDownloadButton) {
-                    elements.localTranslationDownloadButton.hidden = !!translation.ready;
-                }
-                renderLegacyCleanup(models.legacy);
+                lastLocalModels = models;
                 lastLocalConfig = data.config || {};
-                const localConfig = { ...lastLocalConfig, ...(loadProviderSettings().localConfig || {}) };
-                if (!localDraftDirty) applyLocalInferenceConfig(localConfig);
+                if (lastLocalConfig.translation_model) {
+                    selectedTranslationModel = lastLocalConfig.translation_model;
+                }
+                const savedLocal = loadProviderSettings().localConfig || {};
+                const localConfig = {
+                    ...savedLocal,
+                    ...lastLocalConfig,
+                    backend: savedLocal.backend || lastLocalConfig.backend,
+                    asr_device: savedLocal.asr_device || lastLocalConfig.asr_device,
+                    encoder_device: savedLocal.encoder_device || lastLocalConfig.encoder_device,
+                    translation_device: savedLocal.translation_device || lastLocalConfig.translation_device,
+                };
+                if (!localDraftDirty) {
+                    applyLocalInferenceConfig(localConfig);
+                } else {
+                    updateLocalModelsSummary();
+                }
                 renderRemoteStatus(data.remote_status);
                 renderLocalDevicePickers(data.devices, localDraftDirty ? {
                     asrDevice: elements.localAsrDevice && elements.localAsrDevice.value,
@@ -539,46 +572,6 @@
                     elements.localAsrStatus.classList.add('missing');
                 }
                 return false;
-            }
-        }
-
-        function formatFileSize(bytes) {
-            const mb = bytes / (1024 * 1024);
-            return mb >= 1024 ? `${(mb / 1024).toFixed(1)} GB` : `${Math.max(1, Math.round(mb))} MB`;
-        }
-
-        function renderLegacyCleanup(legacy) {
-            const button = elements.localLegacyCleanupButton;
-            if (!button) return;
-            legacyFiles = legacy && legacy.count ? legacy : null;
-            button.hidden = !legacyFiles;
-            if (legacyFiles) {
-                button.textContent = t('local_legacy_cleanup', { size: formatFileSize(legacyFiles.bytes) });
-            }
-        }
-
-        async function cleanupLegacyFiles() {
-            if (!fetchRef || !legacyFiles) return;
-            const confirmed = await showConfirm(t('local_legacy_cleanup_confirm', {
-                size: formatFileSize(legacyFiles.bytes),
-                path: legacyFiles.models_dir,
-            }), { okLabel: t('local_legacy_cleanup_ok'), danger: true });
-            if (!confirmed) return;
-            const button = elements.localLegacyCleanupButton;
-            if (button) button.disabled = true;
-            setError('');
-            try {
-                const response = await fetchRef('/local-inference/legacy-cleanup', { method: 'POST' });
-                const data = await response.json().catch(() => ({}));
-                if (!response.ok) throw new Error(data.message || 'cleanup failed');
-                if (data.failed && data.failed.length) {
-                    setError(t('local_legacy_cleanup_partial', { count: data.failed.length }));
-                }
-                await refreshLocalInferenceStatus();
-            } catch (error) {
-                setError(String(error));
-            } finally {
-                if (button) button.disabled = false;
             }
         }
 
@@ -608,39 +601,6 @@
             } finally {
                 if (button) button.disabled = false;
             }
-        }
-
-        async function downloadLocalComponent(component, button, labelKey) {
-            if (button) {
-                button.disabled = true;
-                button.textContent = t('local_model_downloading');
-            }
-            setError('');
-            try {
-                const response = await fetchRef('/local-inference/download', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ component }),
-                });
-                const data = await response.json().catch(() => ({}));
-                if (!response.ok) throw new Error(data.message || 'download failed');
-                await refreshLocalInferenceStatus();
-            } catch (error) {
-                setError(String(error));
-            } finally {
-                if (button) {
-                    button.disabled = false;
-                    button.textContent = t(labelKey);
-                }
-            }
-        }
-
-        function downloadLocalAsr() {
-            return downloadLocalComponent('qwen3-asr', elements.localAsrDownloadButton, 'local_asr_download');
-        }
-
-        function downloadLocalTranslation() {
-            return downloadLocalComponent('hymt2', elements.localTranslationDownloadButton, 'local_hymt_download');
         }
 
         function setMode(mode) {
@@ -678,6 +638,9 @@
                         ? elements.localTranslationDevice.value
                         : 'auto',
                 };
+                if (selectedTranslationModel) {
+                    draft.localConfig.translation_model = selectedTranslationModel;
+                }
                 for (const [key, slider] of localTimingSliders()) {
                     const value = Number(slider && slider.value);
                     if (slider && Number.isFinite(value)) draft.localConfig[key] = value;
@@ -733,6 +696,7 @@
                     asr_device: draft.localConfig.asr_device || 'auto',
                     encoder_device: draft.localConfig.encoder_device || 'auto',
                     translation_device: draft.localConfig.translation_device || 'auto',
+                    translation_model: draft.localConfig.translation_model || null,
                     vad_silence_duration: draft.localConfig.vad_silence_duration ?? null,
                     incremental_max_update_interval: draft.localConfig.incremental_max_update_interval ?? null,
                     server_url: draft.localConfig.server_url || '',
@@ -749,6 +713,7 @@
                 && a.asr_device === b.asr_device
                 && a.encoder_device === b.encoder_device
                 && a.translation_device === b.translation_device
+                && (a.translation_model || null) === (b.translation_model || null)
                 && a.vad_silence_duration === b.vad_silence_duration
                 && a.incremental_max_update_interval === b.incremental_max_update_interval
                 && a.server_url === b.server_url
@@ -842,12 +807,16 @@
             setText('localRemoteServerUrlLabel', 'local_remote_server_url');
             setText('localRemoteTimeoutLabel', 'local_remote_timeout');
             setText('localRemoteProbeButton', 'local_remote_probe');
-            setText('localAsrDownloadButton', 'local_asr_download');
-            setText('localTranslationDownloadButton', 'local_hymt_download');
+            setText('localAsrLabel', 'local_asr_label');
+            setText('localTranslationLabel', 'local_translation_label');
+            setText('localManageModelsButton', 'local_manage_models');
             setText('localAsrDeviceLabel', 'local_asr_device');
             setText('localEncoderDeviceLabel', 'local_encoder_device');
             setText('localEncoderDeviceAutoOption', 'local_encoder_device_auto');
             setText('localTranslationDeviceLabel', 'local_translation_device');
+            if (localStatusLoaded) {
+                updateLocalModelsSummary();
+            }
             setText('localVadSilenceLabel', 'local_vad_silence_duration');
             setText('localMaxUpdateIntervalLabel', 'local_max_update_interval');
             for (const [, slider, output, mark] of localTimingSliders()) {
@@ -1016,9 +985,9 @@
                     bind(radio, 'change', handleModeChange);
                 });
             }
-            bind(elements.localLegacyCleanupButton, 'click', cleanupLegacyFiles);
-            bind(elements.localAsrDownloadButton, 'click', downloadLocalAsr);
-            bind(elements.localTranslationDownloadButton, 'click', downloadLocalTranslation);
+            bind(elements.localManageModelsButton, 'click', () => {
+                void call('openLocalModelManager');
+            });
             bind(elements.localRemoteProbeButton, 'click', probeRemoteInference);
             bind(elements.localInferenceBackend, 'change', () => {
                 localDraftDirty = true;
