@@ -935,11 +935,9 @@ class HyMT2API(BaseTranslationAPI):
         self.local_device = _sanitize_local_device(local_device)
         self._local_engine: Optional[HyMT2LocalEngine] = None
         self._loaded_engine_key: Optional[tuple] = None
+        self._remote_model_kind: Optional[str] = None
 
         self._lock = threading.Lock()
-        self._ws = None
-        self._boot_ms = time.time() * 1000
-        self.reset_session()
         self._ws = None
         self._boot_ms = time.time() * 1000
         self.reset_session()
@@ -1028,6 +1026,7 @@ class HyMT2API(BaseTranslationAPI):
 
     def _close_ws(self) -> None:
         ws, self._ws = self._ws, None
+        self._remote_model_kind = None
         if ws is not None:
             try:
                 ws.close()
@@ -1073,6 +1072,12 @@ class HyMT2API(BaseTranslationAPI):
                     raise RuntimeError(
                         f"incompatible Hy-MT2 server (protocol check failed): {reply}"
                     )
+                remote_kind = str(reply.get("model_kind") or "").strip().lower()
+                if not remote_kind:
+                    remote_model = str(reply.get("model") or "").strip()
+                    if remote_model:
+                        remote_kind = _model_kind_from_path(remote_model)
+                self._remote_model_kind = remote_kind or None
                 self._ws = ws
                 if attempt:
                     logger.info(
@@ -1203,11 +1208,12 @@ class HyMT2API(BaseTranslationAPI):
         return self.backend == "local" and self._local_model_kind() == "index-translate"
 
     def _uses_streamrevise_final_pass(self) -> bool:
-        return self.backend == "local" and self._local_model_kind() in (
-            "index-translate",
-            "hymt3-7b",
-            "hymt3-1.8b",
-        )
+        streamrevise_kinds = ("index-translate", "hymt3-7b", "hymt3-1.8b")
+        if self.backend == "local":
+            return self._local_model_kind() in streamrevise_kinds
+        if self.backend == "remote":
+            return self._remote_model_kind in streamrevise_kinds
+        return False
 
     def translate(
         self,

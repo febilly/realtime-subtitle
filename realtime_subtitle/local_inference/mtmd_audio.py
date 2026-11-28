@@ -18,6 +18,7 @@ from __future__ import annotations
 import ctypes
 import logging
 import os
+import threading
 import time
 from pathlib import Path
 
@@ -167,6 +168,8 @@ class MtmdAudioEncoder:
     def __init__(self, mmproj_path: str, model_ptr, n_embd: int, *, lib_dir: str, use_gpu: bool = True,
                  main_gpu: int = 0, n_threads: int | None = None, verbose: bool = True) -> None:
         self.n_embd = int(n_embd)
+        # mtmd context/output buffers are mutable, also when weights are shared.
+        self._lock = threading.RLock()
         self._lib = _load(lib_dir)
         params = self._lib.f_params_default()
         params.use_gpu = bool(use_gpu)
@@ -196,8 +199,24 @@ class MtmdAudioEncoder:
             logger.info("mtmd audio encoder loaded: %s (gpu=%s)", mmproj_path, self.active_gpu)
 
     def encode(self, audio: np.ndarray) -> tuple[np.ndarray, float]:
+        with self._lock:
+            if not getattr(self, "_ctx", None):
+                raise RuntimeError("mtmd encoder is closed")
+            return self._encode(audio)
+
+    def encode_batch(self, audios: list[np.ndarray]) -> tuple[list[np.ndarray], float]:
+        # mtmd exposes one audio at a time. Keep the shared context serialized;
+        # the decoder still combines independent requests into llama batches.
+        t0 = time.perf_counter()
+        with self._lock:
+            outputs = [self.encode(audio)[0] for audio in audios]
+        return outputs, time.perf_counter() - t0
+
+    def _encode(self, audio: np.ndarray) -> tuple[np.ndarray, float]:
         t0 = time.perf_counter()
         samples = np.ascontiguousarray(audio, dtype=np.float32)
+        if samples.ndim != 1 or not samples.size:
+            raise ValueError("mtmd expects non-empty mono audio at 16000 Hz")
         lib = self._lib
         bitmap = lib.f_bitmap_audio(samples.size, samples.ctypes.data_as(ctypes.POINTER(ctypes.c_float)))
         if not bitmap:
@@ -231,7 +250,12 @@ class MtmdAudioEncoder:
         return out, time.perf_counter() - t0
 
     def close(self) -> None:
-        if getattr(self, "_ctx", None):
+        if hasattr(self, "_lock"):
+            with self._lock:
+                if getattr(self, "_ctx", None):
+                    self._lib.f_free(self._ctx)
+                    self._ctx = None
+        elif getattr(self, "_ctx", None):
             self._lib.f_free(self._ctx)
             self._ctx = None
 

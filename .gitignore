@@ -74,3 +74,18 @@ output/
 
 # pytest temporary sandboxes
 .pytest-tmp*/
+
+# Personal remote inference deployment & SSH tunnel scripts (may contain hostnames/paths)
+remote_inference_service/README.local.md
+remote_inference_service/run_*.sh
+remote_inference_service/stop_*.sh
+remote_inference_service/deploy_*.sh
+remote_inference_service/deploy_*.ps1
+remote_inference_service/tunnel_to_*.bat
+remote_inference_service/remote_tunnel.bat
+remote_inference_service/start_gpu*.bat
+remote_inference_service/stop_*.bat
+remote_inference_service/*.local.bat
+remote_inference_service/*.sbatch
+remote_inference_service/*.service
+

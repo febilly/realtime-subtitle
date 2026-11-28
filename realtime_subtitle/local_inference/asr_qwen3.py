@@ -139,6 +139,22 @@ class Qwen3ASREngine:
             "GPU" if self._encoder_on_gpu else "CPU",
         )
 
+    def create_shared_context_worker(self):
+        """Create a server worker with its own KV/speculative state, sharing weights."""
+        worker = object.__new__(Qwen3ASREngine)
+        worker._engine = self._engine.create_context_worker()
+        worker.language = None
+        worker._context = ""
+        worker._corpus_text = ""
+        worker.decoder_path = self.decoder_path
+        worker.mmproj_path = self.mmproj_path
+        worker.model_dir = self.model_dir
+        worker.device = self.device
+        worker._encoder_on_gpu = self._encoder_on_gpu
+        worker._draft_tokens = []
+        worker._spec = None
+        return worker
+
     @staticmethod
     def _want_encoder_on_gpu(effective_device: str) -> bool:
         """解析 LOCAL_QWEN_ENCODER_DEVICE：'auto' 跟随解码器，'cpu'/'gpu' 强制。"""
