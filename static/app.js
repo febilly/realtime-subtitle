@@ -150,6 +150,15 @@ const uiFeedbackController = UiFeedbackController.create({
     t,
     localizeBackendMessage,
     escapeHtml,
+    getErrorContext: () => {
+        const providerSettings = settingsPorts.loadProviderSettings();
+        const localBackend = (providerSettings.localConfig && providerSettings.localConfig.backend) || 'local';
+        return {
+            provider: translationProvider,
+            mode: settingsPorts.getConnectionMode(),
+            localBackend,
+        };
+    },
     console,
 });
 const {

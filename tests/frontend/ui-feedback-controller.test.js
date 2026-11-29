@@ -39,9 +39,14 @@ function createHarness(options = {}) {
         t: (key) => ({
             error_title: '<Error>',
             error_suggestion_api: 'Check <API>',
+            error_suggestion_relay: 'Check <Relay>',
+            error_suggestion_local: 'Check <Local>',
+            error_suggestion_local_remote: 'Check <Remote>',
+            error_suggestion_general: 'Check <General>',
         })[key] || `label:${key}`,
         localizeBackendMessage,
         escapeHtml,
+        getErrorContext: options.getErrorContext,
         console: logger,
         setTimeout: schedule,
         clearTimeout: cancel,
@@ -242,6 +247,25 @@ describe('UiFeedbackController error presentation and API status', () => {
         expect(page.subtitleContainer.querySelector('.error-suggestion').textContent)
             .toBe('Check <API>');
         expect(page.subtitleContainer.querySelector('img')).toBeNull();
+    });
+
+    it.each([
+        ['relay mode error', { provider: 'soniox', mode: 'relay' }, {}, 'Check <Relay>'],
+        ['direct mode error', { provider: 'soniox', mode: 'direct' }, {}, 'Check <API>'],
+        ['local on-device error', { provider: 'local', mode: 'relay', localBackend: 'local' }, {}, 'Check <Local>'],
+        ['local remote server error', { provider: 'local', mode: 'relay', localBackend: 'remote' }, {}, 'Check <Remote>'],
+        ['explicit local_remote_error code', { provider: 'soniox', mode: 'relay' }, { code: 'local_remote_error' }, 'Check <Remote>'],
+        ['local_inference_error with remote backend', { provider: 'local', mode: 'relay', localBackend: 'remote' }, { code: 'local_inference_error' }, 'Check <Remote>'],
+        ['local_inference_error with local backend', { provider: 'local', mode: 'relay', localBackend: 'local' }, { code: 'local_inference_error' }, 'Check <Local>'],
+        ['explicit relay_error code on local provider', { provider: 'local', mode: 'relay', localBackend: 'local' }, { code: 'relay_error' }, 'Check <Relay>'],
+        ['unknown context fallback', {}, {}, 'Check <General>'],
+    ])('selects the scenario-specific error suggestion for %s', (_label, ctx, errorOptions, expected) => {
+        const page = createHarness({ getErrorContext: () => ctx });
+
+        page.controller.displayErrorMessage('boom', errorOptions);
+
+        expect(page.subtitleContainer.querySelector('.error-suggestion').textContent)
+            .toBe(expected);
     });
 
     it('shows an error payload returned by the API key status endpoint', async () => {

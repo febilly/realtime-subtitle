@@ -205,7 +205,10 @@ class LocalInferenceSession(SonioxSession):
         self._notify_relay_session(loop, "session_connected" if connected else "session_disconnected")
         if terminal_tag:
             # Recognition keeps running; only hosted LLM translation is lost.
-            self._broadcast_local_error(f"托管服务器连接已断开（{terminal_tag}），LLM 翻译不可用")
+            self._broadcast_local_error(
+                f"托管服务器连接已断开（{terminal_tag}），LLM 翻译不可用",
+                code="relay_error",
+            )
 
     def _hosted_llm_send(self, text: str) -> None:
         link = self._relay_link
@@ -228,8 +231,11 @@ class LocalInferenceSession(SonioxSession):
             self._translation_disabled = True
         self._apply_machine_translation()
 
-    def _broadcast_local_error(self, error: Exception | str) -> None:
+    def _broadcast_local_error(self, error: Exception | str, *, code: str | None = None) -> None:
         message = str(error)
+        error_code = code or (
+            "local_remote_error" if self._inference_backend == "remote" else "local_inference_error"
+        )
         logger.error("Local inference session error: %s", message)
         loop = self.loop
         if loop is None or loop.is_closed():
@@ -237,7 +243,7 @@ class LocalInferenceSession(SonioxSession):
         try:
             asyncio.run_coroutine_threadsafe(
                 self.broadcast_callback(
-                    {"type": "error", "code": "local_inference_error", "message": message}
+                    {"type": "error", "code": error_code, "message": message}
                 ),
                 loop,
             )
@@ -306,6 +312,8 @@ class LocalInferenceSession(SonioxSession):
                 status = probe_remote_server(self._server_url)
                 error = remote_readiness_error(status, translation_enabled=translation_enabled)
                 if error:
+                    if "远程" not in error:
+                        raise RuntimeError(f"无法连接远程推理服务器（{self._server_url}）：{error}")
                     raise RuntimeError(error)
             return
         status = get_all_local_models_status()

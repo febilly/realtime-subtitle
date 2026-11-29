@@ -64,3 +64,43 @@ def test_bad_remote_config_does_not_partially_switch_backend(monkeypatch):
     with pytest.raises(ValueError):
         config.set_local_inference_config(backend="remote", remote_timeout_seconds=float("nan"))
     assert config.LOCAL_INFERENCE_BACKEND == "local"
+
+
+def test_relay_setup_returns_400_for_local_startup_error_instead_of_forcing_login(monkeypatch, web_module):
+    module = web_module
+    monkeypatch.setattr(module, "LOCK_MANUAL_CONTROLS", False)
+    monkeypatch.setattr(module.config, "RELAY_AVAILABLE", True)
+    monkeypatch.setattr(module, "web", SimpleNamespace(json_response=lambda data, status=200: (data, status)))
+
+    manager = SimpleNamespace(
+        boot_id="boot-1",
+        relay_token="ss_token",
+        provider="local",
+        mode="relay",
+        translation_mode="one_way",
+        setup_required=True,
+        apply_provider=AsyncMock(return_value={
+            "started": False,
+            "setup_required": True,
+            "error": "Qwen3-ASR 未就绪",
+        }),
+    )
+    instance = SimpleNamespace(
+        provider_manager=manager,
+        offline_mode=False,
+        _is_loopback_request=lambda request: True,
+        _validate_relay_token=AsyncMock(return_value=(True, None, {}, False)),
+        _setup_response=module.WebServer._setup_response,
+    )
+    request = SimpleNamespace(json=AsyncMock(return_value={
+        "provider": "local",
+        "mode": "relay",
+        "token": "ss_token",
+        "local_config": {"backend": "local"},
+    }))
+
+    data, status = asyncio.run(module.WebServer.setup_handler(instance, request))
+    assert status == 400
+    assert data["status"] == "error"
+    assert data["message"] == "Qwen3-ASR 未就绪"
+    assert "setup_required" not in data

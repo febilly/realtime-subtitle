@@ -615,6 +615,66 @@ body.chroma-theme .empty-state {
     text-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
 }
 
+.error-message-overlay {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 8px 4px;
+    color: #1f2937;
+    overflow-wrap: anywhere;
+}
+
+.error-title {
+    font-size: 18px;
+    font-weight: 600;
+    color: #dc2626;
+}
+
+.error-text {
+    font-size: 14px;
+    line-height: 1.55;
+    color: #1f2937;
+}
+
+.error-suggestion {
+    font-size: 13px;
+    line-height: 1.5;
+    color: #6b7280;
+}
+
+body.dark-theme .error-message-overlay {
+    color: #e5e7eb;
+}
+
+body.dark-theme .error-title {
+    color: #f87171;
+}
+
+body.dark-theme .error-text {
+    color: #e5e7eb;
+}
+
+body.dark-theme .error-suggestion {
+    color: #9ca3af;
+}
+
+body.chroma-theme .error-message-overlay {
+    color: #ffffff;
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.45);
+}
+
+body.chroma-theme .error-title {
+    color: #fecaca;
+}
+
+body.chroma-theme .error-text {
+    color: #ffffff;
+}
+
+body.chroma-theme .error-suggestion {
+    color: #f3f4f6;
+}
+
 /* 滚动条样式 - 亮色模式 */
 .subtitle-container::-webkit-scrollbar {
     width: 8px;

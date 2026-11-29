@@ -15,6 +15,9 @@
         const escapeHtml = typeof options.escapeHtml === 'function'
             ? options.escapeHtml
             : (value) => String(value ?? '');
+        const getErrorContext = typeof options.getErrorContext === 'function'
+            ? options.getErrorContext
+            : null;
         const logger = options.console || root.console || { error() {} };
         const schedule = options.setTimeout || ((...args) => root.setTimeout(...args));
         const cancel = options.clearTimeout || ((...args) => root.clearTimeout(...args));
@@ -162,13 +165,43 @@
             }, timeoutMs);
         }
 
-        function displayErrorMessage(message) {
+        function resolveErrorSuggestionKey(errorOptions = {}) {
+            const code = errorOptions && typeof errorOptions.code === 'string'
+                ? errorOptions.code.trim().toLowerCase()
+                : '';
+            const ctx = getErrorContext ? (getErrorContext() || {}) : null;
+            const localBackend = String((ctx && ctx.localBackend) || '').trim().toLowerCase();
+
+            if (code === 'local_remote_error') return 'error_suggestion_local_remote';
+            if (code === 'local_inference_error') {
+                return localBackend === 'remote'
+                    ? 'error_suggestion_local_remote'
+                    : 'error_suggestion_local';
+            }
+            if (code === 'relay_error') return 'error_suggestion_relay';
+            if (code === 'api_key') return 'error_suggestion_api';
+
+            if (!ctx) return 'error_suggestion_api';
+            const provider = String(ctx.provider || '').trim().toLowerCase();
+            const mode = String(ctx.mode || '').trim().toLowerCase();
+            if (provider === 'local') {
+                return localBackend === 'remote'
+                    ? 'error_suggestion_local_remote'
+                    : 'error_suggestion_local';
+            }
+            if (mode === 'relay') return 'error_suggestion_relay';
+            if (mode === 'direct') return 'error_suggestion_api';
+            return 'error_suggestion_general';
+        }
+
+        function displayErrorMessage(message, errorOptions = {}) {
             const localizedMessage = localizeBackendMessage(message);
+            const suggestionKey = resolveErrorSuggestionKey(errorOptions);
             subtitleContainer.innerHTML = `
         <div class="error-message-overlay">
             <h2 class="error-title">${escapeHtml(t('error_title'))}</h2>
             <p class="error-text">${escapeHtml(localizedMessage)}</p>
-            <p class="error-suggestion">${escapeHtml(t('error_suggestion_api'))}</p>
+            <p class="error-suggestion">${escapeHtml(t(suggestionKey))}</p>
         </div>
     `;
             subtitleContainer.scrollTop = 0;
@@ -183,7 +216,7 @@
                 }
                 const data = await response.json();
                 if (data.status === 'error' && data.message) {
-                    displayErrorMessage(data.message);
+                    displayErrorMessage(data.message, { code: 'api_key' });
                 }
             } catch (error) {
                 logger.error('Error fetching API key status:', error);

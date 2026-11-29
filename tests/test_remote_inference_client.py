@@ -163,3 +163,35 @@ def test_remote_session_checks_service_without_requiring_local_models(monkeypatc
     translator = session._make_row_translator()
     assert translator.backend == "remote" and translator._local_engine is None
     translator.close()
+
+
+def test_remote_session_wraps_connection_refused_and_uses_remote_error_code(monkeypatch):
+    import asyncio
+    import realtime_subtitle.sessions.local_session as module
+
+    broadcasts = []
+
+    async def broadcast(frame):
+        broadcasts.append(frame)
+
+    session = module.LocalInferenceSession(Mock(), broadcast)
+    session._inference_backend = "remote"
+    session._server_url = "ws://127.0.0.1:18775"
+    monkeypatch.setattr(
+        "realtime_subtitle.local_inference.remote_client.probe_remote_server",
+        lambda url: {"ready": False, "error": "[WinError 10061] connection refused"},
+    )
+    with pytest.raises(RuntimeError, match=r"远程推理服务器.*127\.0\.0\.1:18775.*10061"):
+        session._check_models(True, prepare_remote=True)
+
+    async def exercise():
+        session.loop = asyncio.get_running_loop()
+        session._broadcast_local_error("connection refused")
+        session._broadcast_local_error("relay dropped", code="relay_error")
+        await asyncio.sleep(0)
+
+    asyncio.run(exercise())
+    assert broadcasts == [
+        {"type": "error", "code": "local_remote_error", "message": "connection refused"},
+        {"type": "error", "code": "relay_error", "message": "relay dropped"},
+    ]

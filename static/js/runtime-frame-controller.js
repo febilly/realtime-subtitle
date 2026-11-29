@@ -55,7 +55,7 @@
                 if (frame.code === 'api_key' && call('handleApiKeyFailure', frame) === true) {
                     return true;
                 }
-                call('displayErrorMessage', frame.message);
+                call('displayErrorMessage', frame.message, { code: frame.code });
                 if (frame.code === 'api_key' && !(getState() || {}).lockManualControls) {
                     call('openSettings', { forced: true });
                 }

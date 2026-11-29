@@ -90,4 +90,62 @@ describe('full-page UI feedback controller wiring', () => {
             page.close();
         }
     });
+
+    it('shows a remote-inference suggestion for local_remote_error frames instead of an API-key hint', async () => {
+        const page = await createPageHarness({
+            uiConfig: {
+                provider: 'local',
+                mode: 'relay',
+                relay_available: true,
+                logged_in: true,
+            },
+        });
+        try {
+            await page.emitFrame({
+                type: 'error',
+                code: 'local_remote_error',
+                message: 'Connection refused',
+            });
+
+            const overlay = page.document.querySelector('.error-message-overlay');
+            expect(overlay.querySelector('.error-text').textContent).toBe('Connection refused');
+            expect(overlay.querySelector('.error-suggestion').textContent)
+                .toContain('remote inference server');
+            expect(overlay.querySelector('.error-suggestion').textContent)
+                .not.toContain('API key');
+        } finally {
+            page.close();
+        }
+    });
+
+    it('shows a hosted-account suggestion for relay mode errors', async () => {
+        const page = await createPageHarness({
+            uiConfig: {
+                provider: 'soniox',
+                mode: 'relay',
+                relay_available: true,
+                logged_in: true,
+            },
+            localStorage: {
+                'subtitleServer.v1': JSON.stringify({
+                    mode: 'relay', modeChosen: true, token: 'relay-token',
+                }),
+            },
+        });
+        try {
+            await page.emitFrame({
+                type: 'error',
+                code: 'relay_error',
+                message: 'Relay disconnected',
+            });
+
+            const overlay = page.document.querySelector('.error-message-overlay');
+            expect(overlay.querySelector('.error-suggestion').textContent)
+                .toContain('hosted account');
+            expect(overlay.querySelector('.error-suggestion').textContent)
+                .not.toContain('API key');
+        } finally {
+            page.close();
+        }
+    });
 });

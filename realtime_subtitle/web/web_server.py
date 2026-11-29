@@ -1043,12 +1043,18 @@ class WebServer:
                 provider, mode="relay", relay_token=token, soniox_region=soniox_region,
                 start_paused=payload.get("start_paused") is True,
             )
-            if not result.get("started") and result.get("error") and not token:
-                return web.json_response(
-                    {"status": "error", "message": result.get("error"),
-                     "boot_id": manager.boot_id, "setup_required": True},
-                    status=400,
-                )
+            if not result.get("started") and result.get("error"):
+                if provider == "local":
+                    return web.json_response(
+                        {"status": "error", "message": result.get("error"), "boot_id": manager.boot_id},
+                        status=400,
+                    )
+                if not token:
+                    return web.json_response(
+                        {"status": "error", "message": result.get("error"),
+                         "boot_id": manager.boot_id, "setup_required": True},
+                        status=400,
+                    )
             return self._setup_response(manager, result)
 
         # ----- direct mode (user's own provider key) -----

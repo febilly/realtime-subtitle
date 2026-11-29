@@ -104,16 +104,17 @@ describe('RuntimeFrameController direct runtime delegation', () => {
         const frame = { type: 'error', code: 'api_key', message: 'bad key' };
 
         expect(unlocked.controller.handle(frame)).toBe(true);
-        expect(unlocked.actions.displayErrorMessage).toHaveBeenCalledWith('bad key');
+        expect(unlocked.actions.displayErrorMessage).toHaveBeenCalledWith('bad key', { code: 'api_key' });
         expect(unlocked.actions.openSettings).toHaveBeenCalledWith({ forced: true });
 
         const locked = createHarness({ state: { lockManualControls: true } });
         locked.controller.handle(frame);
-        expect(locked.actions.displayErrorMessage).toHaveBeenCalledWith('bad key');
+        expect(locked.actions.displayErrorMessage).toHaveBeenCalledWith('bad key', { code: 'api_key' });
         expect(locked.actions.openSettings).not.toHaveBeenCalled();
 
         const other = createHarness();
         other.controller.handle({ type: 'error', code: 'network', message: 'offline' });
+        expect(other.actions.displayErrorMessage).toHaveBeenCalledWith('offline', { code: 'network' });
         expect(other.actions.openSettings).not.toHaveBeenCalled();
     });
 
