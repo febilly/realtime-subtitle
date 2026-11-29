@@ -246,6 +246,13 @@
             return promptDirectoryPath({ title, initialValue: currentDir });
         }
 
+        function formatMtDialogName(mt, mtId) {
+            if (mt && mt.display_name) {
+                return t('local_dialog_mt_named', { name: mt.display_name });
+            }
+            return mtId === 'hymt2' ? t('local_dialog_mt_name') : t('local_dialog_mt_default_name');
+        }
+
         function modelRow(name, model, { downloadable = true } = {}) {
             const row = element('div', 'local-model-dialog-row');
             const head = element('div', 'local-model-dialog-row-head');
@@ -466,9 +473,7 @@
             const choice = await new Promise((resolve) => {
                 const renderPrompt = () => {
                     const models = (status && status.models) || {};
-                    const mtLabel = state.mt.display_name || (
-                        state.mtId === 'hymt2' ? t('local_dialog_mt_name') : t('local_dialog_mt_default_name')
-                    );
+                    const mtLabel = formatMtDialogName(state.mt, state.mtId);
                     const intro = [];
                     if (state.asrMissing) intro.push(modelRow(t('local_dialog_asr_name'), state.asr));
                     if (state.mtMissing) intro.push(modelRow(mtLabel, state.mt, { downloadable: state.mtDownloadable }));
@@ -577,9 +582,7 @@
             const confirmed = await new Promise((resolve) => {
                 const renderPrompt = () => {
                     const models = (status && status.models) || {};
-                    const mtLabel = info.mt.display_name || (
-                        info.mtId === 'hymt2' ? t('local_dialog_mt_name') : t('local_dialog_mt_default_name')
-                    );
+                    const mtLabel = formatMtDialogName(info.mt, info.mtId);
                     const intro = [modelRow(mtLabel, info.mt, { downloadable: info.mtDownloadable })];
                     if (models.models_dir && !hasAnyInstalledModels(status) && !models.models_dir_env_override) {
                         intro.push(directoryPickerRow(status, async (btn) => {
@@ -1096,6 +1099,7 @@
                     const isSelected = id === selectedTranslationId;
                     const isDownloaded = !!entry.model_ready;
                     const isDownloadable = entry.downloadable !== undefined ? !!entry.downloadable : (id === 'hymt2');
+                    if (!isDownloadable && !isDownloaded && !(Number(entry.disk_bytes) > 0)) continue;
                     const displayName = entry.display_name || id;
 
                     const item = element('div', `local-model-manager-item${isSelected ? ' is-active' : ''}`);

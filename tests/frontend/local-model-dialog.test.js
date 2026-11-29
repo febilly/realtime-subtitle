@@ -361,7 +361,7 @@ describe('LocalModelDialog', () => {
         const pending = page.dialog.confirmLocalProvider({ llmAvailable: true });
         await vi.waitFor(() => expect(page.dialog.isOpen()).toBe(true));
         const text = page.document.querySelector('.local-model-dialog').textContent;
-        expect(text).toContain('Hy-MT3 7B (StreamRevise)');
+        expect(text).toContain('local_dialog_mt_named|name=Hy-MT3 7B (StreamRevise)');
         expect(text).toContain('D:/models/hymt3-7b');
         expect(buttons(page.document).map((button) => button.textContent)).toEqual([
             'local_dialog_cancel',
@@ -373,6 +373,8 @@ describe('LocalModelDialog', () => {
 
         const confirmMt = page.dialog.confirmTranslationModel({ modelId: 'hymt3-7b' });
         await vi.waitFor(() => expect(page.dialog.isOpen()).toBe(true));
+        expect(page.document.querySelector('.local-model-dialog').textContent)
+            .toContain('local_dialog_mt_named|name=Hy-MT3 7B (StreamRevise)');
         expect(buttons(page.document).map((button) => button.textContent)).toEqual(['local_dialog_close']);
         await clickButton(page.document, 'local_dialog_close');
         await expect(confirmMt).resolves.toBe(false);
@@ -477,7 +479,7 @@ describe('LocalModelDialog', () => {
                 managed_bytes: 3.5e9,
                 disk_free_bytes: 200e9,
                 default_translation_model: 'hymt3-1.8b',
-                translation_order: ['hymt3-1.8b', 'hymt2'],
+                translation_order: ['hymt3-1.8b', 'hymt2', 'hymt3-7b'],
                 asr: {
                     'qwen3-asr': {
                         engine: 'qwen3-asr',
@@ -511,6 +513,17 @@ describe('LocalModelDialog', () => {
                         disk_bytes: hymt2Ready ? 1.1e9 : 0,
                         estimated_bytes: 1.1e9,
                         estimated_vram_bytes: 1.3e9,
+                    },
+                    'hymt3-7b': {
+                        engine: 'hymt3-7b',
+                        display_name: 'Hy-MT3 7B (StreamRevise)',
+                        ready: false,
+                        model_ready: false,
+                        default: false,
+                        downloadable: false,
+                        disk_bytes: 0,
+                        estimated_bytes: 4.6e9,
+                        estimated_vram_bytes: 4.7e9,
                     },
                 },
                 legacy: { count: legacyCount, bytes: legacyCount ? 500e6 : 0, models_dir: modelsDir },
@@ -567,6 +580,10 @@ describe('LocalModelDialog', () => {
         await vi.waitFor(() => {
             expect(page.calls.some((call) => call.url === '/local-inference/models-dir/open')).toBe(true);
         });
+
+        // Non-downloadable model that is not installed locally is hidden; installed non-downloadable model stays visible
+        expect(page.document.querySelector('[data-model-id="hymt3-7b"]')).toBeNull();
+        expect(page.document.querySelector('[data-model-id="hymt3-1.8b"]')).not.toBeNull();
 
         // Download Hy-MT2 inside the manager
         const hymt2Item = () => page.document.querySelector('[data-model-id="hymt2"]');
