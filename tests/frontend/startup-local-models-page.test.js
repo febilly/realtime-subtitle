@@ -166,3 +166,101 @@ it('downloads ASR only and turns translation off when restoring local mode', asy
         page.close();
     }
 });
+
+it('prompts existing Hy-MT2 user once on startup to upgrade to Hy-MT3 and pushes updated selection', async () => {
+    let selectedMt = 'hymt2';
+    let hymt3Ready = false;
+    const setupBodies = [];
+    const buildStatus = () => ({
+        status: 'ok',
+        config: { translation_model: selectedMt },
+        models: {
+            models_dir: 'D:/models',
+            disk_free_bytes: 200e9,
+            default_translation_model: 'hymt3-1.8b',
+            asr: {
+                'qwen3-asr': {
+                    ready: true, model_ready: true, estimated_bytes: 2e9, estimated_vram_bytes: 2.1e9,
+                },
+            },
+            translation: {
+                hymt2: {
+                    engine: 'hymt2', display_name: 'Hy-MT2 1.8B', ready: true, model_ready: true, downloadable: true,
+                    estimated_bytes: 1.1e9, estimated_vram_bytes: 1.3e9,
+                },
+                'hymt3-1.8b': {
+                    engine: 'hymt3-1.8b', display_name: 'Hy-MT3 1.8B (StreamRevise)',
+                    ready: hymt3Ready, model_ready: hymt3Ready, downloadable: true,
+                    estimated_bytes: 1.13e9, estimated_vram_bytes: 1.35e9,
+                },
+            },
+            translation_selected: { engine: selectedMt },
+        },
+        devices: [],
+        selected_device: null,
+    });
+
+    const fetch = async (url, options = {}) => {
+        const pathname = new URL(String(url), 'http://localhost/').pathname;
+        if (pathname === '/local-inference/status') return json(buildStatus());
+        if (pathname === '/local-inference/download') {
+            hymt3Ready = true;
+            return json({ status: 'ok', ...buildStatus() });
+        }
+        if (pathname === '/local-inference/models/select') {
+            const body = options.body ? JSON.parse(options.body) : {};
+            selectedMt = body.translation_model || selectedMt;
+            return json({ status: 'ok', ...buildStatus() });
+        }
+        if (pathname === '/setup') {
+            const body = options.body ? JSON.parse(options.body) : {};
+            setupBodies.push(body);
+            return json({
+                status: 'ok', provider: 'local', boot_id: 'boot-local-hymt3-upgrade',
+                setup_required: false, mode: body.mode || 'direct',
+            });
+        }
+        return defaultFetchResponse(url, {
+            translationUiMode: 'fast',
+            uiConfig: { provider: 'local', relay_available: false, lock_manual_controls: false },
+        });
+    };
+
+    const page = await createPageHarness({
+        initialUiConfig: { provider: 'local' },
+        uiConfig: { provider: 'local' },
+        translationUiMode: 'fast',
+        localStorage: {
+            'providerSettings.v1': JSON.stringify({
+                providerOverride: 'local',
+                localConfig: { backend: 'local' },
+                keys: {},
+            }),
+        },
+        fetch,
+    });
+
+    try {
+        await vi.waitFor(() => {
+            expect(page.document.querySelector('.local-model-dialog')).not.toBeNull();
+        });
+        const dialogText = page.document.querySelector('.local-model-dialog').textContent;
+        expect(dialogText).toContain('Hy-MT3 1.8B (StreamRevise)');
+        const dialogButtons = [...page.document.querySelectorAll('.local-model-dialog-actions button')];
+        expect(dialogButtons).toHaveLength(2);
+        dialogButtons[1].click();
+
+        await vi.waitFor(() => {
+            expect(setupBodies.length).toBe(1);
+        });
+        expect(setupBodies[0]).toMatchObject({
+            provider: 'local',
+            local_config: { backend: 'local', translation_model: 'hymt3-1.8b' },
+        });
+        expect(page.window.localStorage.getItem('hymt3UpgradePromptShown')).toBe('true');
+        const saved = JSON.parse(page.window.localStorage.getItem('providerSettings.v1'));
+        expect(saved.localConfig.translation_model).toBe('hymt3-1.8b');
+    } finally {
+        page.close();
+    }
+});

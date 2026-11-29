@@ -1878,6 +1878,10 @@ body.dark-theme .local-model-dialog-body::-webkit-scrollbar-thumb:hover {
     margin: 0;
 }
 
+.local-model-dialog-body .confirm-message {
+    white-space: pre-line;
+}
+
 .local-model-dialog-row {
     display: flex;
     flex-direction: column;

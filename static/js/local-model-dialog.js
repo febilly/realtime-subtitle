@@ -8,6 +8,7 @@
 
     const PROGRESS_POLL_MS = 500;
     const DEFAULT_TRANSLATION_MODEL = 'hymt3-1.8b';
+    const HYMT3_UPGRADE_PROMPT_KEY = 'hymt3UpgradePromptShown';
     // VRAM thresholds in GiB (what drivers report), each a little under the
     // round number so a nominal 8 / 16 GB card still passes.
     const GIB = 1024 ** 3;
@@ -69,9 +70,36 @@
         const onModelsChanged = typeof options.onModelsChanged === 'function'
             ? options.onModelsChanged
             : () => { onDownloadsEnded(); };
+        let storage = options.storage;
+        if (!Object.prototype.hasOwnProperty.call(options, 'storage')) {
+            try {
+                storage = (documentRef && documentRef.defaultView && documentRef.defaultView.localStorage)
+                    || root.localStorage;
+            } catch (error) {
+                storage = null;
+            }
+        }
         let overlay = null;
         let dialog = null;
         let pollTimer = null;
+
+        function readStorageFlag(key) {
+            try {
+                return storage && typeof storage.getItem === 'function' ? storage.getItem(key) : null;
+            } catch (error) {
+                return null;
+            }
+        }
+
+        function writeStorageFlag(key, value) {
+            try {
+                if (!storage || typeof storage.setItem !== 'function') return false;
+                storage.setItem(key, String(value));
+                return true;
+            } catch (error) {
+                return false;
+            }
+        }
 
         async function fetchStatus() {
             const response = await fetchRef('/local-inference/status');
@@ -650,6 +678,90 @@
             return finished;
         }
 
+        // One-time prompt for existing Hy-MT2 users upgrading to a version that
+        // supports Hy-MT3 1.8B. Offers downloading and switching to Hy-MT3, or
+        // keeping Hy-MT2. Runs at most once per user.
+        async function maybePromptHymt3Upgrade({ needsTranslation = true, status: prefetchedStatus = null } = {}) {
+            if (needsTranslation === false) return { prompted: false, upgraded: false };
+            if (readStorageFlag(HYMT3_UPGRADE_PROMPT_KEY) === 'true') {
+                return { prompted: false, upgraded: false };
+            }
+
+            let status = prefetchedStatus;
+            if (!status) {
+                try {
+                    status = await fetchStatus();
+                } catch (error) {
+                    return { prompted: false, upgraded: false };
+                }
+            }
+
+            const models = (status && status.models) || {};
+            const asr = (models.asr && models.asr['qwen3-asr']) || {};
+            const translationMap = models.translation || {};
+            const hymt2 = translationMap.hymt2 || {};
+            const hymt3 = translationMap[DEFAULT_TRANSLATION_MODEL] || {};
+            const activeMtId = (status && status.config && status.config.translation_model)
+                || (models.translation_selected && models.translation_selected.engine)
+                || '';
+            if (
+                activeMtId !== 'hymt2'
+                || !asr.ready
+                || !hymt2.model_ready
+                || hymt3.model_ready
+                || hymt3.downloadable !== true
+            ) {
+                return { prompted: false, upgraded: false };
+            }
+
+            writeStorageFlag(HYMT3_UPGRADE_PROMPT_KEY, 'true');
+            const view = open(t('local_dialog_hymt3_upgrade_title'));
+            const mtLabel = formatMtDialogName(hymt3, DEFAULT_TRANSLATION_MODEL);
+            const intro = [
+                element('p', 'confirm-message', t('local_dialog_hymt3_upgrade_desc')),
+                modelRow(mtLabel, hymt3, { downloadable: true }),
+                ...resourceWarnings(status, Number(hymt3.estimated_bytes) || 0),
+            ];
+            view.body.replaceChildren(...intro);
+
+            const upgrade = await new Promise((resolve) => {
+                view.actions.replaceChildren(
+                    button(t('local_dialog_hymt3_keep_hymt2'), 'secondary-button', () => resolve(false)),
+                    button(t('local_dialog_hymt3_upgrade'), 'primary-button', () => resolve(true)),
+                );
+            });
+
+            if (!upgrade) {
+                close();
+                return { prompted: true, upgraded: false };
+            }
+
+            const finished = await runDownloads(view, [DEFAULT_TRANSLATION_MODEL], status);
+            if (!finished) {
+                close();
+                return { prompted: true, upgraded: false };
+            }
+
+            let upgraded = true;
+            try {
+                const response = await fetchRef('/local-inference/models/select', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ translation_model: DEFAULT_TRANSLATION_MODEL }),
+                });
+                const data = await response.json().catch(() => ({}));
+                if (response.ok) {
+                    onModelsChanged(data);
+                } else {
+                    upgraded = false;
+                }
+            } catch (error) {
+                upgraded = false;
+            }
+            close();
+            return { prompted: true, upgraded };
+        }
+
         // Dedicated Local Model Management dialog opened from Settings.
         // Lists ASR, all built-in translation models, and any legacy files;
         // lets the user select which translation model to use, download new
@@ -1219,6 +1331,7 @@
             confirmLocalProvider,
             confirmStartupModels,
             confirmTranslationModel,
+            maybePromptHymt3Upgrade,
             openManager,
             promptDirectoryPath,
             isOpen: () => !!dialog,

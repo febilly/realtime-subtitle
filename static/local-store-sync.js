@@ -45,6 +45,7 @@
         'sleepOnSilenceEnabled': true,
         'oscSensitiveFilterEnabled': true,
         'oscSensitiveFilterNoticeDisabled': true,
+        'hymt3UpgradePromptShown': true,
         'inviteRewardReminderFirstSeen': true,
         'inviteRewardReminderLastShown': true,
         'clientUpdateReminderLastShown': true,

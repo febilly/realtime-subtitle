@@ -622,4 +622,163 @@ describe('LocalModelDialog', () => {
         expect(page.dialog.isOpen()).toBe(false);
         page.dom.window.close();
     });
+
+    it('prompts existing Hy-MT2 users once to upgrade to Hy-MT3 and switches active model after download', async () => {
+        let selectedMt = 'hymt2';
+        let hymt3Ready = false;
+        const makeUpgradeStatus = () => ({
+            status: 'ok',
+            config: { translation_model: selectedMt },
+            models: {
+                models_dir: 'D:/models',
+                disk_free_bytes: 200e9,
+                default_translation_model: 'hymt3-1.8b',
+                asr: { 'qwen3-asr': { ready: true, model_ready: true, estimated_bytes: 2e9, estimated_vram_bytes: 2.1e9 } },
+                translation: {
+                    hymt2: {
+                        engine: 'hymt2',
+                        display_name: 'Hy-MT2 1.8B',
+                        ready: true,
+                        model_ready: true,
+                        downloadable: true,
+                        estimated_bytes: 1.1e9,
+                        estimated_vram_bytes: 1.3e9,
+                    },
+                    'hymt3-1.8b': {
+                        engine: 'hymt3-1.8b',
+                        display_name: 'Hy-MT3 1.8B (StreamRevise)',
+                        ready: hymt3Ready,
+                        model_ready: hymt3Ready,
+                        downloadable: true,
+                        estimated_bytes: 1.13e9,
+                        estimated_vram_bytes: 1.35e9,
+                    },
+                },
+                translation_selected: {
+                    engine: selectedMt,
+                },
+            },
+            devices: [],
+            selected_device: null,
+        });
+        const onModelsChanged = vi.fn();
+        const page = setup({
+            '/local-inference/status': () => response(makeUpgradeStatus()),
+            '/local-inference/download': (body) => {
+                if (body.component === 'hymt3-1.8b') hymt3Ready = true;
+                return response({ status: 'ok', models: makeUpgradeStatus().models, config: makeUpgradeStatus().config });
+            },
+            '/local-inference/models/select': (body) => {
+                selectedMt = body.translation_model;
+                return response({ status: 'ok', models: makeUpgradeStatus().models, config: makeUpgradeStatus().config });
+            },
+        }, { onModelsChanged });
+
+        const pending = page.dialog.maybePromptHymt3Upgrade({ needsTranslation: true });
+        await vi.waitFor(() => expect(page.dialog.isOpen()).toBe(true));
+        const text = page.document.querySelector('.local-model-dialog').textContent;
+        expect(text).toContain('local_dialog_hymt3_upgrade_title');
+        expect(text).toContain('local_dialog_hymt3_upgrade_desc');
+        expect(text).toContain('local_dialog_mt_named|name=Hy-MT3 1.8B (StreamRevise)');
+        expect(buttons(page.document).map((b) => b.textContent)).toEqual([
+            'local_dialog_hymt3_keep_hymt2',
+            'local_dialog_hymt3_upgrade',
+        ]);
+
+        await clickButton(page.document, 'local_dialog_hymt3_upgrade');
+        await expect(pending).resolves.toEqual({ prompted: true, upgraded: true });
+        expect(page.calls.filter((c) => c.url === '/local-inference/download').map((c) => c.body))
+            .toEqual([{ component: 'hymt3-1.8b' }]);
+        expect(page.calls.filter((c) => c.url === '/local-inference/models/select').map((c) => c.body))
+            .toEqual([{ translation_model: 'hymt3-1.8b' }]);
+        expect(onModelsChanged).toHaveBeenCalledOnce();
+        expect(page.dom.window.localStorage.getItem('hymt3UpgradePromptShown')).toBe('true');
+
+        // Second call does not prompt again.
+        await expect(page.dialog.maybePromptHymt3Upgrade({ needsTranslation: true }))
+            .resolves.toEqual({ prompted: false, upgraded: false });
+        expect(page.dialog.isOpen()).toBe(false);
+        page.dom.window.close();
+    });
+
+    it('keeps Hy-MT2 and never prompts again after declining the one-time upgrade', async () => {
+        const upgradeStatus = {
+            status: 'ok',
+            config: { translation_model: 'hymt2' },
+            models: {
+                models_dir: 'D:/models',
+                disk_free_bytes: 200e9,
+                asr: { 'qwen3-asr': { ready: true, model_ready: true, estimated_bytes: 2e9, estimated_vram_bytes: 2.1e9 } },
+                translation: {
+                    hymt2: { engine: 'hymt2', display_name: 'Hy-MT2 1.8B', ready: true, model_ready: true, downloadable: true },
+                    'hymt3-1.8b': {
+                        engine: 'hymt3-1.8b',
+                        display_name: 'Hy-MT3 1.8B (StreamRevise)',
+                        ready: false,
+                        model_ready: false,
+                        downloadable: true,
+                        estimated_bytes: 1.13e9,
+                        estimated_vram_bytes: 1.35e9,
+                    },
+                },
+            },
+            devices: [],
+            selected_device: null,
+        };
+        const page = setup({ '/local-inference/status': () => response(upgradeStatus) });
+
+        // Skips when translation is not needed, without burning the one-time flag.
+        await expect(page.dialog.maybePromptHymt3Upgrade({ needsTranslation: false }))
+            .resolves.toEqual({ prompted: false, upgraded: false });
+        expect(page.dom.window.localStorage.getItem('hymt3UpgradePromptShown')).toBeNull();
+
+        const pending = page.dialog.maybePromptHymt3Upgrade({ needsTranslation: true });
+        await clickButton(page.document, 'local_dialog_hymt3_keep_hymt2');
+        await expect(pending).resolves.toEqual({ prompted: true, upgraded: false });
+        expect(page.calls.some((c) => c.url === '/local-inference/download')).toBe(false);
+        expect(page.calls.some((c) => c.url === '/local-inference/models/select')).toBe(false);
+        expect(page.dom.window.localStorage.getItem('hymt3UpgradePromptShown')).toBe('true');
+
+        await expect(page.dialog.maybePromptHymt3Upgrade({ needsTranslation: true }))
+            .resolves.toEqual({ prompted: false, upgraded: false });
+        page.dom.window.close();
+    });
+
+    it('skips the Hy-MT3 upgrade prompt when Hy-MT3 is already downloaded or Hy-MT2 is not active', async () => {
+        const alreadyInstalled = setup({
+            '/local-inference/status': response({
+                status: 'ok',
+                config: { translation_model: 'hymt3-1.8b' },
+                models: {
+                    asr: { 'qwen3-asr': { ready: true, model_ready: true } },
+                    translation: {
+                        hymt2: { engine: 'hymt2', ready: true, model_ready: true },
+                        'hymt3-1.8b': { engine: 'hymt3-1.8b', ready: true, model_ready: true, downloadable: true },
+                    },
+                },
+            }),
+        });
+        await expect(alreadyInstalled.dialog.maybePromptHymt3Upgrade({ needsTranslation: true }))
+            .resolves.toEqual({ prompted: false, upgraded: false });
+        expect(alreadyInstalled.dialog.isOpen()).toBe(false);
+        alreadyInstalled.dom.window.close();
+
+        const noHymt2 = setup({
+            '/local-inference/status': response({
+                status: 'ok',
+                config: { translation_model: 'hymt2' },
+                models: {
+                    asr: { 'qwen3-asr': { ready: true, model_ready: true } },
+                    translation: {
+                        hymt2: { engine: 'hymt2', ready: false, model_ready: false },
+                        'hymt3-1.8b': { engine: 'hymt3-1.8b', ready: false, model_ready: false, downloadable: true },
+                    },
+                },
+            }),
+        });
+        await expect(noHymt2.dialog.maybePromptHymt3Upgrade({ needsTranslation: true }))
+            .resolves.toEqual({ prompted: false, upgraded: false });
+        expect(noHymt2.dialog.isOpen()).toBe(false);
+        noHymt2.dom.window.close();
+    });
 });

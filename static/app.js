@@ -92,6 +92,7 @@ confirmController.init();
 const localModelDialog = LocalModelDialog.create({
     document,
     fetch,
+    storage: localStorage,
     t,
     showConfirm: confirmController.show,
     showToast: (...args) => showToast(...args),
@@ -1714,15 +1715,19 @@ async function confirmLocalProviderSwitch() {
     const translationUiMode = settingsRuntime.getDraft().translationUiMode
         || translationModeController.getTranslationUiMode();
     const localConfig = settingsPanelController.getDraft().localConfig || {};
+    const needsTranslation = LocalModelDialog.needsMachineTranslation({
+        uiTranslationMode,
+        translationUiMode,
+        llmAvailable,
+    });
     const result = await localModelDialog.confirmLocalProvider({
         llmAvailable,
-        needsTranslation: LocalModelDialog.needsMachineTranslation({
-            uiTranslationMode,
-            translationUiMode,
-            llmAvailable,
-        }),
+        needsTranslation,
         modelId: localConfig.translation_model,
     });
+    if (result.ok && !result.skippedTranslation && needsTranslation && localConfig.backend !== 'remote') {
+        await localModelDialog.maybePromptHymt3Upgrade({ needsTranslation });
+    }
     if (result.ok && result.skippedTranslation) {
         if (llmAvailable) {
             settingsRuntime.setDraft({ translationUiMode: 'accurate' });
@@ -1739,14 +1744,18 @@ async function confirmLocalProviderSwitch() {
     return result;
 }
 
-function confirmLocalTranslationModel(args = {}) {
+async function confirmLocalTranslationModel(args = {}) {
     const localConfig = settingsPanelController.getDraft().localConfig || {};
     // A remote inference server runs Hy-MT2 itself.
-    if (localConfig.backend === 'remote') return Promise.resolve(true);
-    return localModelDialog.confirmTranslationModel({
+    if (localConfig.backend === 'remote') return true;
+    const ok = await localModelDialog.confirmTranslationModel({
         ...args,
         modelId: localConfig.translation_model,
     });
+    if (ok) {
+        await localModelDialog.maybePromptHymt3Upgrade({ needsTranslation: true });
+    }
+    return ok;
 }
 
 function shouldCheckStartupLocalModels() {
@@ -1822,13 +1831,17 @@ async function ensureStartupLocalModels() {
     });
     const result = await localModelDialog.confirmStartupModels({ needsTranslation });
     if (result.ok) {
+        if (!result.skippedTranslation && needsTranslation) {
+            await localModelDialog.maybePromptHymt3Upgrade({ needsTranslation });
+        }
+        const latestLocalConfig = settingsPorts.loadProviderSettings().localConfig || localConfig;
         const connectionMode = settingsPorts.getConnectionMode();
         const serverSettings = settingsPorts.loadServerSettings();
         const pushed = await settingsSetup.push('local', null, {
             silent: true,
             mode: connectionMode === 'relay' ? 'relay' : 'direct',
             token: serverSettings.token || null,
-            localConfig,
+            localConfig: latestLocalConfig,
             startPaused: true,
         });
         if (pushed.ok) {

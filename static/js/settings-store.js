@@ -19,6 +19,7 @@
         theme: 'theme',
         audioSource: 'audioSource',
         clientUpdateReminder: 'clientUpdateReminderLastShown',
+        hymt3UpgradePromptShown: 'hymt3UpgradePromptShown',
     });
 
     const UI_TRANSLATION_MODES = ['none', 'one_way', 'two_way'];
