@@ -63,6 +63,20 @@
                 }
             }
 
+            const localBackend = String(
+                (draft.localConfig && draft.localConfig.backend)
+                || (settings.localConfig && settings.localConfig.backend)
+                || 'local',
+            ).toLowerCase();
+            if (provider === 'local' && localBackend !== 'remote'
+                && typeof actions.confirmLocalProvider === 'function') {
+                const confirmResult = await actions.confirmLocalProvider();
+                if (!confirmResult || !confirmResult.ok) {
+                    return { status: 'local_models_cancelled', mode, provider };
+                }
+                call('refreshLocalInferenceStatus');
+            }
+
             const server = loadServerSettings();
             server.mode = mode;
             server.modeChosen = true;
@@ -122,7 +136,8 @@
             setSaving(false);
             if (!result.ok) {
                 const message = result.data && result.data.message;
-                setError(localizeBackendMessage(message || t('validation_api_key')));
+                const fallbackKey = provider === 'local' ? 'local_model_missing' : 'validation_api_key';
+                setError(localizeBackendMessage(message || t(fallbackKey)));
                 return { status: 'setup_error', mode: 'relay', provider };
             }
             if (result.data && result.data.setup_required) {

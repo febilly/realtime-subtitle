@@ -362,6 +362,56 @@ describe('SettingsPanel local model confirmation', () => {
         page.dom.window.close();
     });
 
+    it('confirms local models and reverts backend to remote when switching remote -> local is declined', async () => {
+        const confirmLocalProvider = vi.fn().mockResolvedValue({ ok: false });
+        const page = setup({
+            providerSettings: {
+                providerOverride: 'local',
+                keys: {},
+                localConfig: { backend: 'remote' },
+            },
+            actions: { confirmLocalProvider },
+        });
+        page.controller.init();
+        page.controller.populate();
+
+        const backend = page.document.getElementById('localInferenceBackend');
+        expect(backend.value).toBe('remote');
+        backend.value = 'local';
+        backend.dispatchEvent(new page.dom.window.Event('change', { bubbles: true }));
+
+        await vi.waitFor(() => expect(backend.value).toBe('remote'));
+        expect(confirmLocalProvider).toHaveBeenCalledOnce();
+        expect(page.document.getElementById('localNativeControls').hidden).toBe(true);
+        expect(page.document.getElementById('localRemoteControls').hidden).toBe(false);
+        page.dom.window.close();
+    });
+
+    it('keeps local backend selected when switching remote -> local is confirmed', async () => {
+        const confirmLocalProvider = vi.fn().mockResolvedValue({ ok: true, skippedTranslation: false });
+        const page = setup({
+            providerSettings: {
+                providerOverride: 'local',
+                keys: {},
+                localConfig: { backend: 'remote' },
+            },
+            actions: { confirmLocalProvider },
+        });
+        page.controller.init();
+        page.controller.populate();
+
+        const backend = page.document.getElementById('localInferenceBackend');
+        backend.value = 'local';
+        backend.dispatchEvent(new page.dom.window.Event('change', { bubbles: true }));
+
+        await vi.waitFor(() => expect(confirmLocalProvider).toHaveBeenCalledOnce());
+        await Promise.resolve();
+        expect(backend.value).toBe('local');
+        expect(page.document.getElementById('localNativeControls').hidden).toBe(false);
+        expect(page.document.getElementById('localRemoteControls').hidden).toBe(true);
+        page.dom.window.close();
+    });
+
     it('normalizes the translation mode when leaving local mode', () => {
         const normalizeProviderTranslationMode = vi.fn();
         const page = setup({

@@ -1890,6 +1890,8 @@ const settingsSaveController = SettingsSave.create({
         finishHotSettingsSave: settingsFlowController.finishHotSave,
         clearSubtitleState: subtitleRuntimeController.clear,
         populateSettingsForm: () => settingsPanelController.populate(),
+        confirmLocalProvider: (args) => confirmLocalProviderSwitch(args),
+        refreshLocalInferenceStatus: () => settingsPanelController.refreshLocalInferenceStatus(),
     },
 });
 

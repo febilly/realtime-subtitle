@@ -56,6 +56,8 @@
         // declined local-model download switches the radio back to it.
         let lastProvider = null;
         let providerChangeSeq = 0;
+        let lastLocalBackend = 'local';
+        let localBackendChangeSeq = 0;
 
         function state() {
             const value = getState();
@@ -357,8 +359,7 @@
                 {
                     disabled: !!state().offlineMode,
                     onChange: (next) => {
-                        localDraftDirty = true;
-                        updateLocalBackendVisibility(next);
+                        void handleLocalBackendChange(next);
                     },
                 },
             );
@@ -501,6 +502,7 @@
         function applyLocalInferenceConfig(config = {}) {
             applyLocalTimingConfig(config);
             const backend = normalizeLocalBackend(config.backend);
+            lastLocalBackend = backend;
             renderLocalBackendPicker(backend);
             if (config.translation_model) {
                 selectedTranslationModel = config.translation_model;
@@ -924,6 +926,30 @@
             updateSonioxRegion(provider);
         }
 
+        async function handleLocalBackendChange(nextValue) {
+            localDraftDirty = true;
+            const next = normalizeLocalBackend(nextValue ?? getLocalBackend());
+            const previous = lastLocalBackend;
+            const seq = ++localBackendChangeSeq;
+            updateLocalBackendVisibility(next);
+            if (getSelectedProvider() === 'local'
+                && previous === 'remote' && next === 'local'
+                && typeof actions.confirmLocalProvider === 'function') {
+                const result = await actions.confirmLocalProvider();
+                if (seq !== localBackendChangeSeq) return;
+                if (!result || !result.ok) {
+                    if (elements.localInferenceBackend) {
+                        elements.localInferenceBackend.value = previous;
+                    }
+                    updateLocalBackendVisibility(previous);
+                    return;
+                }
+                localStatusLoaded = false;
+                void refreshLocalInferenceStatus();
+            }
+            lastLocalBackend = next;
+        }
+
         async function handleProviderChange() {
             if (state().offlineMode) { setProvider('local'); return; }
             const provider = getSelectedProvider();
@@ -934,6 +960,9 @@
                 actions.normalizeProviderTranslationMode(provider, previous);
             }
             updateProviderFields(provider);
+            if (provider === 'local') {
+                lastLocalBackend = getLocalBackend();
+            }
             if (provider === 'local' && previous && previous !== 'local'
                 && getLocalBackend() === 'local'
                 && typeof actions.confirmLocalProvider === 'function') {
@@ -990,8 +1019,7 @@
             });
             bind(elements.localRemoteProbeButton, 'click', probeRemoteInference);
             bind(elements.localInferenceBackend, 'change', () => {
-                localDraftDirty = true;
-                updateLocalBackendVisibility();
+                void handleLocalBackendChange();
             });
             for (const select of [
                 elements.localAsrDevice,

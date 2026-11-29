@@ -84,10 +84,30 @@ function setup(overrides = {}) {
 describe('SettingsSave direct mode', () => {
     it('persists remote location and endpoint with the provider settings', async () => {
         const localConfig = { backend: 'remote', server_url: 'ws://127.0.0.1:18775', remote_timeout_seconds: 60 };
-        const page = setup({ draft: { provider: 'local', apiKey: '', localConfig } });
+        const confirmLocalProvider = vi.fn().mockResolvedValue({ ok: false });
+        const page = setup({
+            draft: { provider: 'local', apiKey: '', localConfig },
+            actions: { confirmLocalProvider },
+        });
         await page.controller.handleSubmit();
+        expect(confirmLocalProvider).not.toHaveBeenCalled();
         expect(page.getProviderSettings().localConfig).toEqual(localConfig);
         expect(page.setup.push).toHaveBeenCalledWith('local', null, expect.objectContaining({ localConfig }));
+    });
+    it('aborts saving on-device local settings when local model confirmation is declined', async () => {
+        const localConfig = { backend: 'local' };
+        const confirmLocalProvider = vi.fn().mockResolvedValue({ ok: false });
+        const page = setup({
+            draft: { provider: 'local', apiKey: '', localConfig },
+            actions: { confirmLocalProvider },
+        });
+        await expect(page.controller.handleSubmit()).resolves.toEqual({
+            status: 'local_models_cancelled', mode: 'direct', provider: 'local',
+        });
+        expect(confirmLocalProvider).toHaveBeenCalledOnce();
+        expect(page.saveProviderSettings).not.toHaveBeenCalled();
+        expect(page.setup.push).not.toHaveBeenCalled();
+        expect(page.actions.hideSettingsPanel).not.toHaveBeenCalled();
     });
     it('starts the local provider without requiring an API key', async () => {
         const localConfig = {
