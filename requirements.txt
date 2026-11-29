@@ -2,6 +2,10 @@ websockets
 # 运行时 Opus 编码用仓库内 libopus/win64/opus.dll（见 opus_native.py），
 # 不依赖 PyAV/FFmpeg；av 仅本地跑测试时当 Opus 解码器用（tests/）。
 # av==16.1.0
+# Windows 优先使用 PyAudioWPatch（PortAudio WASAPI）采集麦克风与系统环回，
+# 避开 soundcard mediafoundation.py 对 WAVE_FORMAT_EXTENSIBLE (0xFFFE) 的硬编码断言；
+# soundcard 保留用于跨平台以及 Windows 端实时设备热插拔/默认设备枚举。
+PyAudioWPatch; sys_platform == "win32"
 soundcard
 numpy<2.0.0; python_version < "3.13"
 numpy>=2.0.0; python_version >= "3.13"

@@ -54,6 +54,10 @@ hiddenimports += collect_submodules(
 )
 tmp_ret = collect_all('soundcard')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
+if IS_WINDOWS:
+    hiddenimports += ['pyaudiowpatch', '_portaudiowpatch']
+    tmp_ret = collect_all('pyaudiowpatch')
+    datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 tmp_ret = collect_all('aiohttp')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 tmp_ret = collect_all('websockets')

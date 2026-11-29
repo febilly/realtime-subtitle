@@ -9,6 +9,7 @@ from typing import Optional
 
 import numpy as np
 from realtime_subtitle.core.config import MICROPHONE_DEVICE_ID, OUTPUT_DEVICE_ID, MIX_OWN_VOLUME, MIX_OTHER_VOLUME
+import realtime_subtitle.audio.pyaudio_capture as pyaudio_capture
 
 try:
     import soundcard as sc
@@ -23,6 +24,10 @@ if sc is not None:
     )
 
 _warned_missing_soundcard = False
+
+
+def _use_pyaudio_backend() -> bool:
+    return sys.platform == "win32" and pyaudio_capture.is_available()
 
 
 def _microphone_name(device) -> str:
@@ -40,6 +45,8 @@ def _normalize_microphone_name(name: str) -> str:
 def list_microphone_devices() -> dict:
     """Return de-duplicated microphone devices for the settings UI."""
     if sc is None:
+        if _use_pyaudio_backend():
+            return pyaudio_capture.list_microphone_devices()
         return {
             "available": False,
             "default": None,
@@ -104,6 +111,8 @@ def normalize_output_device_id(device_id: object) -> str:
 def list_output_devices() -> dict:
     """Return speaker devices whose output can be captured through loopback."""
     if sc is None:
+        if _use_pyaudio_backend():
+            return pyaudio_capture.list_output_devices()
         return {"available": False, "default": None, "devices": [], "message": "soundcard is not installed"}
 
     try:
@@ -409,7 +418,10 @@ class AudioStreamer:
         capture_frames: int,
     ) -> None:
         initial_device = self._device_signature(source)
-        recorder_ctx = self._create_recorder(source)
+        recorder_ctx = self._create_recorder(
+            source,
+            stop=lambda: self._stop_event.is_set() or self._source_changed_event.is_set() or local_stop_event.is_set(),
+        )
         if recorder_ctx is None:
             local_stop_event.set()
             return
@@ -637,8 +649,9 @@ class AudioStreamer:
         target_axis = np.linspace(0.0, 1.0, num=target_length, dtype=np.float32)
         return np.interp(target_axis, source_axis, arr).astype(np.float32)
 
-    def _create_recorder(self, source: str):
+    def _create_recorder(self, source: str, *, stop=None):
         """根据音频源创建对应的recorder上下文"""
+        stop_fn = stop or (lambda: self._stop_event.is_set() or self._source_changed_event.is_set())
         try:
             if source == "system" and self._desktop_mode == "window":
                 import realtime_subtitle.audio.window_audio as window_audio
@@ -649,8 +662,12 @@ class AudioStreamer:
                 self.capture_error = ""
                 return window_audio.ProcessRecorder(
                     target, self.sample_rate,
-                    stop=lambda: self._stop_event.is_set() or self._source_changed_event.is_set(),
+                    stop=stop_fn,
                 )
+
+            if _use_pyaudio_backend():
+                return self._create_pyaudio_recorder(source, stop_fn)
+
             global _warned_missing_soundcard
             if sc is None:
                 if not _warned_missing_soundcard:
@@ -689,6 +706,89 @@ class AudioStreamer:
             self.capture_error = str(init_error)
             print(f"Error initializing audio source '{source}': {init_error}")
             return None
+
+    def _create_pyaudio_recorder(self, source: str, stop_fn):
+        if source == "system":
+            if sc is not None:
+                speaker = self._resolve_output_device()
+                if speaker is None:
+                    print("⚠️  No default speaker available for system audio capture")
+                    return None
+                target_name = _microphone_name(speaker)
+                occurrence = self._device_name_occurrence("system", speaker)
+                is_default = not bool(self.get_output_device_id())
+            else:
+                with self._source_lock:
+                    selected_id = self._output_device_id
+                target_name, occurrence, is_default, cleared = pyaudio_capture.resolve_device_selection("out", selected_id)
+                if cleared:
+                    print(f"⚠️  Selected output device is unavailable; falling back to default: {selected_id}")
+                    with self._source_lock:
+                        if self._output_device_id == selected_id:
+                            self._output_device_id = ""
+                if not target_name:
+                    print("⚠️  No default speaker available for system audio capture")
+                    return None
+            print(f"🔊 Capturing system audio from: {target_name}")
+            return pyaudio_capture.PyAudioRecorder(
+                is_loopback=True,
+                target_name=target_name,
+                occurrence=occurrence,
+                is_default=is_default,
+                sample_rate=self.sample_rate,
+                stop=stop_fn,
+            )
+
+        if sc is not None:
+            microphone = self._resolve_microphone_device()
+            if microphone is None:
+                print("⚠️  No default microphone available")
+                return None
+            target_name = _microphone_name(microphone)
+            occurrence = self._device_name_occurrence("microphone", microphone)
+            is_default = not bool(self.get_microphone_device_id())
+        else:
+            with self._source_lock:
+                selected_id = self._microphone_device_id
+            target_name, occurrence, is_default, cleared = pyaudio_capture.resolve_device_selection("in", selected_id)
+            if cleared:
+                print(f"⚠️  Selected microphone is unavailable; falling back to default: {selected_id}")
+                with self._source_lock:
+                    if self._microphone_device_id == selected_id:
+                        self._microphone_device_id = ""
+            if not target_name:
+                print("⚠️  No default microphone available")
+                return None
+        print(f"🎤 Capturing from microphone: {target_name}")
+        return pyaudio_capture.PyAudioRecorder(
+            is_loopback=False,
+            target_name=target_name,
+            occurrence=occurrence,
+            is_default=is_default,
+            sample_rate=self.sample_rate,
+            stop=stop_fn,
+        )
+
+    def _device_name_occurrence(self, source: str, device) -> int:
+        """Return 0-based index among endpoints sharing the same display name."""
+        if sc is None or device is None:
+            return 0
+        target_id = self._device_id(device)
+        target_name = _microphone_name(device)
+        if not target_id or not target_name:
+            return 0
+        try:
+            devices = list(sc.all_speakers()) if source == "system" else list(sc.all_microphones(include_loopback=False))
+        except Exception:
+            return 0
+        occurrence = 0
+        for item in devices:
+            if _microphone_name(item) != target_name:
+                continue
+            if self._device_id(item) == target_id:
+                return occurrence
+            occurrence += 1
+        return 0
 
     def _recorder_kwargs(self) -> dict:
         kwargs = {
@@ -760,6 +860,9 @@ class AudioStreamer:
             self.capture_error = "" if target else "Selected audio window is unavailable"
             return f'{target["pid"]}:{target["created"]}' if target else "missing-window"
         if sc is None:
+            if _use_pyaudio_backend():
+                selected_id = self.get_output_device_id() if source == "system" else self.get_microphone_device_id()
+                return pyaudio_capture.device_signature(source, selected_id)
             return ""
         try:
             device = self._resolve_output_device() if source == "system" else self._resolve_microphone_device()

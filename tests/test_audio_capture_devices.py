@@ -101,6 +101,7 @@ def test_default_signature_tracks_current_default_without_binding(monkeypatch):
 def test_system_loopback_uses_output_wasapi_id_not_overlapping_display_name(monkeypatch):
     fake = OverlappingLoopbackSoundcard()
     monkeypatch.setattr(audio_capture, "sc", fake)
+    monkeypatch.setattr(audio_capture.pyaudio_capture, "pyaudio", None)
     monkeypatch.setattr(audio_capture.sys, "platform", "win32")
     streamer = audio_capture.AudioStreamer(SimpleNamespace(send=lambda payload: None))
 
