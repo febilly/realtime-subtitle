@@ -1171,8 +1171,8 @@
 
                 const asrFoot = element('div', 'local-model-manager-item-foot');
                 const asrMetaText = asr.model_ready
-                    ? t('local_dialog_model_meta', {
-                        download: formatDiskSize(asr.disk_bytes || asr.estimated_bytes),
+                    ? t('local_manager_model_meta', {
+                        disk: formatDiskSize(asr.disk_bytes || asr.estimated_bytes),
                         vram: formatGb(asr.estimated_vram_bytes),
                     })
                     : t('local_dialog_model_meta', {
@@ -1237,8 +1237,8 @@
 
                     const foot = element('div', 'local-model-manager-item-foot');
                     const metaText = isDownloaded
-                        ? t('local_dialog_model_meta', {
-                            download: formatDiskSize(entry.disk_bytes || entry.estimated_bytes),
+                        ? t('local_manager_model_meta', {
+                            disk: formatDiskSize(entry.disk_bytes || entry.estimated_bytes),
                             vram: formatGb(entry.estimated_vram_bytes),
                         })
                         : (isDownloadable
