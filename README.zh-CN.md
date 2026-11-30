@@ -23,13 +23,13 @@ Realtime Subtitle 可以采集桌面音频、单个应用窗口、麦克风，�
 **流式翻译**
 
 - 原文和译文都逐词实时更新，而不是每句说完才出现。
-- 本地模式下翻译使用 [Hy-MT2-StreamRevise](https://huggingface.co/febilly/Hy-MT2-1.8B-StreamRevise-v4-GGUF)，这是我们自己在 Hy-MT2 基础上微调的模型，能翻译还没说完的句子，并随着句子变长修正自己之前的译文。
+- 本地模式默认使用 [Hy-MT3 1.8B (StreamRevise)](https://huggingface.co/febilly/Hy-MT3-1.8B-StreamRevise-GGUF) 翻译，这是我们在 Hy-MT3 基础上微调的模型，能翻译还没说完的句子，并随着句子变长修正自己之前的译文。
 - 混合模式下先立即显示流式译文，整句说完后再换成 LLM 润色过的版本。
 
 **语音识别与翻译**
 
 - 三种服务，可在设置里随时切换：
-  - **本地**：识别用 Qwen3-ASR（1.7B，GGUF），翻译用我们微调过的 Hy-MT2（1.8B），都通过 llama.cpp（Vulkan）在你的显卡上运行。免费，首次下载后可离线使用，不需要 API key。
+  - **本地**：识别用 Qwen3-ASR（1.7B，GGUF），翻译默认用 Hy-MT3 1.8B (StreamRevise)，都通过 llama.cpp（Vulkan）在你的显卡上运行。免费，首次下载后可离线使用，不需要 API key。
   - **Soniox**：实时语音转文字加翻译，支持说话人区分。
   - **Gemini**：Gemini Live 翻译，支持的目标语言更多。
 - 单向翻译成指定语言（默认是系统语言），或在两种语言之间双向翻译。
@@ -82,7 +82,7 @@ python server.py
 
 打开**设置**（齿轮按钮），选择一种服务：
 
-- **本地**：第一次使用时应用会提示下载模型（Qwen3-ASR 加载后约占 2.1 GB 显存，Hy-MT2 约 1.3 GB）。模型从 Hugging Face 下载，连不上时自动改用镜像。也可以只下载识别模型，翻译交给云端 LLM。
+- **本地**：第一次使用时应用会提示下载模型（Qwen3-ASR 加载后约占 2.1 GB 显存，Hy-MT3 1.8B 约 1.4 GB）。模型从 Hugging Face 下载，连不上时自动改用镜像。也可以只下载识别模型，翻译交给云端 LLM。
 - **Soniox** 或 **Gemini**：粘贴你的 API key。可在 [Soniox 控制台](https://console.soniox.com/) 或 [Google AI Studio](https://aistudio.google.com/apikey) 获取。
 
 然后用音频按钮选择音源，用翻译按钮选择目标语言。

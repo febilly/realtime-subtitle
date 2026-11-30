@@ -23,13 +23,13 @@ Subtitles can be shown in the main window, a desktop overlay, or a SteamVR overl
 **Streaming translation**
 
 - Original text and translation both update live, word by word, instead of appearing only after each sentence ends.
-- On the local provider, translation uses [Hy-MT2-StreamRevise](https://huggingface.co/febilly/Hy-MT2-1.8B-StreamRevise-v4-GGUF), our own fine-tune of Hy-MT2 trained to translate unfinished sentences and revise its own output as the sentence grows.
+- The default local translation model is [Hy-MT3 1.8B (StreamRevise)](https://huggingface.co/febilly/Hy-MT3-1.8B-StreamRevise-GGUF), our fine-tune of Hy-MT3 trained to translate unfinished sentences and revise its own output as the sentence grows.
 - In Hybrid mode, the streaming translation is shown immediately and an LLM's polished version replaces it once the sentence is complete.
 
 **Speech recognition and translation**
 
 - Three providers, switchable at runtime from Settings:
-  - **Local**: Qwen3-ASR (1.7B, GGUF) for recognition and our fine-tuned Hy-MT2 (1.8B) for translation, both running on your GPU through llama.cpp (Vulkan). Free, offline after the first download, no API key.
+  - **Local**: Qwen3-ASR (1.7B, GGUF) for recognition and Hy-MT3 1.8B (StreamRevise) for translation by default, both running on your GPU through llama.cpp (Vulkan). Free, offline after the first download, no API key.
   - **Soniox**: real-time speech-to-text plus translation, with speaker diarization.
   - **Gemini**: Gemini Live translation, covering more target languages.
 - One-way translation into a chosen language (your system language by default) or two-way translation between two languages.
@@ -82,7 +82,7 @@ Add `--debug` to enable WebView devtools and network logging. `python server.py 
 
 Open **Settings** (the gear button) and pick a provider:
 
-- **Local**: the app offers to download the models the first time (Qwen3-ASR about 2.1 GB VRAM while loaded, Hy-MT2 about 1.3 GB). Downloads come from Hugging Face, with a mirror fallback. You can also download just the recognition model and translate with a cloud LLM instead.
+- **Local**: the app offers to download the models the first time (Qwen3-ASR about 2.1 GB VRAM while loaded, Hy-MT3 1.8B about 1.4 GB). Downloads come from Hugging Face, with a mirror fallback. You can also download just the recognition model and translate with a cloud LLM instead.
 - **Soniox** or **Gemini**: paste your API key. Get one from the [Soniox console](https://console.soniox.com/) or [Google AI Studio](https://aistudio.google.com/apikey).
 
 Then pick your audio source with the audio button and your target language with the translation button.
