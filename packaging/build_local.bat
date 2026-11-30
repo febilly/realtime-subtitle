@@ -34,21 +34,32 @@ if /i "%~1"=="/fresh" (
     )
 )
 
-REM --- Create the venv if it does not exist -------------------
-if not exist "%PY%" (
-    echo [venv] Creating temp venv at "%VENV_DIR%" ...
-    python -m venv "%VENV_DIR%"
-    if errorlevel 1 (
-        echo [error] Failed to create venv. Is Python on PATH?
-        exit /b 1
+REM --- Reuse the venv only when its Python and pip work -------
+set "VENV_CLEAR="
+if exist "%VENV_DIR%" (
+    if exist "%VENV_DIR%\pyvenv.cfg" if exist "%PY%" (
+        "%PY%" -I -m pip --version >nul 2>&1
+        if not errorlevel 1 goto :reuse_venv
     )
-    echo [deps] Upgrading pip ...
-    "%PY%" -m pip install --upgrade pip
-    if errorlevel 1 ( echo [error] pip upgrade failed. & exit /b 1 )
-) else (
-    echo [venv] Reusing existing temp venv at "%VENV_DIR%".
-    echo        Run "packaging\build_local.bat /fresh" to rebuild dependencies.
+    echo [venv] Invalid temp venv; rebuilding "%VENV_DIR%" ...
+    set "VENV_CLEAR=--clear"
 )
+echo [venv] Creating temp venv at "%VENV_DIR%" ...
+python -m venv %VENV_CLEAR% "%VENV_DIR%"
+if errorlevel 1 (
+    echo [error] Failed to create venv. Is Python on PATH?
+    exit /b 1
+)
+echo [deps] Upgrading pip ...
+"%PY%" -m pip install --upgrade pip
+if errorlevel 1 ( echo [error] pip upgrade failed. & exit /b 1 )
+goto :check_dependencies
+
+:reuse_venv
+echo [venv] Reusing existing temp venv at "%VENV_DIR%".
+echo        Run "packaging\build_local.bat /fresh" to rebuild dependencies.
+
+:check_dependencies
 
 REM --- Keep the venv in sync with requirements.txt -------------
 REM  The venv lives in %TEMP% and survives checkouts, so dependencies added
