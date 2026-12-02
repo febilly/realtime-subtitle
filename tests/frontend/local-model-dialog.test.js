@@ -781,4 +781,39 @@ describe('LocalModelDialog', () => {
         expect(noHymt2.dialog.isOpen()).toBe(false);
         noHymt2.dom.window.close();
     });
+
+    it('shows a resuming status indicator while retrying after a network fluctuation', async () => {
+        let finishDownload;
+        let pollCallback = null;
+        const page = setup({
+            '/local-inference/status': response(status({ asrReady: true, mtReady: false })),
+            '/local-inference/download': () => new Promise((resolve) => { finishDownload = resolve; }),
+            '/local-inference/download/progress': () => response({
+                status: 'ok',
+                download: {
+                    active: true,
+                    stage: 'hymt2',
+                    done: 500 * 1024 * 1024,
+                    total: 1000 * 1024 * 1024,
+                    retrying: true,
+                    retry_attempt: 2,
+                },
+            }),
+        }, {
+            setTimeout: (fn) => {
+                pollCallback = fn;
+                return 1;
+            },
+        });
+        const pending = page.dialog.confirmTranslationModel();
+        await clickButton(page.document, 'local_dialog_download');
+        await vi.waitFor(() => expect(typeof pollCallback).toBe('function'));
+        await pollCallback();
+        const text = page.document.querySelector('.local-model-dialog-progress').textContent;
+        expect(text).toContain('local_download_stage_hymt2');
+        expect(text).toContain('local_download_retrying');
+        finishDownload(response({ status: 'ok' }));
+        await expect(pending).resolves.toBe(true);
+        page.dom.window.close();
+    });
 });

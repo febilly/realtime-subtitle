@@ -13,8 +13,9 @@ import time
 import zipfile
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import contextmanager
+from http.client import HTTPException
 from pathlib import Path
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
@@ -554,7 +555,16 @@ class ModelNotDownloadable(ValueError):
 
 
 _DOWNLOAD_CHUNK_BYTES = 1024 * 1024
+_DOWNLOAD_READ_CHUNK_BYTES = 64 * 1024
 _PROGRESS_INTERVAL_SEC = 0.5
+# Resumable retry policy for network fluctuations:
+# - Consecutive failures with zero forward progress stop after _DOWNLOAD_MAX_NO_PROGRESS_RETRIES.
+# - Each attempt that writes new bytes resets the consecutive counter, bounded by _DOWNLOAD_MAX_TOTAL_RETRIES.
+_DOWNLOAD_MAX_NO_PROGRESS_RETRIES = 5
+_DOWNLOAD_MAX_TOTAL_RETRIES = 50
+_DOWNLOAD_RETRY_BASE_DELAY_SEC = 1.0
+_DOWNLOAD_RETRY_MAX_DELAY_SEC = 10.0
+_TRANSIENT_HTTP_STATUS_CODES = frozenset({408, 429, 500, 502, 503, 504})
 # Check the file header after download: an error page or a truncated file must
 # fail here, not later when llama.cpp tries to load it.
 _FILE_MAGIC = {".gguf": b"GGUF", ".zip": b"PK", ".gz": b"\x1f\x8b"}
@@ -565,6 +575,7 @@ _download_state_lock = threading.Lock()
 _download_state: dict = {
     "active": False, "component": None, "stage": None,
     "done": 0, "total": None, "error": None, "cancelled": False,
+    "retrying": False, "retry_attempt": 0,
 }
 
 
@@ -693,13 +704,100 @@ def _ordered_hf_endpoints(repo_id: str, filename: str, progress_callback=None) -
     return endpoints
 
 
+def _parse_content_range(headers) -> tuple[int | None, int | None, int | None]:
+    """Parse Content-Range ("bytes 0-3/1069", "bytes */1069", "bytes 0-3/*") -> (start, end, total)."""
+    value = headers.get("Content-Range") if headers else None
+    if not value:
+        return (None, None, None)
+    text = value.strip()
+    if text.lower().startswith("bytes "):
+        text = text[6:].strip()
+    if "/" not in text:
+        return (None, None, None)
+    range_part, total_part = text.rsplit("/", 1)
+    range_part = range_part.strip()
+    total_part = total_part.strip()
+    total = int(total_part) if total_part.isdigit() else None
+    if range_part == "*":
+        return (None, None, total)
+    if "-" in range_part:
+        start_s, end_s = range_part.split("-", 1)
+        start_s, end_s = start_s.strip(), end_s.strip()
+        if start_s.isdigit() and end_s.isdigit():
+            return (int(start_s), int(end_s), total)
+    return (None, None, total)
+
+
 def _parse_content_range_total(headers) -> int | None:
     """Total length from Content-Range ("bytes 0-3/1069288640" / "bytes */1069288640")."""
-    value = headers.get("Content-Range") if headers else None
-    if not value or "/" not in value:
+    return _parse_content_range(headers)[2]
+
+
+def _parse_retry_after(headers) -> float | None:
+    value = headers.get("Retry-After") if headers else None
+    if not value:
         return None
-    total = value.rsplit("/", 1)[1].strip()
-    return int(total) if total.isdigit() else None
+    try:
+        delay = float(value.strip())
+    except ValueError:
+        return None
+    return max(0.0, delay)
+
+
+def _part_has_valid_magic(part: Path, magic: bytes | None) -> bool:
+    if not magic:
+        return True
+    try:
+        if part.stat().st_size < len(magic):
+            return False
+        with open(part, "rb") as handle:
+            return handle.read(len(magic)) == magic
+    except OSError:
+        return False
+
+
+def _probe_remote_size(url: str, timeout: float) -> int | None:
+    """Ask for byte 0-0 to learn remote file size when an HTTP 416 omits Content-Range."""
+    try:
+        response = urlopen(
+            Request(url, headers={"User-Agent": "RealtimeSubtitle", "Range": "bytes=0-0"}),
+            timeout=timeout,
+        )
+    except Exception:
+        return None
+    with response:
+        if (response.headers.get_content_type() or "") == "text/html":
+            return None
+        _, _, cr_total = _parse_content_range(response.headers)
+        if cr_total is not None:
+            return cr_total
+        status = getattr(response, "status", None) or response.getcode()
+        if status == 200:
+            length = response.headers.get("Content-Length")
+            if length and length.isdigit():
+                return int(length)
+    return None
+
+
+def _retry_delay(no_progress_failures: int, made_progress: bool, retry_after: float | None = None) -> float:
+    base = float(_DOWNLOAD_RETRY_BASE_DELAY_SEC)
+    if base <= 0:
+        return 0.0
+    max_delay = max(base, float(_DOWNLOAD_RETRY_MAX_DELAY_SEC))
+    if retry_after is not None:
+        return min(retry_after, max(max_delay, 15.0))
+    if made_progress or no_progress_failures <= 1:
+        return min(base, max_delay)
+    return min(base * (2 ** (no_progress_failures - 1)), max_delay)
+
+
+def _wait_retry_backoff(delay: float, stage: str) -> None:
+    if _download_cancel.is_set():
+        raise DownloadCancelled(stage)
+    if delay <= 0:
+        return
+    if _download_cancel.wait(delay):
+        raise DownloadCancelled(stage)
 
 
 def _verify_download(path: Path, expected_bytes: int | None, magic: bytes | None) -> None:
@@ -722,64 +820,261 @@ def _verify_or_discard(part: Path, expected_bytes: int | None, magic: bytes | No
 
 
 def _stream_download(url: str, dest: Path, stage: str, progress_callback=None,
-                     timeout: float = 30.0) -> None:
+                     timeout: float = 30.0, *, sha256: str | None = None) -> None:
     """Download to dest.part (resumable), verify, then rename to dest.
 
-    A cancelled or interrupted download leaves dest.part behind; the next call
-    (also from a different mirror) resumes it. Only a failed check deletes it.
+    Transient network drops, timeouts, and premature EOFs automatically retry
+    in place using HTTP Range requests without discarding dest.part. A cancelled
+    or exhausted download also leaves dest.part behind so the next attempt (or
+    fallback mirror) resumes from the saved offset. Only corrupt content
+    (wrong file header, oversized partial, or sha256 mismatch) deletes it.
     """
     dest.parent.mkdir(parents=True, exist_ok=True)
     part = dest.with_name(dest.name + ".part")
-    done = part.stat().st_size if part.is_file() else 0
     magic = _FILE_MAGIC.get(dest.suffix.lower())
+    had_initial_part = part.is_file() and part.stat().st_size > 0
+    restarted_stale_part = False
+    expected_total: int | None = None
+    no_progress_failures = 0
+    total_retries = 0
 
-    headers = {"User-Agent": "RealtimeSubtitle"}
-    if done:
-        headers["Range"] = f"bytes={done}-"
-        logger.info("Resuming %s at %.1f MB", stage, done / (1024 * 1024))
+    def _schedule_retry(error: Exception, before_done: int, current_done: int,
+                        retry_after: float | None = None) -> None:
+        nonlocal no_progress_failures, total_retries
+        if _download_cancel.is_set():
+            raise DownloadCancelled(stage)
+        made_progress = current_done > before_done
+        if made_progress:
+            no_progress_failures = 0
+        else:
+            no_progress_failures += 1
+        total_retries += 1
+        if (
+            no_progress_failures > _DOWNLOAD_MAX_NO_PROGRESS_RETRIES
+            or total_retries > _DOWNLOAD_MAX_TOTAL_RETRIES
+        ):
+            raise error
+        delay = _retry_delay(no_progress_failures, made_progress, retry_after)
+        attempt_label = total_retries if made_progress else no_progress_failures
+        attempt_cap = _DOWNLOAD_MAX_TOTAL_RETRIES if made_progress else _DOWNLOAD_MAX_NO_PROGRESS_RETRIES
+        logger.warning(
+            "%s: network interruption at %.1f MB (%s); resuming in %.1fs (retry %d/%d)",
+            stage,
+            current_done / (1024 * 1024),
+            error,
+            delay,
+            attempt_label,
+            attempt_cap,
+        )
+        _set_download_state(retrying=True, retry_attempt=no_progress_failures or 1)
+        _wait_retry_backoff(delay, stage)
 
     try:
-        response = urlopen(Request(url, headers=headers), timeout=timeout)
-    except HTTPError as exc:
-        if exc.code == 416 and done:
-            # Range past the end: .part is either complete or longer than the
-            # remote (corrupt). The 416 Content-Range "bytes */<total>" tells which.
-            _verify_or_discard(part, _parse_content_range_total(exc.headers), magic)
-            os.replace(part, dest)
-            _report(progress_callback, stage, done, done)
-            return
-        raise
+        while True:
+            if _download_cancel.is_set():
+                raise DownloadCancelled(stage)
 
-    with response:
-        status = getattr(response, "status", None) or response.getcode()
-        if done and status != 206:
-            logger.info("%s: server ignored the range request, restarting", stage)
-            done = 0
-        if (response.headers.get_content_type() or "") == "text/html":
-            # Binary weights are never served as HTML: this is a portal/gateway page.
-            raise OSError(f"{stage}: got an HTML page (blocked by a network gateway?)")
-        length = response.headers.get("Content-Length")
-        total = done + int(length) if length and length.isdigit() else None
+            done = part.stat().st_size if part.is_file() else 0
+            if done > 0 and magic and not _part_has_valid_magic(part, magic):
+                logger.warning("%s: existing partial file has invalid header, restarting from 0", stage)
+                part.unlink(missing_ok=True)
+                done = 0
+                had_initial_part = False
 
-        _report(progress_callback, stage, done, total)
-        last_report = time.monotonic()
-        with open(part, "ab" if done else "wb") as handle:
-            while True:
-                if _download_cancel.is_set():
-                    raise DownloadCancelled(stage)
-                chunk = response.read(_DOWNLOAD_CHUNK_BYTES)
-                if not chunk:
-                    break
-                handle.write(chunk)
-                done += len(chunk)
-                now = time.monotonic()
-                if now - last_report >= _PROGRESS_INTERVAL_SEC:
-                    last_report = now
+            before_done = done
+            headers = {"User-Agent": "RealtimeSubtitle"}
+            if done:
+                headers["Range"] = f"bytes={done}-"
+                logger.info("Resuming %s at %.1f MB", stage, done / (1024 * 1024))
+
+            try:
+                response = urlopen(Request(url, headers=headers), timeout=timeout)
+            except HTTPError as exc:
+                try:
+                    if exc.code == 416 and done:
+                        # Range past the end: .part is either complete or longer than the
+                        # remote (stale/corrupt). Content-Range "bytes */<total>" tells which.
+                        remote_total = _parse_content_range_total(exc.headers)
+                        if remote_total is None:
+                            remote_total = _probe_remote_size(url, timeout)
+                        if remote_total is not None and done == remote_total:
+                            _verify_or_discard(part, remote_total, magic)
+                            if sha256 and _sha256_file(part) != sha256:
+                                part.unlink(missing_ok=True)
+                                if had_initial_part and not restarted_stale_part:
+                                    logger.warning("%s: completed partial file failed sha256, restarting from 0", stage)
+                                    restarted_stale_part = True
+                                    had_initial_part = False
+                                    expected_total = None
+                                    no_progress_failures = 0
+                                    continue
+                                raise OSError("sha256 mismatch")
+                            os.replace(part, dest)
+                            _report(progress_callback, stage, done, done)
+                            return
+                        # Stale, oversized, or unverifiable partial on 416: discard and restart once.
+                        part.unlink(missing_ok=True)
+                        if not restarted_stale_part:
+                            logger.warning(
+                                "%s: discarding stale partial file after HTTP 416 and restarting from 0", stage
+                            )
+                            restarted_stale_part = True
+                            had_initial_part = False
+                            expected_total = None
+                            no_progress_failures = 0
+                            continue
+                        raise
+                    if exc.code in _TRANSIENT_HTTP_STATUS_CODES:
+                        retry_after = _parse_retry_after(exc.headers)
+                        _schedule_retry(exc, before_done, done, retry_after=retry_after)
+                        continue
+                    raise
+                finally:
+                    try:
+                        exc.close()
+                    except Exception:
+                        pass
+            except (URLError, HTTPException, TimeoutError, OSError) as exc:
+                _schedule_retry(exc, before_done, done)
+                continue
+
+            read_error: Exception | None = None
+            total: int | None = expected_total
+            with response:
+                status = getattr(response, "status", None) or response.getcode()
+                if (response.headers.get_content_type() or "") == "text/html":
+                    # Binary weights are never served as HTML: this is a portal/gateway page.
+                    raise OSError(f"{stage}: got an HTML page (blocked by a network gateway?)")
+
+                cr_start, _cr_end, cr_total = _parse_content_range(response.headers)
+                length = response.headers.get("Content-Length")
+                content_length = int(length) if length and length.isdigit() else None
+
+                restart_from_zero = False
+                if done:
+                    if status == 206:
+                        if cr_start is not None and cr_start != done:
+                            if cr_start == 0:
+                                logger.info("%s: server started range at byte 0, restarting", stage)
+                                restart_from_zero = True
+                            else:
+                                read_error = OSError(
+                                    f"{stage}: unexpected Content-Range start {cr_start} (expected {done})"
+                                )
+                        if read_error is None:
+                            if cr_total is not None:
+                                total = cr_total
+                            elif content_length is not None:
+                                total = (0 if restart_from_zero else done) + content_length
+                            else:
+                                total = expected_total
+                    else:
+                        logger.info("%s: server ignored the range request, restarting", stage)
+                        restart_from_zero = True
+                        total = content_length
+                else:
+                    total = cr_total if (status == 206 and cr_total is not None) else content_length
+
+                if read_error is None and expected_total is not None and total is not None and total != expected_total:
+                    if not restart_from_zero and not restarted_stale_part:
+                        logger.warning(
+                            "%s: remote size changed (%d -> %d bytes), restarting from 0",
+                            stage, expected_total, total,
+                        )
+                        part.unlink(missing_ok=True)
+                        restarted_stale_part = True
+                        had_initial_part = False
+                        expected_total = total
+                        no_progress_failures = 0
+                        continue
+                    raise OSError(f"{stage}: remote size mismatch ({expected_total} != {total})")
+                if read_error is None and total is not None:
+                    expected_total = total
+
+                if read_error is None:
+                    first_chunk = b""
+                    if restart_from_zero:
+                        # Peek the first chunk before truncating an existing .part file so a
+                        # disguised non-HTML error body or dropped stream cannot wipe progress.
+                        try:
+                            first_chunk = response.read(_DOWNLOAD_READ_CHUNK_BYTES)
+                        except (URLError, HTTPException, TimeoutError, OSError) as exc:
+                            read_error = exc
+                        else:
+                            if not first_chunk:
+                                read_error = OSError(f"{stage}: empty response when restarting download")
+                            elif magic and len(first_chunk) >= len(magic) and not first_chunk.startswith(magic):
+                                raise OSError("unexpected file header (error page or blocked by a gateway?)")
+
+                if read_error is None:
+                    mode = "wb" if (restart_from_zero or done == 0) else "ab"
+                    if restart_from_zero:
+                        done = 0
+                    _set_download_state(retrying=False, retry_attempt=0)
                     _report(progress_callback, stage, done, total)
+                    last_report = time.monotonic()
+                    with open(part, mode) as handle:
+                        if first_chunk:
+                            handle.write(first_chunk)
+                            done += len(first_chunk)
+                            now = time.monotonic()
+                            if now - last_report >= _PROGRESS_INTERVAL_SEC:
+                                last_report = now
+                                _report(progress_callback, stage, done, total)
+                        while True:
+                            if _download_cancel.is_set():
+                                raise DownloadCancelled(stage)
+                            try:
+                                chunk = response.read(_DOWNLOAD_READ_CHUNK_BYTES)
+                            except (URLError, HTTPException, TimeoutError, OSError) as exc:
+                                read_error = exc
+                                break
+                            if not chunk:
+                                break
+                            if done == 0 and magic and len(chunk) >= len(magic) and not chunk.startswith(magic):
+                                handle.close()
+                                part.unlink(missing_ok=True)
+                                raise OSError("unexpected file header (error page or blocked by a gateway?)")
+                            handle.write(chunk)
+                            done += len(chunk)
+                            now = time.monotonic()
+                            if now - last_report >= _PROGRESS_INTERVAL_SEC:
+                                last_report = now
+                                _report(progress_callback, stage, done, total)
+                        handle.flush()
 
-    _report(progress_callback, stage, done, total)
-    _verify_or_discard(part, total, magic)
-    os.replace(part, dest)
+            actual = part.stat().st_size if part.is_file() else 0
+            done = actual
+            _report(progress_callback, stage, done, total)
+
+            if read_error is not None:
+                _schedule_retry(read_error, before_done, done)
+                continue
+
+            if total is not None and actual < total:
+                # Premature EOF (TCP/TLS closed before Content-Length): keep .part and resume.
+                _schedule_retry(
+                    OSError(f"incomplete download: got {actual} of {total} bytes"),
+                    before_done,
+                    done,
+                )
+                continue
+
+            _verify_or_discard(part, total, magic)
+            if sha256 and _sha256_file(part) != sha256:
+                part.unlink(missing_ok=True)
+                if had_initial_part and not restarted_stale_part:
+                    logger.warning("%s: resumed partial file failed sha256, restarting from 0", stage)
+                    restarted_stale_part = True
+                    had_initial_part = False
+                    expected_total = None
+                    no_progress_failures = 0
+                    continue
+                raise OSError("sha256 mismatch")
+            os.replace(part, dest)
+            return
+    finally:
+        _set_download_state(retrying=False, retry_attempt=0)
 
 
 def _download_file(url: str, dest: Path, stage: str, progress_callback=None) -> None:
@@ -864,6 +1159,7 @@ def _download_llama_runtime(destination: Path, progress_callback=None) -> None:
                 with archive.open(member) as source, open(destination / name, "wb") as target:
                     shutil.copyfileobj(source, target)
     archive_path.unlink(missing_ok=True)
+    (MODELS_DIR / (LLAMA_RUNTIME_ZIP + ".part")).unlink(missing_ok=True)
 
 
 def _sha256_file(path: Path) -> str:
@@ -881,10 +1177,13 @@ def _download_hf_file(repo_id: str, filename: str, dest: Path, stage: str, progr
         host = urlparse(endpoint).netloc or endpoint
         try:
             logger.info("Downloading %s from %s", filename, host)
-            _stream_download(_hf_file_url(endpoint, repo_id, filename, revision), dest, stage, progress_callback)
-            if sha256 and _sha256_file(dest) != sha256:
-                dest.unlink(missing_ok=True)
-                raise OSError("sha256 mismatch")
+            _stream_download(
+                _hf_file_url(endpoint, repo_id, filename, revision),
+                dest,
+                stage,
+                progress_callback,
+                sha256=sha256,
+            )
             return
         except DownloadCancelled:
             raise
@@ -987,7 +1286,7 @@ def run_download(component: str) -> None:
         _download_cancel.clear()
         _set_download_state(
             active=True, component=canonical, stage=None, done=0, total=None,
-            error=None, cancelled=False,
+            error=None, cancelled=False, retrying=False, retry_attempt=0,
         )
 
         def progress(stage, done, total):
@@ -1005,7 +1304,7 @@ def run_download(component: str) -> None:
             _set_download_state(error=str(exc))
             raise
     finally:
-        _set_download_state(active=False)
+        _set_download_state(active=False, retrying=False, retry_attempt=0)
         _download_cancel.clear()
         _download_lock.release()
 

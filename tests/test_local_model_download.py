@@ -4,8 +4,9 @@ import shutil
 import threading
 import zipfile
 from email.message import Message
+from http.client import IncompleteRead
 from pathlib import Path
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 
 import pytest
 
@@ -14,18 +15,43 @@ from realtime_subtitle.local_inference import model_manager
 
 
 class FakeResponse:
-    def __init__(self, data: bytes, *, status=200, content_type="application/octet-stream", chunks=None):
+    def __init__(
+        self,
+        data: bytes,
+        *,
+        status=200,
+        content_type="application/octet-stream",
+        chunks=None,
+        content_length=None,
+        content_range=None,
+        error_on_eof=None,
+    ):
         self._stream = io.BytesIO(data)
         self.status = status
         self.headers = Message()
         self.headers["Content-Type"] = content_type
-        self.headers["Content-Length"] = str(len(data))
-        self._chunks = chunks
+        if content_length is not False:
+            self.headers["Content-Length"] = str(len(data) if content_length is None else content_length)
+        if content_range is not None:
+            self.headers["Content-Range"] = content_range
+        self._chunks = list(chunks) if chunks is not None else None
+        self._error_on_eof = error_on_eof
 
     def read(self, size):
         if self._chunks is not None:
-            return self._chunks.pop(0) if self._chunks else b""
-        return self._stream.read(size)
+            if self._chunks:
+                return self._chunks.pop(0)
+            if self._error_on_eof is not None:
+                err = self._error_on_eof
+                self._error_on_eof = None
+                raise err
+            return b""
+        chunk = self._stream.read(size)
+        if not chunk and self._error_on_eof is not None:
+            err = self._error_on_eof
+            self._error_on_eof = None
+            raise err
+        return chunk
 
     def getcode(self):
         return self.status
@@ -44,6 +70,7 @@ def models_dir(tmp_path, monkeypatch):
     monkeypatch.delenv("REALTIME_SUBTITLE_HF_ENDPOINT", raising=False)
     monkeypatch.delenv("HF_ENDPOINT", raising=False)
     monkeypatch.setattr(model_manager, "_hf_endpoint_choice", None)
+    monkeypatch.setattr(model_manager, "_DOWNLOAD_RETRY_BASE_DELAY_SEC", 0.0)
     # No real network in tests: each test sets the probe outcome it needs.
     monkeypatch.setattr(model_manager, "_probe_endpoint", lambda url, timeout, **kw: url.startswith("https://huggingface.co/"))
     return tmp_path
@@ -590,3 +617,353 @@ def test_web_server_local_model_management_endpoints(models_dir, tmp_path, monke
         del_data, del_code = asyncio.run(srv.local_inference_delete_model_handler(req_del))
         assert del_code == 200 and del_data["removed_bytes"] == 20
         assert del_data["config"]["translation_model"] == "hymt3-1.8b"
+
+
+def test_premature_eof_keeps_partial_and_auto_resumes_to_completion(models_dir, monkeypatch):
+    # Reproduces TCP FIN / TLS close_notify where HTTPResponse.read(amt) returns b""
+    # before Content-Length is reached: must NOT delete .part and must resume via Range.
+    full = b"GGUF" + b"0123456789abcdef" * 4  # 68 bytes
+    dest = models_dir / "hymt2" / model_manager.HYMT2_MODEL_FILE
+    ranges_seen = []
+    calls = 0
+
+    def fake_urlopen(request, timeout=None):
+        nonlocal calls
+        calls += 1
+        range_hdr = request.headers.get("Range")
+        ranges_seen.append(range_hdr)
+        if calls == 1:
+            # Announces full 68 bytes, drops cleanly after 20 bytes (no exception, just EOF).
+            return FakeResponse(full[:20], status=200, content_length=len(full))
+        assert range_hdr == "bytes=20-"
+        return FakeResponse(
+            full[20:],
+            status=206,
+            content_length=len(full) - 20,
+            content_range=f"bytes 20-{len(full) - 1}/{len(full)}",
+        )
+
+    monkeypatch.setattr(model_manager, "urlopen", fake_urlopen)
+
+    model_manager._stream_download("https://example.invalid/model.gguf", dest, "hymt2")
+
+    assert ranges_seen == [None, "bytes=20-"]
+    assert dest.read_bytes() == full
+    assert not dest.with_name(dest.name + ".part").exists()
+
+
+def test_midstream_network_errors_auto_resume_across_many_fluctuations(models_dir, monkeypatch):
+    # Flaky connection drops > _DOWNLOAD_MAX_NO_PROGRESS_RETRIES times, making progress each time,
+    # plus transient connect blips in between (ConnectionResetError, TimeoutError, IncompleteRead, 503).
+    full = b"GGUF" + bytes(range(64)) * 2  # 132 bytes
+    dest = models_dir / "hymt2" / model_manager.HYMT2_MODEL_FILE
+    digest = hashlib.sha256(full).hexdigest()
+    ranges_seen = []
+    step = 0
+    errors = [
+        ConnectionResetError("reset"),
+        TimeoutError("read timed out"),
+        IncompleteRead(b""),
+        URLError("temporary DNS failure"),
+        ConnectionResetError("reset 2"),
+        TimeoutError("read timed out 2"),
+        ConnectionResetError("reset 3"),
+    ]
+
+    def fake_urlopen(request, timeout=None):
+        nonlocal step
+        range_hdr = request.headers.get("Range")
+        ranges_seen.append(range_hdr)
+        start = 0 if not range_hdr else int(range_hdr.split("=", 1)[1].rstrip("-"))
+        step += 1
+        # Inject transient 503 and connect URLError with zero progress in between
+        if step == 3:
+            hdrs = Message()
+            hdrs["Retry-After"] = "0"
+            raise HTTPError(request.full_url, 503, "Service Unavailable", hdrs, None)
+        if step == 4:
+            raise URLError("temporary offline")
+        if errors and start < len(full) - 16:
+            chunk = full[start:start + 16]
+            err = errors.pop(0)
+            return FakeResponse(
+                chunk,
+                status=206 if start else 200,
+                content_length=len(full) - start,
+                content_range=f"bytes {start}-{len(full) - 1}/{len(full)}" if start else None,
+                error_on_eof=err,
+            )
+        return FakeResponse(
+            full[start:],
+            status=206 if start else 200,
+            content_length=len(full) - start,
+            content_range=f"bytes {start}-{len(full) - 1}/{len(full)}" if start else None,
+        )
+
+    monkeypatch.setattr(model_manager, "urlopen", fake_urlopen)
+
+    model_manager._stream_download(
+        "https://example.invalid/model.gguf", dest, "hymt2", sha256=digest
+    )
+
+    assert dest.read_bytes() == full
+    # Confirmed it resumed from saved offsets rather than restarting from 0
+    assert ranges_seen[0] is None
+    assert "bytes=16-" in ranges_seen
+    assert "bytes=32-" in ranges_seen
+    assert "bytes=112-" in ranges_seen
+
+
+def test_exhausted_primary_endpoint_preserves_partial_for_fallback_mirror_resume(models_dir, monkeypatch):
+    # Primary endpoint delivers 30 bytes then goes completely dark.
+    # After retries exhaust on primary, fallback endpoint resumes from byte 30!
+    full = b"GGUF" + b"x" * 96  # 100 bytes
+    _probe_results(monkeypatch, official=True, mirror=True)
+    calls = []
+
+    def fake_urlopen(request, timeout=None):
+        range_hdr = request.headers.get("Range")
+        calls.append((request.full_url, range_hdr))
+        if request.full_url.startswith("https://huggingface.co/"):
+            if range_hdr is None:
+                return FakeResponse(
+                    full[:30],
+                    status=200,
+                    content_length=len(full),
+                    error_on_eof=ConnectionResetError("dropped at 30"),
+                )
+            raise OSError("still down")
+        # Mirror resumes from byte 30 instead of restarting from 0
+        assert range_hdr == "bytes=30-"
+        return FakeResponse(
+            full[30:],
+            status=206,
+            content_length=len(full) - 30,
+            content_range=f"bytes 30-{len(full) - 1}/{len(full)}",
+        )
+
+    monkeypatch.setattr(model_manager, "urlopen", fake_urlopen)
+
+    model_manager.download_hymt2()
+
+    dest = models_dir / "hymt2" / model_manager.HYMT2_MODEL_FILE
+    assert dest.read_bytes() == full
+    assert calls[-1] == (MIRROR_HYMT2_URL, "bytes=30-")
+
+
+def test_exhausted_download_keeps_partial_so_subsequent_retry_resumes(models_dir, monkeypatch):
+    full = b"GGUF" + b"y" * 56  # 60 bytes
+    dest = models_dir / "hymt2" / model_manager.HYMT2_MODEL_FILE
+    part = dest.with_name(dest.name + ".part")
+
+    # First attempt: delivers 24 bytes then drops permanently (premature EOF + offline)
+    attempt_calls = 0
+
+    def offline_after_24(request, timeout=None):
+        nonlocal attempt_calls
+        attempt_calls += 1
+        if attempt_calls == 1:
+            return FakeResponse(full[:24], status=200, content_length=len(full))
+        raise OSError("network offline")
+
+    monkeypatch.setattr(model_manager, "urlopen", offline_after_24)
+    with pytest.raises(OSError):
+        model_manager._stream_download("https://example.invalid/m.gguf", dest, "hymt2")
+
+    # .part MUST still be intact at 24 bytes!
+    assert part.is_file() and part.read_bytes() == full[:24]
+
+    # Later, network returns and user retries: resumes from byte 24!
+    ranges_seen = []
+
+    def online_again(request, timeout=None):
+        ranges_seen.append(request.headers.get("Range"))
+        return FakeResponse(
+            full[24:],
+            status=206,
+            content_length=len(full) - 24,
+            content_range=f"bytes 24-{len(full) - 1}/{len(full)}",
+        )
+
+    monkeypatch.setattr(model_manager, "urlopen", online_again)
+    model_manager._stream_download("https://example.invalid/m.gguf", dest, "hymt2")
+
+    assert ranges_seen == ["bytes=24-"]
+    assert dest.read_bytes() == full
+
+
+def test_permanent_http_404_fails_immediately_without_retrying(models_dir, monkeypatch):
+    dest = models_dir / "hymt2" / model_manager.HYMT2_MODEL_FILE
+    calls = 0
+
+    def fake_urlopen(request, timeout=None):
+        nonlocal calls
+        calls += 1
+        raise HTTPError(request.full_url, 404, "Not Found", Message(), None)
+
+    monkeypatch.setattr(model_manager, "urlopen", fake_urlopen)
+    with pytest.raises(HTTPError):
+        model_manager._stream_download("https://example.invalid/missing.gguf", dest, "hymt2")
+    assert calls == 1
+
+
+def test_cancel_during_retry_backoff_exits_promptly_and_keeps_partial(models_dir, monkeypatch):
+    full = b"GGUF" + b"z" * 40
+    dest = models_dir / "hymt2" / model_manager.HYMT2_MODEL_FILE
+    part = dest.with_name(dest.name + ".part")
+    in_backoff = threading.Event()
+    calls = 0
+
+    monkeypatch.setattr(model_manager, "_DOWNLOAD_RETRY_BASE_DELAY_SEC", 5.0)
+    monkeypatch.setattr(model_manager, "_ordered_hf_endpoints", lambda *a: ["https://huggingface.co"])
+
+    orig_wait = model_manager._wait_retry_backoff
+
+    def spy_wait(delay, stage):
+        in_backoff.set()
+        return orig_wait(delay, stage)
+
+    monkeypatch.setattr(model_manager, "_wait_retry_backoff", spy_wait)
+
+    def fake_urlopen(request, timeout=None):
+        nonlocal calls
+        calls += 1
+        return FakeResponse(
+            full[:12],
+            status=200,
+            content_length=len(full),
+            error_on_eof=ConnectionResetError("dropped"),
+        )
+
+    monkeypatch.setattr(model_manager, "urlopen", fake_urlopen)
+    errors = []
+
+    worker = threading.Thread(target=lambda: _run_catching(errors))
+    worker.start()
+    assert in_backoff.wait(2)
+    assert model_manager.get_download_progress()["retrying"] is True
+    assert model_manager.cancel_download() is True
+    worker.join(2)
+    assert not worker.is_alive()
+    assert len(errors) == 1 and isinstance(errors[0], model_manager.DownloadCancelled)
+    assert part.read_bytes() == full[:12]
+    assert model_manager.get_download_progress()["retrying"] is False
+
+
+def _run_catching(errors: list) -> None:
+    try:
+        model_manager.run_download("hymt2")
+    except Exception as exc:
+        errors.append(exc)
+
+
+def test_resume_protects_existing_partial_and_recovers_from_corrupt_or_stale_partial(models_dir, monkeypatch):
+    # 1. Existing .part with invalid magic is discarded immediately before sending Range.
+    dest = models_dir / "hymt2" / model_manager.HYMT2_MODEL_FILE
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    part = dest.with_name(dest.name + ".part")
+    part.write_bytes(b"HTML_BAD_HEADER")
+    ranges_seen = []
+
+    def fake_urlopen_fresh(request, timeout=None):
+        ranges_seen.append(request.headers.get("Range"))
+        return FakeResponse(b"GGUF_CLEAN")
+
+    monkeypatch.setattr(model_manager, "urlopen", fake_urlopen_fresh)
+    model_manager._stream_download("https://example.invalid/m.gguf", dest, "hymt2")
+    assert ranges_seen == [None]
+    assert dest.read_bytes() == b"GGUF_CLEAN"
+
+    # 2. Oversized .part on HTTP 416 is discarded and automatically restarted from 0.
+    dest.unlink()
+    part.write_bytes(b"GGUF" + b"old" * 20)
+    calls = 0
+
+    def fake_urlopen_416_oversized(request, timeout=None):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            hdrs = Message()
+            hdrs["Content-Range"] = "bytes */10"
+            raise HTTPError(request.full_url, 416, "Range Not Satisfiable", hdrs, None)
+        assert request.headers.get("Range") is None
+        return FakeResponse(b"GGUF123456")
+
+    monkeypatch.setattr(model_manager, "urlopen", fake_urlopen_416_oversized)
+    model_manager._stream_download("https://example.invalid/m.gguf", dest, "hymt2")
+    assert dest.read_bytes() == b"GGUF123456"
+
+    # 3. HTTP 416 without Content-Range probes bytes=0-0 and accepts matching complete .part.
+    dest.unlink()
+    part.write_bytes(b"GGUF5678")
+
+    def fake_urlopen_416_no_range(request, timeout=None):
+        if request.headers.get("Range") == "bytes=8-":
+            raise HTTPError(request.full_url, 416, "Range Not Satisfiable", Message(), None)
+        assert request.headers.get("Range") == "bytes=0-0"
+        return FakeResponse(b"G", status=206, content_length=1, content_range="bytes 0-0/8")
+
+    monkeypatch.setattr(model_manager, "urlopen", fake_urlopen_416_no_range)
+    model_manager._stream_download("https://example.invalid/m.gguf", dest, "hymt2")
+    assert dest.read_bytes() == b"GGUF5678"
+
+    # 4. Disguised non-HTML error body on 200 OK during resume must NOT wipe existing .part.
+    dest.unlink()
+    part.write_bytes(b"GGUF_GOOD_PART")
+    monkeypatch.setattr(
+        model_manager,
+        "urlopen",
+        lambda req, timeout=None: FakeResponse(b'{"error":"gateway"}', status=200, content_type="application/json"),
+    )
+    with pytest.raises(OSError, match="unexpected file header"):
+        model_manager._stream_download("https://example.invalid/m.gguf", dest, "hymt2")
+    assert part.read_bytes() == b"GGUF_GOOD_PART"
+
+    # 5. Stale pre-existing .part that fails sha256 after resume automatically restarts cleanly once.
+    good = b"GGUF_NEW_VERSION"
+    good_sha = hashlib.sha256(good).hexdigest()
+    part.write_bytes(b"GGUF_OLD")
+    seen_ranges = []
+
+    def fake_urlopen_stale_sha(request, timeout=None):
+        r = request.headers.get("Range")
+        seen_ranges.append(r)
+        if r == "bytes=8-":
+            return FakeResponse(good[8:], status=206, content_range=f"bytes 8-{len(good) - 1}/{len(good)}")
+        return FakeResponse(good, status=200)
+
+    monkeypatch.setattr(model_manager, "urlopen", fake_urlopen_stale_sha)
+    model_manager._stream_download("https://example.invalid/m.gguf", dest, "hymt2", sha256=good_sha)
+    assert seen_ranges == ["bytes=8-", None]
+    assert dest.read_bytes() == good
+
+    # 6. Wrong Content-Range start offset on 206 does NOT corrupt .part and retries cleanly.
+    dest.unlink()
+    part.write_bytes(b"GGUF1234")
+    bad_range_calls = 0
+
+    def fake_urlopen_bad_range(request, timeout=None):
+        nonlocal bad_range_calls
+        bad_range_calls += 1
+        if bad_range_calls == 1:
+            return FakeResponse(b"XXXX", status=206, content_range="bytes 100-103/12")
+        return FakeResponse(b"5678", status=206, content_range="bytes 8-11/12")
+
+    monkeypatch.setattr(model_manager, "urlopen", fake_urlopen_bad_range)
+    model_manager._stream_download("https://example.invalid/m.gguf", dest, "hymt2")
+    assert dest.read_bytes() == b"GGUF12345678"
+
+
+def test_retry_delay_exponential_backoff_and_retry_after(monkeypatch):
+    monkeypatch.setattr(model_manager, "_DOWNLOAD_RETRY_BASE_DELAY_SEC", 1.0)
+    monkeypatch.setattr(model_manager, "_DOWNLOAD_RETRY_MAX_DELAY_SEC", 10.0)
+    assert model_manager._retry_delay(0, made_progress=True) == 1.0
+    assert model_manager._retry_delay(1, made_progress=False) == 1.0
+    assert model_manager._retry_delay(2, made_progress=False) == 2.0
+    assert model_manager._retry_delay(3, made_progress=False) == 4.0
+    assert model_manager._retry_delay(4, made_progress=False) == 8.0
+    assert model_manager._retry_delay(5, made_progress=False) == 10.0
+    assert model_manager._retry_delay(1, made_progress=False, retry_after=3.5) == 3.5
+    assert model_manager._retry_delay(1, made_progress=False, retry_after=99.0) == 15.0
+
+

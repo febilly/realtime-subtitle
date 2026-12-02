@@ -411,6 +411,9 @@
                                 } else {
                                     bar.removeAttribute('value');
                                 }
+                                if (download.retrying) {
+                                    text += ` · ${t('local_download_retrying')}`;
+                                }
                                 progressText.textContent = text;
                             }
                         } catch (error) {
@@ -822,6 +825,9 @@
                                 text += ` · ${formatProgress(done)} / ${formatProgress(total)}`;
                             } else {
                                 progressBarNode.removeAttribute('value');
+                            }
+                            if (download.retrying) {
+                                text += ` · ${t('local_download_retrying')}`;
                             }
                             progressTextNode.textContent = text;
                         }
