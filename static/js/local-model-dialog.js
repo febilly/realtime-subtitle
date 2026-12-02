@@ -1170,15 +1170,12 @@
                 asrItem.appendChild(asrHead);
 
                 const asrFoot = element('div', 'local-model-manager-item-foot');
-                const asrMetaText = asr.model_ready
-                    ? t('local_manager_model_meta', {
-                        disk: formatDiskSize(asr.disk_bytes || asr.estimated_bytes),
-                        vram: formatGb(asr.estimated_vram_bytes),
-                    })
-                    : t('local_dialog_model_meta', {
-                        download: formatGb(asr.estimated_bytes),
-                        vram: formatGb(asr.estimated_vram_bytes),
-                    });
+                const asrMetaText = t('local_manager_model_meta', {
+                    disk: asr.model_ready
+                        ? formatDiskSize(asr.disk_bytes || asr.estimated_bytes)
+                        : formatGb(asr.estimated_bytes),
+                    vram: formatGb(asr.estimated_vram_bytes),
+                });
                 asrFoot.appendChild(element('div', 'field-hint', asrMetaText));
 
                 const asrActions = element('div', 'local-model-manager-item-actions');
@@ -1236,19 +1233,16 @@
                     item.appendChild(head);
 
                     const foot = element('div', 'local-model-manager-item-foot');
-                    const metaText = isDownloaded
+                    const metaText = isDownloaded || isDownloadable
                         ? t('local_manager_model_meta', {
-                            disk: formatDiskSize(entry.disk_bytes || entry.estimated_bytes),
+                            disk: isDownloaded
+                                ? formatDiskSize(entry.disk_bytes || entry.estimated_bytes)
+                                : formatGb(entry.estimated_bytes),
                             vram: formatGb(entry.estimated_vram_bytes),
                         })
-                        : (isDownloadable
-                            ? t('local_dialog_model_meta', {
-                                download: formatGb(entry.estimated_bytes),
-                                vram: formatGb(entry.estimated_vram_bytes),
-                            })
-                            : t('local_dialog_local_only_meta', {
-                                vram: formatGb(entry.estimated_vram_bytes),
-                            }));
+                        : t('local_dialog_local_only_meta', {
+                            vram: formatGb(entry.estimated_vram_bytes),
+                        });
                     foot.appendChild(element('div', 'field-hint', metaText));
 
                     const itemActions = element('div', 'local-model-manager-item-actions');
