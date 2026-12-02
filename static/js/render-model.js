@@ -252,8 +252,11 @@
                 // an older row has a complete final translation, a stale id
                 // must not funnel every later turn back into that row. Keep
                 // id-based attachment for genuinely delayed/incomplete text.
+                // Gemini marks ids it assigns on purpose (pair_by_id): those
+                // always go to their own row.
                 if (
                     targetSentence
+                    && !token.pair_by_id
                     && nearestSentence
                     && targetSentence !== nearestSentence
                     && targetSentence.isClosed

@@ -104,6 +104,19 @@ describe('RenderModel sentence construction', () => {
         expect(rows.map((row) => row.llmSentenceId)).toEqual(['old', 'turn-2', 'turn-3', 'turn-4']);
     });
 
+    it('places a pair_by_id translation in its own finished row (Gemini)', () => {
+        const rows = RenderModel.buildSentences([
+            original('First.', { llm_sentence_id: 'g-1' }),
+            translation('第一句。', { llm_sentence_id: 'g-1', pair_by_id: true }),
+            separator(),
+            original('Second.', { llm_sentence_id: 'g-2' }),
+            translation('补充。', { llm_sentence_id: 'g-1', pair_by_id: true }),
+        ]);
+
+        expect(rows.map((row) => row.translationTokens.map((token) => token.text).join('')))
+            .toEqual(['第一句。补充。', '']);
+    });
+
     it('keeps a delayed unfinished translation with its original row', () => {
         const firstPart = translation('第一', { llm_sentence_id: 'first' });
         const lastPart = translation('句。', { llm_sentence_id: 'first' });
