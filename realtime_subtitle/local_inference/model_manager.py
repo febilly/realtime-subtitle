@@ -160,9 +160,8 @@ QWEN3_ASR_VARIANTS = {
         },
     },
 }
-LLAMA_CPP_DLL_URL_TEMPLATE = (
-    "https://github.com/ggml-org/llama.cpp/releases/download/{tag}/"
-    "llama-{tag}-bin-win-vulkan-x64.zip"
+LLAMA_CPP_RELEASE_URL_TEMPLATE = (
+    "https://github.com/ggml-org/llama.cpp/releases/download/{tag}/{filename}"
 )
 _MODEL_SIZE_BYTES = {"qwen3-asr": 2_030_000_000, "hymt2": 1_100_000_000}
 # Rough VRAM while loaded (weights + KV cache + runtime), shown before download.
@@ -801,7 +800,7 @@ def _download_linux_llama_runtime(destination: Path, progress_callback=None) -> 
     archive_name = _linux_llama_archive_name(LLAMA_CPP_TAG)
     archive_path = MODELS_DIR / archive_name
     _download_file(
-        LLAMA_CPP_DLL_URL_TEMPLATE.format(tag=LLAMA_CPP_TAG) + archive_name,
+        LLAMA_CPP_RELEASE_URL_TEMPLATE.format(tag=LLAMA_CPP_TAG, filename=archive_name),
         archive_path,
         "llama-runtime",
         progress_callback,
@@ -851,7 +850,8 @@ def _download_llama_runtime(destination: Path, progress_callback=None) -> None:
         logger.warning("llama.cpp runtime download from HF failed, trying GitHub: %s", exc)
         archive_path = MODELS_DIR / f"llama-cpp-vulkan-{tag}.zip"
         _download_file(
-            LLAMA_CPP_DLL_URL_TEMPLATE.format(tag=tag), archive_path, "llama-runtime", progress_callback,
+            LLAMA_CPP_RELEASE_URL_TEMPLATE.format(tag=tag, filename=f"llama-{tag}-bin-win-vulkan-x64.zip"),
+            archive_path, "llama-runtime", progress_callback,
         )
     with zipfile.ZipFile(archive_path, "r") as archive:
         for member in archive.namelist():

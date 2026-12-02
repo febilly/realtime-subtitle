@@ -431,8 +431,10 @@ def test_linux_runtime_downloads_official_tarball(models_dir, monkeypatch):
     runtime_dir = models_dir / "runtime_linux"
     model_manager._download_llama_runtime(runtime_dir)
 
-    assert len(requested) == 1
-    assert f"llama-{model_manager.LLAMA_CPP_TAG}-bin-ubuntu-vulkan-x64.tar.gz" in requested[0]
+    tag = model_manager.LLAMA_CPP_TAG
+    assert requested == [
+        f"https://github.com/ggml-org/llama.cpp/releases/download/{tag}/llama-{tag}-bin-ubuntu-vulkan-x64.tar.gz"
+    ]
     assert model_manager._runtime_ready(runtime_dir) is True
     assert (runtime_dir / "libggml.so").is_symlink()
     assert (runtime_dir / "libggml-vulkan.so").is_file()
