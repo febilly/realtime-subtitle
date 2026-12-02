@@ -118,4 +118,72 @@ describe('full-page hosted balance wiring', () => {
             page.close();
         }
     });
+
+    it('wires relay_billing_state, llm_cost breakdown, and relay_stream_ended end-to-end', async () => {
+        const page = await createPageHarness({
+            uiConfig: {
+                relay_available: true,
+                server_url: 'https://relay.example',
+                mode: 'relay',
+                logged_in: true,
+            },
+            localStorage: {
+                'subtitleServer.v1': JSON.stringify({
+                    mode: 'relay',
+                    modeChosen: true,
+                    token: 'relay-token',
+                }),
+            },
+            balancePayload: {
+                provider: 'soniox',
+                prepaid_balance: 100,
+                price_per_second: 1,
+                free: { pools: [{ period: 'daily', remaining: 5, max_credits: 5 }] },
+                subscriptions: [],
+                llm_subscription: { pools: [{ period: 'daily', remaining: 10, max_credits: 10 }] },
+                unsettled_session_ids: [],
+            },
+        });
+        try {
+            await page.emitFrame({
+                type: 'session_connected',
+                session_id: 'session_live_1',
+                provider: 'soniox',
+                billing_factor: 1,
+            });
+            await page.emitFrame({
+                type: 'relay_billing_state',
+                session_id: 'session_live_1',
+                price_per_second: 1,
+                stt_credits: 8,
+                stt_free_credits: { daily: 5 },
+                stt_subscription_credits: 0,
+                stt_prepaid_credits: 3,
+                llm_credits: 0,
+                llm_prepaid_credits: 0,
+                llm_subscription_credits: 0,
+                final: false,
+            });
+            expect(page.document.getElementById('balanceValue').textContent).toBe('97');
+
+            await page.emitFrame({
+                type: 'llm_cost',
+                credits: 4,
+                session_id: 'session_live_1',
+                prepaid_credits: 1.5,
+                subscription_credits: 2.5,
+            });
+            expect(page.document.getElementById('balanceValue').textContent).toBe('95.5');
+            expect(page.document.getElementById('llmSubscriptionPools').textContent).toContain('7.5 / 10');
+
+            await page.emitFrame({
+                type: 'relay_stream_ended',
+                session_id: 'session_live_1',
+            });
+            // Still holds 95.5 until D1 confirms settlement
+            expect(page.document.getElementById('balanceValue').textContent).toBe('95.5');
+        } finally {
+            page.close();
+        }
+    });
 });

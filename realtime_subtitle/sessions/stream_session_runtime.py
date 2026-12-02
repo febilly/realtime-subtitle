@@ -52,6 +52,9 @@ class StreamState:
     ready_at: float | None = None
     silence_sender: RealtimeSilenceSender | None = None
     silence_started_at: float = 0.0
+    relay_session_id: str | None = None
+    relay_billing_factor: float = 1.0
+    relay_ended_notified: bool = False
 
 
 class RealtimeSilenceSender:
@@ -258,7 +261,12 @@ def run_stream_session(
         session.ws = active_stream.ws
         session.last_sent_count = 0
         session._attach_relay_feature_usage(active_stream.ws)
-        session._notify_relay_session(loop, "session_connected")
+        session._notify_relay_session(
+            loop,
+            "session_connected",
+            session_id=active_stream.relay_session_id,
+            billing_factor=active_stream.relay_billing_factor,
+        )
 
         if not audio_router.set_target(active_stream.ws):
             disconnect_reason = f"failed to attach audio to {provider_name} stream"
@@ -308,7 +316,12 @@ def run_stream_session(
                             session.last_sent_count = active_stream.sent_count
                             dormant_for_silence = False
                             session._attach_relay_feature_usage(active_stream.ws)
-                            session._notify_relay_session(loop, "session_connected")
+                            session._notify_relay_session(
+                                loop,
+                                "session_connected",
+                                session_id=active_stream.relay_session_id,
+                                billing_factor=active_stream.relay_billing_factor,
+                            )
                             disconnect_reason = "silence sleep resumed"
                             if resume_because_disabled:
                                 print(
@@ -355,6 +368,7 @@ def run_stream_session(
                     if warmup_stream.silence_sender is not None:
                         warmup_stream.silence_sender.stop()
                         warmup_stream.silence_sender = None
+                    session._notify_relay_stream_event(loop, "relay_stream_ended", warmup_stream)
                     hooks.close_stream(warmup_stream)
                     warmup_stream = None
                 if warmup_future is not None:
@@ -373,7 +387,12 @@ def run_stream_session(
                 session.ws = None
                 dormant_for_silence = True
                 session._detach_relay_feature_usage(sleeping_stream.ws)
-                session._notify_relay_session(loop, "session_idle")
+                session._notify_relay_stream_event(loop, "relay_stream_ended", sleeping_stream)
+                session._notify_relay_session(
+                    loop,
+                    "session_idle",
+                    session_id=sleeping_stream.relay_session_id,
+                )
                 sleeping_stream.sent_count = session._finalize_stream_before_rollover(
                     sleeping_stream.ws,
                     sleeping_stream.all_final_tokens,
@@ -409,6 +428,7 @@ def run_stream_session(
                         warmup_future = None
                         warmup_stream.silence_sender.start()
                         warmup_stream.silence_started_at = time.monotonic()
+                        session._notify_relay_stream_event(loop, "relay_stream_started", warmup_stream, warmup=True)
                         print(
                             f"🔁 {provider_name} stream #{warmup_stream.index} is warming with realtime silence; "
                             f"waiting for a quiet audio gap to switch."
@@ -455,6 +475,7 @@ def run_stream_session(
                     warmup_alive = False
 
                 if not warmup_alive:
+                    session._notify_relay_stream_event(loop, "relay_stream_ended", warmup_stream)
                     hooks.close_stream(warmup_stream)
                     warmup_stream = None
                     next_prepare_attempt_at = time.monotonic() + 1.0
@@ -493,6 +514,8 @@ def run_stream_session(
                         current_api_key = active_stream.api_key
                         session.ws = active_stream.ws
                         session.last_sent_count = active_stream.sent_count
+                        session._active_relay_session_id = active_stream.relay_session_id
+                        session._active_relay_billing_factor = active_stream.relay_billing_factor
                         session._attach_relay_feature_usage(active_stream.ws)
 
                         # Finalize old stream in background so main loop
@@ -527,6 +550,7 @@ def run_stream_session(
                         "rolling over..."
                     )
                     audio_router.clear_target(active_stream.ws)
+                    session._notify_relay_stream_event(loop, "relay_stream_ended", active_stream)
                     hooks.close_stream(active_stream, "rollover")
 
                     if warmup_stream is not None:
@@ -538,6 +562,8 @@ def run_stream_session(
                         current_api_key = active_stream.api_key
                         session.ws = active_stream.ws
                         session.last_sent_count = active_stream.sent_count
+                        session._active_relay_session_id = active_stream.relay_session_id
+                        session._active_relay_billing_factor = active_stream.relay_billing_factor
                         if not audio_router.set_target(active_stream.ws):
                             disconnect_reason = f"failed to attach warmed {provider_name} stream after closure"
                             break
@@ -594,7 +620,7 @@ def run_stream_session(
                 print(f"⚠️  Failed to parse {provider_name} response: {error}")
                 continue
 
-            if isinstance(res, dict) and session._hosted_llm.handle_frame(res):
+            if isinstance(res, dict) and session._handle_relay_control_frame(res, loop):
                 continue
 
             active_stream.sent_count, should_end, reason = hooks.process_response(
@@ -616,6 +642,7 @@ def run_stream_session(
                         "rolling over..."
                     )
                     audio_router.clear_target(active_stream.ws)
+                    session._notify_relay_stream_event(loop, "relay_stream_ended", active_stream)
                     hooks.close_stream(active_stream, "rollover")
 
                     if warmup_stream is not None:
@@ -627,6 +654,8 @@ def run_stream_session(
                         current_api_key = active_stream.api_key
                         session.ws = active_stream.ws
                         session.last_sent_count = active_stream.sent_count
+                        session._active_relay_session_id = active_stream.relay_session_id
+                        session._active_relay_billing_factor = active_stream.relay_billing_factor
                         if not audio_router.set_target(active_stream.ws):
                             disconnect_reason = f"failed to attach warmed {provider_name} stream after finish"
                             break
@@ -679,9 +708,12 @@ def run_stream_session(
                 session.stop_event.set()
             close_reason = "user_stop" if stop_requested else "stream_close"
             if warmup_stream is not None:
+                session._notify_relay_stream_event(loop, "relay_stream_ended", warmup_stream)
                 hooks.close_stream(warmup_stream, close_reason)
             if active_stream is not None:
+                session._notify_relay_stream_event(loop, "relay_stream_ended", active_stream)
                 hooks.close_stream(active_stream, close_reason)
+            session._active_relay_session_id = None
             session.stop_event = None
             session.ws = None
         session.thread = None
@@ -691,6 +723,8 @@ def run_stream_session(
                     "type": "session_disconnected",
                     "reason": disconnect_reason,
                 }
+                if active_stream is not None and active_stream.relay_session_id:
+                    disconnect_payload["session_id"] = active_stream.relay_session_id
                 if relay_close is not None:
                     tag, terminal, message = relay_close
                     disconnect_payload["code"] = tag

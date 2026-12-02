@@ -971,7 +971,10 @@ def test_hosted_mode_opens_the_relay_link_and_routes_llm_frames_through_it(monke
     session._start_relay_link()
     session._start_relay_link()
     assert len(links) == 1 and links[0].run_id == session.relay_run_id
-    assert links[0].on_frame == session._hosted_llm.handle_frame
+    handled = []
+    monkeypatch.setattr(session._hosted_llm, "handle_frame", lambda data: handled.append(data) or True)
+    links[0].on_frame({"type": "llm.response", "id": "1"})
+    assert handled == [{"type": "llm.response", "id": "1"}]
 
     session._hosted_llm_send("frame")
     assert links[0].sent == ["frame"]

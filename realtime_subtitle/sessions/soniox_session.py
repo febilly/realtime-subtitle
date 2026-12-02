@@ -1043,6 +1043,8 @@ class SonioxSession(RealtimeSessionBase):
         purpose = " warmup" if warming else ""
         # Read dynamically so a runtime region / relay switch takes effect on the
         # next stream.
+        relay_session_id = None
+        relay_billing_factor = 1.0
         if config.RELAY_MODE:
             # Hosted mode: connect through the subtitle-server relay. The relay
             # injects its own upstream key. The account token is exchanged with
@@ -1054,6 +1056,10 @@ class SonioxSession(RealtimeSessionBase):
                 translation="none" if effective_translation == "none" else None,
                 run_id=self.relay_run_id,
             )
+            relay_session_id = relay_info.get("session_id")
+            if effective_translation == "none":
+                factor = float(getattr(config, "HOSTED_SONIOX_NO_TRANSLATION_FACTOR", 1.0) or 1.0)
+                relay_billing_factor = factor if factor > 0 else 1.0
             relay_headers = relay_info.get("headers") or {}
             connect_kwargs = {}
             if relay_headers:
@@ -1076,6 +1082,8 @@ class SonioxSession(RealtimeSessionBase):
             started_at=time.monotonic(),
             ready_at=time.monotonic(),
             all_final_tokens=[],
+            relay_session_id=relay_session_id,
+            relay_billing_factor=relay_billing_factor,
         )
         if not getattr(self, "_transcript_has_opened_stream", False):
             self._transcript_has_opened_stream = True

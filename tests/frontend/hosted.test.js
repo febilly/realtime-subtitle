@@ -127,6 +127,51 @@ describe('Hosted.Billing metering', () => {
         expect(view.prepaid_balance).toBe(10);
     });
 
+    it('skips expired subscription and LLM pools and applies exact server breakdowns', () => {
+        const nowMs = Date.parse('2026-12-01T12:00:00.000Z');
+        const base = {
+            prepaid_balance: 50,
+            free: { pools: [{ period: 'daily', remaining: 5, max_credits: 5 }] },
+            subscriptions: [
+                { period: 'daily', remaining_credits: 20, quota_credits: 20, expires_at: '2026-12-01T11:00:00.000Z' },
+                { period: 'monthly', remaining_credits: 10, quota_credits: 10, expires_at: '2026-12-31T00:00:00.000Z' },
+            ],
+            llm_subscription: {
+                pools: [
+                    { period: 'daily', remaining: 15, max_credits: 15, expires_at: '2026-12-01T11:00:00.000Z' },
+                    { period: 'monthly', remaining: 4, max_credits: 10, expires_at: '2026-12-31T00:00:00.000Z' },
+                ],
+            },
+        };
+        const view = Billing.currentBalanceView({
+            lastBalanceData: base,
+            estimatedCost: 18,
+            sessionLlmCost: 6,
+            nowMs,
+        });
+        // Free (5) + non-expired sub (10) + prepaid (3) = 18; expired daily sub untouched.
+        expect(view.free.pools[0].remaining).toBe(0);
+        expect(view.subscriptions[0].remaining_credits).toBe(20);
+        expect(view.subscriptions[1].remaining_credits).toBe(0);
+        // Non-expired LLM sub (4) + prepaid (2) = 6; expired daily LLM sub untouched.
+        expect(view.llm_subscription.pools[0].remaining).toBe(15);
+        expect(view.llm_subscription.pools[1].remaining).toBe(0);
+        expect(view.prepaid_balance).toBe(45);
+        expect(Billing.llmSubscriptionTotalRemaining(base, { nowMs })).toBe(4);
+
+        // Authoritative server breakdown deducts each tier directly.
+        const exactView = Billing.currentBalanceView({
+            lastBalanceData: base,
+            sttBreakdown: { freeCredits: { daily: 2 }, subscriptionCredits: 3, prepaidCredits: 1 },
+            llmBreakdown: { prepaidCredits: 2.5, subscriptionCredits: 1.5, unclassifiedCredits: 0 },
+            nowMs,
+        });
+        expect(exactView.free.pools[0].remaining).toBe(3);
+        expect(exactView.subscriptions[1].remaining_credits).toBe(7);
+        expect(exactView.llm_subscription.pools[1].remaining).toBe(2.5);
+        expect(exactView.prepaid_balance).toBe(46.5);
+    });
+
     it('checks all spendable balance sources for exhaustion', () => {
         expect(Billing.isAccountExhausted({ prepaid_balance: 0, free: { pools: [] }, subscriptions: [] })).toBe(true);
         expect(Billing.isAccountExhausted({ prepaid_balance: 0, free: { pools: [{ unlimited: true }] } })).toBe(false);

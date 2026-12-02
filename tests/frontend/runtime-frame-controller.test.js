@@ -10,6 +10,9 @@ const ACTION_NAMES = [
     'openSettings',
     'handleApiKeyFailure',
     'addLlmCost',
+    'handleRelayStreamStarted',
+    'handleRelayStreamEnded',
+    'handleRelayBillingState',
     'setTranslationUiMode',
     'renderTranslationModePicker',
     'showToast',
@@ -45,6 +48,9 @@ describe('RuntimeFrameController frame boundary', () => {
             'ipc_status',
             'error',
             'llm_cost',
+            'relay_stream_started',
+            'relay_stream_ended',
+            'relay_billing_state',
             'translation_mode_fallback',
             'osc_sensitive_filter_triggered',
             'segment_mode_changed',
@@ -129,11 +135,38 @@ describe('RuntimeFrameController direct runtime delegation', () => {
         expect(page.actions.openSettings).not.toHaveBeenCalled();
     });
 
-    it('forwards LLM cost credits to hosted balance', () => {
+    it('forwards LLM cost credits and optional billing breakdown to hosted balance', () => {
         const page = createHarness();
 
         expect(page.controller.handle({ type: 'llm_cost', credits: 1.25 })).toBe(true);
         expect(page.actions.addLlmCost).toHaveBeenCalledWith(1.25);
+
+        expect(page.controller.handle({
+            type: 'llm_cost',
+            credits: 2.5,
+            session_id: 'session_a',
+            prepaid_credits: 0.5,
+            subscription_credits: 2.0,
+        })).toBe(true);
+        expect(page.actions.addLlmCost).toHaveBeenLastCalledWith(2.5, {
+            sessionId: 'session_a',
+            prepaidCredits: 0.5,
+            subscriptionCredits: 2.0,
+        });
+    });
+
+    it('forwards relay stream lifecycle and billing state frames to hosted balance', () => {
+        const page = createHarness();
+        const started = { type: 'relay_stream_started', session_id: 'session_w', warmup: true };
+        const billing = { type: 'relay_billing_state', session_id: 'session_w', stt_credits: 3.5 };
+        const ended = { type: 'relay_stream_ended', session_id: 'session_w' };
+
+        expect(page.controller.handle(started)).toBe(true);
+        expect(page.controller.handle(billing)).toBe(true);
+        expect(page.controller.handle(ended)).toBe(true);
+        expect(page.actions.handleRelayStreamStarted).toHaveBeenCalledWith(started);
+        expect(page.actions.handleRelayBillingState).toHaveBeenCalledWith(billing);
+        expect(page.actions.handleRelayStreamEnded).toHaveBeenCalledWith(ended);
     });
 
     it('shows the OSC filter notice with a Settings action unless suppressed', () => {

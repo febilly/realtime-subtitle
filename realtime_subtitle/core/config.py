@@ -1461,6 +1461,7 @@ def _relay_connect_url(
         params["run_id"] = str(run_id)
     if audio_codec:
         params["audio_codec"] = str(audio_codec)
+    params["billing_sync"] = "1"
     if p != "soniox":
         # Starting on another engine lets the server suggest trying Soniox.
         params["notices"] = ",".join(RELAY_NOTICES_SUPPORTED)

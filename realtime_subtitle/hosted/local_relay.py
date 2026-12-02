@@ -43,6 +43,7 @@ class LocalRelayLink:
         self._run_id = run_id
         self._stop = threading.Event()
         self._ws = None
+        self.session_id: Optional[str] = None
         self._ws_lock = threading.Lock()
         self._send_lock = threading.Lock()
         self._thread: Optional[threading.Thread] = None
@@ -86,6 +87,7 @@ class LocalRelayLink:
             try:
                 info = config.relay_connect_info("local", model=LOCAL_RELAY_MODEL, run_id=self._run_id)
                 headers = info.get("headers") or {}
+                session_id = info.get("session_id")
                 ws = sync_connect(info["url"], additional_headers=headers or None, open_timeout=10)
                 ws.send(json.dumps({"type": "local.start", "model": LOCAL_RELAY_MODEL}))
                 ready = json.loads(ws.recv(timeout=_READY_TIMEOUT_SECONDS))
@@ -96,6 +98,7 @@ class LocalRelayLink:
                         ws.close(1000, "user_stop")
                         return
                     self._ws = ws
+                    self.session_id = str(session_id) if session_id else None
                 failures = 0
                 print("🔗 Hosted relay connected (local recognition)")
                 self._on_state(True, None)

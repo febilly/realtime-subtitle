@@ -125,6 +125,8 @@ class RealtimeSessionBase:
         self.translation_target_lang: str = "en"
         self.relay_run_id: Optional[str] = None
         self._relay_session_active = False
+        self._active_relay_session_id: Optional[str] = None
+        self._active_relay_billing_factor: float = 1.0
         self.last_disconnect_payload: Optional[dict] = None
         self.sample_rate = 16000
         self.chunk_size = self.CHUNK_SIZE
@@ -165,7 +167,7 @@ class RealtimeSessionBase:
         self._suppress_soniox_translation = False
         # Hosted (relay) LLM transport: LLM calls ride the STT relay socket.
         self._hosted_llm = HostedLlmTransport()
-        self._hosted_llm.on_credits = self._on_hosted_llm_credits
+        self._hosted_llm.on_llm_cost = self._on_hosted_llm_cost
         self._hosted_llm.on_disabled = self._on_hosted_llm_disabled
 
         try:
@@ -1278,12 +1280,59 @@ class RealtimeSessionBase:
     def _on_hosted_llm_credits(self, credits: float) -> None:
         """Relay reported credits for a hosted LLM request; forward to the UI so
         it can fold the cost into the running session total."""
-        if not self.loop:
+        self._on_hosted_llm_cost({"credits": float(credits)})
+
+    def _on_hosted_llm_cost(self, payload: dict) -> None:
+        """Relay reported credits (and optional prepaid/subscription breakdown)
+        for a hosted LLM request; forward to the UI."""
+        if not self.loop or not isinstance(payload, dict):
             return
+        credits = payload.get("credits")
+        if not isinstance(credits, (int, float)) or credits <= 0:
+            return
+        frame = {"type": "llm_cost", "credits": float(credits)}
+        if self._active_relay_session_id:
+            frame["session_id"] = self._active_relay_session_id
+        if isinstance(payload.get("prepaid_credits"), (int, float)):
+            frame["prepaid_credits"] = max(0.0, float(payload["prepaid_credits"]))
+        if isinstance(payload.get("subscription_credits"), (int, float)):
+            frame["subscription_credits"] = max(0.0, float(payload["subscription_credits"]))
         try:
-            self.loop.create_task(self.broadcast_callback({"type": "llm_cost", "credits": float(credits)}))
+            self.loop.create_task(self.broadcast_callback(frame))
         except Exception:
             pass
+
+    def _handle_relay_control_frame(self, data: dict, loop: asyncio.AbstractEventLoop | None = None) -> bool:
+        """Consume relay-injected control frames (billing.state, llm.*) before
+        provider STT parsing."""
+        if not isinstance(data, dict):
+            return False
+        if data.get("type") == "billing.state":
+            target_loop = loop or self.loop
+            if target_loop is not None and not target_loop.is_closed():
+                frame = {
+                    "type": "relay_billing_state",
+                    "session_id": data.get("session_id") or self._active_relay_session_id,
+                    "duration_seconds": data.get("duration_seconds", 0),
+                    "price_per_second": data.get("price_per_second", 0),
+                    "stt_credits": data.get("stt_credits", 0),
+                    "stt_free_credits": data.get("stt_free_credits") or {},
+                    "stt_subscription_credits": data.get("stt_subscription_credits", 0),
+                    "stt_prepaid_credits": data.get("stt_prepaid_credits", 0),
+                    "llm_credits": data.get("llm_credits", 0),
+                    "llm_prepaid_credits": data.get("llm_prepaid_credits", 0),
+                    "llm_subscription_credits": data.get("llm_subscription_credits", 0),
+                    "final": bool(data.get("final", False)),
+                }
+                try:
+                    asyncio.run_coroutine_threadsafe(
+                        self.broadcast_callback(frame),
+                        target_loop,
+                    )
+                except Exception:
+                    pass
+            return True
+        return self._hosted_llm.handle_frame(data)
 
     def _on_hosted_llm_disabled(self, reason: str) -> None:
         """Prepaid exhausted: disable LLM refinement and tell the UI where to land.
@@ -1428,6 +1477,9 @@ class RealtimeSessionBase:
                 print(f"⚠️  Failed to parse {self.PROVIDER_NAME} warmup response: {error}")
                 continue
 
+            if isinstance(res, dict) and self._handle_relay_control_frame(res, self.loop):
+                continue
+
             if self._warmup_response_ends_stream(stream, res):
                 return False
 
@@ -1520,7 +1572,11 @@ class RealtimeSessionBase:
                 old_stream.sent_count,
                 loop,
             )
+            self._notify_relay_stream_event(loop, "relay_stream_ended", old_stream)
             self._close_stream_state(old_stream, "rollover")
+            self._active_relay_session_id = replacement_stream.relay_session_id
+            self._active_relay_billing_factor = replacement_stream.relay_billing_factor
+            self._notify_relay_stream_event(loop, "relay_stream_started", replacement_stream, warmup=False)
             return replacement_stream, next_api_key, next_stream_index
         except Exception as error:
             if replacement_stream is not None:
@@ -1563,7 +1619,7 @@ class RealtimeSessionBase:
                 print(f"⚠️  Failed to parse {self.PROVIDER_NAME} finalization response: {error}")
                 continue
 
-            if isinstance(res, dict) and self._hosted_llm.handle_frame(res):
+            if isinstance(res, dict) and self._handle_relay_control_frame(res, loop):
                 continue
 
             sent_count, should_end, _reason = self._process_stream_response(
@@ -1589,6 +1645,7 @@ class RealtimeSessionBase:
             )
         except Exception as error:
             print(f"⚠️  Error finalizing old stream #{old_stream.index}: {error}")
+        self._notify_relay_stream_event(loop, "relay_stream_ended", old_stream)
         self._close_stream_state(old_stream, "rollover")
 
     def _broadcast_preserve_existing_subtitles(self, loop: asyncio.AbstractEventLoop) -> None:
@@ -1620,7 +1677,54 @@ class RealtimeSessionBase:
         if reporter is not None:
             reporter.detach_stream(ws)
 
-    def _notify_relay_session(self, loop: asyncio.AbstractEventLoop, event: str) -> None:
+    def _notify_relay_stream_event(
+        self,
+        loop: asyncio.AbstractEventLoop | None,
+        event: str,
+        stream: _StreamState | None,
+        *,
+        warmup: bool = False,
+    ) -> None:
+        """Notify the frontend when an individual relay stream starts or ends
+        (e.g. rollover warmup overlap or stream close before D1 finalization)."""
+        import realtime_subtitle.core.config as live_config
+
+        if not getattr(live_config, "RELAY_MODE", False) or stream is None:
+            return
+        session_id = getattr(stream, "relay_session_id", None)
+        if not session_id:
+            return
+        if event == "relay_stream_ended":
+            if getattr(stream, "relay_ended_notified", False):
+                return
+            stream.relay_ended_notified = True
+        target_loop = loop or self.loop
+        if target_loop is None or target_loop.is_closed():
+            return
+        frame = {
+            "type": event,
+            "session_id": session_id,
+            "provider": getattr(live_config, "TRANSLATION_PROVIDER", self.PROVIDER_NAME.lower()),
+            "billing_factor": float(getattr(stream, "relay_billing_factor", 1.0)),
+        }
+        if event == "relay_stream_started":
+            frame["warmup"] = bool(warmup)
+        try:
+            asyncio.run_coroutine_threadsafe(
+                self.broadcast_callback(frame),
+                target_loop,
+            )
+        except Exception as error:
+            print(f"⚠️  Failed to notify clients about {event}: {error}")
+
+    def _notify_relay_session(
+        self,
+        loop: asyncio.AbstractEventLoop,
+        event: str,
+        *,
+        session_id: Optional[str] = None,
+        billing_factor: Optional[float] = None,
+    ) -> None:
         """Tell clients when the billed relay link goes live/idle.
 
         The frontend "this session" cost meter only counts while we are
@@ -1632,9 +1736,23 @@ class RealtimeSessionBase:
         if not getattr(live_config, "RELAY_MODE", False):
             return
         self._relay_session_active = (event == "session_connected")
+        if event == "session_connected":
+            self._active_relay_session_id = session_id
+            if isinstance(billing_factor, (int, float)):
+                self._active_relay_billing_factor = float(billing_factor)
+        else:
+            if session_id is None or self._active_relay_session_id == session_id:
+                self._active_relay_session_id = None
+        payload = {"type": event}
+        if session_id:
+            payload["session_id"] = session_id
+        if event == "session_connected":
+            payload["provider"] = getattr(live_config, "TRANSLATION_PROVIDER", self.PROVIDER_NAME.lower())
+            if isinstance(billing_factor, (int, float)):
+                payload["billing_factor"] = float(billing_factor)
         try:
             asyncio.run_coroutine_threadsafe(
-                self.broadcast_callback({"type": event}),
+                self.broadcast_callback(payload),
                 loop,
             )
         except Exception as error:

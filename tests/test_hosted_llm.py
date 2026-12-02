@@ -208,3 +208,88 @@ async def test_reset_fails_pending_future_and_reenables_transport():
         await future
     assert transport.disabled is False
     assert transport._pending == {}
+
+
+def test_on_llm_cost_forwards_server_billing_breakdown(monkeypatch):
+    transport = hosted_llm.HostedLlmTransport()
+    cost_events = []
+    transport.on_llm_cost = cost_events.append
+    monkeypatch.setattr(hosted_llm, "log_event", MagicMock())
+
+    transport._dispatch(
+        {
+            "type": "llm.response",
+            "id": "r-sub",
+            "content": "translated",
+            "credits": 2.5,
+            "billing": {"prepaid_credits": 0.5, "subscription_credits": 2.0},
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+        }
+    )
+    transport._dispatch(
+        {
+            "type": "llm.response",
+            "id": "r-legacy",
+            "content": "legacy",
+            "credits": 1.0,
+            "usage": {"prompt_tokens": 4, "completion_tokens": 2},
+        }
+    )
+
+    assert cost_events == [
+        {"credits": 2.5, "prepaid_credits": 0.5, "subscription_credits": 2.0},
+        {"credits": 1.0},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_realtime_session_handles_billing_state_control_frame():
+    from realtime_subtitle.sessions.realtime_session_base import RealtimeSessionBase
+
+    broadcasts = []
+
+    async def broadcast(frame):
+        broadcasts.append(frame)
+
+    session = RealtimeSessionBase(MagicMock(), broadcast)
+    session.loop = asyncio.get_running_loop()
+    session._active_relay_session_id = "session_abc"
+
+    consumed = session._handle_relay_control_frame(
+        {
+            "type": "billing.state",
+            "session_id": "session_abc",
+            "duration_seconds": 15.0,
+            "price_per_second": 0.67,
+            "stt_credits": 10.05,
+            "stt_free_credits": {"daily": 5.0},
+            "stt_subscription_credits": 0.0,
+            "stt_prepaid_credits": 5.05,
+            "llm_credits": 1.25,
+            "llm_prepaid_credits": 0.25,
+            "llm_subscription_credits": 1.0,
+            "final": False,
+        },
+        session.loop,
+    )
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+
+    assert consumed is True
+    assert broadcasts == [
+        {
+            "type": "relay_billing_state",
+            "session_id": "session_abc",
+            "duration_seconds": 15.0,
+            "price_per_second": 0.67,
+            "stt_credits": 10.05,
+            "stt_free_credits": {"daily": 5.0},
+            "stt_subscription_credits": 0.0,
+            "stt_prepaid_credits": 5.05,
+            "llm_credits": 1.25,
+            "llm_prepaid_credits": 0.25,
+            "llm_subscription_credits": 1.0,
+            "final": False,
+        }
+    ]
+    assert session._handle_relay_control_frame({"tokens": []}, session.loop) is False

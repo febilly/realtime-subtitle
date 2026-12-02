@@ -455,8 +455,8 @@ const hostedPorts = {
     updateBalanceBarVisibility: () => hostedBalance.updateBalanceBarVisibility(),
     fetchBalance: (options = {}) => hostedBalance.fetchBalance(options),
     freePoolsSummary: (pools) => hostedBalance.freePoolsSummary(pools),
-    sessionCostResume: () => hostedBalance.sessionCostResume(),
-    sessionCostPause: () => hostedBalance.sessionCostPause(),
+    sessionCostResume: (frame) => hostedBalance.sessionCostResume(frame),
+    sessionCostPause: (frame) => hostedBalance.sessionCostPause(frame),
     sessionCostReset: () => hostedBalance.sessionCostReset(),
 };
 const { safeHttpUrl } = SettingsStore;
@@ -1257,7 +1257,10 @@ const runtimeFrameController = RuntimeFrameController.create({
         displayErrorMessage,
         openSettings: (options) => settingsFlowController.open(options),
         handleApiKeyFailure,
-        addLlmCost: (credits) => hostedBalance.addLlmCost(credits),
+        addLlmCost: (credits, details) => hostedBalance.addLlmCost(credits, details),
+        handleRelayStreamStarted: (frame) => hostedBalance.handleRelayStreamStarted(frame),
+        handleRelayStreamEnded: (frame) => hostedBalance.handleRelayStreamEnded(frame),
+        handleRelayBillingState: (frame) => hostedBalance.handleRelayBillingState(frame),
         setTranslationUiMode: controlPorts.setTranslationUiMode,
         renderTranslationModePicker: settingsPorts.renderTranslationModePicker,
         showToast,

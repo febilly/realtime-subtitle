@@ -79,6 +79,12 @@
         return pools.some((pool) => pool.unlimited || Number(pool.remaining || 0) > 0);
     }
 
+    function isPoolExpired(pool, nowMs = Date.now()) {
+        if (!pool || !pool.expires_at) return false;
+        const expiryMs = Date.parse(pool.expires_at);
+        return Number.isFinite(expiryMs) && expiryMs <= nowMs;
+    }
+
     function subscriptionPools(data) {
         return data && Array.isArray(data.subscriptions) ? data.subscriptions : [];
     }
@@ -86,6 +92,30 @@
     function llmSubscriptionPools(data) {
         const value = data && data.llm_subscription;
         return value && Array.isArray(value.pools) ? value.pools : [];
+    }
+
+    function llmSubscriptionIsUnlimited(pool) {
+        return !!pool
+            && (pool.unlimited === true
+                || pool.remaining === null
+                || Number(pool.max_credits) < 0);
+    }
+
+    function llmSubscriptionRemaining(pool, nowMs = Date.now()) {
+        if (!pool || isPoolExpired(pool, nowMs)) return 0;
+        if (llmSubscriptionIsUnlimited(pool)) return Infinity;
+        return Math.max(0, Number(pool.remaining || 0));
+    }
+
+    function llmSubscriptionTotalRemaining(data, { nowMs = Date.now() } = {}) {
+        if (!data) return 0;
+        let total = 0;
+        for (const pool of llmSubscriptionPools(data)) {
+            const remaining = llmSubscriptionRemaining(pool, nowMs);
+            if (!Number.isFinite(remaining)) return Infinity;
+            total += remaining;
+        }
+        return total;
     }
 
     /**
@@ -188,11 +218,63 @@
      * session has spent before the next poll: free pools, then subscription
      * quota, then the prepaid balance. Skipping the middle tier would show the
      * balance draining while a subscription is in fact paying.
+     *
+     * When `options.breakdown` is supplied (from authoritative server
+     * `billing.state` frames), each tier is deducted directly instead of
+     * guessing the split.
      */
-    function applyEstimatedDeduction(data, estimatedCost) {
+    function applyEstimatedDeduction(data, estimatedCost, options = {}) {
         if (!data) return data;
-        let remaining = Math.max(0, Number(estimatedCost) || 0);
+        const nowMs = Number.isFinite(Number(options && options.nowMs)) ? Number(options.nowMs) : Date.now();
+        const breakdown = options && options.breakdown && typeof options.breakdown === 'object'
+            ? options.breakdown
+            : null;
         const output = Object.assign({}, data);
+
+        if (breakdown) {
+            const freeByPeriod = breakdown.freeCredits && typeof breakdown.freeCredits === 'object'
+                ? breakdown.freeCredits
+                : {};
+            if (data.free && Array.isArray(data.free.pools)) {
+                const pools = data.free.pools.map((pool) => {
+                    const next = Object.assign({}, pool);
+                    if (next.unlimited) return next;
+                    const spent = Math.max(0, Number(freeByPeriod[next.period] || 0));
+                    if (spent > 0) {
+                        next.remaining = Math.max(0, Number(next.remaining || 0) - spent);
+                    }
+                    return next;
+                });
+                output.free = Object.assign({}, data.free, { pools });
+            }
+            let subRemaining = Math.max(0, Number(breakdown.subscriptionCredits || 0));
+            if (Array.isArray(data.subscriptions)) {
+                const pools = data.subscriptions.map((pool) => Object.assign({}, pool));
+                for (const pool of pools) {
+                    if (subRemaining <= 0) break;
+                    if (isPoolExpired(pool, nowMs)) continue;
+                    if (subscriptionIsUnlimited(pool)) {
+                        subRemaining = 0;
+                        break;
+                    }
+                    const available = Math.max(0, Number(pool.remaining_credits || 0));
+                    const taken = Math.min(available, subRemaining);
+                    if (taken > 0) {
+                        pool.remaining_credits = available - taken;
+                        subRemaining -= taken;
+                    }
+                }
+                output.subscriptions = pools;
+            }
+            const prepaidSpent = Math.max(0, Number(breakdown.prepaidCredits || 0));
+            if (prepaidSpent > 0) {
+                const prepaid = Math.max(0, Number(data.prepaid_balance || 0));
+                output.prepaid_balance = Math.max(0, prepaid - prepaidSpent);
+            }
+            return output;
+        }
+
+        let remaining = Math.max(0, Number(estimatedCost) || 0);
         if (data.free && Array.isArray(data.free.pools)) {
             const pools = data.free.pools.map((pool) => Object.assign({}, pool));
             for (const pool of pools) {
@@ -214,6 +296,7 @@
             const pools = data.subscriptions.map((pool) => Object.assign({}, pool));
             for (const pool of pools) {
                 if (remaining <= 0) break;
+                if (isPoolExpired(pool, nowMs)) continue;
                 if (subscriptionIsUnlimited(pool)) {
                     remaining = 0;
                     break;
@@ -234,13 +317,56 @@
         return output;
     }
 
-    function applyEstimatedLlmDeduction(data, estimatedCost) {
+    function applyEstimatedLlmDeduction(data, estimatedCost, options = {}) {
         if (!data) return data;
-        let remaining = Math.max(0, Number(estimatedCost) || 0);
+        const nowMs = Number.isFinite(Number(options && options.nowMs)) ? Number(options.nowMs) : Date.now();
+        const breakdown = options && options.breakdown && typeof options.breakdown === 'object'
+            ? options.breakdown
+            : null;
         const pools = llmSubscriptionPools(data).map((pool) => Object.assign({}, pool));
+
+        if (breakdown) {
+            let subRemaining = Math.max(0, Number(breakdown.subscriptionCredits || 0));
+            for (const pool of pools) {
+                if (subRemaining <= 0) break;
+                if (isPoolExpired(pool, nowMs)) continue;
+                if (llmSubscriptionIsUnlimited(pool)) {
+                    subRemaining = 0;
+                    break;
+                }
+                const available = Math.max(0, Number(pool.remaining || 0));
+                const taken = Math.min(available, subRemaining);
+                pool.remaining = available - taken;
+                subRemaining -= taken;
+            }
+            const prepaidSpent = Math.max(0, Number(breakdown.prepaidCredits || 0));
+            let unclassified = Math.max(0, Number(breakdown.unclassifiedCredits || 0));
+            if (unclassified > 0) {
+                for (const pool of pools) {
+                    if (unclassified <= 0) break;
+                    if (isPoolExpired(pool, nowMs)) continue;
+                    if (llmSubscriptionIsUnlimited(pool)) {
+                        unclassified = 0;
+                        break;
+                    }
+                    const available = Math.max(0, Number(pool.remaining || 0));
+                    const taken = Math.min(available, unclassified);
+                    pool.remaining = available - taken;
+                    unclassified -= taken;
+                }
+            }
+            return {
+                ...data,
+                llm_subscription: { ...(data.llm_subscription || {}), pools },
+                prepaid_balance: Math.max(0, Number(data.prepaid_balance || 0) - prepaidSpent - unclassified),
+            };
+        }
+
+        let remaining = Math.max(0, Number(estimatedCost) || 0);
         for (const pool of pools) {
             if (remaining <= 0) break;
-            if (pool.unlimited || Number(pool.max_credits) < 0) {
+            if (isPoolExpired(pool, nowMs)) continue;
+            if (llmSubscriptionIsUnlimited(pool)) {
                 remaining = 0;
                 break;
             }
@@ -260,12 +386,23 @@
         balanceBaseline,
         lastBalanceData,
         estimatedCost = 0,
+        sttBreakdown = null,
         sessionLlmCost = 0,
+        llmBreakdown = null,
+        nowMs,
     } = {}) {
         const base = balanceBaseline || lastBalanceData;
         if (!base) return null;
-        const view = applyEstimatedDeduction(base, estimatedCost);
-        return sessionLlmCost > 0 ? applyEstimatedLlmDeduction(view, sessionLlmCost) : view;
+        const view = applyEstimatedDeduction(base, estimatedCost, { nowMs, breakdown: sttBreakdown });
+        const hasLlm = sessionLlmCost > 0
+            || (llmBreakdown && (
+                Number(llmBreakdown.prepaidCredits || 0) > 0
+                || Number(llmBreakdown.subscriptionCredits || 0) > 0
+                || Number(llmBreakdown.unclassifiedCredits || 0) > 0
+            ));
+        return hasLlm
+            ? applyEstimatedLlmDeduction(view, sessionLlmCost, { nowMs, breakdown: llmBreakdown })
+            : view;
     }
 
     function formatSessionCost(cost, pricePerSecond) {
@@ -309,15 +446,15 @@
         function handleSessionFrame(frame) {
             const type = frame && frame.type;
             if (type === 'recognition_paused') {
-                if (frame.paused) call('sessionCostPause');
+                if (frame.paused) call('sessionCostPause', frame);
                 return true;
             }
             if (type === 'session_connected') {
-                if (!call('isPaused')) call('sessionCostResume');
+                if (!call('isPaused')) call('sessionCostResume', frame);
                 return true;
             }
             if (type === 'session_idle' || type === 'session_disconnected') {
-                call('sessionCostPause');
+                call('sessionCostPause', frame);
                 return true;
             }
             return false;
@@ -334,8 +471,12 @@
         hasPositiveCredits,
         hasUsableFreePool,
         hasUsableSubscription,
+        isPoolExpired,
         subscriptionIsUnlimited,
         subscriptionRemaining,
+        llmSubscriptionIsUnlimited,
+        llmSubscriptionRemaining,
+        llmSubscriptionTotalRemaining,
         isAccountExhausted,
         isBalanceLow,
         balanceTotalRemaining,
@@ -344,6 +485,7 @@
         effectivePricePerSecond,
         estimatedSessionCost,
         applyEstimatedDeduction,
+        applyEstimatedLlmDeduction,
         currentBalanceView,
         formatSessionCost,
     };

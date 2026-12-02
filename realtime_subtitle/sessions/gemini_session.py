@@ -626,6 +626,8 @@ class GeminiSession(RealtimeSessionBase):
             started_at=time.monotonic(),
             ready_at=time.monotonic(),
             all_final_tokens=[],
+            relay_session_id=getattr(ws, "relay_session_id", None),
+            relay_billing_factor=1.0,
         )
         print(f"Session started ({label}{purpose}).")
         return state

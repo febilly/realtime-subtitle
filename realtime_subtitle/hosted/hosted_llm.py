@@ -61,6 +61,9 @@ class HostedLlmTransport:
         self._total_credits = 0.0
         # Called (on the event loop thread) with the credits a request consumed.
         self.on_credits: Optional[Callable[[float], None]] = None
+        # Called (on the event loop thread) with full billing details for a
+        # request: {"credits": float, "prepaid_credits"?: float, "subscription_credits"?: float}.
+        self.on_llm_cost: Optional[Callable[[Dict[str, Any]], None]] = None
         # Called (on the event loop thread) when the relay disables hosted LLM.
         self.on_disabled: Optional[Callable[[str], None]] = None
 
@@ -121,11 +124,26 @@ class HostedLlmTransport:
             # totals shown in the console and the balance estimate.
             self._log_response(rid, data, late=fut is None)
             credits = data.get("credits")
-            if isinstance(credits, (int, float)) and credits > 0 and callable(self.on_credits):
-                try:
-                    self.on_credits(float(credits))
-                except Exception:
-                    pass
+            if isinstance(credits, (int, float)) and credits > 0:
+                if callable(self.on_credits):
+                    try:
+                        self.on_credits(float(credits))
+                    except Exception:
+                        pass
+                if callable(self.on_llm_cost):
+                    cost_payload: Dict[str, Any] = {"credits": float(credits)}
+                    billing = data.get("billing")
+                    if isinstance(billing, dict):
+                        prepaid = billing.get("prepaid_credits")
+                        subscription = billing.get("subscription_credits")
+                        if isinstance(prepaid, (int, float)):
+                            cost_payload["prepaid_credits"] = max(0.0, float(prepaid))
+                        if isinstance(subscription, (int, float)):
+                            cost_payload["subscription_credits"] = max(0.0, float(subscription))
+                    try:
+                        self.on_llm_cost(cost_payload)
+                    except Exception:
+                        pass
             if fut is not None and not fut.done():
                 fut.set_result(str(data.get("content") or ""))
         elif frame_type == "llm.error":

@@ -3,6 +3,12 @@
 
     const ACTIVE_POLL_MS = 45 * 1000;
     const IDLE_POLL_MS = 5 * 60 * 1000;
+    // Short backoff sequence after a relay stream closes so D1 finalization is
+    // reflected promptly without hammering the server.
+    const SETTLEMENT_RETRY_DELAYS_MS = Object.freeze([500, 1500, 3000, 5000, 8000, 12000]);
+    // Fallback grace window when talking to an older server that does not
+    // return `unsettled_session_ids` in /billing/summary.
+    const LEGACY_SETTLE_GRACE_MS = 12 * 1000;
     // Offer a top-up while there is still enough left to finish a conversation.
     // Waiting for the balance to hit zero only tells the user once the session
     // has already been cut off.
@@ -19,6 +25,8 @@
         const now = typeof options.now === 'function' ? options.now : () => Date.now();
         const setIntervalRef = options.setInterval || root.setInterval.bind(root);
         const clearIntervalRef = options.clearInterval || root.clearInterval.bind(root);
+        const setTimeoutRef = options.setTimeout || root.setTimeout.bind(root);
+        const clearTimeoutRef = options.clearTimeout || root.clearTimeout.bind(root);
         const getRuntimeState = typeof options.getRuntimeState === 'function'
             ? options.getRuntimeState
             : () => ({});
@@ -42,16 +50,40 @@
 
         let balancePollTimer = null;
         let balancePollIntervalMs = 0;
+        let settlementTimer = null;
+        let settlementRetryIndex = 0;
         let sessionCostTimer = null;
+        let fetchSeq = 0;
+        let latestAppliedFetchSeq = 0;
+
+        // Run-level ("This session") display state, accumulated piecewise so
+        // switching translation mode or rate never rewrites historical cost.
         let sessionAccumMs = 0;
         let sessionRunSince = null;
+        let sessionAccruedSttCost = 0;
+        let sessionSegmentRate = 0;
         let pricePerSecond = 0;
+        let priceLoaded = false;
+        let sessionLlmCost = 0;
+        let sessionHadLlmCost = false;
+        const runStreamIds = new Set();
+        let runSettledSttCost = 0;
+
+        // Server balance snapshot & unsettled stream ledger.
         let lastBalanceData = null;
         let balanceBaseline = null;
         let balanceBaselineSttCost = 0;
         let balanceBaselineLlmCost = 0;
-        let sessionLlmCost = 0;
-        let sessionHadLlmCost = false;
+        let legacyLlmPrepaid = 0;
+        let legacyLlmSubscription = 0;
+        let legacyLlmUnclassified = 0;
+        let legacyPendingHold = null;
+
+        // Keyed by server public session_id: every open or closing-unsettled
+        // relay stream owned by this client.
+        const trackedStreams = new Map();
+        let activePrimaryStreamId = null;
+
         let firstRedeemBonusCredits = 0;
         let firstRedeemBonusEligible = false;
         let initialized = false;
@@ -105,7 +137,7 @@
 
         function setText(id, value) {
             const element = documentRef && documentRef.getElementById(id);
-            if (element) element.textContent = value;
+            if (element && element.textContent !== value) element.textContent = value;
         }
 
         function formatCredits(value) {
@@ -118,12 +150,57 @@
                 && (!!current.backendLoggedIn || !!current.hasToken);
         }
 
+        function hasActiveTrackedStream() {
+            for (const stream of trackedStreams.values()) {
+                if (stream.active) return true;
+            }
+            return false;
+        }
+
+        function hasClosingTrackedStream() {
+            for (const stream of trackedStreams.values()) {
+                if (!stream.active) return true;
+            }
+            return false;
+        }
+
         function balanceIsMetering() {
-            return sessionRunSince != null;
+            return sessionRunSince != null || hasActiveTrackedStream();
         }
 
         function desiredBalancePollMs() {
             return balanceIsMetering() ? ACTIVE_POLL_MS : IDLE_POLL_MS;
+        }
+
+        function cancelSettlementPoll() {
+            if (settlementTimer) {
+                clearTimeoutRef(settlementTimer);
+                settlementTimer = null;
+            }
+            settlementRetryIndex = 0;
+        }
+
+        function scheduleSettlementPoll(resetBackoff = false) {
+            if (!balanceBarShouldShow()) {
+                cancelSettlementPoll();
+                return;
+            }
+            if (resetBackoff) {
+                if (settlementTimer) {
+                    clearTimeoutRef(settlementTimer);
+                    settlementTimer = null;
+                }
+                settlementRetryIndex = 0;
+            }
+            if (settlementTimer) return;
+            if (settlementRetryIndex >= SETTLEMENT_RETRY_DELAYS_MS.length) return;
+            const delayMs = SETTLEMENT_RETRY_DELAYS_MS[settlementRetryIndex];
+            settlementRetryIndex += 1;
+            settlementTimer = setTimeoutRef(() => {
+                settlementTimer = null;
+                if (!hasClosingTrackedStream() && !legacyPendingHold) return;
+                void fetchBalance();
+            }, delayMs);
         }
 
         function startBalancePolling({ immediate = true } = {}) {
@@ -149,6 +226,18 @@
                 balancePollTimer = null;
             }
             balancePollIntervalMs = 0;
+            cancelSettlementPoll();
+        }
+
+        function ensureSessionCostTimer() {
+            if (balanceIsMetering()) {
+                if (!sessionCostTimer) {
+                    sessionCostTimer = setIntervalRef(renderBalanceView, 1000);
+                }
+            } else if (sessionCostTimer) {
+                clearIntervalRef(sessionCostTimer);
+                sessionCostTimer = null;
+            }
         }
 
         function updateBalanceBarVisibility() {
@@ -192,22 +281,58 @@
             });
         }
 
-        function renderFreePools(container, pools) {
+        function renderBalanceItems(container, entries) {
             if (!container) return;
+            const count = entries.length;
+            if (count === 0) {
+                if (container.childNodes.length > 0) container.innerHTML = '';
+                return;
+            }
+            const existing = container.children;
+            const canReuse = existing.length === count && Array.from(existing).every((el) => (
+                el.className === 'balance-item'
+                && el.children.length === 2
+                && el.children[0].className === 'balance-label'
+                && el.children[1].className === 'balance-value'
+            ));
+            if (canReuse) {
+                for (let index = 0; index < count; index += 1) {
+                    const labelEl = existing[index].children[0];
+                    const valueEl = existing[index].children[1];
+                    if (labelEl.textContent !== entries[index].label) {
+                        labelEl.textContent = entries[index].label;
+                    }
+                    if (valueEl.textContent !== entries[index].value) {
+                        valueEl.textContent = entries[index].value;
+                    }
+                }
+                return;
+            }
             container.innerHTML = '';
-            if (!Array.isArray(pools) || !pools.length) return;
-            for (const pool of pools) {
+            for (const entry of entries) {
                 const item = documentRef.createElement('span');
                 item.className = 'balance-item';
                 const label = documentRef.createElement('span');
                 label.className = 'balance-label';
-                label.textContent = freePoolLabel(pool.period);
+                label.textContent = entry.label;
                 const value = documentRef.createElement('span');
                 value.className = 'balance-value';
-                value.textContent = freePoolValue(pool);
+                value.textContent = entry.value;
                 item.append(label, value);
                 container.appendChild(item);
             }
+        }
+
+        function renderFreePools(container, pools) {
+            if (!container) return;
+            if (!Array.isArray(pools) || !pools.length) {
+                renderBalanceItems(container, []);
+                return;
+            }
+            renderBalanceItems(container, pools.map((pool) => ({
+                label: freePoolLabel(pool.period),
+                value: freePoolValue(pool),
+            })));
         }
 
         function subscriptionPoolLabel(period) {
@@ -238,35 +363,34 @@
          */
         function renderSubscriptionPools(container, pools, { detailed = false, llm = false } = {}) {
             if (!container) return;
-            container.innerHTML = '';
-            if (!Array.isArray(pools) || !pools.length) return;
-            for (const pool of pools) {
-                const item = documentRef.createElement('span');
-                item.className = 'balance-item';
-                const label = documentRef.createElement('span');
-                label.className = 'balance-label';
+            if (!Array.isArray(pools) || !pools.length) {
+                renderBalanceItems(container, []);
+                return;
+            }
+            renderBalanceItems(container, pools.map((pool) => {
                 const periodLabel = llm
                     ? `LLM ${subscriptionPoolLabel(pool.period)}`
                     : subscriptionPoolLabel(pool.period);
-                label.textContent = detailed && pool.plan_name
+                const label = detailed && pool.plan_name
                     ? `${root.ContentI18n ? root.ContentI18n.localizedField(pool, 'plan_name', (root.I18N || {}).lang || 'en') : pool.plan_name} · ${periodLabel}`
                     : periodLabel;
-                const value = documentRef.createElement('span');
-                value.className = 'balance-value';
                 const expiry = detailed ? formatExpiry(pool.expires_at) : '';
                 const poolValue = llm
-                    ? ((pool.unlimited || Number(pool.max_credits) < 0)
+                    ? ((Billing.llmSubscriptionIsUnlimited
+                        ? Billing.llmSubscriptionIsUnlimited(pool)
+                        : (pool.unlimited || Number(pool.max_credits) < 0))
                         ? t('balance_free_unlimited')
                         : t('balance_free_remaining', {
                             remaining: formatCredits(pool.remaining), cap: formatCredits(pool.max_credits),
                         }))
                     : subscriptionPoolValue(pool);
-                value.textContent = expiry
-                    ? `${poolValue} (${t('balance_subscription_expires', { date: expiry })})`
-                    : poolValue;
-                item.append(label, value);
-                container.appendChild(item);
-            }
+                return {
+                    label,
+                    value: expiry
+                        ? `${poolValue} (${t('balance_subscription_expires', { date: expiry })})`
+                        : poolValue,
+                };
+            }));
         }
 
         function sttRateMultiplier() {
@@ -283,18 +407,138 @@
             return Billing.effectivePricePerSecond(pricePerSecond, sttRateMultiplier());
         }
 
-        function sessionElapsedMs() {
-            let total = sessionAccumMs;
-            if (sessionRunSince != null) total += now() - sessionRunSince;
+        function streamRate(stream) {
+            if (stream.serverPricePerSecond != null && Number.isFinite(stream.serverPricePerSecond)) {
+                return Math.max(0, stream.serverPricePerSecond);
+            }
+            if (stream.provider === 'local') return 0;
+            const factor = Number.isFinite(stream.billingFactor) && stream.billingFactor >= 0
+                ? stream.billingFactor
+                : sttRateMultiplier();
+            return Math.max(0, Billing.effectivePricePerSecond(pricePerSecond, factor));
+        }
+
+        function commitRunSegment(atMs = now()) {
+            if (sessionRunSince == null) return;
+            const elapsed = Math.max(0, atMs - sessionRunSince);
+            if (elapsed > 0) {
+                sessionAccumMs += elapsed;
+                sessionAccruedSttCost += (elapsed / 1000) * Math.max(0, sessionSegmentRate);
+                sessionRunSince = atMs;
+            }
+        }
+
+        function commitStreamSegment(stream, atMs = now()) {
+            if (!stream || stream.segmentStartMs == null) return;
+            const elapsed = Math.max(0, atMs - stream.segmentStartMs);
+            if (elapsed > 0) {
+                stream.accruedSttCost += (elapsed / 1000) * Math.max(0, stream.segmentRate);
+                stream.segmentStartMs = atMs;
+            }
+        }
+
+        function syncPiecewiseRate(atMs = now()) {
+            const nextRate = Math.max(0, effectivePricePerSecond());
+            if (sessionRunSince != null) {
+                if (!priceLoaded && sessionSegmentRate === 0 && nextRate > 0) {
+                    sessionSegmentRate = nextRate;
+                } else if (Math.abs(nextRate - sessionSegmentRate) > 1e-12) {
+                    commitRunSegment(atMs);
+                    sessionSegmentRate = nextRate;
+                }
+            }
+            for (const stream of trackedStreams.values()) {
+                if (!stream.active || stream.segmentStartMs == null) continue;
+                const desired = streamRate(stream);
+                if (!stream.rateLocked && stream.segmentRate === 0 && desired > 0) {
+                    stream.segmentRate = desired;
+                    stream.rateLocked = true;
+                } else if (Math.abs(desired - stream.segmentRate) > 1e-12) {
+                    commitStreamSegment(stream, atMs);
+                    stream.segmentRate = desired;
+                }
+            }
+        }
+
+        function streamSttCost(stream, atMs = now()) {
+            if (stream.serverSyncedAt != null && stream.serverSttCost != null) {
+                if (!stream.active || stream.final) {
+                    return Math.max(0, stream.serverSttCost);
+                }
+                const deltaSec = Math.max(0, Math.round((atMs - stream.serverSyncedAt) / 1000));
+                return Math.max(0, stream.serverSttCost + deltaSec * streamRate(stream));
+            }
+            let total = Math.max(0, stream.accruedSttCost);
+            if (stream.active && stream.segmentStartMs != null) {
+                const deltaSec = Math.max(0, Math.round((atMs - stream.segmentStartMs) / 1000));
+                total += deltaSec * Math.max(0, stream.segmentRate);
+            }
             return total;
         }
 
-        function estimatedSessionCost() {
-            return Billing.estimatedSessionCost(
-                sessionElapsedMs(),
-                pricePerSecond,
-                sttRateMultiplier(),
-            );
+        function streamLlmSpend(stream) {
+            if (stream.serverLlmTotal != null && stream.serverLlmTotal >= stream.llmTotal - 1e-9) {
+                return {
+                    total: Math.max(0, stream.serverLlmTotal),
+                    breakdown: {
+                        prepaidCredits: Math.max(0, stream.serverLlmPrepaid || 0),
+                        subscriptionCredits: Math.max(0, stream.serverLlmSubscription || 0),
+                        unclassifiedCredits: 0,
+                    },
+                };
+            }
+            if (stream.llmExactPrepaid > 0 || stream.llmExactSubscription > 0) {
+                return {
+                    total: Math.max(0, stream.llmTotal),
+                    breakdown: {
+                        prepaidCredits: Math.max(0, stream.llmExactPrepaid),
+                        subscriptionCredits: Math.max(0, stream.llmExactSubscription),
+                        unclassifiedCredits: Math.max(0, stream.llmUnclassified),
+                    },
+                };
+            }
+            return {
+                total: Math.max(0, stream.llmTotal),
+                breakdown: null,
+            };
+        }
+
+        function sessionElapsedMs(atMs = now()) {
+            let total = sessionAccumMs;
+            if (sessionRunSince != null) total += Math.max(0, atMs - sessionRunSince);
+            return total;
+        }
+
+        function estimatedSessionCost(atMs = now()) {
+            syncPiecewiseRate(atMs);
+            if (runStreamIds.size > 0 || runSettledSttCost > 0) {
+                let total = runSettledSttCost;
+                for (const id of runStreamIds) {
+                    const stream = trackedStreams.get(id);
+                    if (stream) total += streamSttCost(stream, atMs);
+                }
+                return Math.max(0, total);
+            }
+            let total = sessionAccruedSttCost;
+            if (sessionRunSince != null) {
+                const elapsed = Math.max(0, atMs - sessionRunSince);
+                total += Math.round(elapsed / 1000) * Math.max(0, sessionSegmentRate);
+            }
+            return Math.max(0, total);
+        }
+
+        function legacyLlmBreakdown() {
+            const pendingLlm = Math.max(0, sessionLlmCost - balanceBaselineLlmCost);
+            if (pendingLlm <= 0) return null;
+            if (legacyLlmPrepaid <= 0 && legacyLlmSubscription <= 0) return null;
+            const totalRecorded = legacyLlmPrepaid + legacyLlmSubscription + legacyLlmUnclassified;
+            if (totalRecorded <= 0) return null;
+            const ratio = Math.min(1, pendingLlm / totalRecorded);
+            return {
+                prepaidCredits: legacyLlmPrepaid * ratio,
+                subscriptionCredits: legacyLlmSubscription * ratio,
+                unclassifiedCredits: legacyLlmUnclassified * ratio,
+            };
         }
 
         /**
@@ -313,26 +557,87 @@
             return !!onPurchaseCredits && !!runtimeState().creditsPurchaseUrl;
         }
 
+        function applyTrackedStreamsToSnapshot(base, atMs = now()) {
+            let view = base;
+            const baseProvider = base && base.provider ? String(base.provider) : '';
+            for (const stream of trackedStreams.values()) {
+                const sameProvider = !baseProvider || !stream.provider || stream.provider === baseProvider;
+                const sttTotal = streamSttCost(stream, atMs);
+                if (sttTotal > 0) {
+                    if (sameProvider) {
+                        if (stream.serverSyncedAt != null && stream.serverSttBreakdown) {
+                            const extraDelta = Math.max(0, sttTotal - (stream.serverSttCost || 0));
+                            view = Billing.applyEstimatedDeduction(view, 0, {
+                                nowMs: atMs,
+                                breakdown: stream.serverSttBreakdown,
+                            });
+                            if (extraDelta > 0) {
+                                view = Billing.applyEstimatedDeduction(view, extraDelta, { nowMs: atMs });
+                            }
+                        } else {
+                            view = Billing.applyEstimatedDeduction(view, sttTotal, { nowMs: atMs });
+                        }
+                    } else if (stream.serverSttBreakdown && stream.serverSttBreakdown.prepaidCredits > 0) {
+                        // A closing stream from a different provider only shares prepaid balance.
+                        view = Billing.applyEstimatedDeduction(view, 0, {
+                            nowMs: atMs,
+                            breakdown: {
+                                freeCredits: {},
+                                subscriptionCredits: 0,
+                                prepaidCredits: stream.serverSttBreakdown.prepaidCredits,
+                            },
+                        });
+                    }
+                }
+                const llm = streamLlmSpend(stream);
+                if (llm.total > 0) {
+                    view = Billing.applyEstimatedLlmDeduction(view, llm.total, {
+                        nowMs: atMs,
+                        breakdown: llm.breakdown,
+                    });
+                }
+            }
+            return view;
+        }
+
         function currentBalanceView() {
+            const atMs = now();
+            syncPiecewiseRate(atMs);
+            if (trackedStreams.size > 0) {
+                const base = balanceBaseline || lastBalanceData;
+                if (!base) return null;
+                return applyTrackedStreamsToSnapshot(base, atMs);
+            }
+            if (legacyPendingHold && atMs < legacyPendingHold.expiresAt) {
+                return legacyPendingHold.viewSnapshot;
+            }
             return Billing.currentBalanceView({
                 balanceBaseline,
                 lastBalanceData,
-                estimatedCost: Math.max(0, estimatedSessionCost() - balanceBaselineSttCost),
+                estimatedCost: Math.max(0, estimatedSessionCost(atMs) - balanceBaselineSttCost),
                 sessionLlmCost: Math.max(0, sessionLlmCost - balanceBaselineLlmCost),
+                llmBreakdown: legacyLlmBreakdown(),
+                nowMs: atMs,
             });
         }
 
         function reanchorBalance(data) {
+            const atMs = now();
             balanceBaseline = data;
-            balanceBaselineSttCost = estimatedSessionCost();
+            balanceBaselineSttCost = estimatedSessionCost(atMs);
             balanceBaselineLlmCost = sessionLlmCost;
+            legacyLlmPrepaid = 0;
+            legacyLlmSubscription = 0;
+            legacyLlmUnclassified = 0;
         }
 
         function updateSessionCostDisplay() {
+            const atMs = now();
             const rate = effectivePricePerSecond();
-            const sttCost = (sessionElapsedMs() / 1000) * rate;
+            const sttCost = estimatedSessionCost(atMs);
+            const displayRate = rate > 0 ? rate : sessionSegmentRate;
             if (sessionHadLlmCost || sessionLlmCost > 0) {
-                const sttString = Billing.formatSessionCost(sttCost, rate);
+                const sttString = Billing.formatSessionCost(sttCost, displayRate);
                 const sttRounded = Number(sttString);
                 const llmCost = Math.max(0, sessionLlmCost);
                 const total = (Number.isFinite(sttRounded) ? sttRounded : 0) + llmCost;
@@ -340,7 +645,7 @@
                 const llmString = (Math.round(llmCost * 100) / 100).toFixed(2);
                 setText('sessionValue', `${totalString} (${sttString} + LLM ${llmString})`);
             } else {
-                setText('sessionValue', Billing.formatSessionCost(sttCost, rate));
+                setText('sessionValue', Billing.formatSessionCost(sttCost, displayRate));
             }
         }
 
@@ -352,7 +657,10 @@
             setText('balanceValue', formatCredits(view.prepaid_balance));
             setText('sessionLabel', t('balance_session'));
             if (balanceOpenSettingsButton) {
-                balanceOpenSettingsButton.textContent = t(canPurchaseCredits() ? 'get_more_credits' : 'open_settings');
+                const actionText = t(canPurchaseCredits() ? 'get_more_credits' : 'open_settings');
+                if (balanceOpenSettingsButton.textContent !== actionText) {
+                    balanceOpenSettingsButton.textContent = actionText;
+                }
             }
             if (balanceActionItem) {
                 balanceActionItem.hidden = !expanded || !balanceIsLow();
@@ -374,18 +682,113 @@
             onAccountBalanceChanged();
         }
 
-        function renderBalance(data) {
+        function snapshotSignature(data, atMs = now()) {
+            return {
+                sttTotal: Billing.balanceTotalRemaining(data),
+                llmTotal: Billing.llmSubscriptionTotalRemaining
+                    ? Billing.llmSubscriptionTotalRemaining(data, { nowMs: atMs })
+                    : 0,
+                prepaid: Math.max(0, Number((data && data.prepaid_balance) || 0)),
+            };
+        }
+
+        function sameSnapshotSignature(left, right) {
+            return left.sttTotal === right.sttTotal
+                && left.llmTotal === right.llmTotal
+                && left.prepaid === right.prepaid;
+        }
+
+        function renderBalance(data, meta = {}) {
+            const atMs = now();
+            const requestStartedAt = Number.isFinite(Number(meta.requestStartedAt))
+                ? Number(meta.requestStartedAt)
+                : atMs;
+            if (data && data.price_per_second !== undefined) {
+                syncPiecewiseRate(atMs);
+                pricePerSecond = Number(data.price_per_second) || 0;
+                priceLoaded = true;
+                syncPiecewiseRate(atMs);
+            }
             lastBalanceData = data;
-            const baselineTotal = Billing.balanceTotalRemaining(balanceBaseline);
-            const nextTotal = Billing.balanceTotalRemaining(data);
-            const unlimitedAllowanceExpired = !Number.isFinite(baselineTotal)
-                && Number.isFinite(nextTotal);
-            if (!balanceBaseline
-                || estimatedSessionCost() <= 0
-                || unlimitedAllowanceExpired
-                || nextTotal > baselineTotal) {
+
+            // Path 1: Server provides authoritative `unsettled_session_ids`.
+            // Prune any closed tracked streams that D1 has already settled, then
+            // always accept the fresh D1 snapshot as the baseline because every
+            // still-unsettled stream remains accounted for in `trackedStreams`.
+            if (data && Array.isArray(data.unsettled_session_ids) && (trackedStreams.size > 0 || !legacyPendingHold)) {
+                const unsettledSet = new Set(data.unsettled_session_ids.map((id) => String(id)));
+                for (const [id, stream] of trackedStreams.entries()) {
+                    if (!stream.active && !unsettledSet.has(id) && stream.startedAt <= requestStartedAt) {
+                        if (runStreamIds.has(id)) {
+                            runSettledSttCost += streamSttCost(stream, atMs);
+                            runStreamIds.delete(id);
+                        }
+                        trackedStreams.delete(id);
+                    }
+                }
+                legacyPendingHold = null;
                 reanchorBalance(data);
-            } else if (nextTotal === baselineTotal) {
+                if (hasClosingTrackedStream()) {
+                    scheduleSettlementPoll(false);
+                } else {
+                    cancelSettlementPoll();
+                }
+                renderBalanceView();
+                return;
+            }
+
+            // Path 2: Legacy/fallback path when the server does not return
+            // `unsettled_session_ids` (e.g. older server or unit tests).
+            const nextSig = snapshotSignature(data, atMs);
+            if (legacyPendingHold) {
+                const staleSnapshot = atMs < legacyPendingHold.expiresAt
+                    && sameSnapshotSignature(nextSig, legacyPendingHold.preReset);
+                if (staleSnapshot) {
+                    scheduleSettlementPoll(false);
+                    renderBalanceView();
+                    return;
+                }
+                legacyPendingHold = null;
+                cancelSettlementPoll();
+                reanchorBalance(data);
+                renderBalanceView();
+                return;
+            }
+
+            const baselineSig = snapshotSignature(balanceBaseline, atMs);
+            const currentView = currentBalanceView();
+            const viewSig = snapshotSignature(currentView, atMs);
+            const pendingStt = Math.max(0, estimatedSessionCost(atMs) - balanceBaselineSttCost);
+            const pendingLlm = Math.max(0, sessionLlmCost - balanceBaselineLlmCost);
+            const hasUnsettledSpend = pendingStt > 0 || pendingLlm > 0 || trackedStreams.size > 0;
+
+            const unlimitedAllowanceExpired = (!Number.isFinite(baselineSig.sttTotal) && Number.isFinite(nextSig.sttTotal))
+                || (!Number.isFinite(baselineSig.llmTotal) && Number.isFinite(nextSig.llmTotal));
+            const topUpDetected = nextSig.sttTotal > baselineSig.sttTotal
+                || nextSig.llmTotal > baselineSig.llmTotal
+                || (!Number.isFinite(baselineSig.sttTotal) && nextSig.prepaid > baselineSig.prepaid);
+            const externalDropBelowView = (Number.isFinite(viewSig.sttTotal) && Number.isFinite(nextSig.sttTotal)
+                    && nextSig.sttTotal < viewSig.sttTotal - 1e-6)
+                || (Number.isFinite(viewSig.llmTotal) && Number.isFinite(nextSig.llmTotal)
+                    && nextSig.llmTotal < viewSig.llmTotal - 1e-6);
+            const providerChanged = !!(balanceBaseline && data
+                && data.provider && balanceBaseline.provider
+                && data.provider !== balanceBaseline.provider);
+
+            if (!balanceBaseline
+                || !hasUnsettledSpend
+                || unlimitedAllowanceExpired
+                || topUpDetected
+                || externalDropBelowView
+                || providerChanged) {
+                if (trackedStreams.size > 0 && topUpDetected && !providerChanged) {
+                    // Keep active tracked streams deducted so a top-up adds cleanly
+                    // without forgiving in-flight spend.
+                    balanceBaseline = data;
+                } else {
+                    reanchorBalance(data);
+                }
+            } else if (sameSnapshotSignature(nextSig, baselineSig)) {
                 // Refresh plan metadata without forgiving cost accrued since
                 // the current anchor; an equal server snapshot may simply lag
                 // behind the client-side estimate.
@@ -396,6 +799,13 @@
 
         async function fetchBalance({ provider = null, force = false } = {}) {
             if (!force && !balanceBarShouldShow()) return false;
+            const currentProvider = runtimeState().translationProvider;
+            const previewOnly = !!provider
+                && !!currentProvider
+                && provider !== currentProvider
+                && (balanceIsMetering() || trackedStreams.size > 0);
+            const seq = ++fetchSeq;
+            const requestStartedAt = now();
             try {
                 const url = provider
                     ? `/account/balance?provider=${encodeURIComponent(provider)}`
@@ -403,14 +813,17 @@
                 const response = await fetchRef(url);
                 if (!response.ok) return false;
                 const data = await response.json();
-                pricePerSecond = Number(data.price_per_second) || 0;
+                if (seq < latestAppliedFetchSeq) return false;
+                latestAppliedFetchSeq = seq;
                 firstRedeemBonusCredits = Math.max(
                     0,
                     Number(data.first_redeem_bonus_credits) || firstRedeemBonusCredits || 0,
                 );
                 firstRedeemBonusEligible = !!data.first_redeem_bonus_eligible
                     && firstRedeemBonusCredits > 0;
-                renderBalance(data);
+                if (!previewOnly) {
+                    renderBalance(data, { requestStartedAt });
+                }
                 onAccountSectionChanged();
                 return true;
             } catch (error) {
@@ -429,49 +842,305 @@
             }
         }
 
-        function sessionCostResume() {
-            if (runtimeState().connectionMode !== 'relay') return;
-            if (sessionRunSince == null) sessionRunSince = now();
-            if (!sessionCostTimer) {
-                sessionCostTimer = setIntervalRef(renderBalanceView, 1000);
+        function ensureTrackedStream(sessionId, {
+            provider = null,
+            billingFactor = null,
+            active = true,
+            includeInRun = true,
+        } = {}) {
+            const id = typeof sessionId === 'string' && sessionId.trim() ? sessionId.trim() : '';
+            if (!id) return null;
+            const atMs = now();
+            let stream = trackedStreams.get(id);
+            const resolvedProvider = provider || runtimeState().translationProvider || '';
+            const resolvedFactor = Number.isFinite(Number(billingFactor)) && Number(billingFactor) >= 0
+                ? Number(billingFactor)
+                : (resolvedProvider === 'local' ? 0 : sttRateMultiplier());
+            if (!stream) {
+                const initialRate = resolvedProvider === 'local'
+                    ? 0
+                    : Math.max(0, Billing.effectivePricePerSecond(pricePerSecond, resolvedFactor));
+                stream = {
+                    id,
+                    provider: resolvedProvider,
+                    billingFactor: resolvedFactor,
+                    active: !!active,
+                    startedAt: atMs,
+                    closedAt: active ? null : atMs,
+                    accruedSttCost: 0,
+                    segmentStartMs: active ? atMs : null,
+                    segmentRate: initialRate,
+                    rateLocked: initialRate > 0 || resolvedProvider === 'local',
+                    serverSyncedAt: null,
+                    serverSttCost: null,
+                    serverSttBreakdown: null,
+                    serverPricePerSecond: null,
+                    serverLlmTotal: null,
+                    serverLlmPrepaid: null,
+                    serverLlmSubscription: null,
+                    final: false,
+                    llmTotal: 0,
+                    llmExactPrepaid: 0,
+                    llmExactSubscription: 0,
+                    llmUnclassified: 0,
+                };
+                trackedStreams.set(id, stream);
+            } else {
+                if (provider) stream.provider = provider;
+                if (Number.isFinite(Number(billingFactor)) && Number(billingFactor) >= 0) {
+                    stream.billingFactor = Number(billingFactor);
+                }
+                if (active && !stream.active) {
+                    stream.active = true;
+                    stream.closedAt = null;
+                    stream.segmentStartMs = atMs;
+                    stream.segmentRate = streamRate(stream);
+                }
             }
+            if (includeInRun) runStreamIds.add(id);
+            return stream;
+        }
+
+        function closeTrackedStream(sessionId, atMs = now()) {
+            const id = typeof sessionId === 'string' && sessionId.trim() ? sessionId.trim() : '';
+            if (!id) return false;
+            const stream = trackedStreams.get(id);
+            if (!stream) return false;
+            if (stream.active) {
+                commitStreamSegment(stream, atMs);
+                stream.active = false;
+                stream.segmentStartMs = null;
+                stream.closedAt = atMs;
+            }
+            if (activePrimaryStreamId === id) activePrimaryStreamId = null;
+            return true;
+        }
+
+        function handleRelayStreamStarted(frame = {}) {
+            if (runtimeState().connectionMode !== 'relay') return false;
+            const sessionId = frame && frame.session_id;
+            if (!sessionId) return false;
+            const stream = ensureTrackedStream(sessionId, {
+                provider: frame.provider || null,
+                billingFactor: frame.billing_factor,
+                active: true,
+                includeInRun: true,
+            });
+            if (!stream) return false;
+            if (!frame.warmup) {
+                activePrimaryStreamId = stream.id;
+            }
+            legacyPendingHold = null;
+            ensureSessionCostTimer();
+            renderBalanceView();
+            scheduleBalancePolling();
+            return true;
+        }
+
+        function handleRelayStreamEnded(frame = {}) {
+            const sessionId = frame && frame.session_id;
+            if (!sessionId) return false;
+            const closed = closeTrackedStream(sessionId, now());
+            if (!closed) return false;
+            ensureSessionCostTimer();
+            renderBalanceView();
+            scheduleBalancePolling();
+            scheduleSettlementPoll(true);
+            return true;
+        }
+
+        function handleRelayBillingState(frame = {}) {
+            if (runtimeState().connectionMode !== 'relay') return false;
+            const atMs = now();
+            const sessionId = (frame && frame.session_id) || activePrimaryStreamId;
+            if (!sessionId) return false;
+            const isFinal = !!frame.final;
+            const stream = ensureTrackedStream(sessionId, {
+                active: !isFinal,
+                includeInRun: sessionRunSince != null || runStreamIds.has(sessionId),
+            });
+            if (!stream) return false;
+            const pps = Number(frame.price_per_second);
+            if (Number.isFinite(pps) && pps >= 0) {
+                stream.serverPricePerSecond = pps;
+                stream.segmentRate = pps;
+                stream.rateLocked = true;
+            }
+            const sttCredits = Number(frame.stt_credits);
+            if (Number.isFinite(sttCredits) && sttCredits >= 0) {
+                stream.serverSttCost = sttCredits;
+                stream.serverSyncedAt = atMs;
+                stream.serverSttBreakdown = {
+                    freeCredits: frame.stt_free_credits && typeof frame.stt_free_credits === 'object'
+                        ? { ...frame.stt_free_credits }
+                        : {},
+                    subscriptionCredits: Math.max(0, Number(frame.stt_subscription_credits || 0)),
+                    prepaidCredits: Math.max(0, Number(frame.stt_prepaid_credits || 0)),
+                };
+            }
+            const llmCredits = Number(frame.llm_credits);
+            if (Number.isFinite(llmCredits) && llmCredits >= 0) {
+                const llmDelta = llmCredits - Math.max(stream.llmTotal, stream.serverLlmTotal || 0);
+                stream.serverLlmTotal = llmCredits;
+                stream.serverLlmPrepaid = Math.max(0, Number(frame.llm_prepaid_credits || 0));
+                stream.serverLlmSubscription = Math.max(0, Number(frame.llm_subscription_credits || 0));
+                if (llmDelta > 1e-9 && runStreamIds.has(stream.id)) {
+                    sessionLlmCost += llmDelta;
+                    sessionHadLlmCost = true;
+                }
+            }
+            if (isFinal) {
+                stream.final = true;
+                closeTrackedStream(stream.id, atMs);
+                scheduleSettlementPoll(true);
+            }
+            ensureSessionCostTimer();
+            renderBalanceView();
+            return true;
+        }
+
+        function sessionCostResume(frame = null) {
+            if (runtimeState().connectionMode !== 'relay') return;
+            const atMs = now();
+            legacyPendingHold = null;
+            if (frame && frame.session_id) {
+                const stream = ensureTrackedStream(frame.session_id, {
+                    provider: frame.provider || null,
+                    billingFactor: frame.billing_factor,
+                    active: true,
+                    includeInRun: true,
+                });
+                if (stream) activePrimaryStreamId = stream.id;
+            }
+            if (sessionRunSince == null) {
+                sessionRunSince = atMs;
+                sessionSegmentRate = Math.max(0, effectivePricePerSecond());
+            } else {
+                syncPiecewiseRate(atMs);
+            }
+            ensureSessionCostTimer();
             renderBalanceView();
             scheduleBalancePolling();
         }
 
-        function sessionCostPause() {
+        function sessionCostPause(frame = null) {
+            const atMs = now();
+            syncPiecewiseRate(atMs);
             if (sessionRunSince != null) {
-                sessionAccumMs += now() - sessionRunSince;
+                commitRunSegment(atMs);
                 sessionRunSince = null;
             }
-            if (sessionCostTimer) {
-                clearIntervalRef(sessionCostTimer);
-                sessionCostTimer = null;
+            let closedAny = false;
+            if (frame && frame.session_id) {
+                closedAny = closeTrackedStream(frame.session_id, atMs);
+            } else if (frame && (frame.type === 'recognition_paused' || frame.type === 'session_idle' || frame.type === 'session_disconnected')) {
+                for (const stream of trackedStreams.values()) {
+                    if (stream.active) {
+                        closeTrackedStream(stream.id, atMs);
+                        closedAny = true;
+                    }
+                }
             }
+            ensureSessionCostTimer();
             renderBalanceView();
             scheduleBalancePolling();
+            if (closedAny) scheduleSettlementPoll(true);
         }
 
         function sessionCostReset() {
+            const atMs = now();
+            syncPiecewiseRate(atMs);
+            const preResetView = currentBalanceView();
+            const hadTrackedStreams = trackedStreams.size > 0;
+            const pendingStt = Math.max(0, estimatedSessionCost(atMs) - balanceBaselineSttCost);
+            const pendingLlm = Math.max(0, sessionLlmCost - balanceBaselineLlmCost);
+            const hadLegacyUnsettled = !hadTrackedStreams
+                && !!balanceBaseline
+                && !!preResetView
+                && (pendingStt > 0 || pendingLlm > 0);
+
+            // Freeze any still-open streams as closing-unsettled so balance
+            // never bounces back up to stale D1 before server finalize lands.
+            for (const stream of trackedStreams.values()) {
+                if (stream.active) {
+                    closeTrackedStream(stream.id, atMs);
+                }
+            }
+            activePrimaryStreamId = null;
+
             sessionAccumMs = 0;
             sessionRunSince = null;
+            sessionAccruedSttCost = 0;
+            sessionSegmentRate = 0;
             sessionLlmCost = 0;
             sessionHadLlmCost = false;
+            runStreamIds.clear();
+            runSettledSttCost = 0;
+
             if (sessionCostTimer) {
                 clearIntervalRef(sessionCostTimer);
                 sessionCostTimer = null;
             }
-            reanchorBalance(lastBalanceData);
+
+            if (hadTrackedStreams) {
+                // Keep balanceBaseline + trackedStreams intact until server
+                // confirms settlement via `unsettled_session_ids`.
+                legacyPendingHold = null;
+                balanceBaselineSttCost = 0;
+                balanceBaselineLlmCost = 0;
+                legacyLlmPrepaid = 0;
+                legacyLlmSubscription = 0;
+                legacyLlmUnclassified = 0;
+            } else if (hadLegacyUnsettled) {
+                legacyPendingHold = {
+                    preReset: snapshotSignature(balanceBaseline, atMs),
+                    viewSnapshot: preResetView,
+                    expiresAt: atMs + LEGACY_SETTLE_GRACE_MS,
+                };
+                reanchorBalance(preResetView);
+            } else {
+                legacyPendingHold = null;
+                reanchorBalance(lastBalanceData);
+            }
+
             renderBalanceView();
             scheduleBalancePolling();
+            if (hadTrackedStreams || hadLegacyUnsettled) {
+                scheduleSettlementPoll(true);
+            }
             void fetchBalance();
         }
 
-        function addLlmCost(credits) {
+        function addLlmCost(credits, details = null) {
             const amount = Number(credits);
             if (!Number.isFinite(amount) || amount <= 0) return false;
+            legacyPendingHold = null;
             sessionLlmCost += amount;
             sessionHadLlmCost = true;
+            const info = details && typeof details === 'object' ? details : null;
+            const hasBreakdown = !!(info
+                && Number.isFinite(Number(info.prepaidCredits))
+                && Number.isFinite(Number(info.subscriptionCredits)));
+            const prepaidPart = hasBreakdown ? Math.max(0, Number(info.prepaidCredits)) : 0;
+            const subscriptionPart = hasBreakdown ? Math.max(0, Number(info.subscriptionCredits)) : 0;
+
+            const targetId = (info && info.sessionId) || activePrimaryStreamId;
+            const stream = targetId ? trackedStreams.get(targetId) : null;
+            if (stream) {
+                stream.llmTotal += amount;
+                if (hasBreakdown) {
+                    stream.llmExactPrepaid += prepaidPart;
+                    stream.llmExactSubscription += subscriptionPart;
+                } else {
+                    stream.llmUnclassified += amount;
+                }
+            } else if (hasBreakdown) {
+                legacyLlmPrepaid += prepaidPart;
+                legacyLlmSubscription += subscriptionPart;
+            } else {
+                legacyLlmUnclassified += amount;
+            }
+
             renderBalanceView();
             return true;
         }
@@ -497,6 +1166,7 @@
                 balancePollIntervalMs,
                 balanceIsMetering: balanceIsMetering(),
                 sessionAccumMs,
+                sessionAccruedSttCost,
                 sessionLlmCost,
                 sessionHadLlmCost,
                 pricePerSecond,
@@ -506,6 +1176,8 @@
                 balanceBaseline,
                 balanceBaselineSttCost,
                 balanceBaselineLlmCost,
+                trackedStreamCount: trackedStreams.size,
+                hasLegacyPendingHold: !!legacyPendingHold,
             };
         }
 
@@ -562,6 +1234,9 @@
             getDebugState,
             getFirstRedeemBonus,
             getLastBalanceData,
+            handleRelayBillingState,
+            handleRelayStreamEnded,
+            handleRelayStreamStarted,
             init,
             renderBalance,
             renderBalanceView,
@@ -578,7 +1253,13 @@
         };
     }
 
-    const api = { ACTIVE_POLL_MS, IDLE_POLL_MS, create };
+    const api = {
+        ACTIVE_POLL_MS,
+        IDLE_POLL_MS,
+        SETTLEMENT_RETRY_DELAYS_MS,
+        LEGACY_SETTLE_GRACE_MS,
+        create,
+    };
     root.HostedBalance = api;
     if (typeof module !== 'undefined') module.exports = api;
 })(typeof window !== 'undefined' ? window : globalThis);

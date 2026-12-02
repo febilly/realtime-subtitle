@@ -188,3 +188,19 @@ async def test_gemini_uses_the_configured_relay_model_for_subscription_filtering
         "models/gemini-custom-live"
     ]
     assert payload["price_per_second"] == 0.75
+
+
+@pytest.mark.asyncio
+async def test_unsettled_session_ids_are_forwarded_when_present(monkeypatch, web_server_runtime):
+    config, WebServer = web_server_runtime
+    summary = json.loads(json.dumps(SUMMARY))
+    summary["active_sessions"] = 1
+    summary["unsettled_session_ids"] = ["session_active_1"]
+
+    payload = await _balance_payload(config, WebServer, monkeypatch, summary)
+
+    assert payload["active_sessions"] == 1
+    assert payload["unsettled_session_ids"] == ["session_active_1"]
+
+    legacy_payload = await _balance_payload(config, WebServer, monkeypatch, SUMMARY)
+    assert "unsettled_session_ids" not in legacy_payload

@@ -268,10 +268,12 @@ def connect_live(
     # short-lived backend ticket URL and injects its own upstream key.
     import realtime_subtitle.core.config as _config
     hosted = bool(_config.RELAY_MODE)
+    relay_session_id = None
     if hosted:
         # Mirror the model the setup frame carries (models/<GEMINI_MODEL>) so the
         # relay can authorize/meter the stream before the first setup frame.
         relay_info = _config.relay_connect_info("gemini", model=f"models/{GEMINI_MODEL}", run_id=run_id, audio_codec="opus")
+        relay_session_id = relay_info.get("session_id")
         url = relay_info["url"]
         connect_kwargs = {"max_size": None}
         relay_headers = relay_info.get("headers") or {}
@@ -305,7 +307,9 @@ def connect_live(
                 # their JSON/Base64 path usable throughout a rolling upgrade.
                 formats = res.get("relayAudioFormats")
                 opus_batch = isinstance(formats, list) and "opus-batch-v1" in formats
-                return GeminiLiveStream(ws, sample_rate=sample_rate, opus=hosted, opus_batch=opus_batch)
+                stream = GeminiLiveStream(ws, sample_rate=sample_rate, opus=hosted, opus_batch=opus_batch)
+                stream.relay_session_id = relay_session_id
+                return stream
 
             if isinstance(res, dict) and res.get("error"):
                 error = res["error"]

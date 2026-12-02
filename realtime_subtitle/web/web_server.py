@@ -582,7 +582,15 @@ class WebServer:
             if manager is not None:
                 if getattr(self.session, "_relay_session_active", False):
                     if manager.mode == "relay":
-                        await ws.send_str(json.dumps({"type": "session_connected"}))
+                        connected_frame = {"type": "session_connected"}
+                        active_sid = getattr(self.session, "_active_relay_session_id", None)
+                        if active_sid:
+                            connected_frame["session_id"] = active_sid
+                        connected_frame["provider"] = config.TRANSLATION_PROVIDER
+                        billing_factor = getattr(self.session, "_active_relay_billing_factor", None)
+                        if isinstance(billing_factor, (int, float)):
+                            connected_frame["billing_factor"] = float(billing_factor)
+                        await ws.send_str(json.dumps(connected_frame))
                 else:
                     last_disconnect = getattr(self.session, "last_disconnect_payload", None)
                     if last_disconnect is not None:
@@ -1994,7 +2002,7 @@ class WebServer:
                         break
                 break
 
-        return web.json_response({
+        payload = {
             "provider": provider,
             "model": model,
             "prepaid_balance": prepaid,
@@ -2004,7 +2012,12 @@ class WebServer:
             "free": free,
             "first_redeem_bonus_credits": summary.get("first_redeem_bonus_credits") or 0,
             "first_redeem_bonus_eligible": bool(summary.get("first_redeem_bonus_eligible")),
-        })
+        }
+        if isinstance(summary.get("unsettled_session_ids"), list):
+            payload["unsettled_session_ids"] = summary["unsettled_session_ids"]
+        if summary.get("active_sessions") is not None:
+            payload["active_sessions"] = summary["active_sessions"]
+        return web.json_response(payload)
 
     async def account_pricing_handler(self, request):
         """Per-provider unit price of the active relay model, for the Settings UI.

@@ -184,25 +184,65 @@ class LocalInferenceSession(SonioxSession):
         if not config.RELAY_MODE or not config.RELAY_TOKEN or self._relay_link is not None:
             return
         self.relay_run_id = uuid.uuid4().hex
-        link = LocalRelayLink(self._hosted_llm.handle_frame, self._on_relay_link_state, self.relay_run_id)
+        link = LocalRelayLink(self._handle_local_relay_frame, self._on_relay_link_state, self.relay_run_id)
         self._relay_link = link
         link.start()
+
+    def _handle_local_relay_frame(self, data) -> None:
+        if isinstance(data, dict):
+            self._handle_relay_control_frame(data, self.loop)
 
     def _stop_relay_link(self) -> None:
         link, self._relay_link = self._relay_link, None
         if link is not None:
+            session_id = getattr(link, "session_id", None) or self._active_relay_session_id
             self._detach_relay_feature_usage(link)
+            if session_id and self.loop is not None and not self.loop.is_closed():
+                try:
+                    asyncio.run_coroutine_threadsafe(
+                        self.broadcast_callback({
+                            "type": "relay_stream_ended",
+                            "session_id": session_id,
+                            "provider": "local",
+                            "billing_factor": 0.0,
+                        }),
+                        self.loop,
+                    )
+                except Exception:
+                    pass
+            if self._active_relay_session_id == session_id:
+                self._active_relay_session_id = None
             link.stop()
 
     def _on_relay_link_state(self, connected: bool, terminal_tag: str | None) -> None:
+        link = self._relay_link
+        session_id = getattr(link, "session_id", None) if link is not None else self._active_relay_session_id
         if connected:
-            self._attach_relay_feature_usage(self._relay_link)
+            self._attach_relay_feature_usage(link)
         else:
-            self._detach_relay_feature_usage(self._relay_link)
+            self._detach_relay_feature_usage(link)
         loop = self.loop
         if loop is None or loop.is_closed():
             return
-        self._notify_relay_session(loop, "session_connected" if connected else "session_disconnected")
+        if not connected and session_id:
+            try:
+                asyncio.run_coroutine_threadsafe(
+                    self.broadcast_callback({
+                        "type": "relay_stream_ended",
+                        "session_id": session_id,
+                        "provider": "local",
+                        "billing_factor": 0.0,
+                    }),
+                    loop,
+                )
+            except Exception:
+                pass
+        self._notify_relay_session(
+            loop,
+            "session_connected" if connected else "session_disconnected",
+            session_id=session_id,
+            billing_factor=0.0 if connected else None,
+        )
         if terminal_tag:
             # Recognition keeps running; only hosted LLM translation is lost.
             self._broadcast_local_error(

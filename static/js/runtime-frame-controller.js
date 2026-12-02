@@ -11,6 +11,9 @@
         'ipc_status',
         'error',
         'llm_cost',
+        'relay_stream_started',
+        'relay_stream_ended',
+        'relay_billing_state',
         'translation_mode_fallback',
         'osc_sensitive_filter_triggered',
         'segment_mode_changed',
@@ -62,7 +65,29 @@
                 return true;
             }
             if (frame.type === 'llm_cost') {
-                call('addLlmCost', frame.credits);
+                if (frame.prepaid_credits !== undefined
+                    || frame.subscription_credits !== undefined
+                    || frame.session_id) {
+                    call('addLlmCost', frame.credits, {
+                        sessionId: frame.session_id || null,
+                        prepaidCredits: frame.prepaid_credits,
+                        subscriptionCredits: frame.subscription_credits,
+                    });
+                } else {
+                    call('addLlmCost', frame.credits);
+                }
+                return true;
+            }
+            if (frame.type === 'relay_stream_started') {
+                call('handleRelayStreamStarted', frame);
+                return true;
+            }
+            if (frame.type === 'relay_stream_ended') {
+                call('handleRelayStreamEnded', frame);
+                return true;
+            }
+            if (frame.type === 'relay_billing_state') {
+                call('handleRelayBillingState', frame);
                 return true;
             }
             if (frame.type === 'translation_mode_fallback') {

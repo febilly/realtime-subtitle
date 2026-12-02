@@ -76,6 +76,7 @@ def test_soniox_connect_does_not_ask_for_the_soniox_reminder(monkeypatch):
     config.relay_connect_info("soniox", model="stt-rt-v5")
 
     assert "notices=" not in calls[0]
+    assert "billing_sync=1" in calls[0]
     assert config.take_relay_notices() == []
 
 
