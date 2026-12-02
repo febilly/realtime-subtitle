@@ -25,13 +25,14 @@ def validate_soniox_api_key(
     *,
     connect_func: Callable | None = None,
     recv_timeout: float = 5.0,
+    model: str = "stt-rt-v6",
 ) -> tuple[bool, str | None]:
     """Open a Soniox stream briefly to check whether the key is accepted."""
     url = websocket_url or os.environ.get("SONIOX_WEBSOCKET_URL") or DEFAULT_SONIOX_WEBSOCKET_URL
     connect_impl = sync_connect if connect_func is None else connect_func
     config = {
         "api_key": api_key,
-        "model": "stt-rt-v5",
+        "model": model,
         "audio_format": "pcm_s16le",
         "sample_rate": 16000,
         "num_channels": 1,

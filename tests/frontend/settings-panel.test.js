@@ -2,6 +2,23 @@ const { JSDOM } = require('jsdom');
 const SettingsPanel = require('../../static/js/settings-panel');
 const SettingsPolicy = require('../../static/js/settings-policy');
 
+const PROVIDER_MODELS = {
+    soniox: {
+        current: 'stt-rt-v6',
+        options: [
+            { id: 'stt-rt-v6', label: 'Soniox STT v6', latest: true },
+            { id: 'stt-rt-v5', label: 'Soniox STT v5', latest: false },
+        ],
+    },
+    gemini: {
+        current: 'gemini-4-live-translate',
+        options: [
+            { id: 'gemini-4-live-translate', label: 'Gemini 4 Live Translate', latest: true },
+            { id: 'gemini-3.5-live-translate-preview', label: 'Gemini 3.5 Live Translate', latest: false },
+        ],
+    },
+};
+
 function response(data, { ok = true } = {}) {
     return { ok, json: vi.fn().mockResolvedValue(data) };
 }
@@ -33,6 +50,7 @@ function setup(overrides = {}) {
                 <span id="apiKeySourceHint"></span><span id="providerDescription"></span>
                 <p><a id="apiKeyGetLink"></a></p>
                 <section id="sonioxRegionSection"><div id="sonioxRegionPicker"></div></section>
+                <section id="providerModelSection" hidden><div id="providerModelPicker"></div></section>
                 <div id="settingsError"></div>
                 <button id="settingsSaveButton"></button><button id="settingsCancelButton"></button>
                 <button id="settingsFeaturePacksButton"></button><button id="resetAllButton"></button>
@@ -122,6 +140,8 @@ function setup(overrides = {}) {
             apiKeyGetLink: document.getElementById('apiKeyGetLink'),
             sonioxRegionSection: document.getElementById('sonioxRegionSection'),
             sonioxRegionPickerHost: document.getElementById('sonioxRegionPicker'),
+            providerModelSection: document.getElementById('providerModelSection'),
+            providerModelPickerHost: document.getElementById('providerModelPicker'),
             modeSection: document.getElementById('modeSection'),
             accountSection: document.getElementById('accountSection'),
             apiKeySection: document.getElementById('apiKeySection'),
@@ -306,9 +326,78 @@ describe('SettingsPanel provider and mode drafts', () => {
         expect(page.controller.getDraft()).toEqual({
             provider: 'soniox',
             region: 'eu',
+            model: null,
+            modelIsLatest: false,
             mode: 'direct',
             apiKey: '  draft-key  ',
         });
+        page.dom.window.close();
+    });
+});
+
+describe('SettingsPanel recognition model picker', () => {
+    function pickerFor(page) {
+        return page.document.querySelector('#providerModelPicker .fake-picker');
+    }
+
+    it('defaults to the newest model, labelled as newest, for users who never picked one', () => {
+        const page = setup({ state: { providerModels: PROVIDER_MODELS } });
+        page.controller.init();
+        page.controller.populate();
+
+        expect(page.document.getElementById('providerModelSection').hidden).toBe(false);
+        const picker = pickerFor(page);
+        expect(picker.value).toBe('stt-rt-v6');
+        expect(picker.selectOptions).toEqual([
+            { value: 'stt-rt-v6', label: 'provider_model_latest|model=Soniox STT v6' },
+            { value: 'stt-rt-v5', label: 'Soniox STT v5' },
+        ]);
+        expect(page.controller.getDraft()).toMatchObject({ model: 'stt-rt-v6', modelIsLatest: true });
+        page.dom.window.close();
+    });
+
+    it('shows the saved pick and lists the models of the selected provider', () => {
+        const page = setup({
+            state: { providerModels: PROVIDER_MODELS },
+            providerSettings: { models: { gemini: 'gemini-3.5-live-translate-preview' } },
+        });
+        page.controller.init();
+        page.controller.populate();
+        const gemini = page.document.querySelector('input[name="provider"][value="gemini"]');
+        gemini.checked = true;
+        gemini.dispatchEvent(new page.dom.window.Event('change', { bubbles: true }));
+
+        const picker = pickerFor(page);
+        expect(picker.value).toBe('gemini-3.5-live-translate-preview');
+        expect(picker.selectOptions.map((option) => option.value)).toEqual([
+            'gemini-4-live-translate', 'gemini-3.5-live-translate-preview',
+        ]);
+        expect(page.controller.getDraft()).toMatchObject({
+            provider: 'gemini', model: 'gemini-3.5-live-translate-preview', modelIsLatest: false,
+        });
+        page.dom.window.close();
+    });
+
+    it('counts a changed model as an unsaved change', () => {
+        const page = setup({ state: { providerModels: PROVIDER_MODELS } });
+        page.controller.init();
+        page.controller.open();
+        expect(page.controller.hasUnsavedChanges()).toBe(false);
+        pickerFor(page).value = 'stt-rt-v5';
+        expect(page.controller.hasUnsavedChanges()).toBe(true);
+        page.dom.window.close();
+    });
+
+    it('hides the picker for local recognition', () => {
+        const page = setup({
+            state: { providerModels: PROVIDER_MODELS },
+            providerSettings: { providerOverride: 'local' },
+        });
+        page.controller.init();
+        page.controller.populate();
+
+        expect(page.document.getElementById('providerModelSection').hidden).toBe(true);
+        expect(page.controller.getDraft().model).toBeNull();
         page.dom.window.close();
     });
 });

@@ -213,3 +213,16 @@ def test_public_settings_startup_fetch_is_deduplicated_and_cached(server, monkey
     instance._server_request.assert_awaited_once_with(
         "GET", "/public/settings", timeout=5
     )
+
+
+def test_setup_forwards_the_chosen_recognition_model(server):
+    instance, _ = server
+    request = SimpleNamespace(remote="127.0.0.1", json=AsyncMock(return_value={
+        "provider": "gemini", "mode": "direct", "model": "gemini-3.5-live-translate-preview",
+    }))
+    data, status = asyncio.run(instance.setup_handler(request))
+    assert status == 200
+    assert instance.provider_manager.apply_provider.call_args.kwargs["model"] == (
+        "gemini-3.5-live-translate-preview"
+    )
+    assert set(data["provider_models"]) == {"soniox", "gemini"}

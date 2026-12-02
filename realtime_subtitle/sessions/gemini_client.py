@@ -12,7 +12,6 @@ from websockets.sync.client import connect as sync_connect
 
 from realtime_subtitle.core.config import (
     GEMINI_WEBSOCKET_URL,
-    GEMINI_MODEL,
     GEMINI_TEMP_KEY_URL,
     GEMINI_ECHO_TARGET_LANGUAGE,
     TARGET_LANG_1,
@@ -149,8 +148,11 @@ def get_setup_message(translation: str, translation_target_lang: str | None = No
         "echoTargetLanguage": echo_target_language,
     }
 
+    import realtime_subtitle.core.config as _config
+
     setup = {
-        "model": f"models/{GEMINI_MODEL}",
+        # Read at call time: the model can be switched at runtime.
+        "model": f"models/{_config.GEMINI_MODEL}",
         "generationConfig": {
             "responseModalities": ["AUDIO"],
         },
@@ -272,7 +274,9 @@ def connect_live(
     if hosted:
         # Mirror the model the setup frame carries (models/<GEMINI_MODEL>) so the
         # relay can authorize/meter the stream before the first setup frame.
-        relay_info = _config.relay_connect_info("gemini", model=f"models/{GEMINI_MODEL}", run_id=run_id, audio_codec="opus")
+        relay_info = _config.relay_connect_info(
+            "gemini", model=_config.relay_model_name("gemini"), run_id=run_id, audio_codec="opus",
+        )
         relay_session_id = relay_info.get("session_id")
         url = relay_info["url"]
         connect_kwargs = {"max_size": None}

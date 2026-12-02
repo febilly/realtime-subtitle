@@ -33,11 +33,17 @@
                 localConfig = null,
             } = pushOptions;
             try {
+                // Every push carries the user's saved model for the provider
+                // (none saved: the backend keeps its default, the newest).
+                const model = pushOptions.model !== undefined
+                    ? pushOptions.model
+                    : policy.savedProviderModel(state().providerSettings, provider, state().providerModels);
                 const body = policy.buildSetupBody(provider, apiKey, {
                     region,
                     mode,
                     token,
                     localConfig,
+                    model,
                     sleepOnSilence: state().sleepOnSilenceEnabled,
                 });
                 if (pushOptions.startPaused) body.start_paused = true;
@@ -98,6 +104,7 @@
                 backendSonioxRegion: current.backendSonioxRegion,
                 backendKeySource: current.backendKeySource,
                 setupRequired: current.setupRequired,
+                providerModels: current.providerModels,
             });
         }
 
@@ -109,6 +116,7 @@
                 backendMode: current.backendMode,
                 backendLoggedIn: current.backendLoggedIn,
                 setupRequired: current.setupRequired,
+                providerModels: current.providerModels,
             });
         }
 

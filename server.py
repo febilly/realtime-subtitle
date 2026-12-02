@@ -449,6 +449,7 @@ class ProviderManager:
         api_key=None,
         use_env=False,
         soniox_region=None,
+        model=None,
         mode=None,
         relay_token=None,
         translation_mode=None,
@@ -478,6 +479,9 @@ class ProviderManager:
         # Soniox regional endpoint (us | eu | jp); only meaningful for Soniox.
         if provider == "soniox" and soniox_region is not None:
             self.config.set_soniox_region(soniox_region)
+        # Recognition model of the provider (unknown names keep the current one).
+        if model is not None and provider in ("soniox", "gemini"):
+            self.config.set_provider_model(provider, model)
 
         if use_env:
             self.runtime_keys[provider] = None

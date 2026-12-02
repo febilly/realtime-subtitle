@@ -12,6 +12,84 @@ const {
     shouldPreopenHostedLogin,
 } = SettingsPolicy;
 
+const PROVIDER_MODELS = {
+    soniox: {
+        current: 'stt-rt-v6',
+        options: [
+            { id: 'stt-rt-v6', label: 'Soniox STT v6', latest: true },
+            { id: 'stt-rt-v5', label: 'Soniox STT v5', latest: false },
+        ],
+    },
+    gemini: {
+        current: 'gemini-4-live-translate',
+        options: [
+            { id: 'gemini-4-live-translate', label: 'Gemini 4 Live Translate', latest: true },
+            { id: 'gemini-3.5-live-translate-preview', label: 'Gemini 3.5 Live Translate', latest: false },
+        ],
+    },
+};
+
+describe('SettingsPolicy recognition models', () => {
+    it('adds the model to the setup body only for providers that have models', () => {
+        expect(SettingsPolicy.buildSetupBody('gemini', null, { model: 'gemini-4-live-translate' }))
+            .toMatchObject({ provider: 'gemini', model: 'gemini-4-live-translate' });
+        expect(SettingsPolicy.buildSetupBody('local', null, { model: 'stt-rt-v6' }))
+            .not.toHaveProperty('model');
+        expect(SettingsPolicy.buildSetupBody('soniox', 'key', {})).not.toHaveProperty('model');
+    });
+
+    it('ignores a saved model the backend no longer offers', () => {
+        const settings = { models: { soniox: 'stt-rt-v4', gemini: 'gemini-3.5-live-translate-preview' } };
+        expect(SettingsPolicy.savedProviderModel(settings, 'soniox', PROVIDER_MODELS)).toBeNull();
+        expect(SettingsPolicy.savedProviderModel(settings, 'gemini', PROVIDER_MODELS))
+            .toBe('gemini-3.5-live-translate-preview');
+        expect(SettingsPolicy.latestProviderModel(PROVIDER_MODELS, 'gemini')).toBe('gemini-4-live-translate');
+    });
+
+    it('restores a saved older model at startup and leaves the newest default alone', () => {
+        const base = {
+            translationProvider: 'soniox',
+            connectionMode: 'direct',
+            backendMode: 'direct',
+            backendKeySource: 'env',
+            backendSonioxRegion: 'us',
+            providerModels: PROVIDER_MODELS,
+            backendBootId: 'boot-1',
+        };
+        expect(SettingsPolicy.buildProviderSyncPlan({
+            ...base, providerSettings: { providerOverride: 'soniox' },
+        })).toBeNull();
+        expect(SettingsPolicy.buildProviderSyncPlan({
+            ...base, providerSettings: { providerOverride: 'soniox', models: { soniox: 'stt-rt-v5' } },
+        })).toMatchObject({ provider: 'soniox', options: { mode: 'direct', model: 'stt-rt-v5' } });
+        expect(SettingsPolicy.buildProviderSyncPlan({
+            ...base,
+            connectionMode: 'relay',
+            backendMode: 'relay',
+            backendLoggedIn: true,
+            serverSettings: { token: 'ss_token' },
+            providerSettings: { providerOverride: 'soniox', models: { soniox: 'stt-rt-v5' } },
+        })).toMatchObject({ provider: 'soniox', options: { mode: 'relay', model: 'stt-rt-v5' } });
+    });
+
+    it('needs a setup push when the chosen model differs from the running one', () => {
+        const direct = {
+            provider: 'soniox', region: 'us', apiKeyToPush: null, previousKey: '',
+            translationProvider: 'soniox', backendMode: 'direct', backendSonioxRegion: 'us',
+            backendKeySource: 'env', providerModels: PROVIDER_MODELS,
+        };
+        expect(SettingsPolicy.directSettingsNeedSetup({ ...direct, model: 'stt-rt-v6' })).toBe(false);
+        expect(SettingsPolicy.directSettingsNeedSetup({ ...direct, model: 'stt-rt-v5' })).toBe(true);
+        const relay = {
+            provider: 'gemini', token: 't', translationProvider: 'gemini', backendMode: 'relay',
+            backendLoggedIn: true, providerModels: PROVIDER_MODELS,
+        };
+        expect(SettingsPolicy.relaySettingsNeedSetup({ ...relay, model: 'gemini-4-live-translate' })).toBe(false);
+        expect(SettingsPolicy.relaySettingsNeedSetup({ ...relay, model: 'gemini-3.5-live-translate-preview' }))
+            .toBe(true);
+    });
+});
+
 describe('settings policy connection mode', () => {
     it.each([
         ['missing settings', null, false],

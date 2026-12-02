@@ -39,6 +39,9 @@
         let initialSnapshot = null;
         let relayPricing = null;
         let sonioxRegionPicker = null;
+        let providerModelPicker = null;
+        // Provider whose models providerModelPicker currently lists.
+        let providerModelPickerProvider = null;
         const localPickers = {
             backend: null,
             asrDevice: null,
@@ -211,6 +214,57 @@
             }
             if (!relay && provider === 'soniox') {
                 renderSonioxRegionPicker(getDesiredSonioxRegion());
+            }
+        }
+
+        function getDesiredProviderModel(provider) {
+            const providerModels = state().providerModels;
+            return policy.savedProviderModel(loadProviderSettings(), provider, providerModels)
+                || policy.latestProviderModel(providerModels, provider)
+                || policy.backendProviderModel(providerModels, provider);
+        }
+
+        function getSelectedProviderModel(provider) {
+            if (!policy.MODEL_PROVIDERS.includes(provider)) return null;
+            if (providerModelPicker && providerModelPickerProvider === provider && providerModelPicker.value) {
+                return providerModelPicker.value;
+            }
+            return getDesiredProviderModel(provider);
+        }
+
+        function renderProviderModelPicker(provider, selectedModel) {
+            if (!elements.providerModelPickerHost) return;
+            if (providerModelPicker && typeof providerModelPicker.close === 'function') {
+                providerModelPicker.close();
+            }
+            elements.providerModelPickerHost.innerHTML = '';
+            providerModelPicker = null;
+            providerModelPickerProvider = null;
+            const options = policy.providerModelOptions(state().providerModels, provider);
+            if (!options.length) return;
+            const selectOptions = options.map((option) => ({
+                value: option.id,
+                label: option.latest
+                    ? t('provider_model_latest', { model: option.label || option.id })
+                    : (option.label || option.id),
+            }));
+            const value = options.some((option) => option.id === selectedModel)
+                ? selectedModel
+                : options[0].id;
+            providerModelPicker = buildCustomSelect(selectOptions, { value });
+            providerModelPickerProvider = provider;
+            elements.providerModelPickerHost.appendChild(providerModelPicker);
+        }
+
+        function updateProviderModel(provider) {
+            const options = policy.MODEL_PROVIDERS.includes(provider)
+                ? policy.providerModelOptions(state().providerModels, provider)
+                : [];
+            if (elements.providerModelSection) {
+                elements.providerModelSection.hidden = options.length < 2;
+            }
+            if (options.length) {
+                renderProviderModelPicker(provider, getDesiredProviderModel(provider));
             }
         }
 
@@ -391,6 +445,9 @@
         function closeOpenPickers() {
             if (sonioxRegionPicker && typeof sonioxRegionPicker.close === 'function') {
                 sonioxRegionPicker.close();
+            }
+            if (providerModelPicker && typeof providerModelPicker.close === 'function') {
+                providerModelPicker.close();
             }
             for (const picker of Object.values(localPickers)) {
                 if (picker && typeof picker.close === 'function') picker.close();
@@ -627,9 +684,14 @@
             const draft = {
                 provider,
                 region: getSelectedSonioxRegion(),
+                model: getSelectedProviderModel(provider),
+                modelIsLatest: false,
                 mode: getMode(),
                 apiKey: elements.apiKeyInput ? elements.apiKeyInput.value : '',
             };
+            if (draft.model) {
+                draft.modelIsLatest = draft.model === policy.latestProviderModel(state().providerModels, provider);
+            }
             if (provider === 'local') {
                 const backend = getLocalBackend();
                 draft.localConfig = {
@@ -687,6 +749,7 @@
                 provider: draft.provider,
                 mode: draft.mode,
                 region: draft.mode === 'direct' && draft.provider === 'soniox' ? draft.region : null,
+                model: draft.model || null,
                 apiKey: draft.mode === 'direct' && draft.provider !== 'local'
                     ? String(draft.apiKey || '').trim()
                     : '',
@@ -741,6 +804,7 @@
                 current.provider !== initialSnapshot.provider
                 || current.mode !== initialSnapshot.mode
                 || current.region !== initialSnapshot.region
+                || current.model !== initialSnapshot.model
                 || current.apiKey !== initialSnapshot.apiKey
                 || !localConfigEquals(current.localConfig, initialSnapshot.localConfig)
             ) {
@@ -762,6 +826,7 @@
             setMode(mode);
             updateApiKeyField(provider);
             updateSonioxRegion(provider);
+            updateProviderModel(provider);
             applyModeVisibility(mode);
             call('renderOutputDevicePicker');
             call('renderMicrophoneDevicePicker');
@@ -825,6 +890,7 @@
                 renderTimingSlider(slider, output, mark);
             }
             setText('sonioxRegionLabel', 'soniox_region');
+            setText('providerModelLabel', 'provider_model');
             setText('microphoneDeviceLabel', 'microphone_device');
             setText('outputDeviceLabel', 'output_device');
             setText('runtimeControlsLabel', 'recognition_controls');
@@ -846,6 +912,12 @@
             setText('vrResetPositionButton', 'vr_reset_position');
             setText('vrOverlayHint', 'vr_overlay_hint');
             renderSonioxRegionPicker(getSelectedSonioxRegion());
+            {
+                const provider = getSelectedProvider();
+                if (policy.MODEL_PROVIDERS.includes(provider)) {
+                    renderProviderModelPicker(provider, getSelectedProviderModel(provider));
+                }
+            }
             renderLocalBackendPicker(getLocalBackend());
             renderLocalDevicePickers(lastLocalDevices, {
                 asrDevice: (elements.localAsrDevice && elements.localAsrDevice.value) || 'auto',
@@ -916,6 +988,7 @@
         function updateProviderFields(provider) {
             updateApiKeyField(provider);
             updateSonioxRegion(provider);
+            updateProviderModel(provider);
             applyModeVisibility(getMode());
             call('renderRuntimeSettingsPickers');
             call('renderTranslationModePicker');
@@ -924,6 +997,7 @@
         function refreshProviderFields(provider) {
             updateApiKeyField(provider);
             updateSonioxRegion(provider);
+            updateProviderModel(provider);
         }
 
         async function handleLocalBackendChange(nextValue) {
@@ -1054,6 +1128,7 @@
                 relayPricing,
                 selectedProvider: getSelectedProvider(),
                 selectedRegion: getSelectedSonioxRegion(),
+                selectedModel: getSelectedProviderModel(getSelectedProvider()),
                 mode: getMode(),
             };
         }
@@ -1072,6 +1147,7 @@
             getProviderDescription,
             getSelectedProvider,
             getSelectedSonioxRegion,
+            getSelectedProviderModel,
             hasUnsavedChanges,
             hide,
             init,
@@ -1090,6 +1166,7 @@
             updateButtonVisibility,
             updateProviderFields,
             updateSonioxRegion,
+            updateProviderModel,
         };
     }
 

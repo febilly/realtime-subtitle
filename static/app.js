@@ -216,6 +216,9 @@ let backendKeySource = 'env';
 let backendSonioxRegion = 'us';
 // True when the backend pins a custom Soniox endpoint; region is not selectable.
 let backendSonioxCustomUrl = false;
+// Recognition model per provider from /ui-config:
+// { soniox: { current, options: [{ id, label, latest }] }, gemini: {...} }.
+let providerModels = {};
 let backendTranslationMode = 'one_way';
 let backendTargetLang1 = 'en';
 let backendTargetLang2 = 'ja';
@@ -1287,6 +1290,7 @@ const settingsSetup = SettingsSetup.create({
         backendLoggedIn,
         backendSonioxCustomUrl,
         backendSonioxRegion,
+        providerModels,
         backendKeySource,
         pushedOverrideBootId,
         uiTranslationMode,
@@ -1484,6 +1488,7 @@ function updateUiConfigState(patch) {
             case 'backendKeySource': backendKeySource = value; break;
             case 'backendSonioxRegion': backendSonioxRegion = value; break;
             case 'backendSonioxCustomUrl': backendSonioxCustomUrl = value; break;
+            case 'providerModels': providerModels = value; break;
             case 'relayAvailable': relayAvailable = value; break;
             case 'relayServerUrl': relayServerUrl = value; break;
             case 'creditsPurchaseUrl': creditsPurchaseUrl = value; break;
@@ -1619,6 +1624,7 @@ const settingsPanelController = SettingsPanel.create({
         translationProvider,
         backendSonioxRegion,
         backendSonioxCustomUrl,
+        providerModels,
         envKeyPresent,
         setupRequired,
         clientVersion,
@@ -1679,6 +1685,8 @@ const settingsPanelController = SettingsPanel.create({
         apiKeyGetLink,
         sonioxRegionSection,
         sonioxRegionPickerHost,
+        providerModelSection: document.getElementById('providerModelSection'),
+        providerModelPickerHost: document.getElementById('providerModelPicker'),
         modeSection: document.getElementById('modeSection'),
         accountSection: document.getElementById('accountSection'),
         apiKeySection: document.getElementById('apiKeySection'),

@@ -147,14 +147,40 @@ describe('SettingsSave direct mode', () => {
         expect(page.getServerSettings()).toMatchObject({ mode: 'direct', modeChosen: true });
         expect(page.getProviderSettings().keys.soniox).toBe('new-key');
         expect(page.setup.directNeedsSetup).toHaveBeenCalledWith({
-            provider: 'soniox', region: 'us', apiKeyToPush: 'new-key', previousKey: 'old-key',
+            provider: 'soniox', region: 'us', model: null, apiKeyToPush: 'new-key', previousKey: 'old-key',
         });
         expect(page.setup.push).toHaveBeenCalledWith('soniox', 'new-key', {
-            silent: false, region: 'us', mode: 'direct',
+            silent: false, region: 'us', model: null, mode: 'direct',
         });
         expect(page.actions.setSaving.mock.calls).toEqual([[true], [false]]);
         expect(page.actions.hideSettingsPanel).toHaveBeenCalledOnce();
         expect(page.actions.clearSubtitleState).toHaveBeenCalledOnce();
+    });
+
+    it('saves an older model pick and pushes it with the setup request', async () => {
+        const page = setup({ draft: { model: 'stt-rt-v5', modelIsLatest: false } });
+
+        await expect(page.controller.handleSubmit()).resolves.toMatchObject({ status: 'saved' });
+
+        expect(page.getProviderSettings().models).toEqual({ soniox: 'stt-rt-v5' });
+        expect(page.setup.directNeedsSetup).toHaveBeenCalledWith(expect.objectContaining({ model: 'stt-rt-v5' }));
+        expect(page.setup.push).toHaveBeenCalledWith('soniox', 'new-key', expect.objectContaining({
+            model: 'stt-rt-v5',
+        }));
+    });
+
+    it('picking the newest model drops the saved pick so later versions are followed', async () => {
+        const page = setup({
+            draft: { model: 'stt-rt-v6', modelIsLatest: true },
+            providerSettings: { keys: { soniox: 'old-key' }, models: { soniox: 'stt-rt-v5', gemini: 'old-gemini' } },
+        });
+
+        await expect(page.controller.handleSubmit()).resolves.toMatchObject({ status: 'saved' });
+
+        expect(page.getProviderSettings().models).toEqual({ gemini: 'old-gemini' });
+        expect(page.setup.push).toHaveBeenCalledWith('soniox', 'new-key', expect.objectContaining({
+            model: 'stt-rt-v6',
+        }));
     });
 
     it('rejects a missing direct key after saving the connection mode but before provider settings', async () => {
@@ -186,7 +212,7 @@ describe('SettingsSave direct mode', () => {
 
         expect(page.getProviderSettings().keys).not.toHaveProperty('soniox');
         expect(page.setup.directNeedsSetup).toHaveBeenCalledWith({
-            provider: 'soniox', region: 'us', apiKeyToPush: null, previousKey: 'old-key',
+            provider: 'soniox', region: 'us', model: null, apiKeyToPush: null, previousKey: 'old-key',
         });
         expect(page.setup.push).not.toHaveBeenCalled();
         expect(page.actions.finishHotSettingsSave).toHaveBeenCalledOnce();
@@ -320,10 +346,10 @@ describe('SettingsSave relay mode', () => {
         });
 
         expect(page.setup.relayNeedsSetup).toHaveBeenCalledWith({
-            provider: 'gemini', token: 'relay-token',
+            provider: 'gemini', token: 'relay-token', model: null,
         });
         expect(page.setup.push).toHaveBeenCalledWith('gemini', null, {
-            silent: false, mode: 'relay', token: 'relay-token', region: null,
+            silent: false, mode: 'relay', token: 'relay-token', region: null, model: null,
         });
         expect(page.actions.hideSettingsPanel).toHaveBeenCalledOnce();
         expect(page.actions.clearSubtitleState).toHaveBeenCalledOnce();

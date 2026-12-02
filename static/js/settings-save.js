@@ -52,6 +52,15 @@
                 settings.localConfig = { ...(settings.localConfig || {}), ...draft.localConfig };
             }
             if (region) settings.sonioxRegion = region;
+            // Picking the newest model saves nothing, so the user keeps
+            // following the newest one when a later version adds another.
+            const model = draft.model || null;
+            if (model) {
+                const models = { ...(settings.models || {}) };
+                if (draft.modelIsLatest) delete models[provider];
+                else models[provider] = model;
+                settings.models = models;
+            }
             settings.keys = settings.keys || {};
             runtime.writeProviderSettingsDraft(settings, provider);
 
@@ -89,11 +98,14 @@
             }
 
             if (mode === 'relay') {
-                return saveRelay({ provider, region, settings, server, localConfig: draft.localConfig || null });
+                return saveRelay({
+                    provider, region, model, settings, server, localConfig: draft.localConfig || null,
+                });
             }
             return saveDirect({
                 provider,
                 region,
+                model,
                 settings,
                 previousProviderKey,
                 apiKey: String(draft.apiKey || '').trim(),
@@ -101,7 +113,7 @@
             });
         }
 
-        async function saveRelay({ provider, region, settings, server, localConfig = null }) {
+        async function saveRelay({ provider, region, model = null, settings, server, localConfig = null }) {
             if (!server.token) {
                 saveProviderSettings(settings);
                 call('hideSettingsPanel');
@@ -120,7 +132,7 @@
 
             saveProviderSettings(settings);
             // Local settings (backend, devices) apply only through a setup push.
-            if (provider !== 'local' && !setup.relayNeedsSetup({ provider, token: server.token })) {
+            if (provider !== 'local' && !setup.relayNeedsSetup({ provider, token: server.token, model })) {
                 setSaving(false);
                 call('finishHotSettingsSave');
                 return { status: 'hot_saved', mode: 'relay', provider };
@@ -131,6 +143,7 @@
                 mode: 'relay',
                 token: server.token,
                 region,
+                model,
                 ...(provider === 'local' && localConfig ? { localConfig } : {}),
             });
             setSaving(false);
@@ -153,6 +166,7 @@
         async function saveDirect({
             provider,
             region,
+            model = null,
             settings,
             previousProviderKey,
             apiKey,
@@ -200,6 +214,7 @@
             if (!setup.directNeedsSetup({
                 provider,
                 region,
+                model,
                 apiKeyToPush,
                 previousKey: previousProviderKey,
             })) {
@@ -211,6 +226,7 @@
             const result = await setup.push(provider, apiKeyToPush, {
                 silent: false,
                 region,
+                model,
                 mode: 'direct',
             });
             setSaving(false);

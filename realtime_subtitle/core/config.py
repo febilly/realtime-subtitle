@@ -744,6 +744,24 @@ SONIOX_REGION = _infer_soniox_region(SONIOX_WEBSOCKET_URL)
 # selection and show a "custom" label, regardless of which URL was provided.
 SONIOX_CUSTOM_URL = bool(os.environ.get("SONIOX_WEBSOCKET_URL", "").strip())
 
+# Selectable recognition models, newest first. The first entry is the default,
+# so users who never picked a model follow the newest one across upgrades.
+# Labels are product names and are not translated.
+SONIOX_MODEL_OPTIONS = (
+    ("stt-rt-v6", "Soniox STT v6"),
+    ("stt-rt-v5", "Soniox STT v5"),
+)
+GEMINI_MODEL_OPTIONS = (
+    ("gemini-4-live-translate", "Gemini 4 Live Translate"),
+    ("gemini-3.5-live-translate-preview", "Gemini 3.5 Live Translate"),
+)
+PROVIDER_MODEL_OPTIONS = {"soniox": SONIOX_MODEL_OPTIONS, "gemini": GEMINI_MODEL_OPTIONS}
+
+# Active Soniox model. SONIOX_MODEL in .env may name any model (also one not
+# listed above); the UI can switch it at runtime via set_provider_model().
+SONIOX_MODEL = _env_str("SONIOX_MODEL", SONIOX_MODEL_OPTIONS[0][0])
+_ENV_SONIOX_MODEL = SONIOX_MODEL
+
 SONIOX_TEMP_KEY_URL = os.environ.get("SONIOX_TEMP_KEY_URL")
 SONIOX_USES_TEMP_API_KEY = not bool(os.environ.get("SONIOX_API_KEY", "").strip())
 
@@ -771,7 +789,9 @@ GEMINI_WEBSOCKET_URL = _env_str(
     "GEMINI_WEBSOCKET_URL",
     "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent",
 )
-GEMINI_MODEL = _env_str("GEMINI_MODEL", "gemini-3.5-live-translate-preview")
+# Active Gemini model, without the "models/" prefix. Same rules as SONIOX_MODEL.
+GEMINI_MODEL = _env_str("GEMINI_MODEL", GEMINI_MODEL_OPTIONS[0][0]).removeprefix("models/")
+_ENV_GEMINI_MODEL = GEMINI_MODEL
 GEMINI_TEMP_KEY_URL = os.environ.get("GEMINI_TEMP_KEY_URL")
 GEMINI_USES_TEMP_API_KEY = not bool(os.environ.get("GEMINI_API_KEY", "").strip())
 
@@ -1392,6 +1412,62 @@ def set_soniox_region(region: str) -> str:
     SONIOX_REGION = r
     SONIOX_WEBSOCKET_URL = SONIOX_REGION_URLS[r]
     return r
+
+
+def _normalize_provider_model(provider: str, model) -> str:
+    value = str(model or "").strip()
+    if provider == "gemini" and value.startswith("models/"):
+        value = value[len("models/"):]
+    return value
+
+
+def provider_model_options(provider: str) -> list[dict]:
+    """Models the UI offers for ``provider``: the built-in list, newest first,
+    plus a model pinned in .env that the list does not know."""
+    options = [
+        {"id": model_id, "label": label, "latest": index == 0}
+        for index, (model_id, label) in enumerate(PROVIDER_MODEL_OPTIONS.get(provider, ()))
+    ]
+    env_model = {"soniox": _ENV_SONIOX_MODEL, "gemini": _ENV_GEMINI_MODEL}.get(provider)
+    if env_model and all(option["id"] != env_model for option in options):
+        options.append({"id": env_model, "label": env_model, "latest": False})
+    return options
+
+
+def get_provider_model(provider: str) -> str | None:
+    if provider == "soniox":
+        return SONIOX_MODEL
+    if provider == "gemini":
+        return GEMINI_MODEL
+    return None
+
+
+def set_provider_model(provider: str, model) -> str | None:
+    """Select the recognition model of ``provider`` (hot-switch).
+
+    Unknown names are ignored and the current model is kept. Returns the
+    active model.
+    """
+    global SONIOX_MODEL, GEMINI_MODEL
+
+    value = _normalize_provider_model(provider, model)
+    if value and any(option["id"] == value for option in provider_model_options(provider)):
+        if provider == "soniox":
+            SONIOX_MODEL = value
+        elif provider == "gemini":
+            GEMINI_MODEL = value
+    return get_provider_model(provider)
+
+
+def relay_model_name(provider: str) -> str | None:
+    """Model name the subtitle-server relay expects for ``provider``."""
+    if provider == "gemini":
+        return f"models/{GEMINI_MODEL}"
+    if provider == "soniox":
+        return SONIOX_MODEL
+    if provider == "local":
+        return "local"
+    return None
 
 
 def set_relay_mode(enabled) -> bool:
