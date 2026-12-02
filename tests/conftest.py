@@ -1,6 +1,15 @@
 import sys
+from pathlib import Path
 
 import pytest
+
+
+def pytest_configure(config):
+    # pytest.ini sets --basetemp=build/pytest-tmp; pytest only creates the last
+    # path component, so a fresh checkout without build/ fails every tmp_path test.
+    basetemp = config.option.basetemp
+    if basetemp:
+        Path(basetemp).resolve().parent.mkdir(parents=True, exist_ok=True)
 
 
 @pytest.fixture(autouse=True)
