@@ -782,6 +782,7 @@ class WebServer:
             ),
             "soniox_region": config.SONIOX_REGION,
             "soniox_custom_url": bool(config.SONIOX_CUSTOM_URL),
+            "provider_models": self._provider_models_payload(),
             # Subtitle-server relay (hosted mode) availability. The server URL is
             # read only from .env and is never editable in the UI.
             "relay_available": bool(config.RELAY_AVAILABLE),
@@ -1015,6 +1016,9 @@ class WebServer:
         if soniox_region is not None and soniox_region not in config.SONIOX_REGION_URLS:
             soniox_region = None
 
+        # Recognition model of the chosen provider; omitted keeps the current one.
+        model = str(payload.get("model") or "").strip() or None
+
         if mode == "relay":
             if not config.RELAY_AVAILABLE:
                 return web.json_response(
@@ -1049,6 +1053,7 @@ class WebServer:
                 # at startup doesn't log the user out.
             result = await manager.apply_provider(
                 provider, mode="relay", relay_token=token, soniox_region=soniox_region,
+                model=model,
                 start_paused=payload.get("start_paused") is True,
             )
             if not result.get("started") and result.get("error"):
@@ -1086,6 +1091,7 @@ class WebServer:
         result = await manager.apply_provider(
             provider, mode="direct", api_key=api_key, use_env=(api_key is None),
             soniox_region=soniox_region,
+            model=model,
             start_paused=payload.get("start_paused") is True,
         )
         if offline and not result.get("error"):
@@ -1112,7 +1118,19 @@ class WebServer:
             "downgraded_two_way": bool(result.get("downgraded_two_way")),
             "soniox_region": config.SONIOX_REGION,
             "soniox_custom_url": bool(config.SONIOX_CUSTOM_URL),
+            "provider_models": WebServer._provider_models_payload(),
         })
+
+    @staticmethod
+    def _provider_models_payload():
+        """Active and selectable recognition model per provider, for the UI."""
+        return {
+            provider: {
+                "current": config.get_provider_model(provider),
+                "options": config.provider_model_options(provider),
+            }
+            for provider in ("soniox", "gemini")
+        }
 
     async def use_env_handler(self, request):
         """从环境变量读取 key（清除内存 override 并热切换）。"""
@@ -1168,7 +1186,7 @@ class WebServer:
             from realtime_subtitle.core.soniox_key_setup import validate_soniox_api_key
             # Validate against the selected regional endpoint when provided.
             websocket_url = config.SONIOX_REGION_URLS.get(soniox_region) if soniox_region else None
-            return validate_soniox_api_key(api_key, websocket_url)
+            return validate_soniox_api_key(api_key, websocket_url, model=config.SONIOX_MODEL)
         except Exception as error:
             return False, str(error)
 
@@ -1947,12 +1965,21 @@ class WebServer:
 
     @staticmethod
     def _active_relay_model(provider):
-        if provider == "local":
-            return "local"
-        return (
-            f"models/{config.GEMINI_MODEL}"
-            if provider == "gemini" else "stt-rt-v5"
-        )
+        return config.relay_model_name(provider)
+
+    @staticmethod
+    def _billing_model_entry(models, model):
+        """The billing entry for ``model`` in a server API's model list.
+
+        The server bills every allowed model of an API on one shared row, so
+        when it does not list ``model`` yet (an older server that has not
+        allowed a new model) the API's first entry still has the right price.
+        """
+        models = [m for m in (models or []) if isinstance(m, dict)]
+        for entry in models:
+            if entry.get("model_name") == model:
+                return entry
+        return models[0] if models else None
 
     async def account_balance_handler(self, request):
         if not self._is_loopback_request(request):
@@ -1991,15 +2018,22 @@ class WebServer:
                 # One subscription can fund several models; quota attached to a
                 # model this session will not use must neither be displayed nor
                 # counted towards whether the session can afford to start.
+                # Models the server lists under one API share its billing, so
+                # a pool labelled with any of them also funds the active model
+                # (e.g. a plan bought for stt-rt-v5 pays for stt-rt-v6).
+                listed = {
+                    m.get("model_name") for m in (api.get("models") or [])
+                    if isinstance(m, dict) and m.get("model_name")
+                }
+                shared = listed if model in listed else {model}
                 subscriptions = [
                     pool for pool in (api.get("subscriptions") or [])
-                    if not pool.get("model_name") or pool.get("model_name") == model
+                    if not pool.get("model_name") or pool.get("model_name") in shared
                 ]
-                for m in api.get("models", []):
-                    if m.get("model_name") == model:
-                        price_per_second = m.get("price_per_second", 1.0)
-                        free = m.get("free")  # None unless the model offers free quota
-                        break
+                entry = self._billing_model_entry(api.get("models"), model)
+                if entry is not None:
+                    price_per_second = entry.get("price_per_second", 1.0)
+                    free = entry.get("free")  # None unless the model offers free quota
                 break
 
         payload = {
@@ -2040,16 +2074,15 @@ class WebServer:
                 model = self._active_relay_model(provider)
                 for p in pol.get("policies", []):
                     if p.get("name") == provider or p.get("provider") == provider:
-                        for m in p.get("models", []):
-                            if m.get("model_name") == model:
-                                pps = float(m.get("price_rate", 1.0)) * float(m.get("price_multiplier", 1.0))
-                                entry = {"model": model, "price_per_second": pps}
-                                # Free pools (daily/weekly/monthly) the model offers,
-                                # so the Settings UI can show each configured quota.
-                                if m.get("free_pools"):
-                                    entry["free_pools"] = m["free_pools"]
-                                pricing[provider] = entry
-                                break
+                        m = self._billing_model_entry(p.get("models"), model)
+                        if m is not None:
+                            pps = float(m.get("price_rate", 1.0)) * float(m.get("price_multiplier", 1.0))
+                            entry = {"model": model, "price_per_second": pps}
+                            # Free pools (daily/weekly/monthly) the model offers,
+                            # so the Settings UI can show each configured quota.
+                            if m.get("free_pools"):
+                                entry["free_pools"] = m["free_pools"]
+                            pricing[provider] = entry
                         break
         return web.json_response({"pricing": pricing})
 

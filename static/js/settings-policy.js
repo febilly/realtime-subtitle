@@ -2,6 +2,46 @@
     'use strict';
 
     const SONIOX_REGIONS = Object.freeze(['us', 'eu', 'jp']);
+    // Providers whose recognition model the user can pick.
+    const MODEL_PROVIDERS = Object.freeze(['soniox', 'gemini']);
+
+    function providerModelInfo(providerModels, provider) {
+        const info = providerModels && typeof providerModels === 'object'
+            ? providerModels[provider]
+            : null;
+        return info && typeof info === 'object' ? info : null;
+    }
+
+    function providerModelOptions(providerModels, provider) {
+        const info = providerModelInfo(providerModels, provider);
+        return info && Array.isArray(info.options)
+            ? info.options.filter((option) => option && typeof option.id === 'string' && option.id)
+            : [];
+    }
+
+    function backendProviderModel(providerModels, provider) {
+        const info = providerModelInfo(providerModels, provider);
+        return info && typeof info.current === 'string' ? info.current : null;
+    }
+
+    // The model saved for `provider`, if the user picked one and the backend
+    // still offers it. No saved pick means "follow the newest model".
+    function savedProviderModel(providerSettings, provider, providerModels = null) {
+        const models = providerSettings && providerSettings.models;
+        const saved = models && typeof models === 'object' ? models[provider] : null;
+        if (typeof saved !== 'string' || !saved) return null;
+        if (providerModels) {
+            const options = providerModelOptions(providerModels, provider);
+            if (options.length && !options.some((option) => option.id === saved)) return null;
+        }
+        return saved;
+    }
+
+    function latestProviderModel(providerModels, provider) {
+        const options = providerModelOptions(providerModels, provider);
+        const latest = options.find((option) => option.latest) || options[0];
+        return latest ? latest.id : null;
+    }
 
     function hasExplicitConnectionMode(settings) {
         if (!settings || typeof settings !== 'object') {
@@ -44,6 +84,7 @@
         token = null,
         sleepOnSilence = null,
         localConfig = null,
+        model = null,
     } = {}) {
         const body = { provider };
         if (mode) {
@@ -58,6 +99,9 @@
         }
         if (provider === 'soniox' && region) {
             body.soniox_region = region;
+        }
+        if (model && MODEL_PROVIDERS.includes(provider)) {
+            body.model = model;
         }
         if (provider === 'local' && localConfig && typeof localConfig === 'object') {
             body.local_config = localConfig;
@@ -79,6 +123,8 @@
         backendSonioxRegion,
         backendKeySource,
         setupRequired,
+        model = null,
+        providerModels = null,
     } = {}) {
         const desiredKeySource = apiKeyToPush ? 'localstorage' : 'env';
         const keyChanged = String(previousKey || '') !== String(apiKeyToPush || '');
@@ -89,6 +135,7 @@
             && region
             && normalizeSonioxRegion(region) !== backendSonioxRegion;
         const keySourceMismatch = backendKeySource !== desiredKeySource;
+        const modelMismatch = !!model && model !== backendProviderModel(providerModels, provider);
 
         return !!(
             setupRequired
@@ -97,6 +144,7 @@
             || regionMismatch
             || keyChanged
             || keySourceMismatch
+            || modelMismatch
         );
     }
 
@@ -107,12 +155,15 @@
         backendMode,
         backendLoggedIn,
         setupRequired,
+        model = null,
+        providerModels = null,
     } = {}) {
         const providerMismatch = provider !== translationProvider;
         const modeMismatch = backendMode !== 'relay';
         const needsLoginPush = !!token && !backendLoggedIn;
+        const modelMismatch = !!model && model !== backendProviderModel(providerModels, provider);
 
-        return !!(setupRequired || providerMismatch || modeMismatch || needsLoginPush);
+        return !!(setupRequired || providerMismatch || modeMismatch || needsLoginPush || modelMismatch);
     }
 
     // Return the exact pushSetup invocation needed by syncProviderFromStorage,
@@ -130,6 +181,7 @@
         backendKeySource,
         pushedOverrideBootId,
         backendBootId,
+        providerModels = null,
     } = {}) {
         if (lockManualControls) {
             return null;
@@ -142,6 +194,9 @@
             : normalizeSonioxRegion(settings.sonioxRegion || backendSonioxRegion || 'us');
         const providerMismatch = settings.providerOverride
             && desiredProvider !== translationProvider;
+        const desiredModel = savedProviderModel(settings, desiredProvider, providerModels);
+        const modelMismatch = !!desiredModel
+            && desiredModel !== backendProviderModel(providerModels, desiredProvider);
 
         if (connectionMode === 'relay') {
             const server = serverSettings || {};
@@ -152,7 +207,7 @@
             const modeMismatch = backendMode !== 'relay';
             const needTokenPush = token && !backendLoggedIn;
             const needLocalPush = desiredProvider === 'local' && settings.localConfig;
-            if (!providerMismatch && !modeMismatch && !needTokenPush && !needLocalPush) {
+            if (!providerMismatch && !modeMismatch && !needTokenPush && !needLocalPush && !modelMismatch) {
                 return null;
             }
             if (pushedOverrideBootId === backendBootId) {
@@ -166,6 +221,7 @@
                     mode: 'relay',
                     token,
                     region: desiredRegion,
+                    ...(desiredModel ? { model: desiredModel } : {}),
                     ...(needLocalPush ? { localConfig: settings.localConfig } : {}),
                 },
             };
@@ -180,7 +236,8 @@
                 && desiredRegion !== backendSonioxRegion;
             const modeMismatch = backendMode !== 'direct';
             const needLocalPush = desiredProvider === 'local' && settings.localConfig;
-            if (!providerMismatch && !needKeyPush && !regionMismatch && !modeMismatch && !needLocalPush) {
+            if (!providerMismatch && !needKeyPush && !regionMismatch && !modeMismatch && !needLocalPush
+                && !modelMismatch) {
                 return null;
             }
             if (pushedOverrideBootId === backendBootId) {
@@ -193,6 +250,7 @@
                     silent: true,
                     mode: 'direct',
                     region: desiredRegion,
+                    ...(desiredModel ? { model: desiredModel } : {}),
                     ...(desiredProvider === 'local' && settings.localConfig
                         ? { localConfig: settings.localConfig } : {}),
                 },
@@ -242,6 +300,11 @@
 
     const api = {
         SONIOX_REGIONS,
+        MODEL_PROVIDERS,
+        providerModelOptions,
+        backendProviderModel,
+        savedProviderModel,
+        latestProviderModel,
         hasExplicitConnectionMode,
         resolveConnectionMode,
         normalizeSonioxRegion,

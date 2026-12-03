@@ -244,7 +244,7 @@ def test_gemini_turn_complete_emits_internal_end_marker_not_displayed(monkeypatc
     assert count == 2  # "hello" + internal "<end>"
     assert should_end is False
     assert reason is None
-    assert [t["text"] for t in updates[-1]["final_tokens"]] == ["hello"]
+    assert [t["text"] for t in updates[-1]["final_tokens"] if not t.get("is_separator")] == ["hello"]
     logger.write_to_log.assert_called_once()
     logged_tokens = logger.write_to_log.call_args.args[0]
     assert [t["text"] for t in logged_tokens] == ["hello"]
@@ -745,14 +745,38 @@ def gemini_segmentation_session(monkeypatch):
 
 
 def _gemini_emitted_lines(updates):
-    lines = [{"original": "", "translation": ""}]
+    """Lines as the frontends show them (static/js/render-model.js): source
+    text by line breaks, translated text in the line whose source carries the
+    same llm_sentence_id (else the latest line)."""
+    lines = []
+    current = None
+    ended_with_separator_seen = False
     for update in updates:
         for token in update.get("final_tokens", []):
             if token.get("is_separator"):
-                lines.append({"original": "", "translation": ""})
-            else:
-                lines[-1][token["translation_status"]] += token["text"]
-    return lines
+                ended_with_separator_seen = True
+                current = None
+                continue
+            if token["translation_status"] == "translation":
+                sentence_id = token.get("llm_sentence_id")
+                target = next(
+                    (line for line in reversed(lines) if sentence_id and line["_id"] == sentence_id),
+                    None,
+                ) or (lines[-1] if lines else None)
+                if target is None:
+                    target = {"original": "", "translation": "", "_id": None}
+                    lines.append(target)
+                target["translation"] += token["text"]
+                continue
+            if current is None:
+                current = {"original": "", "translation": "", "_id": token.get("llm_sentence_id")}
+                lines.append(current)
+            current["original"] += token["text"]
+    result = [{"original": line["original"], "translation": line["translation"]} for line in lines]
+    # A line break after the last source text opens an (empty) next line.
+    if (current is None and ended_with_separator_seen) or not result:
+        result.append({"original": "", "translation": ""})
+    return result
 
 
 def test_gemini_batch_middle_boundaries_keep_sentence_pairs_aligned(gemini_segmentation_session):
@@ -785,38 +809,138 @@ def _gemini_emitted_text(updates, status):
     )
 
 
-@pytest.mark.parametrize("arrival", ["source_first", "translation_first"])
-def test_gemini_side_running_ahead_shows_at_once_in_the_open_line(gemini_segmentation_session, arrival):
-    """Text is never held back for its pair: a side that runs ahead of the
-    other joins the open line right away, and nothing shown later moves."""
+def test_gemini_next_source_sentence_opens_its_own_line_at_once(gemini_segmentation_session):
+    """Each source sentence shows on its own line as soon as it arrives; the
+    translation that trails it fills each line by its sentence id."""
     session, updates, feed = gemini_segmentation_session
-    source = "That was 2021. The world is different. Still changing"
-    translation = "那是2021年。世界不同了。仍在变化"
-    if arrival == "source_first":
-        feed(source)
-        assert _gemini_emitted_text(updates, "original") == source
-        feed(translation=translation)
-    else:
-        feed(translation=translation)
-        assert _gemini_emitted_text(updates, "translation") == translation
-        feed(source)
-    assert _gemini_emitted_lines(updates) == [{"original": source, "translation": translation}]
-
-
-@pytest.mark.parametrize("ahead", ["original", "translation"])
-def test_gemini_next_sentence_joins_line_waiting_for_late_tail(gemini_segmentation_session, ahead):
-    session, updates, feed = gemini_segmentation_session
-    if ahead == "original":
-        feed("First sentence. Next sentence", "第一")
-        assert _gemini_emitted_text(updates, "original") == "First sentence. Next sentence"
-        feed(translation="句。下一句")
-    else:
-        feed("First sen", "第一句。下一句")
-        assert _gemini_emitted_text(updates, "translation") == "第一句。下一句"
-        feed("tence. Next sentence")
+    feed("That was 2021. The world is different. Still changing")
     assert _gemini_emitted_lines(updates) == [
-        {"original": "First sentence. Next sentence", "translation": "第一句。下一句"},
+        {"original": "That was 2021.", "translation": ""},
+        {"original": " The world is different.", "translation": ""},
+        {"original": " Still changing", "translation": ""},
     ]
+    feed(translation="那是2021年。世界不同了。仍在变化")
+    assert _gemini_emitted_lines(updates) == [
+        {"original": "That was 2021.", "translation": "那是2021年。"},
+        {"original": " The world is different.", "translation": "世界不同了。"},
+        {"original": " Still changing", "translation": "仍在变化"},
+    ]
+
+
+def test_gemini_translation_running_ahead_stays_in_the_line_it_started(gemini_segmentation_session):
+    """Translated text is never held back: when it runs ahead of the source
+    it stays in the open line, and nothing shown later moves."""
+    session, updates, feed = gemini_segmentation_session
+    feed("That was")
+    feed(translation="那是2021年。世界不同了。仍在变化")
+    assert _gemini_emitted_text(updates, "translation") == "那是2021年。世界不同了。仍在变化"
+    feed(" 2021. The world is different. Still changing")
+    assert _gemini_emitted_lines(updates) == [
+        {"original": "That was 2021.", "translation": "那是2021年。世界不同了。仍在变化"},
+        {"original": " The world is different.", "translation": ""},
+        {"original": " Still changing", "translation": ""},
+    ]
+
+
+def test_gemini_late_translation_tail_fills_its_own_line(gemini_segmentation_session):
+    session, updates, feed = gemini_segmentation_session
+    feed("First sentence. Next sentence", "第一")
+    feed(translation="句。下一句")
+    assert _gemini_emitted_lines(updates) == [
+        {"original": "First sentence.", "translation": "第一句。"},
+        {"original": " Next sentence", "translation": "下一句"},
+    ]
+    tokens = [t for u in updates for t in u.get("final_tokens", []) if not t.get("is_separator")]
+    assert all(t.get("pair_by_id") and t.get("llm_sentence_id") for t in tokens)
+
+
+def test_gemini_translation_continues_until_the_next_source_sentence_starts(gemini_segmentation_session):
+    """Gemini may render one source sentence as two translated ones. Before
+    the next source sentence has started, more translated text can only
+    belong to the sentence just spoken."""
+    session, updates, feed = gemini_segmentation_session
+    session._gemini_ratio_history = (100.0, 40.0)
+    feed("I thought living together would be fun.", "我以为住在一起会很开心。")
+    feed(translation="那时候是这么想的。")
+    feed(" Next story.", "下一个故事。")
+    assert _gemini_emitted_lines(updates) == [
+        {"original": "I thought living together would be fun.",
+         "translation": "我以为住在一起会很开心。那时候是这么想的。"},
+        {"original": " Next story.", "translation": "下一个故事。"},
+        {"original": "", "translation": ""},
+    ]
+
+
+@pytest.fixture
+def gemini_clock(monkeypatch):
+    import realtime_subtitle.sessions.gemini_session as module
+
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(module.time, "monotonic", lambda: clock["now"])
+    return clock
+
+
+def test_gemini_finished_translation_settles_for_refine_after_a_quiet_moment(
+    gemini_segmentation_session, gemini_clock,
+):
+    session, updates, feed = gemini_segmentation_session
+    feed("First sentence.", "第一句。")
+    # More translation could still follow; only finalization waits for it.
+    assert not [u for u in updates if u.get("type") == "refine_result"]
+    assert session._adjust_receive_timeout(None) == pytest.approx(1.5)
+    assert session._adjust_receive_timeout(1.0) == pytest.approx(1.0)
+    gemini_clock["now"] += 1.5
+    session._on_receive_timeout()
+    results = [u for u in updates if u.get("type") == "refine_result"]
+    assert [(r["source"], r["original_translation"]) for r in results] == [("First sentence.", "第一句。")]
+    assert session._adjust_receive_timeout(None) is None
+
+
+def test_gemini_untranslated_sentence_stops_waiting_for_its_translation(
+    gemini_segmentation_session, gemini_clock,
+):
+    session, updates, feed = gemini_segmentation_session
+    feed("Hm.")
+    feed(" Next one.")
+    gemini_clock["now"] += 4.0
+    session._on_receive_timeout()
+    feed(translation="下一个。")
+    assert _gemini_emitted_lines(updates)[:2] == [
+        {"original": "Hm.", "translation": ""},
+        {"original": " Next one.", "translation": "下一个。"},
+    ]
+
+
+@pytest.mark.parametrize(("source", "prev", "language", "expected"), [
+    # Gemini 4 Live Translate puts a space between Japanese words.
+    ("思い出せ ない 。", None, "ja", "思い出せない。"),
+    ("ね 。 そう 、", None, "ja", "ね。そう、"),
+    ("ボボボボ は 3", None, "ja", "ボボボボは3"),
+    ("角 と いう より", "3", "ja", "角というより"),
+    (" は", "ね", "ja", "は"),
+    ("ちょっと 左 黒いか ?", None, "ja", "ちょっと左黒いか？"),
+    ("Steam OS を 使う", None, "ja", "Steam OSを使う"),
+    # A space after a CJK clause mark is spurious whatever follows.
+    (" Bobobobo的鼻毛", "，", "zh", "Bobobobo的鼻毛"),
+    # Spaces between Latin words, around Latin words in Chinese, and in
+    # Korean stay.
+    (" more professional", "s", "en", " more professional"),
+    ("VS Code 启动了", None, "zh", "VS Code 启动了"),
+    ("나는 학교에 3 개", None, "ko", "나는 학교에 3 개"),
+])
+def test_normalize_gemini_text_strips_word_spaces_in_cjk(monkeypatch, source, prev, language, expected):
+    _install_gemini_session_import_mocks(monkeypatch)
+    import realtime_subtitle.sessions.gemini_session as module
+
+    assert module.normalize_gemini_text(source, prev, language) == expected
+
+
+def test_gemini_japanese_source_word_spaces_are_removed_across_chunks(gemini_segmentation_session):
+    session, updates, feed = gemini_segmentation_session
+    feed("ボボボボ は 3", language="ja")
+    feed("角 と いう より", language="ja")
+    feed("台形 。", "与其说是三角形，不如说是梯形。", language="ja")
+    assert _gemini_emitted_lines(updates)[0]["original"] == "ボボボボは3角というより台形。"
 
 
 @pytest.mark.parametrize(("chunks", "expected"), [
@@ -880,20 +1004,24 @@ def test_gemini_cut_short_translation_waits_for_its_late_second_half(gemini_segm
     assert lines[1] == {"original": "次の話です。", "translation": "下面是另一件事。"}
 
 
-def test_gemini_source_split_joins_the_next_source_sentence(gemini_segmentation_session):
+def test_gemini_source_split_covered_by_one_translation_keeps_later_pairs_aligned(gemini_segmentation_session):
+    """Gemini may render two source sentences as one translated sentence. The
+    second source line then gets no translation of its own, and the next
+    translated sentence still lands on its own source line."""
     session, updates, feed = gemini_segmentation_session
     session.translation_target_lang = "zh"
+    session._gemini_ratio_history = (100.0, 35.0)
     feed("I moved in with him last spring. ", "去年春天我搬去和他住，")
     feed("Within a week I was already tired of it.", language="en")
     assert _gemini_emitted_text(updates, "original").endswith("Within a week I was already tired of it.")
     feed(translation="结果一个星期我就已经厌倦了。")
     feed(" Next story.", "下一个故事。")
     lines = [{k: " ".join(v.split()) for k, v in line.items()} for line in _gemini_emitted_lines(updates)]
-    assert lines[0] == {
-        "original": "I moved in with him last spring. Within a week I was already tired of it.",
-        "translation": "去年春天我搬去和他住，结果一个星期我就已经厌倦了。",
-    }
-    assert lines[1] == {"original": "Next story.", "translation": "下一个故事。"}
+    assert lines[:3] == [
+        {"original": "I moved in with him last spring.", "translation": "去年春天我搬去和他住，结果一个星期我就已经厌倦了。"},
+        {"original": "Within a week I was already tired of it.", "translation": ""},
+        {"original": "Next story.", "translation": "下一个故事。"},
+    ]
 
 
 def test_gemini_turn_end_flushes_unmatched_queued_tail(gemini_segmentation_session):
@@ -905,7 +1033,7 @@ def test_gemini_turn_end_flushes_unmatched_queued_tail(gemini_segmentation_sessi
     assert "".join(line["translation"] for line in lines) == "第一段还没完但回合结束"
     assert not any(session._gemini_token_queues.values())
     assert not session._sentence_buffers
-    assert not session._gemini_sentence_done
+    assert not session._gemini_rows
 
 
 def test_gemini_reset_discards_queued_next_sentence(gemini_segmentation_session):
@@ -1090,6 +1218,8 @@ def test_translation_ahead_of_source_keeps_full_source_together(monkeypatch):
 
     monkeypatch.setattr(module.asyncio, "run_coroutine_threadsafe", _run_immediately_factory())
 
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(module.time, "monotonic", lambda: clock["now"])
     session = module.GeminiSession(MagicMock(), broadcast)
     session.translation = "one_way"
     session.loop = object()
@@ -1123,6 +1253,9 @@ def test_translation_ahead_of_source_keeps_full_source_together(monkeypatch):
         [], 0, object(),
     )
     assert _separator_in_updates(updates)
+    # Refine waits a moment for a possible second translated sentence.
+    clock["now"] += 1.5
+    session._on_receive_timeout()
     sources = _refine_sources()
     assert sources, "sentence was never finalized"
     assert sources[-1].endswith("。")
@@ -1144,15 +1277,25 @@ def test_cross_language_source_punctuation_does_not_segment(monkeypatch):
     session.translation = "one_way"
     session.loop = object()
 
-    # Source is English (!= target zh) so a real translation is still pending;
-    # punctuation in the source must NOT trigger segmentation yet.
+    # Source is English (!= target zh): the line breaks at the source sentence
+    # end at once, and the translation that follows still fills that line.
     session._process_stream_response(
         {"serverContent": {"inputTranscription": {"text": "hello world.", "languageCode": "en"}}},
         [],
         0,
         object(),
     )
-    assert not _separator_in_updates(updates)
+    assert _separator_in_updates(updates)
+    assert not [u for u in updates if u.get("type") == "refine_result"]
+    session._process_stream_response(
+        {"serverContent": {"outputTranscription": {"text": "你好世界。"}}},
+        [],
+        0,
+        object(),
+    )
+    assert _gemini_emitted_lines([u for u in updates if u.get("type") == "update"])[0] == {
+        "original": "hello world.", "translation": "你好世界。",
+    }
 
 
 def test_output_transcription_applies_fullwidth_punct_fix(monkeypatch):

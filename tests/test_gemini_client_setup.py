@@ -141,7 +141,7 @@ def test_relay_connect_live_uses_server_minted_ws_url(gemini_client, monkeypatch
 
     assert relay_calls == [{
         "provider": "gemini",
-        "model": f"models/{gemini_client.GEMINI_MODEL}",
+        "model": f"models/{config.GEMINI_MODEL}",
         "translation": None,
         "run_id": "abc123def456", "audio_codec": "opus",
     }]

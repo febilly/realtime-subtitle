@@ -92,7 +92,7 @@ def get_config(
     # (hot-switch) are reflected without re-importing this module.
     stt_config = {
         "api_key": api_key,
-        "model": "stt-rt-v5",
+        "model": config.SONIOX_MODEL,
         "language_hints": ["en", "zh", "ja", "ko", "ru"],
         "enable_language_identification": True,
         "enable_speaker_diarization": bool(config.ENABLE_SPEAKER_DIARIZATION),

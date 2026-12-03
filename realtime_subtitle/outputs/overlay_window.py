@@ -1412,6 +1412,11 @@ class SubtitleModel:
                 "requires_translation": requires,
                 "translation_only": translation_only,
                 "fake_translation": False,
+                # llm_sentence_id of the first id-bearing source token: a
+                # translation carrying the same id belongs to this row even
+                # after later rows have started (same as the browser).
+                "source_id": None,
+                "closed": False,
             }
             sentences.append(s)
             if not translation_only:
@@ -1425,11 +1430,47 @@ class SubtitleModel:
                     return s
             return None
 
+        def translation_target(token, speaker):
+            nearest = find_last(speaker, lambda s: not s["translation_only"])
+            token_id = str(token.get("llm_sentence_id") or "")
+            target = None
+            if token_id:
+                for s in reversed(sentences):
+                    if s["source_id"] == token_id and not s["translation_only"]:
+                        target = s
+                        break
+            # Semantic pairing ids can lag behind display boundaries. Once an
+            # older row has a complete final translation, a stale id must not
+            # funnel every later turn back into that row (static/js/render-
+            # model.js). Ids the backend assigned on purpose (pair_by_id) are
+            # exempt.
+            if (
+                target is not None
+                and not token.get("pair_by_id")
+                and nearest is not None
+                and target is not nearest
+                and target["closed"]
+                and target["translation"]
+                and all(t.get("is_final") for t in target["translation"])
+                and sentence_segmentation.is_sentence_ending_punctuation(
+                    "".join(str(t.get("text") or "") for t in target["translation"])
+                )
+                and nearest["requires_translation"] is not False
+                and nearest["source_id"]
+                and nearest["source_id"] != token_id
+                and all(t.get("is_final") for t in nearest["original"])
+                and all(str(t.get("llm_sentence_id") or "") == token_id for t in nearest["translation"])
+            ):
+                target = nearest
+            return target or nearest
+
         for token in tokens:
             if token.get("is_separator"):
                 if (current and current["requires_translation"] is not False
                         and not current["translation"]):
                     current["fake_translation"] = True
+                if current:
+                    current["closed"] = True
                 current = None
                 continue
 
@@ -1437,7 +1478,7 @@ class SubtitleModel:
             status = token.get("translation_status") or "original"
 
             if status == "translation":
-                target = find_last(speaker, lambda s: not s["translation_only"])
+                target = translation_target(token, speaker)
                 if target is None:
                     target = start_sentence(speaker, translation_only=True)
                 if target["translation_lang"] is None and token.get("language"):
@@ -1462,11 +1503,15 @@ class SubtitleModel:
                 if current["requires_translation"] is None:
                     current["requires_translation"] = requires
                 lang = token.get("language")
+                token_id = str(token.get("llm_sentence_id") or "")
                 if current["original_lang"] is None and lang:
                     current["original_lang"] = lang
-                elif current["original_lang"] and lang and current["original_lang"] != lang:
+                elif (current["original_lang"] and lang and current["original_lang"] != lang
+                      and not (token_id and current["source_id"] == token_id)):
                     current = start_sentence(speaker, requires=requires)
                     current["original_lang"] = lang
+                if not current["source_id"] and token_id:
+                    current["source_id"] = token_id
                 current["original"].append(token)
 
         # 归并为说话人块

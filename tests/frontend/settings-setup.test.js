@@ -252,3 +252,35 @@ it('opens the connection fallback when hosted startup validation is unreachable'
     expect(env.state).toMatchObject({ hostedReachable: false, offlineModels: { asr: true, translation: false } });
     expect(env.fetch).toHaveBeenCalledOnce();
 });
+
+describe('SettingsSetup recognition model', () => {
+    const providerModels = {
+        gemini: {
+            current: 'gemini-4-live-translate',
+            options: [
+                { id: 'gemini-4-live-translate', label: 'Gemini 4 Live Translate', latest: true },
+                { id: 'gemini-3.5-live-translate-preview', label: 'Gemini 3.5 Live Translate', latest: false },
+            ],
+        },
+    };
+
+    it('sends the saved model with every push that does not name one', async () => {
+        const page = setup({ state: {
+            providerModels,
+            providerSettings: { keys: {}, models: { gemini: 'gemini-3.5-live-translate-preview' } },
+        } });
+
+        await page.controller.push('gemini', null, { silent: true, mode: 'direct' });
+
+        const body = JSON.parse(page.fetch.mock.calls[0][1].body);
+        expect(body.model).toBe('gemini-3.5-live-translate-preview');
+    });
+
+    it('sends no model when none is saved, so the backend keeps the newest', async () => {
+        const page = setup({ state: { providerModels } });
+
+        await page.controller.push('gemini', null, { silent: true, mode: 'direct' });
+
+        expect(JSON.parse(page.fetch.mock.calls[0][1].body)).not.toHaveProperty('model');
+    });
+});

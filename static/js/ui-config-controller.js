@@ -119,6 +119,9 @@
             if (typeof data.soniox_custom_url === 'boolean') {
                 runtimePatch.backendSonioxCustomUrl = data.soniox_custom_url;
             }
+            if (data.provider_models && typeof data.provider_models === 'object') {
+                runtimePatch.providerModels = data.provider_models;
+            }
             if (typeof data.relay_available === 'boolean') {
                 runtimePatch.relayAvailable = data.relay_available;
             }

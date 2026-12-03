@@ -74,9 +74,10 @@ SUMMARY = {
 }
 
 
-async def _balance_payload(config, WebServer, monkeypatch, summary, query=None):
+async def _balance_payload(config, WebServer, monkeypatch, summary, query=None, soniox_model="stt-rt-v5"):
     monkeypatch.setattr(config, "RELAY_AVAILABLE", True, raising=False)
     monkeypatch.setattr(config, "TRANSLATION_PROVIDER", "soniox", raising=False)
+    monkeypatch.setattr(config, "SONIOX_MODEL", soniox_model, raising=False)
     server = WebServer(MagicMock(), MagicMock())
     server.provider_manager = SimpleNamespace(relay_token="ss_test")
     server._server_request = AsyncMock(return_value=(200, summary))
@@ -204,3 +205,29 @@ async def test_unsettled_session_ids_are_forwarded_when_present(monkeypatch, web
 
     legacy_payload = await _balance_payload(config, WebServer, monkeypatch, SUMMARY)
     assert "unsettled_session_ids" not in legacy_payload
+
+
+@pytest.mark.asyncio
+async def test_models_of_one_api_share_its_subscription_and_price(monkeypatch, web_server_runtime):
+    """Every model the server lists under one API bills on that API's single
+    row, so a plan labelled stt-rt-v5 also pays for stt-rt-v6."""
+    config, WebServer = web_server_runtime
+    summary = json.loads(json.dumps(SUMMARY))
+    summary["apis"][0]["models"].append(
+        {"model_name": "stt-rt-v6", "price_per_second": 0.5, "free": {"pools": []}}
+    )
+
+    payload = await _balance_payload(config, WebServer, monkeypatch, summary, soniox_model="stt-rt-v6")
+
+    assert payload["model"] == "stt-rt-v6"
+    assert [pool["model_name"] for pool in payload["subscriptions"]] == ["stt-rt-v5"]
+    assert payload["price_per_second"] == 0.5
+
+
+@pytest.mark.asyncio
+async def test_model_the_server_does_not_list_yet_uses_the_api_price(monkeypatch, web_server_runtime):
+    config, WebServer = web_server_runtime
+
+    payload = await _balance_payload(config, WebServer, monkeypatch, SUMMARY, soniox_model="stt-rt-v6")
+
+    assert payload["price_per_second"] == 0.5
