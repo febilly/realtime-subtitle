@@ -13,7 +13,7 @@ import logging
 import queue
 import threading
 import time
-from typing import Callable
+from typing import Any, Callable
 import unicodedata
 
 import numpy as np
@@ -71,17 +71,15 @@ class LocalQwenRecognizer:
         *,
         source_language: str = "auto",
         corpus_text: str | None = None,
-        inference_backend: str | None = None,
-        server_url: str | None = None,
-        remote_timeout: float | None = None,
+        engine_factory: Callable[[], Any] | None = None,
+        enable_boundary_scout: bool = True,
     ) -> None:
         self._on_result = on_result
         self._on_error = on_error
         self._source_language = source_language or "auto"
         self._corpus_text = (corpus_text or "").strip()
-        self._inference_backend = inference_backend or getattr(config, "LOCAL_INFERENCE_BACKEND", "local")
-        self._server_url = server_url if server_url is not None else getattr(config, "LOCAL_INFERENCE_SERVER_URL", "")
-        self._remote_timeout = remote_timeout if remote_timeout is not None else getattr(config, "LOCAL_INFERENCE_REMOTE_TIMEOUT_SECONDS", 60)
+        self._engine_factory = engine_factory
+        self._enable_boundary_scout = bool(enable_boundary_scout)
         self._audio_queue: queue.Queue[bytes] = queue.Queue(maxsize=128)
         # ``send`` must never block behind model inference, but lifecycle
         # transitions still need a short gate around queue admission.  The
@@ -185,14 +183,27 @@ class LocalQwenRecognizer:
     def _input_cap_samples() -> int:
         return int(max(1.0, float(config.LOCAL_VAD_MAX_SPEECH_DURATION)) * SAMPLE_RATE)
 
-    def _ensure_engine(self) -> Qwen3ASREngine:
+    def set_source_language(self, language: str) -> None:
+        with self._lock:
+            self._source_language = str(language or "auto").strip() or "auto"
+            if self._engine is not None and hasattr(self._engine, "set_language"):
+                self._engine.set_language(self._source_language)
+
+    def set_corpus_text(self, text: str | None) -> None:
+        with self._lock:
+            self._corpus_text = str(text or "").strip()
+            if self._engine is not None and hasattr(self._engine, "set_corpus_text"):
+                self._engine.set_corpus_text(self._corpus_text or None)
+
+    def _ensure_engine(self) -> Any:
         if self._engine is not None:
             return self._engine
-        if self._inference_backend == "remote":
-            from .remote_client import RemoteASREngine
-            engine = RemoteASREngine(self._server_url, timeout=self._remote_timeout,
-                                     corpus_text=self._corpus_text or None)
-            engine.set_language(self._source_language)
+        if self._engine_factory is not None:
+            engine = self._engine_factory()
+            if hasattr(engine, "set_language"):
+                engine.set_language(self._source_language)
+            if hasattr(engine, "set_corpus_text"):
+                engine.set_corpus_text(self._corpus_text or None)
             self._engine = engine
             return engine
         if not is_asr_cached("qwen3-asr"):
@@ -217,8 +228,8 @@ class LocalQwenRecognizer:
         )
 
     def _ensure_boundary_scout(self) -> NemotronBoundaryScout | None:
-        if self._inference_backend == "remote":
-            return None  # Keep optional extra model inference off the client.
+        if not self._enable_boundary_scout:
+            return None
         if (
             not self._semantic_boundary_enabled()
             or not getattr(config, "LOCAL_SEMANTIC_BOUNDARY_SCOUT_ENABLED", True)

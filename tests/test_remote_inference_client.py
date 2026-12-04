@@ -1,4 +1,4 @@
-import base64
+import asyncio
 import json
 import threading
 from types import SimpleNamespace
@@ -8,40 +8,104 @@ import numpy as np
 import pytest
 from websockets.sync.server import serve
 
-from realtime_subtitle.local_inference.remote_client import RemoteASREngine, normalize_server_url, probe_remote_server, remote_readiness_error
-from realtime_subtitle.streaming_translation.api.hymt2 import HyMT2API
+from realtime_subtitle.audio.opus_audio import FRAME_SAMPLES, RawOpusDecoder, RawOpusEncoder
+from realtime_subtitle.local_inference.remote_client import (
+    PROTOCOL_VERSION,
+    REQUIRED_AUDIO_ENCODING,
+    STREAM_SERVICE,
+    RemoteSubtitleStreamClient,
+    normalize_server_url,
+    probe_remote_server,
+    remote_readiness_error,
+)
 
 
 @pytest.fixture
 def endpoint():
-    state = SimpleNamespace(calls=[], connections=0, drop_once=False)
+    state = SimpleNamespace(
+        init_payloads=[],
+        controls=[],
+        binary_packets=[],
+        connections=0,
+        health_override=None,
+    )
 
     def handler(ws):
         state.connections += 1
-        connection = state.connections
         initial = json.loads(ws.recv())
         if initial["type"] == "health":
-            ws.send(json.dumps(dict(type="health_ok", protocol_version=1, ready=True,
-                                    models={"qwen3-asr": {"ready": True}, "hymt2": {"ready": True}})))
+            reply = state.health_override or {
+                "type": "health_ok",
+                "protocol_version": PROTOCOL_VERSION,
+                "service": STREAM_SERVICE,
+                "audio_encoding": REQUIRED_AUDIO_ENCODING,
+                "ready": True,
+                "translation_model": "hymt3-7b",
+                "models": {
+                    "qwen3-asr": {"ready": True},
+                    "hymt2": {"ready": True},
+                    "hymt3-7b": {"ready": True},
+                },
+            }
+            ws.send(json.dumps(reply))
             return
-        asr = initial.get("service") == "asr"
-        ws.send(json.dumps(dict(type="init_ok", protocol_version=1, service="asr" if asr else "hymt2",
-                                engine="qwen3-asr", hypothesis_mode="sentence_revision", source_token_join_mode="verbatim")))
+        state.init_payloads.append(initial)
+        ws.send(json.dumps({
+            "type": "init_ok",
+            "protocol_version": PROTOCOL_VERSION,
+            "service": STREAM_SERVICE,
+            "audio_encoding": REQUIRED_AUDIO_ENCODING,
+            "sample_rate": 16000,
+            "translation_model": "hymt3-7b",
+            "model": "Hy-MT3-7B-StreamRevise-Q4_K_M",
+        }))
         for raw in ws:
-            message = json.loads(raw)
-            state.calls.append((connection, message))
-            if state.drop_once:
-                state.drop_once = False
-                ws.close()
-                return
-            if asr:
-                ws.send(json.dumps(dict(type="recognition", request_id=message["request_id"],
-                                        result={"text": "Hello.", "language": "en"}, context="must not be reused")))
+            if isinstance(raw, (bytes, bytearray)):
+                state.binary_packets.append(bytes(raw))
+                if len(state.binary_packets) == 1:
+                    ws.send(json.dumps({
+                        "type": "frame",
+                        "frame": {
+                            "type": "update",
+                            "local_segments": [{
+                                "id": "local-test-1",
+                                "source": "Hello.",
+                                "translation": "你好。",
+                                "source_language": "en",
+                                "target_language": "zh",
+                                "order": 1.0,
+                                "requires_translation": True,
+                                "revision": 1,
+                                "is_final": False,
+                                "first_seen_at": 12.34,
+                            }],
+                            "local_removed_segment_ids": [],
+                        },
+                    }))
             else:
-                ws.send(json.dumps(dict(type="translation", seq=message["seq"], committed_text="你好。", buffer_text="")))
+                msg = json.loads(raw)
+                state.controls.append(msg)
+                if msg.get("type") == "stop":
+                    ws.send(json.dumps({
+                        "type": "final_row",
+                        "row": {
+                            "id": "local-test-1",
+                            "source": "Hello.",
+                            "translation": "你好。",
+                            "source_language": "en",
+                            "target_language": "zh",
+                            "order": 1.0,
+                            "requires_translation": True,
+                            "revision": 2,
+                            "is_final": True,
+                            "first_seen_at": 12.34,
+                        },
+                    }))
+                    ws.send(json.dumps({"type": "stopped"}))
+                    return
 
     with serve(handler, "127.0.0.1", 0) as server:
-        thread = threading.Thread(target=server.serve_forever)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         state.url = f"ws://127.0.0.1:{server.socket.getsockname()[1]}"
         try:
@@ -51,8 +115,11 @@ def endpoint():
             thread.join(3)
 
 
-@pytest.mark.parametrize("value,expected", [("127.0.0.1:18775", "ws://127.0.0.1:18775"),
-                                           ("https://example.com/", "wss://example.com"), ("", "")])
+@pytest.mark.parametrize("value,expected", [
+    ("127.0.0.1:18775", "ws://127.0.0.1:18775"),
+    ("https://example.com/", "wss://example.com"),
+    ("", ""),
+])
 def test_url_normalization(value, expected):
     assert normalize_server_url(value) == expected
 
@@ -63,110 +130,156 @@ def test_url_rejects_invalid_endpoints(value):
         normalize_server_url(value)
 
 
-def test_health_and_asr_audio_roundtrip_keep_prompt_context_isolated(endpoint):
-    assert probe_remote_server(endpoint.url)["ready"]
-    engine = RemoteASREngine(endpoint.url)
-    audio = np.array([0.25, -0.5], dtype=np.float32)
+def test_raw_opus_encoder_and_decoder_roundtrip():
+    t = np.arange(FRAME_SAMPLES * 2, dtype=np.float32) / 16000.0
+    pcm = (np.sin(2 * np.pi * 440.0 * t) * 12000.0).astype("<i2").tobytes()
+    encoder = RawOpusEncoder(16000)
+    decoder = RawOpusDecoder(16000)
     try:
-        assert engine.transcribe(audio, update_context=False)["text"] == "Hello."
-        engine.transcribe(audio, update_context=True)
-        engine.transcribe(audio, update_context=False)
-        payloads = [p for _, p in endpoint.calls]
-        assert np.array_equal(np.frombuffer(base64.b64decode(payloads[0]["audio_base64"]), dtype="<f4"), audio)
-        assert [p["reset_draft"] for p in payloads] == [True, False, True]
-        assert all(not p["update_context"] and p["context"] == "" for p in payloads)
+        packets = encoder.encode(pcm)
+        assert len(packets) == 2
+        assert all(0 < len(pkt) < FRAME_SAMPLES * 2 for pkt in packets)
+        decoded = b"".join(decoder.decode(pkt) for pkt in packets)
+        assert len(decoded) == len(pcm)
     finally:
-        engine.unload()
+        encoder.close()
+        decoder.close()
 
 
-def test_locator_probe_uses_independent_connection_and_retains_live_draft(endpoint):
-    engine = RemoteASREngine(endpoint.url)
-    try:
-        engine.transcribe(np.ones(2), update_context=False)
-        engine.probe_transcribe(np.ones(1))
-        engine.transcribe(np.ones(3), update_context=False)
-        assert endpoint.calls[0][0] == endpoint.calls[2][0] != endpoint.calls[1][0]
-        assert endpoint.calls[1][1]["reset_draft"] is True
-        assert endpoint.calls[2][1]["reset_draft"] is False
-    finally:
-        engine.unload()
+def test_probe_accepts_v2_opus_and_rejects_v1(endpoint):
+    ok = probe_remote_server(endpoint.url)
+    assert ok["ready"] is True
+    assert ok["protocol_version"] == PROTOCOL_VERSION
+    assert ok["audio_encoding"] == REQUIRED_AUDIO_ENCODING
+
+    endpoint.health_override = {
+        "type": "health_ok",
+        "protocol_version": 1,
+        "ready": True,
+        "models": {"qwen3-asr": {"ready": True}, "hymt2": {"ready": True}},
+    }
+    rejected = probe_remote_server(endpoint.url)
+    assert rejected["ready"] is False
+    assert "protocol v2" in rejected["error"]
 
 
-def test_asr_reconnect_replays_full_window_without_old_draft(endpoint):
-    engine = RemoteASREngine(endpoint.url)
-    endpoint.drop_once = True
-    try:
-        assert engine.transcribe(np.ones(3), update_context=False)["text"] == "Hello."
-        assert len(endpoint.calls) == 2
-        assert endpoint.calls[0][0] != endpoint.calls[1][0]
-        assert endpoint.calls[0][1]["request_id"] == endpoint.calls[1][1]["request_id"]
-        assert endpoint.calls[1][1]["reset_draft"] is True
-    finally:
-        engine.unload()
-
-
-def test_remote_hymt_keeps_revision_history_and_context_sensitive_final(endpoint, monkeypatch):
-    monkeypatch.setattr("realtime_subtitle.streaming_translation.api.hymt2.acquire_local_engine", Mock(side_effect=AssertionError("local weights loaded")))
-    translator = HyMT2API(backend="remote", websocket_url=endpoint.url, max_retries=0)
-    try:
-        assert translator.load_local_engine() is False
-        context = [{"source": "Before.", "target": "之前。"}]
-        assert translator.translate("Hello.", "en", "zh", is_partial=True, context_pairs=context) == "你好。"
-        translator.translate("Hello.", "en", "zh", is_partial=False, context_pairs=[{"source": "Before!", "target": "之前！"}])
-        assert len(endpoint.calls) == 2
-        assert endpoint.calls[1][1]["previous_source"] == "Hello."
-        assert endpoint.calls[1][1]["previous_translation"] == "你好。"
-        assert endpoint.calls[1][1]["history"][-1] == ["Before!", "之前！"]
-        assert "following_source" not in endpoint.calls[1][1]
-    finally:
-        translator.close()
-
-
-@pytest.mark.parametrize("target,canonical", [("zh-Hant", "zh-hant"), ("tl", "fil"), ("bo", "bo")])
-def test_remote_hymt_preserves_script_variants_and_target_aliases(endpoint, target, canonical):
-    translator = HyMT2API(backend="remote", websocket_url=endpoint.url, max_retries=0)
-    try:
-        translator.translate("Hello", "en", target, is_partial=True)
-        payload = endpoint.calls[-1][1]
-        assert payload["target_lang"] == canonical
-        assert payload["source_lang"] == "en"
-    finally:
-        translator.close()
-
-
-def test_missing_unused_sensevoice_does_not_block_remote_qwen():
-    status = {"ready": False, "models": {"qwen3-asr": {"ready": True}, "hymt2": {"ready": True}}}
+def test_readiness_checks_required_models_and_opus_encoding():
+    status = {
+        "ready": False,
+        "audio_encoding": "opus",
+        "translation_model": "hymt3-7b",
+        "models": {"qwen3-asr": {"ready": True}, "hymt3-7b": {"ready": True}},
+    }
     assert remote_readiness_error(status, translation_enabled=True) == ""
-    status["models"]["hymt2"]["ready"] = False
+    status["models"]["hymt3-7b"]["ready"] = False
     assert remote_readiness_error(status, translation_enabled=False) == ""
-    assert "hymt2" in remote_readiness_error(status, translation_enabled=True)
+    assert "hymt3-7b" in remote_readiness_error(status, translation_enabled=True)
+    assert "Opus" in remote_readiness_error({**status, "audio_encoding": "pcm_s16le"}, translation_enabled=False)
 
 
-def test_remote_recognizer_bypasses_local_weights(monkeypatch):
-    import realtime_subtitle.local_inference.recognizer as module
-    monkeypatch.setattr(module, "is_asr_cached", Mock(side_effect=AssertionError("local ASR checked")))
-    monkeypatch.setattr(module, "Qwen3ASREngine", Mock(side_effect=AssertionError("local ASR loaded")))
-    recognizer = module.LocalQwenRecognizer(Mock(), Mock(), inference_backend="remote", server_url="ws://127.0.0.1:18775")
-    assert isinstance(recognizer._ensure_engine(), RemoteASREngine)
-    assert recognizer._ensure_boundary_scout() is None
+def test_stream_client_sends_opus_packets_config_updates_and_drains_on_stop(endpoint):
+    frames = []
+    finals = []
+    errors = []
+    got_frame = threading.Event()
+
+    def on_frame(frame):
+        frames.append(frame)
+        got_frame.set()
+
+    client = RemoteSubtitleStreamClient(
+        endpoint.url,
+        init_config={
+            "source_language": "auto",
+            "translation": "one_way",
+            "translation_target_lang": "zh",
+            "translation_enabled": True,
+            "machine_translation": True,
+        },
+        on_frame=on_frame,
+        on_final=finals.append,
+        on_error=errors.append,
+        timeout=5.0,
+        stop_timeout=5.0,
+    )
+    info = client.start()
+    assert info["protocol_version"] == PROTOCOL_VERSION
+    assert info["audio_encoding"] == REQUIRED_AUDIO_ENCODING
+
+    # Send 1.5 Opus frames: 1 packet immediately + 1 zero-padded packet on stop().
+    pcm = np.zeros(FRAME_SAMPLES + FRAME_SAMPLES // 2, dtype="<i2").tobytes()
+    client.send(pcm)
+    assert got_frame.wait(timeout=3.0)
+    client.update_config({"machine_translation": False, "translation_target_lang": "ja"})
+    client.stop()
+
+    assert errors == []
+    assert len(endpoint.init_payloads) == 1
+    assert endpoint.init_payloads[0]["audio_encoding"] == "opus"
+    assert len(endpoint.binary_packets) == 2
+
+    decoder = RawOpusDecoder(16000)
+    try:
+        for packet in endpoint.binary_packets:
+            assert len(decoder.decode(packet)) == FRAME_SAMPLES * 2
+    finally:
+        decoder.close()
+
+    assert any(c.get("type") == "config_update" and c.get("translation_target_lang") == "ja" for c in endpoint.controls)
+    assert endpoint.controls[-1] == {"type": "stop"}
+    assert len(frames) == 1 and frames[0]["local_segments"][0]["source"] == "Hello."
+    assert len(finals) == 1 and finals[0]["is_final"] is True
 
 
 def test_remote_session_checks_service_without_requiring_local_models(monkeypatch):
     import realtime_subtitle.sessions.local_session as module
+
     monkeypatch.setattr(module, "get_all_local_models_status", Mock(side_effect=AssertionError("local models checked")))
     session = module.LocalInferenceSession(Mock(), Mock())
     session._inference_backend = "remote"
     session._server_url = "ws://127.0.0.1:18775"
     session._check_models(True)
-    monkeypatch.setattr("realtime_subtitle.local_inference.remote_client.probe_remote_server", lambda url: {"ready": True})
+    monkeypatch.setattr(
+        "realtime_subtitle.local_inference.remote_client.probe_remote_server",
+        lambda url: {"ready": True, "protocol_version": PROTOCOL_VERSION, "audio_encoding": "opus"},
+    )
     session._check_models(True, prepare_remote=True)
-    translator = session._make_row_translator()
-    assert translator.backend == "remote" and translator._local_engine is None
-    translator.close()
+
+
+def test_remote_session_hot_updates_config_and_stamps_client_clock():
+    import realtime_subtitle.sessions.local_session as module
+
+    published = []
+    finalized = []
+    updates = []
+
+    session = module.LocalInferenceSession(Mock(), Mock())
+    session._inference_backend = "remote"
+    session._remote_stream = SimpleNamespace(update_config=updates.append)
+    session._publish_local_frame = published.append
+    session._finalize_local_row = finalized.append
+
+    ok, _ = session.set_translation_target_lang("ja")
+    assert ok is True
+    assert updates[-1]["translation_target_lang"] == "ja"
+
+    ok, mode, needs_restart = session.set_translation_mode("off")
+    assert (ok, mode, needs_restart) == (True, "off", False)
+    assert updates[-1]["translation_enabled"] is False
+    assert updates[-1]["machine_translation"] is False
+
+    session._on_remote_frame({
+        "type": "update",
+        "local_segments": [{"id": "row-1", "source": "Hi", "is_final": False, "first_seen_at": 1.0}],
+        "local_removed_segment_ids": [],
+    })
+    stamped = published[0]["local_segments"][0]["first_seen_at"]
+    assert stamped != 1.0
+    session._on_remote_final({"id": "row-1", "source": "Hi", "is_final": True, "first_seen_at": 2.0})
+    assert finalized[0]["first_seen_at"] == stamped
 
 
 def test_remote_session_wraps_connection_refused_and_uses_remote_error_code(monkeypatch):
-    import asyncio
     import realtime_subtitle.sessions.local_session as module
 
     broadcasts = []

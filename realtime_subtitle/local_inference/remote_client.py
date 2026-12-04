@@ -1,15 +1,27 @@
-"""Client for the shared protocol-v1 remote Qwen ASR / Hy-MT endpoint (server lives in the Yakutan repo)."""
+"""Protocol v2 full-duplex Opus client for the remote Qwen3-ASR + Hy-MT service."""
 from __future__ import annotations
 
-import base64
+import asyncio
+from collections import deque
 import json
+import logging
 import threading
+from typing import Any, Callable
 from urllib.parse import urlsplit
 
-import numpy as np
-from websockets.sync.client import connect
+from websockets.asyncio.client import connect as async_connect
+from websockets.exceptions import ConnectionClosed
+from websockets.sync.client import connect as sync_connect
 
-PROTOCOL_VERSION = 1
+from realtime_subtitle.audio.opus_audio import FRAME_MS, RawOpusEncoder
+
+logger = logging.getLogger(__name__)
+
+PROTOCOL_VERSION = 2
+STREAM_SERVICE = "subtitle_stream"
+REQUIRED_AUDIO_ENCODING = "opus"
+SAMPLE_RATE = 16000
+_MAX_QUEUED_AUDIO_PACKETS = 256
 
 
 def normalize_server_url(value: str | None) -> str:
@@ -31,8 +43,11 @@ def normalize_server_url(value: str | None) -> str:
     return url.rstrip("/")
 
 
-def _recv_json(ws, timeout: float) -> dict:
-    reply = json.loads(ws.recv(timeout=timeout))
+def _recv_json(ws, timeout: float) -> dict[str, Any]:
+    raw = ws.recv(timeout=timeout)
+    if isinstance(raw, (bytes, bytearray)):
+        raw = bytes(raw).decode("utf-8")
+    reply = json.loads(raw)
     if not isinstance(reply, dict):
         raise RuntimeError("远程推理服务返回了无效消息")
     if reply.get("type") == "error":
@@ -40,133 +55,362 @@ def _recv_json(ws, timeout: float) -> dict:
     return reply
 
 
-def probe_remote_server(url: str, *, timeout: float = 5.0) -> dict:
+def probe_remote_server(url: str, *, timeout: float = 5.0) -> dict[str, Any]:
     try:
         normalized = normalize_server_url(url)
         if not normalized:
             raise ValueError("远程推理服务器地址为空")
-        with connect(normalized, open_timeout=timeout, close_timeout=1) as ws:
+        with sync_connect(normalized, open_timeout=timeout, close_timeout=1) as ws:
             ws.send(json.dumps({"type": "health", "protocol_version": PROTOCOL_VERSION}))
             reply = _recv_json(ws, timeout)
-        if reply.get("type") != "health_ok" or reply.get("protocol_version") != PROTOCOL_VERSION:
-            raise RuntimeError("远程服务协议不兼容，需要 protocol v1 推理服务")
+        if (
+            reply.get("type") != "health_ok"
+            or reply.get("protocol_version") != PROTOCOL_VERSION
+            or reply.get("audio_encoding") != REQUIRED_AUDIO_ENCODING
+        ):
+            raise RuntimeError("远程服务协议不兼容，需要 protocol v2 (Opus) 推理服务")
         return reply
     except Exception as exc:
         return {"ready": False, "error": str(exc)}
 
 
-def remote_readiness_error(status: dict, *, translation_enabled: bool) -> str:
+def remote_readiness_error(status: dict[str, Any], *, translation_enabled: bool) -> str:
     if status.get("error"):
         return str(status["error"])
+    encoding = status.get("audio_encoding")
+    if encoding is not None and encoding != REQUIRED_AUDIO_ENCODING:
+        return "远程推理服务不支持 Opus 音频流"
     models = status.get("models")
-    required = ["qwen3-asr"] + (["hymt2"] if translation_enabled else [])
     if isinstance(models, dict):
-        missing = [name for name in required if not isinstance(models.get(name), dict) or not models[name].get("ready")]
+        missing: list[str] = []
+        asr_info = models.get("qwen3-asr")
+        if not isinstance(asr_info, dict) or not asr_info.get("ready"):
+            missing.append("qwen3-asr")
+        if translation_enabled:
+            mt_key = str(status.get("translation_model") or "").strip()
+            mt_info = models.get(mt_key) if mt_key else None
+            if not isinstance(mt_info, dict):
+                mt_info = models.get("hymt2")
+            if not isinstance(mt_info, dict) or not mt_info.get("ready"):
+                missing.append(mt_key or "hymt2")
         return "远程模型未就绪: " + ", ".join(missing) if missing else ""
     return "" if status.get("ready") else "远程推理服务未就绪"
 
 
-class RemoteASREngine:
-    """Same recognizer interface, using isolated remote connection state."""
+class RemoteSubtitleStreamClient:
+    """Full-duplex WebSocket sink: encodes PCM16 -> Opus and receives subtitle frames."""
 
-    device = "remote"
-
-    def __init__(self, server_url: str, *, timeout: float = 60, corpus_text: str | None = None):
+    def __init__(
+        self,
+        server_url: str,
+        *,
+        init_config: dict[str, Any],
+        on_frame: Callable[[dict[str, Any]], None],
+        on_final: Callable[[dict[str, Any]], None],
+        on_error: Callable[[Exception | str], None],
+        on_disconnect: Callable[[Exception | None], None] | None = None,
+        timeout: float = 60.0,
+        stop_timeout: float = 10.0,
+    ) -> None:
         self.server_url = normalize_server_url(server_url)
         if not self.server_url:
             raise ValueError("远程推理服务器地址为空")
+        self._init_config = dict(init_config)
+        self._on_frame = on_frame
+        self._on_final = on_final
+        self._on_error = on_error
+        self._on_disconnect = on_disconnect
         self.timeout = max(1.0, float(timeout))
-        self.language = "auto"
-        self._corpus_text = str(corpus_text or "")
-        self._context = ""
-        self._ws = None
-        self._lock = threading.RLock()
-        self._request_id = 0
-        self._reset_draft_pending = True
+        self._stop_timeout = max(1.0, float(stop_timeout))
 
-    def set_language(self, language: str):
-        self.language = language or "auto"
+        self._encode_lock = threading.Lock()
+        self._encoder: RawOpusEncoder | None = None
+        self._running = False
+        self._stopping = False
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._audio_buf: deque[bytes] = deque(maxlen=_MAX_QUEUED_AUDIO_PACKETS)
+        self._control_buf: deque[str] = deque()
+        self._outgoing_event: asyncio.Event | None = None
+        self._thread: threading.Thread | None = None
+        self._ready_event = threading.Event()
+        self._start_error: Exception | None = None
+        self.server_info: dict[str, Any] = {}
 
-    def set_corpus_text(self, text: str | None):
-        self._corpus_text = str(text or "")
+    def start(self) -> dict[str, Any]:
+        with self._encode_lock:
+            if self._running:
+                return dict(self.server_info)
+            # Fail fast before opening a socket if libopus is unavailable.
+            self._encoder = RawOpusEncoder(SAMPLE_RATE)
+            self._running = True
+            self._stopping = False
+            self._start_error = None
+            self._ready_event.clear()
 
-    def set_context(self, context: str):
-        with self._lock:
-            if self._context != str(context or ""):
-                self.unload()  # Old servers retain empty-context fallbacks per connection.
-            self._context = str(context or "")
+        self._thread = threading.Thread(
+            target=self._run_thread,
+            name="RemoteSubtitleStream",
+            daemon=True,
+        )
+        self._thread.start()
 
-    def reset_draft(self):
-        with self._lock:
-            self._reset_draft_pending = True
+        if not self._ready_event.wait(timeout=self.timeout + 2.0):
+            self.stop()
+            raise RuntimeError(f"连接远程推理服务器超时（{self.server_url}）")
+        if self._start_error is not None:
+            error = self._start_error
+            self.stop()
+            raise error
+        return dict(self.server_info)
 
-    def to_device(self, device: str) -> bool:
-        return False
-
-    def unload(self):
-        with self._lock:
-            ws, self._ws = self._ws, None
-            if ws is not None:
-                try:
-                    ws.close()
-                except Exception:
-                    pass
-
-    def _connect(self):
-        if self._ws is None:
-            ws = connect(self.server_url, open_timeout=self.timeout, close_timeout=1)
+    def send(self, pcm_bytes: bytes) -> None:
+        """WebSocket-compatible PCM16 sink called directly by AudioStreamer."""
+        if not pcm_bytes:
+            return
+        with self._encode_lock:
+            if not self._running or self._stopping or self._encoder is None:
+                return
+            loop = self._loop
+            if loop is None or loop.is_closed():
+                return
             try:
-                ws.send(json.dumps({"type": "init", "service": "asr", "engine": "qwen3-asr",
-                                    "protocol_version": PROTOCOL_VERSION, "sample_rate": 16000}))
-                reply = _recv_json(ws, self.timeout)
-                if (reply.get("type"), reply.get("service"), reply.get("engine"), reply.get("protocol_version")) != (
-                    "init_ok", "asr", "qwen3-asr", PROTOCOL_VERSION,
-                ):
-                    raise RuntimeError("远程 Qwen ASR 握手不兼容")
-            except Exception:
-                ws.close()
-                raise
-            self._ws = ws
-        return self._ws
+                packets = self._encoder.encode(pcm_bytes)
+            except Exception as exc:
+                self._report_error(exc)
+                return
+        for packet in packets:
+            self._enqueue_audio(packet)
 
-    def transcribe(self, audio: np.ndarray, *, update_context: bool = True) -> dict | None:
-        waveform = np.ascontiguousarray(np.asarray(audio, dtype="<f4").reshape(-1))
-        if not waveform.size:
-            return None
-        with self._lock:
-            self._request_id += 1
-            request = dict(type="transcribe", request_id=self._request_id, audio_format="f32le",
-                           sample_rate=16000, audio_base64=base64.b64encode(waveform.tobytes()).decode("ascii"),
-                           language=self.language, corpus_text=self._corpus_text, context=self._context,
-                           # Never turn completed speech into ASR prompt history.
-                           update_context=False, reset_draft=self._reset_draft_pending)
-            for attempt in range(2):
+    def update_config(self, updates: dict[str, Any]) -> None:
+        payload = {"type": "config_update", **updates}
+        self._enqueue_control(json.dumps(payload, ensure_ascii=False))
+
+    def stop(self) -> None:
+        final_packets: list[bytes] = []
+        with self._encode_lock:
+            already_stopped = not self._running and self._encoder is None and self._thread is None
+            self._stopping = True
+            encoder, self._encoder = self._encoder, None
+            if encoder is not None:
                 try:
-                    ws = self._connect()
-                    ws.send(json.dumps(request, ensure_ascii=False))
-                    reply = _recv_json(ws, self.timeout)
-                    if reply.get("type") != "recognition" or reply.get("request_id") != self._request_id:
-                        raise RuntimeError("远程 ASR 响应与请求不匹配")
-                    self._reset_draft_pending = bool(update_context)
-                    if update_context:
-                        if self._context:
-                            self.unload()
-                        self._context = ""
-                    result = reply.get("result")
-                    return result if isinstance(result, dict) else None
+                    final_packets = encoder.finish()
                 except Exception:
-                    self.unload()
-                    request["reset_draft"] = True
-                    if attempt:
-                        raise
+                    try:
+                        encoder.close()
+                    except Exception:
+                        pass
+            self._running = False
+        if already_stopped:
+            return
 
-    def probe_transcribe(self, audio: np.ndarray) -> dict | None:
-        # A separate connection makes locator probes independent of the live
-        # draft, whatever the server version.
-        probe = RemoteASREngine(self.server_url, timeout=self.timeout, corpus_text=self._corpus_text)
-        probe.set_language(self.language)
-        probe.set_context(self._context)
+        for packet in final_packets:
+            self._enqueue_audio(packet)
+        self._enqueue_control(json.dumps({"type": "stop"}))
+
+        thread = self._thread
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=self._stop_timeout + 2.0)
+            if thread.is_alive():
+                loop = self._loop
+                if loop is not None and not loop.is_closed():
+                    try:
+                        loop.call_soon_threadsafe(loop.stop)
+                    except Exception:
+                        pass
+                thread.join(timeout=1.0)
+        self._thread = None
+
+    def _enqueue_audio(self, packet: bytes) -> None:
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            return
+
+        def _put() -> None:
+            self._audio_buf.append(packet)
+            if self._outgoing_event is not None:
+                self._outgoing_event.set()
+
         try:
-            return probe.transcribe(audio, update_context=False)
+            loop.call_soon_threadsafe(_put)
+        except RuntimeError:
+            pass
+
+    def _enqueue_control(self, message: str) -> None:
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            return
+
+        def _put() -> None:
+            self._control_buf.append(message)
+            if self._outgoing_event is not None:
+                self._outgoing_event.set()
+
+        try:
+            loop.call_soon_threadsafe(_put)
+        except RuntimeError:
+            pass
+
+    def _report_error(self, error: Exception | str) -> None:
+        try:
+            self._on_error(error)
+        except Exception:
+            logger.debug("Remote stream error callback failed", exc_info=True)
+
+    def _run_thread(self) -> None:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        self._loop = loop
+        self._audio_buf.clear()
+        self._control_buf.clear()
+        self._outgoing_event = asyncio.Event()
+        try:
+            loop.run_until_complete(self._run_async())
         finally:
-            probe.unload()
+            pending = asyncio.all_tasks(loop)
+            for task in pending:
+                task.cancel()
+            if pending:
+                loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+            self._loop = None
+            self._outgoing_event = None
+            self._audio_buf.clear()
+            self._control_buf.clear()
+            loop.close()
+
+    async def _run_async(self) -> None:
+        assert self._outgoing_event is not None
+        disconnect_error: Exception | None = None
+        handshake_done = False
+        try:
+            async with async_connect(
+                self.server_url,
+                open_timeout=self.timeout,
+                close_timeout=2.0,
+                ping_interval=20,
+                ping_timeout=20,
+                max_size=16 * 1024 * 1024,
+            ) as ws:
+                init_payload = {
+                    "type": "init",
+                    "protocol_version": PROTOCOL_VERSION,
+                    "service": STREAM_SERVICE,
+                    "audio_encoding": REQUIRED_AUDIO_ENCODING,
+                    "sample_rate": SAMPLE_RATE,
+                    "frame_ms": FRAME_MS,
+                    **self._init_config,
+                }
+                await ws.send(json.dumps(init_payload, ensure_ascii=False))
+                raw_reply = await asyncio.wait_for(ws.recv(), timeout=self.timeout)
+                if isinstance(raw_reply, (bytes, bytearray)):
+                    raw_reply = bytes(raw_reply).decode("utf-8")
+                reply = json.loads(raw_reply)
+                if not isinstance(reply, dict):
+                    raise RuntimeError("远程推理服务返回了无效握手消息")
+                if reply.get("type") == "error":
+                    raise RuntimeError(str(reply.get("message") or reply.get("code") or "远程推理握手失败"))
+                if (
+                    reply.get("type") != "init_ok"
+                    or reply.get("protocol_version") != PROTOCOL_VERSION
+                    or reply.get("service") != STREAM_SERVICE
+                    or reply.get("audio_encoding") != REQUIRED_AUDIO_ENCODING
+                ):
+                    raise RuntimeError("远程推理流式握手不兼容，需要 protocol v2 (Opus) 推理服务")
+
+                self.server_info = reply
+                handshake_done = True
+                self._ready_event.set()
+
+                stop_sent = asyncio.Event()
+                sender = asyncio.create_task(self._send_loop(ws, stop_sent))
+                receiver = asyncio.create_task(self._recv_loop(ws, stop_sent))
+                try:
+                    await receiver
+                finally:
+                    sender.cancel()
+                    await asyncio.gather(sender, return_exceptions=True)
+        except Exception as exc:
+            if not handshake_done:
+                self._start_error = exc
+                self._ready_event.set()
+                return
+            if not self._stopping:
+                disconnect_error = exc
+                self._report_error(f"远程推理连接已断开：{exc}")
+        finally:
+            if not handshake_done:
+                self._ready_event.set()
+            with self._encode_lock:
+                self._running = False
+                encoder, self._encoder = self._encoder, None
+                if encoder is not None:
+                    try:
+                        encoder.close()
+                    except Exception:
+                        pass
+            if handshake_done and not self._stopping and self._on_disconnect is not None:
+                try:
+                    self._on_disconnect(disconnect_error)
+                except Exception:
+                    logger.debug("Remote disconnect callback failed", exc_info=True)
+
+    @staticmethod
+    def _is_stop_control(payload: str) -> bool:
+        try:
+            return json.loads(payload).get("type") == "stop"
+        except Exception:
+            return False
+
+    async def _send_loop(self, ws, stop_sent: asyncio.Event) -> None:
+        assert self._outgoing_event is not None
+        while True:
+            if self._control_buf and not self._is_stop_control(self._control_buf[0]):
+                await ws.send(self._control_buf.popleft())
+                continue
+            if self._audio_buf:
+                await ws.send(self._audio_buf.popleft())
+                continue
+            if self._control_buf:
+                ctrl = self._control_buf.popleft()
+                await ws.send(ctrl)
+                if self._is_stop_control(ctrl):
+                    stop_sent.set()
+                    return
+                continue
+            self._outgoing_event.clear()
+            await self._outgoing_event.wait()
+
+    async def _recv_loop(self, ws, stop_sent: asyncio.Event) -> None:
+        while True:
+            try:
+                if stop_sent.is_set():
+                    raw = await asyncio.wait_for(ws.recv(), timeout=self._stop_timeout)
+                else:
+                    raw = await ws.recv()
+            except asyncio.TimeoutError:
+                return
+            except ConnectionClosed as exc:
+                if self._stopping or stop_sent.is_set():
+                    return
+                raise RuntimeError(str(exc)) from exc
+
+            if isinstance(raw, (bytes, bytearray)):
+                continue
+            try:
+                msg = json.loads(raw)
+            except Exception:
+                continue
+            if not isinstance(msg, dict):
+                continue
+            msg_type = msg.get("type")
+            if msg_type == "frame":
+                frame = msg.get("frame")
+                if isinstance(frame, dict):
+                    self._on_frame(frame)
+            elif msg_type == "final_row":
+                row = msg.get("row")
+                if isinstance(row, dict):
+                    self._on_final(row)
+            elif msg_type == "error":
+                self._report_error(str(msg.get("message") or msg.get("code") or "远程推理失败"))
+            elif msg_type == "stopped":
+                return

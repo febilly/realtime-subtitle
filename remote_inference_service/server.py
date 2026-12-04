@@ -10,11 +10,13 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import base64
+from http import HTTPStatus
 import json
+import logging
 import os
 import socket
 import sys
+import time
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -27,23 +29,20 @@ SERVICE_DIR = Path(__file__).resolve().parent
 if str(SERVICE_DIR) not in sys.path:
     sys.path.insert(0, str(SERVICE_DIR))
 
-import protocol  # noqa: E402
 from protocol import (  # noqa: E402
-    ASR_ENGINES,
     DEFAULT_TRANSLATION_MODEL,
     PROTOCOL_VERSION,
-    TRANSLATION_SERVICES,
-    build_translation_prompt,
+    REQUIRED_AUDIO_ENCODING,
+    STREAM_SERVICE,
     clean_translation_output,
-    finalize_translation,
     find_translation_gguf,
-    history_signature,
     model_label,
     normalize_model_kind,
-    prompt_mode_for,
-    source_text,
     stop_sequences_for,
+    validate_auth_path,
+    warmup_prompt,
 )
+from stream_session import check_stream_dependencies, handle_subtitle_stream  # noqa: E402
 
 
 def parse_args() -> argparse.Namespace:
@@ -89,6 +88,17 @@ def parse_args() -> argparse.Namespace:
         type=float,
         default=float(os.getenv("REMOTE_QWEN_BATCH_WAIT_MS") or os.getenv("YAKUTAN_QWEN_BATCH_WAIT_MS") or "80"),
         help="maximum adaptive batching delay for the oldest Qwen request",
+    )
+    parser.add_argument(
+        "--warmup",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="preload and warm up ASR/MT models on startup before accepting connections (disable with --no-warmup)",
+    )
+    parser.add_argument(
+        "--auth-token",
+        default=os.getenv("REMOTE_AUTH_TOKEN", "").strip(),
+        help="optional bearer token required in WebSocket path /s/<token> or query ?token=<token>",
     )
     return parser.parse_args()
 
@@ -302,113 +312,69 @@ async def _translate(backend: HyMTBackend, prompt: str, source: str) -> str:
     return translation
 
 
-async def handle_asr(websocket, init: dict[str, Any], manager: ASREngineManager) -> None:
-    engine = str(init.get("engine") or "")
-    if engine not in ASR_ENGINES or engine != "qwen3-asr":
-        await websocket.send(json.dumps({"type": "error", "code": "unsupported_engine"}))
-        return
-    state = ASRSessionState()
-    await websocket.send(json.dumps({
-        "type": "init_ok",
-        "service": "asr",
-        "protocol_version": PROTOCOL_VERSION,
-        "engine": engine,
-        "sample_rate": 16000,
-    }))
-    async for raw in websocket:
-        try:
-            payload = json.loads(raw)
-            if payload.get("type") != "transcribe":
-                raise ValueError("transcribe_required")
-            if payload.get("audio_format") != "f32le" or int(payload.get("sample_rate") or 0) != 16000:
-                raise ValueError("unsupported_audio_format")
-            audio = np.frombuffer(base64.b64decode(payload.get("audio_base64") or ""), dtype="<f4").copy()
-            result, context, timing = await manager.transcribe(engine, state, audio, payload)
-            await websocket.send(json.dumps({
-                "type": "recognition",
-                "request_id": payload.get("request_id"),
-                "engine": engine,
-                "result": result,
-                "context": context,
-                "timing": timing,
-            }, ensure_ascii=False))
-        except Exception as exc:
-            await websocket.send(json.dumps({
-                "type": "error",
-                "code": "asr_request_failed",
-                "message": str(exc),
-            }, ensure_ascii=False))
+def make_auth_process_request(auth_token: str):
+    """Return a websockets ``process_request`` hook enforcing ``auth_token`` if set."""
+    expected = str(auth_token or "").strip()
+    if not expected:
+        return None
+
+    def _check(connection, request):
+        req_path = getattr(request, "path", "")
+        if not validate_auth_path(req_path, expected):
+            return connection.respond(HTTPStatus.UNAUTHORIZED, "Unauthorized\n")
+        return None
+
+    return _check
 
 
-async def handle_translation(
-    websocket,
-    init: dict[str, Any],
-    backend: HyMTBackend,
-    history_limit: int,
+async def warmup_models(
+    manager: ASREngineManager,
+    hymt: HyMTBackend,
     *,
-    model_name: str,
+    status: dict[str, dict[str, Any]],
+    model_kind: str,
 ) -> None:
-    source_lang = str(init.get("source_lang") or "en").lower()
-    target_lang = str(init.get("target_lang") or "zh").lower()
-    model_kind = backend.model_kind
-    await websocket.send(json.dumps({
-        "type": "init_ok",
-        "service": "hymt2",
-        "protocol_version": PROTOCOL_VERSION,
-        "direction": f"{source_lang}->{target_lang}",
-        "model": model_name,
-        "model_kind": model_kind,
-        "hypothesis_mode": "sentence_revision",
-        "source_token_join_mode": "verbatim",
-        "prompt_mode": prompt_mode_for(model_kind),
-    }))
-    prev_context_sig: tuple | None = None
-    async for raw in websocket:
-        try:
-            payload = json.loads(raw)
-            if payload.get("type") != "update":
-                raise ValueError("update_required")
-            source = source_text(payload)
-            current_sig = history_signature(payload.get("history"), history_limit, model_kind=model_kind)
-            context_unchanged = prev_context_sig is None or prev_context_sig == current_sig
-            prompt = build_translation_prompt(
-                payload, source, model_kind=model_kind, history_limit=history_limit
+    started = time.perf_counter()
+    if status.get("qwen3-asr", {}).get("ready"):
+        print("[server] Warming up Qwen3-ASR (short + long window) ...", flush=True)
+        t0 = time.perf_counter()
+        # Run both a short (1s) and longer (6s) clip so CUDA JIT compiles both
+        # small and multi-chunk encoder/LLM kernel shapes during startup.
+        for seconds in (1, 6):
+            dummy_audio = np.zeros(16000 * seconds, dtype=np.float32)
+            await manager.transcribe(
+                "qwen3-asr",
+                ASRSessionState(),
+                dummy_audio,
+                {"language": "zh", "corpus_text": "", "update_context": False, "reset_draft": True},
             )
-            translation = await _translate(backend, prompt, source)
-            committed, stop_reason = finalize_translation(
-                payload,
-                source,
-                translation,
-                model_kind=model_kind,
-                context_unchanged=context_unchanged,
-            )
-            is_final = bool(payload.get("is_final"))
-            prev_context_sig = None if is_final else current_sig
-            await websocket.send(json.dumps({
-                "type": "translation",
-                "seq": payload.get("seq"),
-                "source_lang": str(payload.get("source_lang") or source_lang).lower(),
-                "target_lang": str(payload.get("target_lang") or target_lang).lower(),
-                "committed_text": committed,
-                "committed_delta": "",
-                "buffer_text": "",
-                "covered_source_units": len(source),
-                "stop_reason": stop_reason,
-                "final": is_final,
-            }, ensure_ascii=False))
-        except Exception as exc:
-            await websocket.send(json.dumps({
-                "type": "error",
-                "code": "hymt2_request_failed",
-                "message": str(exc),
-            }, ensure_ascii=False))
+        print(f"[server] Qwen3-ASR ready ({(time.perf_counter() - t0) * 1000:.0f}ms)", flush=True)
+    if status.get("hymt2", {}).get("ready"):
+        print(f"[server] Warming up {model_kind} ...", flush=True)
+        t0 = time.perf_counter()
+        await hymt.complete(warmup_prompt(model_kind))
+        print(f"[server] {model_kind} ready ({(time.perf_counter() - t0) * 1000:.0f}ms)", flush=True)
+    print(f"[server] Warmup finished in {(time.perf_counter() - started):.1f}s", flush=True)
 
 
 async def main() -> None:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+        stream=sys.stdout,
+    )
     args = parse_args()
     runtime_root = _require_dir(args.runtime_root, "runtime root")
     models_root = _require_dir(args.models_root, "models root")
     configure_runtime(runtime_root, models_root)
+
+    missing_stream_deps = check_stream_dependencies()
+    if missing_stream_deps:
+        raise SystemExit(
+            "Missing required protocol v2 Opus streaming dependencies: "
+            + ", ".join(missing_stream_deps)
+            + ". Install libopus0, onnxruntime, and kaldi-native-fbank (or set REALTIME_SUBTITLE_LIBOPUS_PATH)."
+        )
 
     model_kind = normalize_model_kind(args.translation_model)
     active_model_name = model_label(models_root, model_kind)
@@ -420,6 +386,15 @@ async def main() -> None:
         qwen_batch_wait_ms=args.qwen_batch_wait_ms,
     )
     hymt = HyMTBackend(args.llama_url, args.hymt_max_new_tokens, model_kind=model_kind)
+
+    if args.warmup:
+        try:
+            await warmup_models(manager, hymt, status=status, model_kind=model_kind)
+        except Exception as exc:
+            print(f"[server] Warmup error (continuing): {exc}", file=sys.stderr, flush=True)
+
+    auth_token = str(args.auth_token or "").strip()
+    process_request = make_auth_process_request(auth_token)
 
     async def connection(websocket) -> None:
         try:
@@ -436,6 +411,8 @@ async def main() -> None:
                 await websocket.send(json.dumps({
                     "type": "health_ok",
                     "protocol_version": PROTOCOL_VERSION,
+                    "service": STREAM_SERVICE,
+                    "audio_encoding": REQUIRED_AUDIO_ENCODING,
                     "ready": ready,
                     "translation_model": model_kind,
                     "models": current_status,
@@ -445,15 +422,15 @@ async def main() -> None:
             if message.get("type") != "init":
                 await websocket.send(json.dumps({"type": "error", "code": "init_required"}))
                 return
-            service = str(message.get("service") or "hymt2")
-            if service == "asr":
-                await handle_asr(websocket, message, manager)
-            elif service in TRANSLATION_SERVICES:
-                await handle_translation(
-                    websocket, message, hymt, args.history_limit, model_name=active_model_name
-                )
-            else:
-                await websocket.send(json.dumps({"type": "error", "code": "unsupported_service"}))
+            await handle_subtitle_stream(
+                websocket,
+                message,
+                asr_manager=manager,
+                hymt_backend=hymt,
+                translate_fn=_translate,
+                history_limit=args.history_limit,
+                model_name=active_model_name,
+            )
         except Exception as exc:
             try:
                 await websocket.send(json.dumps({
@@ -471,9 +448,15 @@ async def main() -> None:
         max_size=args.max_message_bytes,
         ping_interval=20,
         ping_timeout=20,
+        process_request=process_request,
     ):
         print(json.dumps({
             "ready": True,
+            "protocol_version": PROTOCOL_VERSION,
+            "service": STREAM_SERVICE,
+            "audio_encoding": REQUIRED_AUDIO_ENCODING,
+            "auth_enabled": bool(auth_token),
+            "warmup": bool(args.warmup),
             "host": args.host,
             "port": args.port,
             "translation_model": model_kind,

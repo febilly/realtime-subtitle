@@ -42,6 +42,8 @@ class LocalInferenceSession(SonioxSession):
         self.target_lang_1 = config.canonicalize_target_lang(config.TARGET_LANG_1, "local") or "en"
         self.target_lang_2 = config.canonicalize_target_lang(config.TARGET_LANG_2, "local") or ("ja" if self.target_lang_1 == "en" else "en")
         self._recognizer: LocalQwenRecognizer | None = None
+        self._remote_stream = None
+        self._remote_row_first_seen: dict[str, float] = {}
         self._translator: HyMT2API | None = None
         self._subtitle_pipeline: LocalSubtitlePipeline | None = None
         self._local_live_rows: dict[str, dict] = {}
@@ -73,6 +75,7 @@ class LocalInferenceSession(SonioxSession):
         if not config.is_supported_language_code(normalized, "local"):
             return False, f"Unsupported translation target language: {lang}"
         self.translation_target_lang = normalized
+        self._push_remote_config()
         return True, "ok"
 
     def set_target_langs(self, lang_a: str, lang_b: str) -> tuple[bool, str]:
@@ -85,7 +88,27 @@ class LocalInferenceSession(SonioxSession):
         if config.normalize_language_code(a) == config.normalize_language_code(b):
             return False, "Two-way translation requires two different languages"
         self.target_lang_1, self.target_lang_2 = a, b
+        self._push_remote_config()
         return True, "ok"
+
+    def _remote_stream_config(self) -> dict:
+        mode = str(self.translation or "one_way").strip().lower()
+        target_lang = config.canonicalize_target_lang(self.get_translation_target_lang(), "local") or "zh"
+        first, second = self.get_target_langs()
+        return {
+            "source_language": "auto",
+            "translation": mode,
+            "translation_target_lang": target_lang,
+            "target_lang_1": config.canonicalize_target_lang(first, "local") or "en",
+            "target_lang_2": config.canonicalize_target_lang(second, "local") or "ja",
+            "translation_enabled": mode != "none" and not self._translation_disabled,
+            "machine_translation": self._machine_translation_wanted(),
+        }
+
+    def _push_remote_config(self) -> None:
+        stream = self._remote_stream
+        if stream is not None:
+            stream.update_config(self._remote_stream_config())
 
     def _osc_translation_language_for_comparison(self, source_tokens: list[dict]) -> str:
         """Share one per-utterance target across Hy-MT2, LLM and OSC output."""
@@ -120,6 +143,9 @@ class LocalInferenceSession(SonioxSession):
         Leaving 快速/混合 releases it at once: users pick 准确 to free VRAM, so
         a delayed unload would look like the switch did nothing.
         """
+        if self._remote_stream is not None:
+            self._push_remote_config()
+            return
         pipeline = self._subtitle_pipeline
         if pipeline is None or self._local_stop_event is None:
             return
@@ -144,6 +170,8 @@ class LocalInferenceSession(SonioxSession):
 
     def reload_machine_translation(self) -> None:
         """Reload the local translation model in place when the selected model changes."""
+        if self._inference_backend == "remote":
+            return
         pipeline = self._subtitle_pipeline
         if pipeline is None or self._local_stop_event is None:
             return
@@ -336,9 +364,8 @@ class LocalInferenceSession(SonioxSession):
         # Independent draft/history state; load_local_engine acquires the same
         # registry entry held by the prewarmed session translator.
         translator = HyMT2API(
-            backend=self._inference_backend, local_device=self._translation_device,
-            websocket_url=self._server_url if self._inference_backend == "remote" else "",
-            timeout=self._remote_timeout, max_retries=0 if self._inference_backend == "remote" else 3,
+            backend="local",
+            local_device=self._translation_device,
         )
         translator.load_local_engine()
         return translator
@@ -453,12 +480,89 @@ class LocalInferenceSession(SonioxSession):
                 self.loop,
             )
 
-    def _run_local_session(self) -> None:
-        run_stop_event = self._local_stop_event
-        recognizer: LocalQwenRecognizer | None = None
+    def _on_remote_frame(self, frame: dict) -> None:
+        now = time.monotonic()
+        for row_id in frame.get("local_removed_segment_ids", []):
+            self._remote_row_first_seen.pop(row_id, None)
+        segments = frame.get("local_segments")
+        if isinstance(segments, list):
+            normalized_segments = []
+            for row in segments:
+                if not isinstance(row, dict):
+                    continue
+                row_copy = dict(row)
+                row_id = row_copy.get("id")
+                if row_id:
+                    row_copy["first_seen_at"] = self._remote_row_first_seen.setdefault(row_id, now)
+                normalized_segments.append(row_copy)
+            frame = {**frame, "local_segments": normalized_segments}
+        self._publish_local_frame(frame)
+
+    def _on_remote_final(self, row: dict) -> None:
+        row_copy = dict(row)
+        row_id = row_copy.get("id")
+        first_seen = self._remote_row_first_seen.pop(row_id, None) if row_id else None
+        row_copy["first_seen_at"] = first_seen if first_seen is not None else time.monotonic()
+        self._finalize_local_row(row_copy)
+
+    def _run_remote_stream_session(self, run_stop_event: threading.Event | None) -> None:
+        from realtime_subtitle.local_inference.remote_client import RemoteSubtitleStreamClient
+
+        remote_stream: RemoteSubtitleStreamClient | None = None
         try:
             machine_translation = self._machine_translation_wanted()
             self._check_models(machine_translation, prepare_remote=True)
+
+            def _on_disconnect(_error: Exception | None) -> None:
+                if run_stop_event is not None:
+                    run_stop_event.set()
+
+            remote_stream = RemoteSubtitleStreamClient(
+                self._server_url,
+                init_config=self._remote_stream_config(),
+                on_frame=self._on_remote_frame,
+                on_final=self._on_remote_final,
+                on_error=self._broadcast_local_error,
+                on_disconnect=_on_disconnect,
+                timeout=self._remote_timeout,
+            )
+            remote_stream.start()
+            self._remote_stream = remote_stream
+            self.ws = remote_stream
+            self._push_remote_config()
+            self._start_audio_streamer(remote_stream)
+            logger.info("Remote Opus subtitle stream session started (%s)", self._server_url)
+
+            stop_event = self._local_stop_event
+            while stop_event is not None and not stop_event.wait(0.2):
+                self._record_star_usage(local_model=True)
+        except Exception as error:
+            self._startup_error = str(error)
+            self._broadcast_local_error(error)
+        finally:
+            self._stop_audio_streamer()
+            if remote_stream is not None:
+                try:
+                    remote_stream.stop()
+                except Exception:
+                    logger.exception("Failed to stop remote subtitle stream")
+            self._remote_stream = None
+            self._remote_row_first_seen.clear()
+            self.ws = None
+            if self._local_stop_event is run_stop_event:
+                self._stop_relay_link()
+            self._clear_stopped_local_state(run_stop_event)
+            logger.info("Remote subtitle stream session stopped")
+
+    def _run_local_session(self) -> None:
+        run_stop_event = self._local_stop_event
+        if self._inference_backend == "remote":
+            self._run_remote_stream_session(run_stop_event)
+            return
+        recognizer: LocalQwenRecognizer | None = None
+        try:
+            machine_translation = self._machine_translation_wanted()
+            self._check_models(machine_translation, prepare_remote=False)
 
             if machine_translation:
                 # Held for the whole run so per-row translators share one
@@ -476,15 +580,12 @@ class LocalInferenceSession(SonioxSession):
                 self._on_recognition_result,
                 self._broadcast_local_error,
                 source_language="auto",
-                inference_backend=self._inference_backend,
-                server_url=self._server_url,
-                remote_timeout=self._remote_timeout,
             )
             recognizer.start()
             self._recognizer = recognizer
             self.ws = recognizer
             self._start_audio_streamer(recognizer)
-            logger.info("Qwen3-ASR session started (inference=%s)", self._inference_backend)
+            logger.info("Qwen3-ASR session started (inference=local)")
 
             stop_event = self._local_stop_event
             while stop_event is not None and not stop_event.wait(0.2):

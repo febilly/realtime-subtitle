@@ -7,13 +7,15 @@ anti-jitter stay identical to Realtime Subtitle's local inference engine.
 
 from __future__ import annotations
 
+import hmac
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
-PROTOCOL_VERSION = 1
+PROTOCOL_VERSION = 2
+STREAM_SERVICE = "subtitle_stream"
+REQUIRED_AUDIO_ENCODING = "opus"
 DEFAULT_TRANSLATION_MODEL = "hymt3-7b"
-ASR_ENGINES = ("sensevoice", "qwen3-asr")
-TRANSLATION_SERVICES = ("hymt2", "hymt3", "translation")
 
 HYMT3_7B_EOS_TOKEN_ID = 127960
 HYMT3_1_8B_EOS_TOKEN_ID = 120020
@@ -58,14 +60,6 @@ def language_name(code: str) -> str:
     from realtime_subtitle.shared.hymt_languages import hymt_language_name
 
     return hymt_language_name(code) or str(code or "").strip().lower()
-
-
-def source_text(payload: dict[str, Any]) -> str:
-    explicit = payload.get("source")
-    if isinstance(explicit, str) and explicit.strip():
-        return explicit.strip()
-    rows = list(payload.get("words") or []) + list((payload.get("tail") or {}).get("words") or [])
-    return "".join(str(row[0]) for row in rows if isinstance(row, list) and row).strip()
 
 
 def extract_history_pairs(items: Any, limit: int) -> list[list[str]]:
@@ -281,3 +275,21 @@ def warmup_prompt(model_kind: str = DEFAULT_TRANSLATION_MODEL) -> str:
         model_kind=model_kind,
         history_limit=0,
     )
+
+
+def validate_auth_path(request_path: str, expected_token: str) -> bool:
+    """Validate an optional per-session bearer token in ``/s/<token>`` or ``?token=<token>``."""
+    secret = str(expected_token or "").strip()
+    if not secret:
+        return True
+    parsed = urlsplit(str(request_path or ""))
+    path = parsed.path.rstrip("/")
+    if path.startswith("/s/"):
+        candidate = path[3:]
+        if "/" not in candidate and hmac.compare_digest(candidate, secret):
+            return True
+    query_tokens = parse_qs(parsed.query).get("token") or []
+    for candidate in query_tokens:
+        if hmac.compare_digest(str(candidate), secret):
+            return True
+    return False

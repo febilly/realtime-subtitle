@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import base64
 import json
 import os
 import socket
@@ -45,19 +44,16 @@ if str(SERVICE_DIR) not in sys.path:
 from protocol import (  # noqa: E402
     DEFAULT_TRANSLATION_MODEL,
     PROTOCOL_VERSION,
-    TRANSLATION_SERVICES,
-    build_translation_prompt,
+    REQUIRED_AUDIO_ENCODING,
+    STREAM_SERVICE,
     clean_translation_output,
-    finalize_translation,
     find_translation_gguf,
-    history_signature,
     model_label,
     normalize_model_kind,
-    prompt_mode_for,
-    source_text,
     stop_sequences_for,
     warmup_prompt,
 )
+from stream_session import check_stream_dependencies, handle_subtitle_stream  # noqa: E402
 from winutils import check_dependencies, get_local_ips  # noqa: E402
 
 
@@ -484,141 +480,6 @@ async def _translate(backend: HyMTBackend, prompt: str, source: str) -> str:
     return translation
 
 
-async def handle_asr(websocket, init: dict[str, Any], manager: ASREngineManager) -> None:
-    client = get_client_str(websocket)
-    engine = str(init.get("engine") or "")
-    if engine != "qwen3-asr":
-        log_err("ASR", f"来自 {client} 的请求指定了不支持的引擎: {engine}")
-        await websocket.send(json.dumps({"type": "error", "code": "unsupported_engine"}))
-        return
-    state = ASRSessionState()
-    await websocket.send(json.dumps({
-        "type": "init_ok",
-        "service": "asr",
-        "protocol_version": PROTOCOL_VERSION,
-        "engine": engine,
-        "sample_rate": 16000,
-    }))
-    log("ASR", f"客户端 {client} 已建立 ASR 会话 (引擎: {engine})")
-    async for raw in websocket:
-        try:
-            payload = json.loads(raw)
-            if payload.get("type") != "transcribe":
-                raise ValueError("transcribe_required")
-            if payload.get("audio_format") != "f32le" or int(payload.get("sample_rate") or 0) != 16000:
-                raise ValueError("unsupported_audio_format")
-
-            def decode_audio() -> np.ndarray:
-                return np.frombuffer(base64.b64decode(payload.get("audio_base64") or ""), dtype="<f4").copy()
-
-            audio = await asyncio.to_thread(decode_audio)
-            audio_dur = round(len(audio) / 16000.0, 2)
-            lang = payload.get("language") or "auto"
-            req_id = payload.get("request_id", "-")
-            log("ASR", f"接到 {client} 转录请求 [req_id={req_id}] ({audio_dur}s, 语种: {lang})")
-
-            result, context, timing = await manager.transcribe(engine, state, audio, payload)
-            text_preview = (result or {}).get("text", "")
-            log(
-                "ASR",
-                f"[{engine}] 完成 [req_id={req_id}] -> \"{text_preview}\" "
-                f"(排队: {timing.get('queue_ms', 0.0)}ms, 推理: {timing.get('run_ms', 0.0)}ms)",
-            )
-            await websocket.send(json.dumps({
-                "type": "recognition",
-                "request_id": payload.get("request_id"),
-                "engine": engine,
-                "result": result,
-                "context": context,
-                "timing": timing,
-            }, ensure_ascii=False))
-        except Exception as exc:
-            log_err("ASR", f"来自 {client} 的 ASR 请求失败: {exc}")
-            await websocket.send(json.dumps({
-                "type": "error",
-                "code": "asr_request_failed",
-                "message": str(exc),
-            }, ensure_ascii=False))
-
-
-async def handle_translation(
-    websocket,
-    init: dict[str, Any],
-    backend: HyMTBackend,
-    history_limit: int,
-    *,
-    model_name: str,
-) -> None:
-    client = get_client_str(websocket)
-    source_lang = str(init.get("source_lang") or "en").lower()
-    target_lang = str(init.get("target_lang") or "zh").lower()
-    model_kind = backend.model_kind
-    await websocket.send(json.dumps({
-        "type": "init_ok",
-        "service": "hymt2",
-        "protocol_version": PROTOCOL_VERSION,
-        "direction": f"{source_lang}->{target_lang}",
-        "model": model_name,
-        "model_kind": model_kind,
-        "hypothesis_mode": "sentence_revision",
-        "source_token_join_mode": "verbatim",
-        "prompt_mode": prompt_mode_for(model_kind),
-    }))
-    log(model_kind, f"客户端 {client} 已建立翻译会话 ({source_lang} -> {target_lang}, 模型: {model_name})")
-    prev_context_sig: tuple | None = None
-    async for raw in websocket:
-        try:
-            payload = json.loads(raw)
-            if payload.get("type") != "update":
-                raise ValueError("update_required")
-            source = source_text(payload)
-            current_sig = history_signature(payload.get("history"), history_limit, model_kind=model_kind)
-            context_unchanged = prev_context_sig is None or prev_context_sig == current_sig
-            t0 = time.perf_counter()
-            prompt = build_translation_prompt(
-                payload, source, model_kind=model_kind, history_limit=history_limit
-            )
-            translation = await _translate(backend, prompt, source)
-            cost_ms = round((time.perf_counter() - t0) * 1000, 1)
-            committed, stop_reason = finalize_translation(
-                payload,
-                source,
-                translation,
-                model_kind=model_kind,
-                context_unchanged=context_unchanged,
-            )
-            is_final = bool(payload.get("is_final"))
-            prev_context_sig = None if is_final else current_sig
-            log(model_kind, f"[{source_lang}->{target_lang}] -> \"{committed}\" ({cost_ms}ms)")
-            await websocket.send(json.dumps({
-                "type": "translation",
-                "seq": payload.get("seq"),
-                "source_lang": str(payload.get("source_lang") or source_lang).lower(),
-                "target_lang": str(payload.get("target_lang") or target_lang).lower(),
-                "committed_text": committed,
-                "committed_delta": "",
-                "buffer_text": "",
-                "covered_source_units": len(source),
-                "stop_reason": stop_reason,
-                "final": is_final,
-            }, ensure_ascii=False))
-        except Exception as exc:
-            err_text = str(exc)
-            if "10061" in err_text or "refused" in err_text.lower():
-                user_msg = (
-                    "服务端未开启外部 llama-server (18776 端口未运行)，且本地未找到翻译 GGUF 模型。"
-                    "请放置模型或运行 run_hymt3_llama_server.bat。"
-                )
-            else:
-                user_msg = err_text
-            log_err(model_kind, f"来自 {client} 的翻译请求失败: {exc}")
-            await websocket.send(json.dumps({
-                "type": "error",
-                "code": "hymt2_request_failed",
-                "message": user_msg,
-            }, ensure_ascii=False))
-
-
 def _select_warmup_engines(mode: str, *, qw_ready: bool, mt_ready: bool) -> tuple[bool, bool]:
     if mode == "none":
         return False, False
@@ -630,6 +491,12 @@ async def main() -> None:
     runtime_root = _require_dir(args.runtime_root, "runtime root")
     models_root = _require_dir(args.models_root, "models root")
     configure_runtime(runtime_root, models_root)
+
+    missing_stream_deps = check_stream_dependencies()
+    if missing_stream_deps:
+        raise SystemExit(
+            "缺少 protocol v2 Opus 流式推理必需依赖: " + ", ".join(missing_stream_deps)
+        )
 
     model_kind = normalize_model_kind(args.translation_model)
     active_model_name = model_label(models_root, model_kind)
@@ -657,7 +524,7 @@ async def main() -> None:
 
     local_ips = get_local_ips()
     print("\n-----------------------------------------------------------------------")
-    print(f"服务端监听: {args.host}:{args.port}")
+    print(f"服务端监听: {args.host}:{args.port} (Protocol v{PROTOCOL_VERSION} / Opus)")
     if args.host in ("127.0.0.1", "localhost", "::1"):
         print("当前仅监听本机回环地址；如需局域网连接，请使用 start_server.bat 或传 --host 0.0.0.0")
     else:
@@ -721,6 +588,8 @@ async def main() -> None:
                 await websocket.send(json.dumps({
                     "type": "health_ok",
                     "protocol_version": PROTOCOL_VERSION,
+                    "service": STREAM_SERVICE,
+                    "audio_encoding": REQUIRED_AUDIO_ENCODING,
                     "ready": bool(current_status.get("qwen3-asr", {}).get("ready")),
                     "translation_model": model_kind,
                     "models": current_status,
@@ -730,15 +599,17 @@ async def main() -> None:
             if message.get("type") != "init":
                 await websocket.send(json.dumps({"type": "error", "code": "init_required"}))
                 return
-            service = str(message.get("service") or "hymt2")
-            if service == "asr":
-                await handle_asr(websocket, message, manager)
-            elif service in TRANSLATION_SERVICES:
-                await handle_translation(
-                    websocket, message, hymt, args.history_limit, model_name=active_model_name
-                )
-            else:
-                await websocket.send(json.dumps({"type": "error", "code": "unsupported_service"}))
+            await handle_subtitle_stream(
+                websocket,
+                message,
+                asr_manager=manager,
+                hymt_backend=hymt,
+                translate_fn=_translate,
+                history_limit=args.history_limit,
+                model_name=active_model_name,
+                log_fn=log,
+                log_err_fn=log_err,
+            )
         except Exception as exc:
             try:
                 await websocket.send(json.dumps({

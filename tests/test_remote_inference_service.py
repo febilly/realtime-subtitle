@@ -1,7 +1,8 @@
-"""Unit tests for the ported remote inference service (Hy-MT3 7B default)."""
+"""Unit and end-to-end protocol-v2 Opus streaming tests for the remote inference service."""
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import json
 import socket
@@ -11,8 +12,10 @@ from pathlib import Path
 from types import ModuleType
 from unittest.mock import patch
 
+import numpy as np
 import pytest
-from websockets.sync.server import serve
+from websockets.asyncio.server import serve as async_serve
+from websockets.sync.client import connect as sync_connect
 
 ROOT = Path(__file__).resolve().parents[1]
 RS_DIR = ROOT / "remote_inference_service"
@@ -31,11 +34,18 @@ def _load_rs_module(name: str, filename: str):
 
 
 import protocol  # noqa: E402
+import stream_session  # noqa: E402
 linux_server = _load_rs_module("remote_inference_service_server", "server.py")
 server_windows = _load_rs_module("remote_inference_service_server_windows", "server_windows.py")
 import winutils  # noqa: E402
+from realtime_subtitle.audio.opus_audio import FRAME_SAMPLES  # noqa: E402
 from realtime_subtitle.local_inference.model_manager import qwen3_required_paths  # noqa: E402
-from realtime_subtitle.streaming_translation.api.hymt2 import HyMT2API  # noqa: E402
+from realtime_subtitle.local_inference.remote_client import (  # noqa: E402
+    PROTOCOL_VERSION,
+    REQUIRED_AUDIO_ENCODING,
+    STREAM_SERVICE,
+    RemoteSubtitleStreamClient,
+)
 
 
 def _free_port() -> int:
@@ -44,10 +54,20 @@ def _free_port() -> int:
         return int(sock.getsockname()[1])
 
 
-def test_default_translation_model_is_hymt3_7b():
+def test_default_translation_model_and_protocol_v2():
+    assert protocol.PROTOCOL_VERSION == 2
+    assert protocol.STREAM_SERVICE == "subtitle_stream"
+    assert protocol.REQUIRED_AUDIO_ENCODING == "opus"
     assert protocol.DEFAULT_TRANSLATION_MODEL == "hymt3-7b"
     with patch.object(sys, "argv", ["server.py"]):
-        assert linux_server.parse_args().translation_model == "hymt3-7b"
+        args = linux_server.parse_args()
+        assert args.translation_model == "hymt3-7b"
+        assert args.warmup is True
+        assert args.auth_token == ""
+    with patch.object(sys, "argv", ["server.py", "--no-warmup", "--auth-token", "secret123"]):
+        args = linux_server.parse_args()
+        assert args.warmup is False
+        assert args.auth_token == "secret123"
     with patch.object(sys, "argv", ["server_windows.py"]):
         args = server_windows.parse_args()
         assert args.translation_model == "hymt3-7b"
@@ -152,49 +172,230 @@ def test_model_status_detects_hymt3_7b_and_reports_hymt2_compat_key(tmp_path):
         assert linux_status["hymt3-7b"]["ready"] is True
 
 
-def test_remote_client_runs_final_pass_when_remote_server_is_hymt3_7b():
-    calls = []
+class _FakeASRManager:
+    def __init__(self) -> None:
+        self.calls: list[dict] = []
 
-    def handler(ws):
-        init = json.loads(ws.recv())
-        assert init["type"] == "init"
-        ws.send(json.dumps({
-            "type": "init_ok",
-            "service": "hymt2",
-            "protocol_version": 1,
-            "model": "Hy-MT3-7B-StreamRevise-v3e-r16-lr1e4.Q4_K_M",
-            "model_kind": "hymt3-7b",
-            "hypothesis_mode": "sentence_revision",
-            "source_token_join_mode": "verbatim",
-            "prompt_mode": "streamrevise",
-        }))
-        for raw in ws:
-            msg = json.loads(raw)
-            calls.append(msg)
-            text = "你好。" if msg.get("is_final") else "你好"
+    async def transcribe(self, name, state, audio, payload):
+        self.calls.append({"name": name, "samples": int(audio.size), "payload": dict(payload)})
+        return {"text": "Hello world.", "language": "en"}, "", {"run_ms": 1.0}
+
+
+class _FakeHyMTBackend:
+    model_kind = "hymt3-7b"
+
+    def __init__(self) -> None:
+        self.prompts: list[str] = []
+
+    async def complete(self, prompt: str, repeat_penalty: float = 1.0, max_new_tokens: int = 0) -> str:
+        self.prompts.append(prompt)
+        return "你好世界。" if "状态：本句结束" in prompt else "你好世界"
+
+
+def test_end_to_end_opus_stream_server_pipeline_and_handshake_validation(monkeypatch):
+    import realtime_subtitle.core.config as config
+
+    # Use energy VAD with a low threshold so synthetic audio triggers cleanly without ONNX latency.
+    monkeypatch.setattr(config, "VAD_ENABLED", True)
+    monkeypatch.setattr(config, "LOCAL_VAD_MODE", "energy")
+    monkeypatch.setattr(config, "LOCAL_VAD_THRESHOLD", 0.01)
+    monkeypatch.setattr(config, "LOCAL_VAD_MIN_SPEECH_DURATION", 0.05)
+    monkeypatch.setattr(config, "LOCAL_VAD_SILENCE_DURATION", 0.15)
+    monkeypatch.setattr(config, "LOCAL_INCREMENTAL_ASR", False)
+
+    asr_manager = _FakeASRManager()
+    hymt_backend = _FakeHyMTBackend()
+
+    async def fake_translate(backend, prompt, source):
+        return await backend.complete(prompt)
+
+    port = _free_port()
+    ready = threading.Event()
+    stop_holder: dict[str, object] = {}
+
+    def run_server():
+        async def _serve():
+            stop_future = asyncio.get_running_loop().create_future()
+            stop_holder["loop"] = asyncio.get_running_loop()
+            stop_holder["future"] = stop_future
+
+            async def handler(ws):
+                init = json.loads(await ws.recv())
+                await stream_session.handle_subtitle_stream(
+                    ws,
+                    init,
+                    asr_manager=asr_manager,
+                    hymt_backend=hymt_backend,
+                    translate_fn=fake_translate,
+                    history_limit=5,
+                    model_name="Hy-MT3-7B-Fake",
+                )
+
+            async with async_serve(handler, "127.0.0.1", port):
+                ready.set()
+                await stop_future
+
+        asyncio.run(_serve())
+
+    server_thread = threading.Thread(target=run_server, daemon=True)
+    server_thread.start()
+    assert ready.wait(timeout=5.0)
+    url = f"ws://127.0.0.1:{port}"
+
+    try:
+        # 1. Rejects v1 or non-Opus init requests cleanly (mandatory Opus).
+        with sync_connect(url, open_timeout=3) as ws:
+            ws.send(json.dumps({"type": "init", "protocol_version": 1, "service": "asr"}))
+            err = json.loads(ws.recv(timeout=3))
+            assert err["type"] == "error" and err["code"] == "unsupported_protocol"
+
+        with sync_connect(url, open_timeout=3) as ws:
             ws.send(json.dumps({
-                "type": "translation",
-                "seq": msg["seq"],
-                "committed_text": text,
-                "buffer_text": "",
+                "type": "init",
+                "protocol_version": PROTOCOL_VERSION,
+                "service": STREAM_SERVICE,
+                "audio_encoding": "pcm_s16le",
+                "sample_rate": 16000,
             }))
+            err = json.loads(ws.recv(timeout=3))
+            assert err["type"] == "error" and err["code"] == "unsupported_audio_encoding"
 
-    with serve(handler, "127.0.0.1", 0) as srv:
-        thread = threading.Thread(target=srv.serve_forever)
-        thread.start()
-        url = f"ws://127.0.0.1:{srv.socket.getsockname()[1]}"
-        translator = HyMT2API(backend="remote", websocket_url=url, max_retries=0)
-        try:
-            assert translator.translate("Hello", "en", "zh", is_partial=True) == "你好"
-            # Identical source on final MUST still hit the remote Hy-MT3 7B server.
-            assert translator.translate("Hello", "en", "zh", is_partial=False) == "你好。"
-            assert len(calls) == 2
-            assert calls[0]["is_final"] is False
-            assert calls[1]["is_final"] is True
-        finally:
-            translator.close()
-            srv.shutdown()
-            thread.join(3)
+        # 2. Full-duplex Opus roundtrip: client encodes PCM -> Opus -> server decodes -> VAD -> ASR -> Hy-MT3 -> client!
+        frames: list[dict] = []
+        finals: list[dict] = []
+        errors: list[object] = []
+
+        client = RemoteSubtitleStreamClient(
+            url,
+            init_config={
+                "source_language": "auto",
+                "translation": "one_way",
+                "translation_target_lang": "zh",
+                "translation_enabled": True,
+                "machine_translation": True,
+            },
+            on_frame=frames.append,
+            on_final=finals.append,
+            on_error=errors.append,
+            timeout=5.0,
+            stop_timeout=8.0,
+        )
+        info = client.start()
+        assert info["translation_model"] == "hymt3-7b"
+        assert info["audio_encoding"] == REQUIRED_AUDIO_ENCODING
+
+        # Feed 0.4s of 440Hz tone (voiced speech) + 0.3s of silence so VAD endpoints cleanly.
+        t = np.arange(FRAME_SAMPLES * 10, dtype=np.float32) / 16000.0
+        voiced = (np.sin(2 * np.pi * 440.0 * t) * 16000.0).astype("<i2").tobytes()
+        silence = np.zeros(FRAME_SAMPLES * 8, dtype="<i2").tobytes()
+        client.send(voiced)
+        client.send(silence)
+        client.stop()
+
+        assert errors == []
+        assert len(asr_manager.calls) >= 1
+        assert len(hymt_backend.prompts) >= 1
+        assert any("状态：本句结束" in p for p in hymt_backend.prompts)
+        assert len(finals) == 1
+        assert finals[0]["source"] == "Hello world."
+        assert finals[0]["translation"] == "你好世界。"
+        assert finals[0]["is_final"] is True
+        assert any(
+            row.get("translation") == "你好世界。"
+            for frame in frames
+            for row in frame.get("local_segments", [])
+        )
+    finally:
+        loop = stop_holder.get("loop")
+        fut = stop_holder.get("future")
+        if loop is not None and fut is not None:
+            loop.call_soon_threadsafe(fut.set_result, None)
+        server_thread.join(timeout=5.0)
+
+
+def test_stream_config_two_way_resolution_and_runtime_toggle():
+    cfg = stream_session._StreamConfig({
+        "translation": "two_way",
+        "target_lang_1": "en",
+        "target_lang_2": "ja",
+        "translation_enabled": True,
+        "machine_translation": True,
+    })
+    assert cfg.resolve_target_language("en") == "ja"
+    assert cfg.resolve_target_language("ja") == "en"
+    assert cfg.resolve_target_language("fr") == "en"
+
+    cfg.update({"machine_translation": False})
+    assert cfg.snapshot()[4] is True   # translation_enabled stays True (for cloud LLM accurate mode)
+    assert cfg.snapshot()[5] is False  # machine_translation disabled (server skips Hy-MT)
+
+    cfg.update({"translation": "one_way", "translation_target_lang": "zh-Hant", "machine_translation": True})
+    assert cfg.resolve_target_language("en") == "zh-hant"
+    assert cfg.snapshot()[5] is True
+
+
+def test_validate_auth_path_and_ws_upgrade_rejection():
+    assert protocol.validate_auth_path("/", "") is True
+    assert protocol.validate_auth_path("/s/tok_abc", "tok_abc") is True
+    assert protocol.validate_auth_path("/s/tok_abc/", "tok_abc") is True
+    assert protocol.validate_auth_path("/?token=tok_abc", "tok_abc") is True
+    assert protocol.validate_auth_path("/", "tok_abc") is False
+    assert protocol.validate_auth_path("/s/wrong", "tok_abc") is False
+    assert protocol.validate_auth_path("/s/tok_abc/extra", "tok_abc") is False
+
+    port = _free_port()
+    ready = threading.Event()
+    stop_holder: dict[str, object] = {}
+
+    def run_srv():
+        async def _serve():
+            stop_fut = asyncio.get_running_loop().create_future()
+            stop_holder["loop"] = asyncio.get_running_loop()
+            stop_holder["fut"] = stop_fut
+
+            async def handler(ws):
+                raw = await ws.recv()
+                msg = json.loads(raw)
+                if msg.get("type") == "health":
+                    await ws.send(json.dumps({
+                        "type": "health_ok",
+                        "protocol_version": PROTOCOL_VERSION,
+                        "service": STREAM_SERVICE,
+                        "audio_encoding": REQUIRED_AUDIO_ENCODING,
+                        "ready": True,
+                    }))
+
+            async with async_serve(
+                handler,
+                "127.0.0.1",
+                port,
+                process_request=linux_server.make_auth_process_request("tok_secret_42"),
+            ):
+                ready.set()
+                await stop_fut
+
+        asyncio.run(_serve())
+
+    t = threading.Thread(target=run_srv, daemon=True)
+    t.start()
+    assert ready.wait(timeout=5.0)
+    try:
+        from realtime_subtitle.local_inference.remote_client import probe_remote_server
+
+        bad = probe_remote_server(f"ws://127.0.0.1:{port}", timeout=3.0)
+        assert bad["ready"] is False
+        assert "401" in bad["error"]
+
+        wrong = probe_remote_server(f"ws://127.0.0.1:{port}/s/nope", timeout=3.0)
+        assert wrong["ready"] is False
+        assert "401" in wrong["error"]
+
+        good = probe_remote_server(f"ws://127.0.0.1:{port}/s/tok_secret_42", timeout=3.0)
+        assert good["ready"] is True
+        assert good["protocol_version"] == PROTOCOL_VERSION
+    finally:
+        stop_holder["loop"].call_soon_threadsafe(stop_holder["fut"].set_result, None)
+        t.join(timeout=5.0)
 
 
 def test_winutils_port_and_ip_checks():

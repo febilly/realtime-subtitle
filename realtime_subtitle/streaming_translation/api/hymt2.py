@@ -1,26 +1,9 @@
 """
-Hy-MT2 (HunYuan-MT 1.8B) real-time streaming translation via WebSocket.
-
-Implements the stateless context-revision protocol documented in
-`Hy-MT2-1.8B 实时文本流翻译服务接入文档` (INTEGRATION.md):
-
-    Client -> Server : init / update (UTF-8 JSON text frames, one per frame)
-    Server -> Client : init_ok / translation / error
-
-Per the protocol the server keeps **no session state**: every ``update``
-message is fully self-contained and carries the client-held revision chain
-(``previous_source`` / ``previous_translation`` / ``history``).  This class
-owns that chain for the sentence currently being translated, exactly like the
-protocol prescribes.
-
-The WebSocket address is intentionally **not** hard-coded: it is injected by
-the caller (Web UI setting / ``HYMT2_WEBSOCKET_URL`` env var) and must be
-filled in by the user.
+Local GGUF streaming translation for Hy-MT2, Hy-MT3, and Index-Translate.
 """
 from __future__ import annotations
 
 import gc
-import json
 import logging
 import os
 from pathlib import Path
@@ -39,16 +22,8 @@ from realtime_subtitle.local_inference.repetition_guard import (
 
 from .base import BaseTranslationAPI
 
-try:
-    from websockets.sync.client import connect as _sync_ws_connect
-except ImportError:  # pragma: no cover
-    raise ImportError(
-        "websockets not installed. Run: pip install websockets>=12"
-    )
-
 logger = logging.getLogger(__name__)
 
-PROTOCOL_VERSION = 1
 GGML_TYPE_Q8_0 = 8
 MAX_HISTORY = 8        # 服务端接受 <=10 条，取 8 与本应用上下文窗口一致
 HISTORY_KEEP = 20      # 本地保留的完成句对上限（截断后再取最新一条发送）
@@ -902,7 +877,7 @@ def get_local_engine_runtime_status() -> Dict:
 
 
 class HyMT2API(BaseTranslationAPI):
-    """Hy-MT2 实时流式修订翻译（支持 WebSocket 外部服务与本地 GGUF 推理）。"""
+    """本地 GGUF 实时流式修订翻译（Hy-MT2 / Hy-MT3 / Index-Translate）。"""
 
     SUPPORTS_CONTEXT = True
 
@@ -911,35 +886,28 @@ class HyMT2API(BaseTranslationAPI):
 
     def __init__(
         self,
-        websocket_url: str = "",
         timeout: float = 30.0,
         max_retries: int = 3,
-        proxy_url: Optional[str] = None,
-        backend: str = "api",
+        backend: str = "local",
         model_path: Optional[str] = None,
         local_device: str = "auto",
         model_id: Optional[str] = None,
     ):
-        self.backend = (backend or "api").lower().strip()
+        self.backend = (backend or "local").lower().strip()
         if self.backend == "local" and not _local_backend_available():
             logger.warning(
-                "Hy-MT2 本地推理运行时不可用（标准版不含本地模型支持），已回退到 API 后端"
+                "Hy-MT2 本地推理运行时不可用（标准版不含本地模型支持）"
             )
-            self.backend = "api"
-        self.websocket_url = (websocket_url or "").strip()
+            self.backend = "unavailable"
         self.timeout = float(timeout or 30.0)
         self.max_retries = int(max_retries if max_retries is not None else 3)
-        self._proxy_url = proxy_url
         self._model_path = model_path
         self._model_id = model_id
         self.local_device = _sanitize_local_device(local_device)
         self._local_engine: Optional[HyMT2LocalEngine] = None
         self._loaded_engine_key: Optional[tuple] = None
-        self._remote_model_kind: Optional[str] = None
 
         self._lock = threading.Lock()
-        self._ws = None
-        self._boot_ms = time.time() * 1000
         self.reset_session()
 
     # ── Session / chain state ─────────────────────────────────────────
@@ -950,20 +918,16 @@ class HyMT2API(BaseTranslationAPI):
         已完成句子的 ``history`` 保留（仍可作为上下文），仅清空当前句。
         """
         with self._lock:
-            self._seq = 0
-            self._utterance_id = -1  # 首次调用自增后从 0 开始
             self._prev_source: Optional[str] = None
             self._prev_translation: Optional[str] = None
-            # 上一次中间译文的 token，作为下一次修订的推测解码草稿（仅 local 后端用）
+            # 上一次中间译文的 token，作为下一次修订的推测解码草稿
             self._prev_tokens: List[int] = []
             # The local final-reuse shortcut is safe only when all prompt
             # background that can affect this row's translation is unchanged.
             self._prev_local_context_signature = None
             self._last_final = True
-            self._sent_any = False
             self._last_source_lang: Optional[str] = None
             self._last_target_lang: Optional[str] = None
-            self._utt_start_ms: Optional[float] = None
             self._history: List[List[str]] = []
 
     # ── Language helpers ───────────────────────────────────────────────
@@ -1018,108 +982,8 @@ class HyMT2API(BaseTranslationAPI):
             return False
 
     def close(self) -> None:
-        """释放本实例持有的全部资源（本地模型引用 + WebSocket 连接）。"""
+        """释放本实例持有的全部资源（本地模型引用）。"""
         self.unload_local_engine()
-        self._close_ws()
-
-    # ── Connection management ──────────────────────────────────────────
-
-    def _close_ws(self) -> None:
-        ws, self._ws = self._ws, None
-        self._remote_model_kind = None
-        if ws is not None:
-            try:
-                ws.close()
-            except Exception:
-                pass
-
-    def _recv_json(self, ws) -> Dict:
-        message = ws.recv(timeout=self.timeout)
-        if isinstance(message, (bytes, bytearray)):
-            message = bytes(message).decode("utf-8")
-        data = json.loads(message)
-        if not isinstance(data, dict):
-            raise RuntimeError(f"unexpected non-object message: {data!r}")
-        return data
-
-    def _open_connection(self, source_lang: str, target_lang: str) -> None:
-        """Open a WebSocket connection and complete the ``init`` handshake."""
-        last_error: Optional[Exception] = None
-        connect_kwargs: Dict = {"open_timeout": self.timeout}
-        if self._proxy_url:
-            connect_kwargs["proxy"] = self._proxy_url
-
-        for attempt in range(self.max_retries + 1):
-            ws = None
-            try:
-                ws = _sync_ws_connect(self.websocket_url, **connect_kwargs)
-                init_payload = {
-                    "type": "init",
-                    "protocol_version": PROTOCOL_VERSION,
-                    "source_lang": source_lang or self.DEFAULT_SOURCE_LANG,
-                    "target_lang": target_lang or self.DEFAULT_TARGET_LANG,
-                    "preset": "standard",
-                    "hypothesis_mode": "sentence_revision",
-                    "source_token_join_mode": "verbatim",
-                }
-                ws.send(json.dumps(init_payload, ensure_ascii=False))
-                reply = self._recv_json(ws)
-                if reply.get("type") != "init_ok":
-                    raise RuntimeError(f"init failed: {reply}")
-                if reply.get("hypothesis_mode") != "sentence_revision" or (
-                    reply.get("source_token_join_mode") != "verbatim"
-                ):
-                    raise RuntimeError(
-                        f"incompatible Hy-MT2 server (protocol check failed): {reply}"
-                    )
-                remote_kind = str(reply.get("model_kind") or "").strip().lower()
-                if not remote_kind:
-                    remote_model = str(reply.get("model") or "").strip()
-                    if remote_model:
-                        remote_kind = _model_kind_from_path(remote_model)
-                self._remote_model_kind = remote_kind or None
-                self._ws = ws
-                if attempt:
-                    logger.info(
-                        "Hy-MT2 connection established after %d retries", attempt
-                    )
-                return
-            except Exception as exc:  # noqa: BLE001 - surface as [ERROR]
-                last_error = exc
-                if ws is not None:
-                    try:
-                        ws.close()
-                    except Exception:
-                        pass
-                if attempt < self.max_retries:
-                    time.sleep(min(2 ** attempt, 8.0))
-
-        raise RuntimeError(
-            f"cannot connect to Hy-MT2 service at {self.websocket_url!r}: "
-            f"{last_error}"
-        )
-
-    def _request(self, payload: Dict) -> Dict:
-        with self._lock:
-            ws = self._ws
-            if ws is None:
-                self._open_connection(
-                    payload.get("source_lang") or "",
-                    payload.get("target_lang") or "",
-                )
-                ws = self._ws
-            try:
-                ws.send(json.dumps(payload, ensure_ascii=False))
-                reply = self._recv_json(ws)
-            except Exception:
-                # 传输层失败：断开，让下一次请求重连（无状态，重连不丢链）
-                self._close_ws()
-                raise
-            if reply.get("type") == "error":
-                raise RuntimeError(f"Hy-MT2 server error: {reply}")
-            if reply.get("type") != "translation":
-                raise RuntimeError(f"unexpected Hy-MT2 message: {reply}")
-            return reply
 
     # ── History helpers ────────────────────────────────────────────────
 
@@ -1209,11 +1073,7 @@ class HyMT2API(BaseTranslationAPI):
 
     def _uses_streamrevise_final_pass(self) -> bool:
         streamrevise_kinds = ("index-translate", "hymt3-7b", "hymt3-1.8b")
-        if self.backend == "local":
-            return self._local_model_kind() in streamrevise_kinds
-        if self.backend == "remote":
-            return self._remote_model_kind in streamrevise_kinds
-        return False
+        return self.backend == "local" and self._local_model_kind() in streamrevise_kinds
 
     def translate(
         self,
@@ -1234,9 +1094,7 @@ class HyMT2API(BaseTranslationAPI):
             self._last_target_lang or self.DEFAULT_TARGET_LANG
         )
         history = self._history_from_context_pairs(context_pairs)
-        local_context_signature = None
-        if self.backend in {"local", "remote"}:
-            local_context_signature = self._local_context_signature(history)
+        local_context_signature = self._local_context_signature(history)
 
         # StreamRevise 模型（Index-Translate / Hy-MT3）的 partial 与 final 使用不同的【状态】位，
         # partial -> final 即使原文未变也要走一次终句推理以补全句末标点与收尾。
@@ -1250,58 +1108,22 @@ class HyMT2API(BaseTranslationAPI):
             if reused is not None:
                 return reused
 
-        if self.backend == "local":
-            try:
-                self.load_local_engine()
-                return self._translate_local(
-                    text=text,
-                    source_lang=source_lang,
-                    target_lang=target_lang,
-                    is_partial=is_partial,
-                    history=history,
-                    context_signature=local_context_signature,
-                )
-            except Exception as e:
-                logger.warning("Hy-MT2 local translate failed: %s", e)
-                return f"[ERROR] Hy-MT2 本地模型错误: {e}"
-
-        if not self.websocket_url:
-            return (
-                "[ERROR] Hy-MT2: WebSocket 地址未配置，请在网页「翻译API设置」"
-                "中填写 Hy-MT2 WebSocket 地址（或设置 HYMT2_WEBSOCKET_URL）。"
-            )
+        if self.backend != "local":
+            return "[ERROR] Hy-MT2 本地推理运行时不可用。"
 
         try:
-            payload, previous_translation = self._build_update(
+            self.load_local_engine()
+            return self._translate_local(
                 text=text,
                 source_lang=source_lang,
                 target_lang=target_lang,
                 is_partial=is_partial,
                 history=history,
+                context_signature=local_context_signature,
             )
-            reply = self._request(payload)
-
-            committed = str(reply.get("committed_text") or "")
-            buffer_text = str(reply.get("buffer_text") or "")
-            display = (committed + buffer_text).strip()
-            if not display:
-                # stop_reason="wait"：无新内容，保持上一版显示（不返回空串）
-                display = previous_translation or ""
-
-            self._record_response(
-                text=text,
-                display=display,
-                is_partial=is_partial,
-                source_lang=source_lang,
-                target_lang=target_lang,
-            )
-            if self.backend == "remote":
-                self._prev_local_context_signature = local_context_signature
-            return display
-
         except Exception as e:
-            logger.warning("Hy-MT2 translate failed: %s", e)
-            return f"[ERROR] Hy-MT2: {e}"
+            logger.warning("Hy-MT2 local translate failed: %s", e)
+            return f"[ERROR] Hy-MT2 本地模型错误: {e}"
 
     def _translate_local(
         self,
@@ -1510,92 +1332,3 @@ class HyMT2API(BaseTranslationAPI):
         import realtime_subtitle.core.config as _config
 
         return max(0.0, float(getattr(_config, "LOCAL_MT_EOS_PENALTY", 0.0)))
-
-    def _build_update(
-        self,
-        *,
-        text: str,
-        source_lang: str,
-        target_lang: str,
-        is_partial: bool,
-        history: List[List[str]],
-    ) -> tuple[Dict, Optional[str]]:
-        with self._lock:
-            direction_changed = (
-                (
-                    self._last_source_lang is not None
-                    and source_lang != self._last_source_lang
-                )
-                or (
-                    self._last_target_lang is not None
-                    and target_lang != self._last_target_lang
-                )
-            )
-            new_utterance = (not self._sent_any) or self._last_final or direction_changed
-            if direction_changed:
-                self._history = []
-            if not new_utterance and self.backend == "remote" and source_was_cut(self._prev_source, text):
-                self._prev_source = None
-                self._prev_translation = None
-                self._prev_tokens = []
-            if new_utterance:
-                self._utterance_id += 1
-                self._prev_source = None
-                self._prev_translation = None
-                self._prev_tokens = []
-                self._utt_start_ms = time.time() * 1000
-
-            self._seq += 1
-            self._sent_any = True
-            previous_source = self._prev_source
-            previous_translation = self._prev_translation
-            local_history = self._history[-MAX_HISTORY:]
-
-            self._last_source_lang = source_lang
-            self._last_target_lang = target_lang
-            self._last_final = not is_partial
-
-            payload: Dict = {
-                "type": "update",
-                "seq": self._seq,
-                "utterance_id": self._utterance_id,
-                "words": [[text, None, None]],
-                "clock_ms": int(
-                    time.time() * 1000 - (self._utt_start_ms or self._boot_ms)
-                ),
-                "is_final": not is_partial,
-                "source": text,
-                "source_lang": source_lang,
-                "target_lang": target_lang,
-            }
-            if previous_source is not None:
-                payload["previous_source"] = previous_source
-            if previous_translation is not None:
-                payload["previous_translation"] = previous_translation
-            history_send = history or local_history
-            if history_send:
-                payload["history"] = history_send
-        return payload, previous_translation
-
-    def _record_response(
-        self,
-        *,
-        text: str,
-        display: str,
-        is_partial: bool,
-        source_lang: str,
-        target_lang: str,
-    ) -> None:
-        with self._lock:
-            if not is_partial:
-                # 句子已完成：记入历史，清空修订链（下一条 update 自动开新句）
-                if text.strip() and display.strip():
-                    self._history.append([text, display])
-                    if len(self._history) > HISTORY_KEEP:
-                        self._history = self._history[-HISTORY_KEEP:]
-                self._prev_source = None
-                self._prev_translation = None
-                self._prev_tokens = []
-            else:
-                self._prev_source = text
-                self._prev_translation = display

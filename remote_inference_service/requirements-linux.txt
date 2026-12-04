@@ -4,7 +4,8 @@ soundfile>=0.12.0
 websockets>=14.0
 requests>=2.31.0
 python-dotenv>=1.0.0
-# Optional (only needed if SenseVoice CPU ONNX is also served):
-# onnxruntime>=1.19.0
-# kaldi_native_fbank
-# sentencepiece>=0.2.0
+# Required for protocol v2 server-side FireRed Stream-VAD (CPU ONNX):
+onnxruntime>=1.19.0
+kaldi_native_fbank
+# System library required for mandatory Opus decoding:
+#   apt-get install -y libopus0  (or set REALTIME_SUBTITLE_LIBOPUS_PATH)
