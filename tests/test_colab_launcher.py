@@ -142,3 +142,21 @@ def test_sync_runtime_bundle_uploads_and_unpacks_when_remote_missing():
     assert [c[0][1] for c in calls] == ["exec", "upload", "exec"]
     assert "/content/rs_colab_bundle.tar.gz" in calls[1][0]
     assert sha in (calls[2][1] or "")
+
+
+def test_create_session_retries_after_timeout():
+    attempts = []
+
+    def fake_run(cmd, **kwargs):
+        attempts.append(list(cmd))
+        if len(attempts) == 1:
+            raise subprocess.TimeoutExpired(cmd, kwargs.get("timeout", 45.0))
+        return subprocess.CompletedProcess(cmd, 0)
+
+    with patch.object(subprocess, "run", side_effect=fake_run), patch.object(
+        colab_launcher, "_session_exists", return_value=False
+    ):
+        colab_launcher._create_session("colab", "rs-test", "T4", timeout_seconds=5.0, max_attempts=2)
+
+    assert len(attempts) == 2
+    assert attempts[0] == ["colab", "new", "-s", "rs-test", "--gpu", "T4"]

@@ -327,6 +327,21 @@ def make_auth_process_request(auth_token: str):
     return _check
 
 
+def _is_llama_server_ready(url: str) -> bool:
+    """Return True when llama-server responds HTTP 200 on ``/health`` (model loaded)."""
+    try:
+        import urllib.parse
+
+        parsed = urllib.parse.urlparse(url)
+        scheme = parsed.scheme or "http"
+        netloc = parsed.netloc or f"{parsed.hostname or '127.0.0.1'}:{parsed.port or 18776}"
+        health_url = f"{scheme}://{netloc}/health"
+        with urllib.request.urlopen(health_url, timeout=1.0) as resp:
+            return int(getattr(resp, "status", 0)) == 200
+    except Exception:
+        return False
+
+
 async def warmup_models(
     manager: ASREngineManager,
     hymt: HyMTBackend,
@@ -335,10 +350,11 @@ async def warmup_models(
     model_kind: str,
 ) -> None:
     started = time.perf_counter()
-    if status.get("qwen3-asr", {}).get("ready"):
+
+    async def _warm_asr() -> None:
         print("[server] Warming up Qwen3-ASR (short + long window) ...", flush=True)
         t0 = time.perf_counter()
-        # Run both a short (1s) and longer (6s) clip so CUDA JIT compiles both
+        # Run both a short (1s) and longer (6s) clip so CUDA compiles/caches both
         # small and multi-chunk encoder/LLM kernel shapes during startup.
         for seconds in (1, 6):
             dummy_audio = np.zeros(16000 * seconds, dtype=np.float32)
@@ -349,11 +365,26 @@ async def warmup_models(
                 {"language": "zh", "corpus_text": "", "update_context": False, "reset_draft": True},
             )
         print(f"[server] Qwen3-ASR ready ({(time.perf_counter() - t0) * 1000:.0f}ms)", flush=True)
-    if status.get("hymt2", {}).get("ready"):
+
+    async def _warm_mt() -> None:
         print(f"[server] Warming up {model_kind} ...", flush=True)
         t0 = time.perf_counter()
+        # Allow a concurrently started llama-server time to finish loading weights into VRAM.
+        wait_deadline = time.perf_counter() + 120.0
+        while not await asyncio.to_thread(_is_llama_server_ready, hymt.url):
+            if time.perf_counter() >= wait_deadline:
+                raise TimeoutError(f"llama-server did not become ready at {hymt.url}")
+            await asyncio.sleep(0.25)
         await hymt.complete(warmup_prompt(model_kind))
         print(f"[server] {model_kind} ready ({(time.perf_counter() - t0) * 1000:.0f}ms)", flush=True)
+
+    coros = []
+    if status.get("qwen3-asr", {}).get("ready"):
+        coros.append(_warm_asr())
+    if status.get("hymt2", {}).get("ready"):
+        coros.append(_warm_mt())
+    if coros:
+        await asyncio.gather(*coros)
     print(f"[server] Warmup finished in {(time.perf_counter() - started):.1f}s", flush=True)
 
 

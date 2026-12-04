@@ -205,6 +205,43 @@ def _run_checked(cmd: Sequence[str], *, input_text: str | None = None, capture: 
     )
 
 
+def _create_session(
+    colab_bin: str,
+    session: str,
+    gpu: str,
+    *,
+    timeout_seconds: float = 45.0,
+    max_attempts: int = 2,
+) -> None:
+    """Provision a new Colab GPU session with a timeout & retry for stalled handshakes."""
+    for attempt in range(1, max_attempts + 1):
+        try:
+            subprocess.run(
+                [colab_bin, "new", "-s", session, "--gpu", gpu],
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=True,
+                timeout=timeout_seconds,
+            )
+            return
+        except subprocess.TimeoutExpired:
+            if _session_exists(colab_bin, session):
+                print(
+                    f"[colab-launcher] Session '{session}' is active after timeout; continuing.",
+                    flush=True,
+                )
+                return
+            if attempt >= max_attempts:
+                raise RuntimeError(
+                    f"Timed out waiting for Colab to provision session '{session}' (--gpu {gpu})"
+                ) from None
+            print(
+                f"[colab-launcher] 'colab new' stalled after {int(timeout_seconds)}s; retrying ({attempt + 1}/{max_attempts}) ...",
+                flush=True,
+            )
+
+
 def _session_exists(colab_bin: str, session: str) -> bool:
     result = subprocess.run(
         [colab_bin, "status", "-s", session],
@@ -444,7 +481,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"[colab-launcher] Reusing active Colab session '{args.session}'.", flush=True)
     else:
         print(f"[colab-launcher] Creating Colab GPU session '{args.session}' (--gpu {args.gpu}) ...", flush=True)
-        _run_checked([colab_bin, "new", "-s", args.session, "--gpu", args.gpu])
+        _create_session(colab_bin, args.session, args.gpu)
 
     try:
         _sync_runtime_bundle(colab_bin, args.session, repo_root)
