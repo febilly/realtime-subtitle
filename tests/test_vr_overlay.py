@@ -323,6 +323,132 @@ def scale_calls(overlay):
     return [(c.args[1].v[0], c.args[1].v[1]) for c in overlay.setOverlayMouseScale.call_args_list]
 
 
+def test_d3d11_uploader_submits_exact_size_double_buffered_textures_and_preserves_pixels():
+    if sys.platform != "win32":
+        pytest.skip("D3D11 uploader is Windows-only")
+    from PySide6.QtGui import QColor, QImage
+
+    uploader = vo.D3D11TextureUploader()
+    try:
+        if not uploader._ensure():
+            pytest.skip("D3D11 hardware device unavailable on this host")
+
+        submitted = []
+        overlay = MagicMock()
+        overlay.setOverlayTexture.side_effect = lambda handle, tex: submitted.append(
+            (handle, tex.handle, tex.eType, tex.eColorSpace))
+
+        frame1 = QImage(4, 2, QImage.Format_RGBA8888_Premultiplied)
+        frame1.fill(QColor(0, 0, 0, 0))
+        frame1.setPixelColor(0, 0, QColor(255, 0, 0, 255))     # top-left
+        frame1.setPixelColor(3, 1, QColor(0, 200, 50, 255))    # bottom-right
+        frame1.setDevicePixelRatio(2.0)                        # supersampled DPR must not affect upload
+        assert uploader.submit(overlay, 7, frame1)
+
+        frame2 = QImage(4, 2, QImage.Format_RGBA8888_Premultiplied)
+        frame2.fill(QColor(10, 20, 30, 255))
+        assert uploader.submit(overlay, 7, frame2)
+
+        (h1, tex1, kind1, cs1), (_, tex2, kind2, _) = submitted
+        assert h1 == 7
+        assert kind1 == vo.openvr.TextureType_DirectX and kind2 == vo.openvr.TextureType_DirectX
+        assert cs1 == vo.openvr.ColorSpace_Auto
+        assert tex1 != tex2  # double-buffered: never overwrite the texture SteamVR may be reading
+        overlay.setOverlayTextureBounds.assert_not_called()
+
+        # Copy tex1 into a CPU-readable STAGING texture to verify exact RGBA bytes & top-down layout.
+        class _MappedSubresource(ctypes.Structure):
+            _fields_ = [
+                ("pData", ctypes.c_void_p),
+                ("RowPitch", ctypes.c_uint32),
+                ("DepthPitch", ctypes.c_uint32),
+            ]
+
+        desc = vo._D3D11_TEXTURE2D_DESC()
+        desc.Width, desc.Height = 4, 2
+        desc.MipLevels, desc.ArraySize = 1, 1
+        desc.Format = vo._DXGI_FORMAT_R8G8B8A8_UNORM
+        desc.SampleDesc.Count = 1
+        desc.Usage = 3          # D3D11_USAGE_STAGING
+        desc.CPUAccessFlags = 0x20000  # D3D11_CPU_ACCESS_READ
+        create_tex = vo._com_method(
+            uploader._device, 5, ctypes.c_long,
+            ctypes.POINTER(vo._D3D11_TEXTURE2D_DESC), ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))
+        staging = ctypes.c_void_p()
+        assert create_tex(uploader._device, ctypes.byref(desc), None, ctypes.byref(staging)) >= 0
+        try:
+            copy_res = vo._com_method(uploader._context, 47, None, ctypes.c_void_p, ctypes.c_void_p)
+            map_res = vo._com_method(
+                uploader._context, 14, ctypes.c_long,
+                ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+                ctypes.POINTER(_MappedSubresource))
+            unmap_res = vo._com_method(uploader._context, 15, None, ctypes.c_void_p, ctypes.c_uint32)
+            copy_res(uploader._context, staging, ctypes.c_void_p(tex1))
+            mapped = _MappedSubresource()
+            assert map_res(uploader._context, staging, 0, 1, 0, ctypes.byref(mapped)) >= 0  # D3D11_MAP_READ = 1
+            try:
+                raw = ctypes.string_at(mapped.pData, mapped.RowPitch * 2)
+                assert list(raw[0:4]) == [255, 0, 0, 255]
+                row1 = mapped.RowPitch
+                assert list(raw[row1 + 3 * 4:row1 + 4 * 4]) == [0, 200, 50, 255]
+                assert list(raw[4:8]) == [0, 0, 0, 0]
+            finally:
+                unmap_res(uploader._context, staging, 0)
+        finally:
+            vo._com_release(staging)
+
+        # Canvas resized: textures are reallocated to the exact new size.
+        larger = QImage(6, 4, QImage.Format_RGBA8888_Premultiplied)
+        larger.fill(QColor(0, 0, 0, 0))
+        assert uploader.submit(overlay, 7, larger)
+        assert uploader._size == (6, 4)
+        assert submitted[-1][1] not in (tex1, tex2)
+    finally:
+        uploader.release()
+
+
+def test_find_dxgi_adapter_matches_exact_luid():
+    if sys.platform != "win32":
+        pytest.skip("DXGI is Windows-only")
+    adapter, name, matched = vo._find_dxgi_adapter(0)
+    if adapter is None:
+        pytest.skip("no DXGI adapter available")
+    try:
+        assert not matched
+        desc = vo._DXGI_ADAPTER_DESC1()
+        get_desc1 = vo._com_method(adapter, 10, ctypes.c_long, ctypes.POINTER(vo._DXGI_ADAPTER_DESC1))
+        assert get_desc1(adapter, ctypes.byref(desc)) >= 0
+        luid = vo._luid_to_uint64(desc.AdapterLuid)
+    finally:
+        vo._com_release(adapter)
+
+    matched_adapter, matched_name, is_matched = vo._find_dxgi_adapter(luid)
+    try:
+        assert matched_adapter is not None and is_matched
+        assert matched_name == name
+    finally:
+        vo._com_release(matched_adapter)
+
+
+def test_d3d11_frames_keep_canvas_mouse_scale_and_reset_gl_bounds(monkeypatch):
+    from PySide6.QtGui import QImage
+    backend = vo.VrBackend()
+    backend.overlay, backend.handle = MagicMock(), 3
+    backend.set_size((861, 140), 0.001)
+    assert scale_calls(backend.overlay)[-1] == (861, 140)
+
+    monkeypatch.setattr(backend._d3d11_uploader, "submit", lambda *a, **kw: True)
+    backend._uploader.used = True
+    backend._mouse_map = (1, 2, 3, 4)
+    image = QImage(1722, 280, QImage.Format_RGBA8888_Premultiplied)
+    assert backend.set_frame(image)
+    assert backend._mouse_map is None
+    assert backend._uploader.used is False
+    assert scale_calls(backend.overlay)[-1] == (861, 140)
+    (_, full), _ = backend.overlay.setOverlayTextureBounds.call_args
+    assert (full.uMin, full.vMin, full.uMax, full.vMax) == (0.0, 0.0, 1.0, 1.0)
+
+
 def test_gl_frames_use_a_texture_sized_mouse_scale(monkeypatch):
     from PySide6.QtGui import QImage
     backend = vo.VrBackend()
@@ -330,6 +456,7 @@ def test_gl_frames_use_a_texture_sized_mouse_scale(monkeypatch):
     backend.set_size((861, 140), 0.001)
     assert scale_calls(backend.overlay)[-1] == (861, 140)
 
+    monkeypatch.setattr(backend._d3d11_uploader, "submit", lambda *a, **kw: False)
     monkeypatch.setattr(backend._uploader, "submit", lambda *a: True)
     image = QImage(1722, 280, QImage.Format_RGBA8888_Premultiplied)
     assert backend.set_frame(image)
@@ -345,10 +472,11 @@ def test_gl_frames_use_a_texture_sized_mouse_scale(monkeypatch):
     assert scale_calls(backend.overlay)[-1] == (861, 200)
 
 
-def test_set_frame_falls_back_to_raw_without_gl(monkeypatch):
+def test_set_frame_falls_back_to_raw_without_d3d11_or_gl(monkeypatch):
     from PySide6.QtGui import QImage
     backend = vo.VrBackend()
     backend.overlay, backend.handle = MagicMock(), 3
+    monkeypatch.setattr(backend._d3d11_uploader, "submit", lambda *a, **kw: False)
     monkeypatch.setattr(backend._uploader, "submit", lambda *a: False)
     image = QImage(2, 2, QImage.Format_RGBA8888_Premultiplied)
     image.fill(0)
@@ -829,3 +957,21 @@ def test_roll_snap_highlights_top_and_bottom_edges_in_theme_blue(window):
     top = img.pixelColor(mid_x, 1)
     assert (top.red(), top.green(), top.blue()) == vo.SNAP_HIGHLIGHT_COLOR
     assert img.pixelColor(1, mid_y) == base.pixelColor(1, mid_y)   # sides untouched
+
+
+def test_world_mode_places_overlay_once_headset_pose_becomes_available(window):
+    fake = FakeBackend()
+    fake.steamvr_running = True
+    fake.poses = {}  # headset not worn / no valid pose yet on connect
+    placed = []
+    fake.set_transform_absolute = lambda m: placed.append(m)
+    window.vr = fake
+    window.set_attach_mode(vo.ATTACH_WORLD)
+    window.pose = None
+    window._on_message(json.dumps({"type": "vr_overlay_visibility", "visible": True}))
+    assert fake.connected and window.pose is None and placed == []
+
+    fake.poses[0] = vo.translation(0.0, 1.6, 0.0)
+    window._tick()
+    assert window.pose is not None
+    assert len(placed) == 1
