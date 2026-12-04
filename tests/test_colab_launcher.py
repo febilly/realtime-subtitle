@@ -1,0 +1,144 @@
+"""Unit tests for the zero-Drive Colab GPU launcher (Protocol v2 / Opus)."""
+
+from __future__ import annotations
+
+import importlib.util
+import subprocess
+import sys
+import tarfile
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+RS_DIR = ROOT / "remote_inference_service"
+
+
+def _load_colab_launcher():
+    spec = importlib.util.spec_from_file_location("remote_inference_service_colab_launcher", RS_DIR / "colab_launcher.py")
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["remote_inference_service_colab_launcher"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+colab_launcher = _load_colab_launcher()
+
+
+def test_build_runtime_bundle_is_deterministic_and_contains_required_v2_files(tmp_path):
+    tar1 = tmp_path / "bundle1.tar.gz"
+    tar2 = tmp_path / "bundle2.tar.gz"
+    sha1 = colab_launcher.build_runtime_bundle(ROOT, tar1)
+    sha2 = colab_launcher.build_runtime_bundle(ROOT, tar2)
+    assert sha1 == sha2
+    assert len(sha1) == 64
+    # Bundle should stay lightweight (~2-4 MiB, mostly FireRed VAD ONNX).
+    assert tar1.stat().st_size < 10 * 1024 * 1024
+
+    with tarfile.open(tar1, "r:gz") as tf:
+        names = set(tf.getnames())
+        assert "server.py" in names
+        assert "stream_session.py" in names
+        assert "colab_start.sh" in names
+        assert "runtime/realtime_subtitle/audio/opus_native.py" in names
+        assert "runtime/realtime_subtitle/local_inference/models/firered_vad/Stream-VAD/fireredvad_stream_vad_with_cache.onnx" in names
+        sh_data = tf.extractfile("colab_start.sh").read()
+        assert b"\r\n" not in sh_data
+
+
+def test_normalize_gpu_rejects_unknown_values():
+    assert colab_launcher.normalize_gpu("t4") == "T4"
+    assert colab_launcher.normalize_gpu("L4") == "L4"
+    with pytest.raises(ValueError):
+        colab_launcher.normalize_gpu("RTX4090")
+
+
+def test_default_translation_model_is_hymt3_1_8b():
+    args = colab_launcher.parse_args(["start"])
+    assert args.gpu == "T4"
+    assert args.translation_model == "hymt3-1.8b"
+    assert args.tunnel == "cloudflared"
+    assert args.warmup is True
+    assert args.local_port == 18775
+    assert args.remote_port == 18775
+    assert args.keep_vm is False
+
+    args_disabled = colab_launcher.parse_args(["start", "--no-warmup", "--tunnel", "ssh"])
+    assert args_disabled.warmup is False
+    assert args_disabled.tunnel == "ssh"
+
+
+def test_build_ssh_forward_command_formats_proxy_command_and_ports():
+    cmd = colab_launcher.build_ssh_forward_command(
+        ssh_bin="ssh",
+        colab_bin=r"C:\Users\me\.local\bin\colab.EXE",
+        session="realtime-subtitle",
+        local_port=18775,
+        remote_port=18775,
+        identity_priv=r"C:\Users\me\.ssh\id_ed25519",
+        identity_pub=r"C:\Users\me\.ssh\id_ed25519.pub",
+        is_windows=True,
+    )
+    assert "UserKnownHostsFile=NUL" in cmd
+    assert "-L" in cmd and "127.0.0.1:18775:127.0.0.1:18775" in cmd
+    assert "root@colab" == cmd[-1]
+    proxy_arg = next(item for item in cmd if item.startswith("ProxyCommand="))
+    assert "colab.EXE ssh --proxy-mode -s realtime-subtitle" in proxy_arg
+    assert "-i C:/Users/me/.ssh/id_ed25519.pub" in proxy_arg
+
+
+def test_session_exists_checks_not_found_even_when_exit_code_is_zero():
+    with patch.object(
+        subprocess,
+        "run",
+        return_value=subprocess.CompletedProcess(["colab", "status"], 0, stdout="[colab] Session 'x' not found.\n", stderr=""),
+    ):
+        assert colab_launcher._session_exists("colab", "x") is False
+
+    with patch.object(
+        subprocess,
+        "run",
+        return_value=subprocess.CompletedProcess(["colab", "status"], 0, stdout="[x] gpu-t4 | Status: IDLE\n", stderr=""),
+    ):
+        assert colab_launcher._session_exists("colab", "x") is True
+
+
+def test_sync_runtime_bundle_skips_upload_when_remote_sha_matches(tmp_path):
+    expected_sha = colab_launcher.build_runtime_bundle(ROOT, tmp_path / "ref.tar.gz")
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append((list(cmd), kwargs.get("input")))
+        return subprocess.CompletedProcess(cmd, 0, stdout=expected_sha + "\n", stderr="")
+
+    with patch.object(subprocess, "run", side_effect=fake_run):
+        actual = colab_launcher._sync_runtime_bundle("colab", "sess", ROOT)
+
+    assert actual == expected_sha
+    # Only the remote sha check ran; no upload or unpack exec call.
+    assert len(calls) == 1
+    assert calls[0][0][:3] == ["colab", "exec", "-s"]
+
+
+def test_sync_runtime_bundle_uploads_and_unpacks_when_remote_missing():
+    calls = []
+
+    def fake_subproc(cmd, **kwargs):
+        calls.append((list(cmd), kwargs.get("input")))
+        return subprocess.CompletedProcess(cmd, 0, stdout="\n", stderr="")
+
+    def fake_checked(cmd, *, input_text=None, capture=False):
+        calls.append((list(cmd), input_text))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    with patch.object(subprocess, "run", side_effect=fake_subproc), patch.object(
+        colab_launcher, "_run_checked", side_effect=fake_checked
+    ):
+        sha = colab_launcher._sync_runtime_bundle("colab", "sess", ROOT)
+
+    assert len(sha) == 64
+    assert [c[0][1] for c in calls] == ["exec", "upload", "exec"]
+    assert "/content/rs_colab_bundle.tar.gz" in calls[1][0]
+    assert sha in (calls[2][1] or "")
