@@ -1,7 +1,7 @@
 """Minimal ctypes binding to libopus (bundled opus.dll on Windows, system/bundled libopus on POSIX).
 
-Only the encoder surface is wrapped; this exists so the audio transports do
-not need PyAV/FFmpeg (roughly 30 MB of DLLs) just to encode Opus.
+Wraps the encoder and decoder surfaces so audio transports and the remote
+inference service do not need PyAV/FFmpeg (roughly 30 MB of DLLs) for Opus.
 """
 
 import ctypes
@@ -43,12 +43,24 @@ def _configure(lib):
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_int,
     ]
     lib.opus_encoder_destroy.argtypes = [ctypes.c_void_p]
+    lib.opus_decoder_create.restype = ctypes.c_void_p
+    lib.opus_decoder_create.argtypes = [
+        ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_int),
+    ]
+    lib.opus_decode.restype = ctypes.c_int
+    lib.opus_decode.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int32, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+    ]
+    lib.opus_decoder_destroy.argtypes = [ctypes.c_void_p]
     return lib
 
 
 def _lib_candidates():
     """Return candidate library paths or sonames for the current platform."""
     candidates = []
+    explicit_path = os.environ.get("REALTIME_SUBTITLE_LIBOPUS_PATH", "").strip()
+    if explicit_path:
+        candidates.append(explicit_path)
     root_dir = str(PROJECT_ROOT)
     meipass = getattr(sys, "_MEIPASS", "") if getattr(sys, "frozen", False) else ""
     exe_dir = os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else ""
@@ -99,6 +111,51 @@ def _load_lib():
                 errors.append(f"{candidate}: {exc}")
         detail = "; ".join(errors) if errors else "; ".join(candidates)
         raise OpusError("libopus not found; tried: " + detail)
+
+
+def ensure_libopus_available():
+    """Load libopus eagerly and raise OpusError if it is unavailable."""
+    return _load_lib()
+
+
+class LibOpusDecoder:
+    """One Opus packet in, signed 16-bit LE PCM bytes out."""
+
+    def __init__(self, sample_rate=16000, channels=1):
+        if channels not in (1, 2):
+            raise ValueError("Opus channels must be 1 or 2")
+        lib = _load_lib()
+        self._lib = lib
+        error = ctypes.c_int()
+        handle = lib.opus_decoder_create(int(sample_rate), int(channels), ctypes.byref(error))
+        if not handle or error.value != OPUS_OK:
+            raise OpusError("opus_decoder_create failed with code %d" % error.value)
+        self._handle = handle
+        self.sample_rate = int(sample_rate)
+        self.channels = int(channels)
+
+    def decode(self, packet, max_frame_samples=1920):
+        """Decode one Opus packet into signed 16-bit LE PCM bytes."""
+        if not packet:
+            raise ValueError("Opus packet must not be empty")
+        if self._handle is None:
+            raise OpusError("Opus decoder is closed")
+        data = bytes(packet)
+        out = ctypes.create_string_buffer(int(max_frame_samples) * self.channels * 2)
+        samples = self._lib.opus_decode(
+            self._handle, data, len(data), out, int(max_frame_samples), 0,
+        )
+        if samples < 0:
+            raise OpusError("opus_decode failed with code %d" % samples)
+        return out.raw[: samples * self.channels * 2]
+
+    def close(self):
+        handle, self._handle = getattr(self, "_handle", None), None
+        if handle and self._lib is not None:
+            self._lib.opus_decoder_destroy(handle)
+
+    def __del__(self):
+        self.close()
 
 
 class LibOpusEncoder:

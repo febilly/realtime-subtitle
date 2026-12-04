@@ -14,7 +14,7 @@ GEMINI_BATCH_MAGIC = b"OPB1"
 class RawOpusEncoder:
     def __init__(self, sample_rate=16000):
         if sample_rate != 16000:
-            raise ValueError("Hosted Gemini Opus requires 16000 Hz mono PCM capture")
+            raise ValueError("Opus requires 16000 Hz mono PCM capture")
         self._finished = False
         self._encoder = opus_native.LibOpusEncoder(sample_rate, OPUS_BIT_RATE)
         self._buffer = bytearray()
@@ -50,6 +50,21 @@ class RawOpusEncoder:
         self._finished = True
         self._buffer.clear()
         self._encoder.close()
+
+
+class RawOpusDecoder:
+    """Decode raw 16 kHz mono Opus packets into signed 16-bit LE PCM bytes."""
+
+    def __init__(self, sample_rate=16000):
+        if sample_rate != 16000:
+            raise ValueError("Opus requires 16000 Hz mono PCM output")
+        self._decoder = opus_native.LibOpusDecoder(sample_rate, 1)
+
+    def decode(self, packet):
+        return self._decoder.decode(packet)
+
+    def close(self):
+        self._decoder.close()
 
 
 class GeminiOpusBatchEncoder:
