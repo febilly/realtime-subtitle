@@ -405,9 +405,135 @@ def _wait_public_probe(public_url: str, *, timeout_seconds: float = 25.0) -> dic
     return last
 
 
+def _build_keepalive_script(*, check_cloudflared: bool, tick_seconds: float, ticks_per_cycle: int) -> str:
+    """Return remote Python script that keeps the Colab kernel active and monitors daemons."""
+    checks = [
+        ("llama-server", "/tmp/rs_llama.pid", "/tmp/rs_llama_server.log"),
+        ("server.py", "/tmp/rs_server.pid", "/tmp/rs_server.log"),
+    ]
+    if check_cloudflared:
+        checks.append(("cloudflared", "/tmp/rs_cloudflared.pid", "/tmp/rs_cloudflared.log"))
+    return (
+        "import os, time\n"
+        f"checks = {checks!r}\n"
+        f"for _ in range({int(ticks_per_cycle)}):\n"
+        "    for name, pid_path, log_path in checks:\n"
+        "        alive = False\n"
+        "        try:\n"
+        "            pid = int(open(pid_path, encoding='utf-8').read().strip())\n"
+        "            os.kill(pid, 0)\n"
+        "            alive = True\n"
+        "        except Exception:\n"
+        "            alive = False\n"
+        "        if not alive:\n"
+        "            print(f'__RS_DEAD__={name}', flush=True)\n"
+        "            try:\n"
+        "                tail = ''.join(open(log_path, encoding='utf-8', errors='replace').readlines()[-15:])\n"
+        "                if tail:\n"
+        "                    print(tail, flush=True)\n"
+        "            except Exception:\n"
+        "                pass\n"
+        "            raise SystemExit(2)\n"
+        "    print('__RS_KEEPALIVE__=ok', flush=True)\n"
+        f"    time.sleep({float(tick_seconds)!r})\n"
+        "print('__RS_CYCLE_OK__=1', flush=True)\n"
+    )
+
+
+def _run_keepalive_loop(
+    colab_bin: str,
+    session: str,
+    *,
+    check_cloudflared: bool = True,
+    tick_seconds: float = 30.0,
+    ticks_per_cycle: int = 20,
+) -> None:
+    """Keep the Colab Jupyter kernel actively executing so Google does not reclaim it as idle.
+
+    Runs 10-minute cycles (20 x 30s) so each new `colab exec` also lets colab-cli refresh
+    the runtime proxy token well before expiry, while watching remote daemon PIDs.
+    """
+    script = _build_keepalive_script(
+        check_cloudflared=check_cloudflared,
+        tick_seconds=tick_seconds,
+        ticks_per_cycle=ticks_per_cycle,
+    )
+    exec_timeout = str(int(max(90, tick_seconds * 3)))
+    consecutive_failures = 0
+
+    while True:
+        proc = subprocess.Popen(
+            [colab_bin, "exec", "-s", session, "--timeout", exec_timeout],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        assert proc.stdin is not None and proc.stdout is not None
+        try:
+            proc.stdin.write(script)
+            proc.stdin.close()
+            cycle_ok = False
+            dead_service = ""
+            extra_logs: list[str] = []
+            for line in proc.stdout:
+                stripped = line.strip()
+                if stripped == "__RS_KEEPALIVE__=ok":
+                    consecutive_failures = 0
+                elif stripped == "__RS_CYCLE_OK__=1":
+                    cycle_ok = True
+                elif stripped.startswith("__RS_DEAD__="):
+                    dead_service = stripped.split("=", 1)[1].strip()
+                elif dead_service:
+                    extra_logs.append(line)
+            proc.wait()
+        except KeyboardInterrupt:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            return
+
+        if dead_service:
+            detail = "".join(extra_logs).strip()
+            msg = f"Remote process '{dead_service}' exited unexpectedly on Colab."
+            if detail:
+                msg += f"\n{detail}"
+            raise RuntimeError(msg)
+
+        if cycle_ok:
+            consecutive_failures = 0
+            continue
+
+        # Connection dropped mid-cycle: distinguish transient hiccup vs reclaimed VM.
+        if not _session_exists(colab_bin, session):
+            raise RuntimeError(
+                f"Colab session '{session}' was terminated by Google Colab. "
+                "Restart colab_start.bat to provision a new GPU instance."
+            )
+        consecutive_failures += 1
+        backoff = min(30.0, 3.0 * consecutive_failures)
+        print(
+            f"[colab-launcher] Keepalive connection interrupted; reconnecting in {int(backoff)}s ...",
+            flush=True,
+        )
+        try:
+            time.sleep(backoff)
+        except KeyboardInterrupt:
+            return
+
+
 def stop_session(colab_bin: str, session: str) -> None:
     print(f"[colab-launcher] Stopping Colab session '{session}' ...", flush=True)
-    subprocess.run([colab_bin, "stop", "-s", session], check=False)
+    for attempt in range(3):
+        result = subprocess.run([colab_bin, "stop", "-s", session], check=False)
+        if result.returncode == 0:
+            return
+        if attempt < 2:
+            time.sleep(2.0)
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -512,11 +638,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             else:
                 print("  按 Ctrl+C 停止并自动释放 Colab GPU 实例", flush=True)
             print("======================================================================\n", flush=True)
-            try:
-                while True:
-                    time.sleep(5.0)
-            except KeyboardInterrupt:
-                pass
+            _run_keepalive_loop(colab_bin, args.session, check_cloudflared=True)
         else:
             assert ssh_bin is not None
             ssh_cmd = build_ssh_forward_command(

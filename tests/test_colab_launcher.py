@@ -160,3 +160,55 @@ def test_create_session_retries_after_timeout():
 
     assert len(attempts) == 2
     assert attempts[0] == ["colab", "new", "-s", "rs-test", "--gpu", "T4"]
+
+
+class _FakeKeepaliveProc:
+    def __init__(self, lines, *, raise_on_iter=None):
+        import io
+        self.stdin = io.StringIO()
+        self._lines = list(lines)
+        self._raise_on_iter = raise_on_iter
+        self.terminated = False
+
+    @property
+    def stdout(self):
+        for line in self._lines:
+            yield line
+        if self._raise_on_iter is not None:
+            raise self._raise_on_iter
+
+    def wait(self, timeout=None):
+        return 0
+
+    def terminate(self):
+        self.terminated = True
+
+    def kill(self):
+        self.terminated = True
+
+
+def test_keepalive_loop_renews_cycles_and_raises_when_remote_daemon_exits():
+    procs = [
+        _FakeKeepaliveProc(["__RS_KEEPALIVE__=ok\n", "__RS_CYCLE_OK__=1\n"]),
+        _FakeKeepaliveProc(["__RS_KEEPALIVE__=ok\n", "__RS_DEAD__=cloudflared\n", "tunnel closed\n"]),
+    ]
+    with patch.object(subprocess, "Popen", side_effect=procs) as popen_mock:
+        with pytest.raises(RuntimeError, match="cloudflared"):
+            colab_launcher._run_keepalive_loop("colab", "rs-test", tick_seconds=1.0, ticks_per_cycle=2)
+    assert popen_mock.call_count == 2
+
+
+def test_keepalive_loop_raises_when_colab_session_reclaimed():
+    proc = _FakeKeepaliveProc(["__RS_KEEPALIVE__=ok\n"])
+    with patch.object(subprocess, "Popen", return_value=proc), patch.object(
+        colab_launcher, "_session_exists", return_value=False
+    ):
+        with pytest.raises(RuntimeError, match="terminated by Google Colab"):
+            colab_launcher._run_keepalive_loop("colab", "rs-test", tick_seconds=1.0, ticks_per_cycle=2)
+
+
+def test_keepalive_loop_stops_cleanly_on_keyboard_interrupt():
+    proc = _FakeKeepaliveProc(["__RS_KEEPALIVE__=ok\n"], raise_on_iter=KeyboardInterrupt())
+    with patch.object(subprocess, "Popen", return_value=proc):
+        colab_launcher._run_keepalive_loop("colab", "rs-test", tick_seconds=1.0, ticks_per_cycle=2)
+    assert proc.terminated is True
