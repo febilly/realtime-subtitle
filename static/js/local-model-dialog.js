@@ -262,6 +262,122 @@
             });
         }
 
+        // Stacked modal for entering and verifying a remote inference server
+        // directly from the local-model download prompt. Cancelling returns
+        // null so the underlying download dialog stays open.
+        function promptRemoteServer({ initialValue = '' } = {}) {
+            return new Promise((resolve) => {
+                const promptOverlay = element('div', 'confirm-overlay');
+                promptOverlay.style.zIndex = '10025';
+                const promptDialog = element('div', 'confirm-dialog local-model-dialog local-remote-prompt-dialog');
+                promptDialog.style.zIndex = '10026';
+                promptDialog.setAttribute('role', 'dialog');
+                promptDialog.setAttribute('aria-modal', 'true');
+                promptDialog.appendChild(element(
+                    'h2',
+                    'local-model-dialog-title',
+                    t('local_dialog_remote_title'),
+                ));
+                const body = element('div', 'local-model-dialog-body');
+                body.appendChild(element('p', 'field-hint', t('local_dialog_remote_hint')));
+                const input = element('input', 'local-model-path-input');
+                input.type = 'text';
+                input.value = String(initialValue || '');
+                input.placeholder = 'ws://127.0.0.1:18775';
+                input.spellcheck = false;
+                body.appendChild(input);
+                const errorNode = element('p', 'local-model-dialog-error', '');
+                errorNode.hidden = true;
+                body.appendChild(errorNode);
+
+                const actions = element('div', 'confirm-actions local-model-dialog-actions');
+                let closed = false;
+                let checking = false;
+
+                const cleanup = (result) => {
+                    if (closed) return;
+                    closed = true;
+                    promptOverlay.remove();
+                    promptDialog.remove();
+                    resolve(result);
+                };
+
+                const showError = (message) => {
+                    errorNode.textContent = String(message || '');
+                    errorNode.hidden = !errorNode.textContent;
+                };
+
+                const cancelBtn = button(t('cancel'), 'secondary-button', () => cleanup(null));
+                const confirmBtn = button(t('confirm'), 'primary-button', () => {
+                    void submit();
+                });
+
+                const submit = async () => {
+                    if (checking || closed) return;
+                    const rawUrl = input.value.trim();
+                    if (!rawUrl) {
+                        showError(t('local_dialog_remote_empty'));
+                        input.focus();
+                        return;
+                    }
+                    checking = true;
+                    showError('');
+                    input.disabled = true;
+                    confirmBtn.disabled = true;
+                    confirmBtn.textContent = t('local_dialog_remote_checking');
+                    try {
+                        const response = await fetchRef('/local-inference/probe', {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ server_url: rawUrl }),
+                        });
+                        const data = await response.json().catch(() => ({}));
+                        if (closed) return;
+                        if (!response.ok) {
+                            throw new Error(data.message || 'probe failed');
+                        }
+                        const remoteStatus = data.remote_status && typeof data.remote_status === 'object'
+                            ? data.remote_status
+                            : null;
+                        if (!remoteStatus || !remoteStatus.ready) {
+                            throw new Error((remoteStatus && remoteStatus.error) || data.message || 'not ready');
+                        }
+                        const verifiedUrl = String(data.server_url || rawUrl).trim() || rawUrl;
+                        cleanup({ serverUrl: verifiedUrl, remoteStatus });
+                    } catch (error) {
+                        if (closed) return;
+                        checking = false;
+                        input.disabled = false;
+                        confirmBtn.disabled = false;
+                        confirmBtn.textContent = t('confirm');
+                        showError(t('local_dialog_remote_failed', {
+                            error: String(error && error.message ? error.message : error),
+                        }));
+                        input.focus();
+                    }
+                };
+
+                input.addEventListener('keydown', (event) => {
+                    if (event.key === 'Enter') {
+                        event.preventDefault();
+                        void submit();
+                    } else if (event.key === 'Escape') {
+                        event.preventDefault();
+                        cleanup(null);
+                    }
+                });
+                promptOverlay.addEventListener('click', () => cleanup(null));
+                actions.appendChild(cancelBtn);
+                actions.appendChild(confirmBtn);
+                promptDialog.appendChild(body);
+                promptDialog.appendChild(actions);
+                documentRef.body.appendChild(promptOverlay);
+                documentRef.body.appendChild(promptDialog);
+                input.focus();
+                if (typeof input.select === 'function') input.select();
+            });
+        }
+
         async function pickDirectory(status, { title = '' } = {}) {
             const currentDir = (status && status.models && status.models.models_dir) || '';
             if (status && status.desktop_folder_picker_available && fetchRef) {
@@ -475,8 +591,10 @@
         //   { ok: false }                          cancelled / failed: keep the old provider
         //   { ok: true, skippedTranslation: bool } switch; skippedTranslation means
         //                                          local translation is still missing by choice
+        //   { ok: true, skippedTranslation: false, remoteServerUrl, remoteStatus }
+        //                                          switch to verified remote inference server
         async function confirmLocalProvider({
-            llmAvailable, needsTranslation, startup = false, modelId = null,
+            llmAvailable, needsTranslation, startup = false, modelId = null, allowRemote = true, initialServerUrl = '',
         } = {}) {
             let status;
             try {
@@ -500,8 +618,31 @@
 
             const view = open(state.asrMissing ? t('local_dialog_title') : t('local_dialog_mt_title'));
             let dirError = '';
+            let remotePromptOpen = false;
 
             const choice = await new Promise((resolve) => {
+                const openRemotePrompt = async () => {
+                    if (remotePromptOpen) return;
+                    remotePromptOpen = true;
+                    try {
+                        const prefill = String(
+                            initialServerUrl
+                            || (status && status.config && status.config.server_url)
+                            || '',
+                        ).trim();
+                        const remote = await promptRemoteServer({ initialValue: prefill });
+                        if (remote && remote.serverUrl) {
+                            resolve({
+                                type: 'remote',
+                                serverUrl: remote.serverUrl,
+                                remoteStatus: remote.remoteStatus || null,
+                            });
+                        }
+                    } finally {
+                        remotePromptOpen = false;
+                    }
+                };
+
                 const renderPrompt = () => {
                     const models = (status && status.models) || {};
                     const mtLabel = formatMtDialogName(state.mt, state.mtId);
@@ -552,6 +693,11 @@
                     view.body.replaceChildren(...intro);
 
                     const buttons = [button(t('local_dialog_cancel'), 'secondary-button', () => resolve(null))];
+                    if (allowRemote && fetchRef) {
+                        buttons.push(button(t('local_dialog_use_remote'), 'secondary-button', () => {
+                            void openRemotePrompt();
+                        }));
+                    }
                     if (state.asrMissing && state.mtMissing) {
                         if (state.mtDownloadable) {
                             buttons.push(button(t('local_dialog_download_asr'), 'secondary-button',
@@ -584,6 +730,15 @@
                 close();
                 return startup ? { ok: false, missing: state.missing } : { ok: false };
             }
+            if (choice && !Array.isArray(choice) && choice.type === 'remote') {
+                close();
+                return {
+                    ok: true,
+                    skippedTranslation: false,
+                    remoteServerUrl: choice.serverUrl,
+                    remoteStatus: choice.remoteStatus || null,
+                };
+            }
             const finished = choice.length ? await runDownloads(view, choice, status) : true;
             close();
             if (!finished) return startup ? { ok: false, missing: state.missing } : { ok: false };
@@ -592,8 +747,8 @@
 
         // Restoring local mode at startup reuses the same model dialog as a
         // switch to local. Picking ASR only leaves translation off.
-        function confirmStartupModels({ needsTranslation = true } = {}) {
-            return confirmLocalProvider({ needsTranslation, startup: true });
+        function confirmStartupModels({ needsTranslation = true, allowRemote = true, initialServerUrl = '' } = {}) {
+            return confirmLocalProvider({ needsTranslation, startup: true, allowRemote, initialServerUrl });
         }
 
         // Before selecting 快速 / 混合 on the local provider. Resolves true when

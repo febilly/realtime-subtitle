@@ -26,8 +26,8 @@ function missingModels() {
 }
 
 it.each([
-    { mode: 'off', buttonCount: 2, needsTranslationModel: false },
-    { mode: 'fast', buttonCount: 3, needsTranslationModel: true },
+    { mode: 'off', buttonCount: 3, needsTranslationModel: false },
+    { mode: 'fast', buttonCount: 4, needsTranslationModel: true },
 ])('returns to Soniox hybrid with settings open when startup local models are declined ($mode)', async ({
     mode, buttonCount, needsTranslationModel,
 }) => {
@@ -145,8 +145,8 @@ it('downloads ASR only and turns translation off when restoring local mode', asy
             expect(page.document.querySelector('.local-model-dialog')).not.toBeNull();
         });
         const dialogButtons = [...page.document.querySelectorAll('.local-model-dialog-actions button')];
-        expect(dialogButtons).toHaveLength(3);
-        dialogButtons[1].click();
+        expect(dialogButtons).toHaveLength(4);
+        dialogButtons[2].click();
 
         await vi.waitFor(() => {
             const call = page.fetchCalls.find(([url, options]) => (
@@ -260,6 +260,84 @@ it('prompts existing Hy-MT2 user once on startup to upgrade to Hy-MT3 and pushes
         expect(page.window.localStorage.getItem('hymt3UpgradePromptShown')).toBe('true');
         const saved = JSON.parse(page.window.localStorage.getItem('providerSettings.v1'));
         expect(saved.localConfig.translation_model).toBe('hymt3-1.8b');
+    } finally {
+        page.close();
+    }
+});
+
+it('switches to a verified remote server from the startup missing-models dialog without downloading', async () => {
+    const setupBodies = [];
+    const fetch = async (url, options = {}) => {
+        const pathname = new URL(String(url), 'http://localhost/').pathname;
+        if (pathname === '/local-inference/status') return json(missingModels());
+        if (pathname === '/local-inference/probe') {
+            return json({
+                status: 'ok',
+                server_url: 'wss://colab-demo.trycloudflare.com/s/tok',
+                remote_status: { ready: true, translation_model: 'hymt3-1.8b' },
+            });
+        }
+        if (pathname === '/setup') {
+            const body = options.body ? JSON.parse(options.body) : {};
+            setupBodies.push(body);
+            return json({
+                status: 'ok', provider: 'local', boot_id: 'boot-local-remote',
+                setup_required: false, mode: body.mode || 'direct',
+            });
+        }
+        return defaultFetchResponse(url, {
+            translationUiMode: 'fast',
+            uiConfig: { provider: 'local', relay_available: false, lock_manual_controls: false },
+        });
+    };
+
+    const page = await createPageHarness({
+        initialUiConfig: { provider: 'local' },
+        uiConfig: { provider: 'local' },
+        translationUiMode: 'fast',
+        localStorage: {
+            'providerSettings.v1': JSON.stringify({
+                providerOverride: 'local',
+                localConfig: { backend: 'local' },
+                keys: {},
+            }),
+        },
+        fetch,
+    });
+
+    try {
+        await vi.waitFor(() => {
+            expect(page.document.querySelector('.local-model-dialog')).not.toBeNull();
+        });
+        const dialogButtons = [...page.document.querySelectorAll('.local-model-dialog-actions button')];
+        // Index 1 is "Use remote server"
+        dialogButtons[1].click();
+
+        await vi.waitFor(() => {
+            expect(page.document.querySelector('.local-remote-prompt-dialog')).not.toBeNull();
+        });
+        const remoteDialog = page.document.querySelector('.local-remote-prompt-dialog');
+        const input = remoteDialog.querySelector('input');
+        input.value = 'wss://colab-demo.trycloudflare.com/s/tok';
+        const remoteButtons = [...remoteDialog.querySelectorAll('.local-model-dialog-actions button')];
+        remoteButtons[1].click();
+
+        await vi.waitFor(() => {
+            expect(setupBodies.length).toBe(1);
+        });
+        expect(setupBodies[0]).toMatchObject({
+            provider: 'local',
+            local_config: {
+                backend: 'remote',
+                server_url: 'wss://colab-demo.trycloudflare.com/s/tok',
+            },
+        });
+        const saved = JSON.parse(page.window.localStorage.getItem('providerSettings.v1'));
+        expect(saved.localConfig).toMatchObject({
+            backend: 'remote',
+            server_url: 'wss://colab-demo.trycloudflare.com/s/tok',
+        });
+        expect(page.fetchCalls.some(([url]) => String(url).includes('/local-inference/download'))).toBe(false);
     } finally {
         page.close();
     }

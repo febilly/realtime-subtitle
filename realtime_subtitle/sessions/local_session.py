@@ -51,7 +51,7 @@ class LocalInferenceSession(SonioxSession):
         self._startup_error: str | None = None
         self._inference_backend = getattr(config, "LOCAL_INFERENCE_BACKEND", "local")
         self._server_url = getattr(config, "LOCAL_INFERENCE_SERVER_URL", "")
-        self._remote_timeout = getattr(config, "LOCAL_INFERENCE_REMOTE_TIMEOUT_SECONDS", 60)
+        self._remote_timeout = getattr(config, "LOCAL_INFERENCE_REMOTE_TIMEOUT_SECONDS", 10)
         self._translation_device = config.LOCAL_TRANSLATION_DEVICE
         # Hy-MT2 is this provider's built-in translation: 快速 shows it, 混合
         # refines it with the LLM at sentence end, 准确 skips it entirely and
@@ -649,7 +649,7 @@ class LocalInferenceSession(SonioxSession):
             return False
         self._inference_backend = getattr(config, "LOCAL_INFERENCE_BACKEND", "local")
         self._server_url = getattr(config, "LOCAL_INFERENCE_SERVER_URL", "")
-        self._remote_timeout = getattr(config, "LOCAL_INFERENCE_REMOTE_TIMEOUT_SECONDS", 60)
+        self._remote_timeout = getattr(config, "LOCAL_INFERENCE_REMOTE_TIMEOUT_SECONDS", 10)
         self._translation_device = config.LOCAL_TRANSLATION_DEVICE
         requested_translation = str(translation or "one_way").strip().lower()
         self._check_models(requested_translation != "none" and not self._suppress_soniox_translation)

@@ -606,10 +606,11 @@
                 };
                 if (!localDraftDirty) {
                     applyLocalInferenceConfig(localConfig);
+                    renderRemoteStatus(data.remote_status);
                 } else {
                     updateLocalModelsSummary();
+                    if (data.remote_status) renderRemoteStatus(data.remote_status);
                 }
-                renderRemoteStatus(data.remote_status);
                 renderLocalDevicePickers(data.devices, localDraftDirty ? {
                     asrDevice: elements.localAsrDevice && elements.localAsrDevice.value,
                     encoderDevice: elements.localEncoderDevice && elements.localEncoderDevice.value,
@@ -1000,6 +1001,21 @@
             updateProviderModel(provider);
         }
 
+        function applyRemoteServerSelection({ serverUrl, remoteStatus } = {}) {
+            const url = String(serverUrl || '').trim();
+            if (!url) return;
+            localDraftDirty = true;
+            lastLocalBackend = 'remote';
+            renderLocalBackendPicker('remote');
+            if (elements.localRemoteServerUrl) {
+                elements.localRemoteServerUrl.value = url;
+            }
+            updateLocalBackendVisibility('remote');
+            if (remoteStatus) {
+                renderRemoteStatus(remoteStatus);
+            }
+        }
+
         async function handleLocalBackendChange(nextValue) {
             localDraftDirty = true;
             const next = normalizeLocalBackend(nextValue ?? getLocalBackend());
@@ -1012,10 +1028,15 @@
                 const result = await actions.confirmLocalProvider();
                 if (seq !== localBackendChangeSeq) return;
                 if (!result || !result.ok) {
-                    if (elements.localInferenceBackend) {
-                        elements.localInferenceBackend.value = previous;
-                    }
+                    renderLocalBackendPicker(previous);
                     updateLocalBackendVisibility(previous);
+                    return;
+                }
+                if (result.remoteServerUrl) {
+                    applyRemoteServerSelection({
+                        serverUrl: result.remoteServerUrl,
+                        remoteStatus: result.remoteStatus,
+                    });
                     return;
                 }
                 localStatusLoaded = false;
@@ -1047,8 +1068,15 @@
                     updateProviderFields(previous);
                     return;
                 }
-                localStatusLoaded = false;
-                void refreshLocalInferenceStatus();
+                if (result.remoteServerUrl) {
+                    applyRemoteServerSelection({
+                        serverUrl: result.remoteServerUrl,
+                        remoteStatus: result.remoteStatus,
+                    });
+                } else {
+                    localStatusLoaded = false;
+                    void refreshLocalInferenceStatus();
+                }
             }
             lastProvider = provider;
             if (state().canRefreshBalance) {
@@ -1136,6 +1164,7 @@
         return {
             applyI18n,
             applyModeVisibility,
+            applyRemoteServerSelection,
             close,
             destroy,
             fetchRelayPricing,

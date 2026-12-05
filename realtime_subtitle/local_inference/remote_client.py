@@ -55,7 +55,7 @@ def _recv_json(ws, timeout: float) -> dict[str, Any]:
     return reply
 
 
-def probe_remote_server(url: str, *, timeout: float = 5.0) -> dict[str, Any]:
+def probe_remote_server(url: str, *, timeout: float = 10.0) -> dict[str, Any]:
     try:
         normalized = normalize_server_url(url)
         if not normalized:
@@ -109,7 +109,7 @@ class RemoteSubtitleStreamClient:
         on_final: Callable[[dict[str, Any]], None],
         on_error: Callable[[Exception | str], None],
         on_disconnect: Callable[[Exception | None], None] | None = None,
-        timeout: float = 60.0,
+        timeout: float = 10.0,
         stop_timeout: float = 10.0,
     ) -> None:
         self.server_url = normalize_server_url(server_url)

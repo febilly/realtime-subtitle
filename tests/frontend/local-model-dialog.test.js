@@ -96,6 +96,7 @@ describe('LocalModelDialog', () => {
         expect(text).toContain('local_dialog_mt_name');
         expect(buttons(page.document).map((button) => button.textContent)).toEqual([
             'local_dialog_cancel',
+            'local_dialog_use_remote',
             'local_dialog_download_asr',
             'local_dialog_download_both',
         ]);
@@ -145,6 +146,7 @@ describe('LocalModelDialog', () => {
         expect(text).not.toContain('local_dialog_asr_name');
         expect(buttons(page.document).map((button) => button.textContent)).toEqual([
             'local_dialog_cancel',
+            'local_dialog_use_remote',
             'local_dialog_skip_mt_no_llm',
             'local_dialog_download',
         ]);
@@ -200,6 +202,7 @@ describe('LocalModelDialog', () => {
         expect(page.document.querySelectorAll('.local-model-dialog p')).toHaveLength(0);
         expect(buttons(page.document).map((button) => button.textContent)).toEqual([
             'local_dialog_cancel',
+            'local_dialog_use_remote',
             'local_dialog_download_asr',
             'local_dialog_download_both',
         ]);
@@ -365,6 +368,7 @@ describe('LocalModelDialog', () => {
         expect(text).toContain('D:/models/hymt3-7b');
         expect(buttons(page.document).map((button) => button.textContent)).toEqual([
             'local_dialog_cancel',
+            'local_dialog_use_remote',
             'local_dialog_skip_mt_llm',
         ]);
         await clickButton(page.document, 'local_dialog_skip_mt_llm');
@@ -814,6 +818,69 @@ describe('LocalModelDialog', () => {
         expect(text).toContain('local_download_retrying');
         finishDownload(response({ status: 'ok' }));
         await expect(pending).resolves.toBe(true);
+        page.dom.window.close();
+    });
+
+    it('opens remote server prompt from download dialog, returns to download dialog on cancel, and verifies URL before resolving', async () => {
+        let probeAttempt = 0;
+        const page = setup({
+            '/local-inference/status': response(status({ asrReady: false, mtReady: false })),
+            '/local-inference/probe': (body) => {
+                probeAttempt += 1;
+                if (probeAttempt === 1) {
+                    return response({
+                        status: 'ok',
+                        server_url: body.server_url,
+                        remote_status: { ready: false, error: 'connection refused' },
+                    });
+                }
+                return response({
+                    status: 'ok',
+                    server_url: 'wss://demo.trycloudflare.com/s/tok',
+                    remote_status: { ready: true, translation_model: 'hymt3-1.8b' },
+                });
+            },
+        });
+        const pending = page.dialog.confirmLocalProvider({ llmAvailable: true });
+        await clickButton(page.document, 'local_dialog_use_remote');
+
+        // Stacked remote-server modal appears over the download dialog
+        await vi.waitFor(() => expect(page.document.querySelector('.local-remote-prompt-dialog')).not.toBeNull());
+        const remoteDialog1 = page.document.querySelector('.local-remote-prompt-dialog');
+        // Cancel returns to the download dialog intact
+        [...remoteDialog1.querySelectorAll('button')].find((b) => b.textContent === 'cancel').click();
+        await vi.waitFor(() => expect(page.document.querySelector('.local-remote-prompt-dialog')).toBeNull());
+        expect(page.dialog.isOpen()).toBe(true);
+
+        // Open remote-server modal again, test failed probe then verified probe
+        await clickButton(page.document, 'local_dialog_use_remote');
+        await vi.waitFor(() => expect(page.document.querySelector('.local-remote-prompt-dialog')).not.toBeNull());
+        const remoteDialog2 = page.document.querySelector('.local-remote-prompt-dialog');
+        const input = remoteDialog2.querySelector('input');
+        const confirmBtn = [...remoteDialog2.querySelectorAll('button')].find((b) => b.textContent === 'confirm');
+
+        // First probe fails: inline error shown, modal stays open
+        input.value = 'ws://bad.local:18775';
+        confirmBtn.click();
+        await vi.waitFor(() => {
+            const err = remoteDialog2.querySelector('.local-model-dialog-error');
+            expect(err.hidden).toBe(false);
+            expect(err.textContent).toContain('connection refused');
+        });
+        expect(page.document.querySelector('.local-remote-prompt-dialog')).not.toBeNull();
+
+        // Second probe succeeds: both dialogs close and resolve with verified remote server URL
+        input.value = 'https://demo.trycloudflare.com/s/tok';
+        confirmBtn.click();
+        await expect(pending).resolves.toEqual({
+            ok: true,
+            skippedTranslation: false,
+            remoteServerUrl: 'wss://demo.trycloudflare.com/s/tok',
+            remoteStatus: { ready: true, translation_model: 'hymt3-1.8b' },
+        });
+        expect(page.dialog.isOpen()).toBe(false);
+        expect(page.document.querySelector('.local-remote-prompt-dialog')).toBeNull();
+        expect(page.calls.some((call) => call.url === '/local-inference/download')).toBe(false);
         page.dom.window.close();
     });
 });

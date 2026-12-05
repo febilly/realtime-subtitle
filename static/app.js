@@ -1735,8 +1735,11 @@ async function confirmLocalProviderSwitch() {
         llmAvailable,
         needsTranslation,
         modelId: localConfig.translation_model,
+        allowRemote: !offlineMode,
+        initialServerUrl: localConfig.server_url || '',
     });
-    if (result.ok && !result.skippedTranslation && needsTranslation && localConfig.backend !== 'remote') {
+    if (result.ok && !result.skippedTranslation && !result.remoteServerUrl
+        && needsTranslation && localConfig.backend !== 'remote') {
         await localModelDialog.maybePromptHymt3Upgrade({ needsTranslation });
     }
     if (result.ok && result.skippedTranslation) {
@@ -1840,9 +1843,21 @@ async function ensureStartupLocalModels() {
         translationUiMode: effectiveSavedMode,
         llmAvailable,
     });
-    const result = await localModelDialog.confirmStartupModels({ needsTranslation });
+    const result = await localModelDialog.confirmStartupModels({
+        needsTranslation,
+        allowRemote: !offlineMode,
+        initialServerUrl: localConfig.server_url || '',
+    });
     if (result.ok) {
-        if (!result.skippedTranslation && needsTranslation) {
+        if (result.remoteServerUrl) {
+            const updatedSaved = settingsPorts.loadProviderSettings();
+            updatedSaved.localConfig = {
+                ...(updatedSaved.localConfig || {}),
+                backend: 'remote',
+                server_url: result.remoteServerUrl,
+            };
+            settingsPorts.saveProviderSettings(updatedSaved);
+        } else if (!result.skippedTranslation && needsTranslation) {
             await localModelDialog.maybePromptHymt3Upgrade({ needsTranslation });
         }
         const latestLocalConfig = settingsPorts.loadProviderSettings().localConfig || localConfig;
@@ -1915,6 +1930,7 @@ const settingsSaveController = SettingsSave.create({
         clearSubtitleState: subtitleRuntimeController.clear,
         populateSettingsForm: () => settingsPanelController.populate(),
         confirmLocalProvider: (args) => confirmLocalProviderSwitch(args),
+        applyRemoteServerSelection: (selection) => settingsPanelController.applyRemoteServerSelection(selection),
         refreshLocalInferenceStatus: () => settingsPanelController.refreshLocalInferenceStatus(),
     },
 });

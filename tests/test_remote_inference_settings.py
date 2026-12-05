@@ -48,7 +48,8 @@ def test_probe_uses_bounded_ws_health_and_normalizes_required_model_status(monke
     instance = SimpleNamespace(_is_loopback_request=lambda request: True)
     data, status = asyncio.run(module.WebServer.local_inference_probe_handler(instance, request))
     assert status == 200 and data["remote_status"]["ready"]
-    probe.assert_called_once_with("ws://127.0.0.1:18775", timeout=5)
+    assert data["server_url"] == "ws://127.0.0.1:18775"
+    probe.assert_called_once_with("ws://127.0.0.1:18775", timeout=10)
     instance._is_loopback_request = lambda request: False
     _, status = asyncio.run(module.WebServer.local_inference_probe_handler(instance, request))
     assert status == 403 and probe.call_count == 1
@@ -104,3 +105,13 @@ def test_relay_setup_returns_400_for_local_startup_error_instead_of_forcing_logi
     assert data["status"] == "error"
     assert data["message"] == "Qwen3-ASR 未就绪"
     assert "setup_required" not in data
+
+
+def test_default_remote_timeout_is_10_seconds():
+    import inspect
+    from realtime_subtitle.sessions.local_session import config
+    from realtime_subtitle.local_inference import remote_client
+
+    assert config.LOCAL_INFERENCE_REMOTE_TIMEOUT_SECONDS == 10.0
+    assert inspect.signature(remote_client.probe_remote_server).parameters["timeout"].default == 10.0
+    assert inspect.signature(remote_client.RemoteSubtitleStreamClient.__init__).parameters["timeout"].default == 10.0

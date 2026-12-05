@@ -72,8 +72,9 @@
                 }
             }
 
+            let effectiveLocalConfig = draft.localConfig ? { ...draft.localConfig } : null;
             const localBackend = String(
-                (draft.localConfig && draft.localConfig.backend)
+                (effectiveLocalConfig && effectiveLocalConfig.backend)
                 || (settings.localConfig && settings.localConfig.backend)
                 || 'local',
             ).toLowerCase();
@@ -83,7 +84,23 @@
                 if (!confirmResult || !confirmResult.ok) {
                     return { status: 'local_models_cancelled', mode, provider };
                 }
-                call('refreshLocalInferenceStatus');
+                if (confirmResult.remoteServerUrl) {
+                    effectiveLocalConfig = {
+                        ...(effectiveLocalConfig || {}),
+                        backend: 'remote',
+                        server_url: confirmResult.remoteServerUrl,
+                    };
+                    settings.localConfig = {
+                        ...(settings.localConfig || {}),
+                        ...effectiveLocalConfig,
+                    };
+                    call('applyRemoteServerSelection', {
+                        serverUrl: confirmResult.remoteServerUrl,
+                        remoteStatus: confirmResult.remoteStatus || null,
+                    });
+                } else {
+                    call('refreshLocalInferenceStatus');
+                }
             }
 
             const server = loadServerSettings();
@@ -99,7 +116,7 @@
 
             if (mode === 'relay') {
                 return saveRelay({
-                    provider, region, model, settings, server, localConfig: draft.localConfig || null,
+                    provider, region, model, settings, server, localConfig: effectiveLocalConfig,
                 });
             }
             return saveDirect({
@@ -109,7 +126,7 @@
                 settings,
                 previousProviderKey,
                 apiKey: String(draft.apiKey || '').trim(),
-                localConfig: draft.localConfig || null,
+                localConfig: effectiveLocalConfig,
             });
         }
 

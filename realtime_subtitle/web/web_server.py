@@ -1266,12 +1266,12 @@ class WebServer:
                 raise ValueError("远程推理服务器地址为空")
         except (ValueError, TypeError) as error:
             return web.json_response({"status": "error", "message": str(error)}, status=400)
-        result = await asyncio.to_thread(probe_remote_server, url, timeout=5)
+        result = await asyncio.to_thread(probe_remote_server, url, timeout=10)
         error = remote_readiness_error(result, translation_enabled=True)
         result = {**result, "ready": not bool(error)}
         if error:
             result["error"] = error
-        return web.json_response({"status": "ok", "remote_status": result})
+        return web.json_response({"status": "ok", "server_url": url, "remote_status": result})
 
     async def local_inference_download_handler(self, request):
         """Download any supported local ASR or translation model and the llama runtime."""

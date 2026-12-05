@@ -236,6 +236,42 @@ describe('SettingsPanel provider and mode drafts', () => {
         page.dom.window.close();
     });
 
+    it('switches to remote backend and fills verified URL when confirmLocalProvider returns a remote server', async () => {
+        const confirmLocalProvider = vi.fn().mockResolvedValue({
+            ok: true,
+            skippedTranslation: false,
+            remoteServerUrl: 'wss://colab.trycloudflare.com/s/secret',
+            remoteStatus: { ready: true },
+        });
+        const page = setup({
+            providerSettings: { providerOverride: 'soniox', keys: { soniox: 'k' } },
+            actions: { confirmLocalProvider },
+        });
+        page.controller.init();
+        page.controller.populate();
+
+        const localRadio = page.document.querySelector('input[name="provider"][value="local"]');
+        localRadio.checked = true;
+        localRadio.dispatchEvent(new page.dom.window.Event('change'));
+
+        await vi.waitFor(() => expect(confirmLocalProvider).toHaveBeenCalledOnce());
+        await vi.waitFor(() => {
+            expect(page.document.getElementById('localInferenceBackend').value).toBe('remote');
+        });
+        expect(page.controller.getSelectedProvider()).toBe('local');
+        expect(page.document.getElementById('localRemoteControls').hidden).toBe(false);
+        expect(page.document.getElementById('localNativeControls').hidden).toBe(true);
+        expect(page.document.getElementById('localRemoteServerUrl').value)
+            .toBe('wss://colab.trycloudflare.com/s/secret');
+        expect(page.document.getElementById('localRemoteStatus').textContent)
+            .toBe('local_remote_ready');
+        expect(page.controller.getDraft().localConfig).toMatchObject({
+            backend: 'remote',
+            server_url: 'wss://colab.trycloudflare.com/s/secret',
+        });
+        page.dom.window.close();
+    });
+
     it('populates persisted provider, mode, key, region, and setup warning', () => {
         const page = setup({
             providerSettings: {

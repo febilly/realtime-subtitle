@@ -109,6 +109,37 @@ describe('SettingsSave direct mode', () => {
         expect(page.setup.push).not.toHaveBeenCalled();
         expect(page.actions.hideSettingsPanel).not.toHaveBeenCalled();
     });
+    it('switches to remote server immediately when confirmLocalProvider returns a verified remote URL', async () => {
+        const localConfig = { backend: 'local' };
+        const confirmLocalProvider = vi.fn().mockResolvedValue({
+            ok: true,
+            skippedTranslation: false,
+            remoteServerUrl: 'wss://colab.trycloudflare.com/s/tok',
+            remoteStatus: { ready: true },
+        });
+        const applyRemoteServerSelection = vi.fn();
+        const page = setup({
+            draft: { provider: 'local', apiKey: '', localConfig },
+            actions: { confirmLocalProvider, applyRemoteServerSelection },
+        });
+        await expect(page.controller.handleSubmit()).resolves.toEqual({
+            status: 'saved', mode: 'direct', provider: 'local',
+        });
+        expect(applyRemoteServerSelection).toHaveBeenCalledWith({
+            serverUrl: 'wss://colab.trycloudflare.com/s/tok',
+            remoteStatus: { ready: true },
+        });
+        expect(page.getProviderSettings().localConfig).toMatchObject({
+            backend: 'remote',
+            server_url: 'wss://colab.trycloudflare.com/s/tok',
+        });
+        expect(page.setup.push).toHaveBeenCalledWith('local', null, expect.objectContaining({
+            localConfig: expect.objectContaining({
+                backend: 'remote',
+                server_url: 'wss://colab.trycloudflare.com/s/tok',
+            }),
+        }));
+    });
     it('starts the local provider without requiring an API key', async () => {
         const localConfig = {
             asr_device: 'vulkan:0', encoder_device: 'gpu', translation_device: 'cpu',
