@@ -328,6 +328,13 @@ class WebServer:
         active: list[str] = []
         if self.has_obs_client():
             active.append("obs")
+        overlay_manager = getattr(self, "overlay_manager", None)
+        if overlay_manager is not None and bool(getattr(overlay_manager, "is_visible", False)):
+            if (
+                (callable(getattr(overlay_manager, "is_open", None)) and overlay_manager.is_open())
+                or getattr(self, "overlay_ws", None) is not None
+            ):
+                active.append("desktop_overlay")
         vr_manager = getattr(self, "vr_overlay_manager", None)
         if vr_manager is not None and bool(getattr(vr_manager, "is_visible", False)):
             if callable(getattr(vr_manager, "is_open", None)) and vr_manager.is_open():
@@ -3933,7 +3940,10 @@ class WebServer:
             # Ensure the process is alive (spawn it if it died or hasn't started)
             if not manager.is_open():
                 manager.open(hidden=True)
-            
+
+            if is_visible:
+                self.feature_usage.report_feature_used("desktop_overlay")
+
             # Broadcast new visibility state to all websocket clients
             await self.broadcast_to_clients({"type": "overlay_visibility", "visible": is_visible})
 
