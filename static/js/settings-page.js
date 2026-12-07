@@ -1,43 +1,61 @@
-(function (root) {
+(function () {
     'use strict';
 
-    const t = (key, vars) => {
-        try {
-            if (root.I18N && typeof root.I18N.t === 'function') {
-                return root.I18N.t(key, vars);
-            }
-        } catch (_) {}
-        return key;
-    };
+    const $ = (id) => document.getElementById(id);
+    const t = (key, vars) => (window.I18N && typeof window.I18N.t === 'function' ? window.I18N.t(key, vars) : key);
 
-    const SPEAK_LANGS = ['ja', 'en', 'zh', 'zh-Hant', 'ko', 'fr', 'de', 'es', 'ru', 'pt', 'it', 'th', 'vi', 'id'];
+    const SPEAK_LANGS = [
+        'zh', 'zh-Hant', 'en', 'ja', 'ko',
+        'fr', 'de', 'es', 'ru', 'pt', 'it',
+        'th', 'vi', 'id', 'ar', 'tr', 'nl', 'pl', 'uk',
+    ];
 
     const state = {
         uiConfig: null,
         audioSource: null,
-        outputs: { available: false, default: null, devices: [] },
+        outputs: { available: true, default: null, devices: [] },
         windows: { available: false, windows: [] },
-        microphones: { available: false, default: null, devices: [] },
+        microphones: { available: true, default: null, devices: [] },
         speak: null,
-        packs: {},
-        toastTimer: null,
+        packs: { vrchat: true, learning: false, obs: false, transcript: false },
     };
 
-    const $ = (id) => document.getElementById(id);
+    const langCatalog = typeof LanguageCatalog !== 'undefined' ? LanguageCatalog.create() : null;
+    const speakLangList = langCatalog
+        ? LanguageCatalog.buildLanguageList(SPEAK_LANGS)
+        : SPEAK_LANGS.map((code) => ({ code, en: code.toUpperCase(), native: code.toUpperCase() }));
 
-    function showToast(msg, isError = false) {
+    const languageUi = (typeof LanguageUI !== 'undefined' && langCatalog)
+        ? LanguageUI.create({
+            document,
+            window,
+            storage: localStorage,
+            t,
+            catalog: langCatalog,
+            getState: () => ({
+                currentTranslationTargetLang: state.uiConfig?.translation_target_lang || 'zh',
+                defaultTranslationTargetLang: 'zh',
+                backendTargetLang1: 'en',
+                backendTargetLang2: 'ja',
+                twoWaySupported: !!state.uiConfig?.capabilities?.two_way,
+            }),
+        })
+        : null;
+
+    let toastTimer = null;
+    function showToast(message, isError = false) {
         const el = $('settingsPageToast');
-        if (!el) return;
-        el.textContent = msg;
-        el.classList.toggle('error', !!isError);
+        if (!el || !message) return;
+        el.textContent = message;
+        el.classList.toggle('is-error', !!isError);
         el.hidden = false;
-        if (state.toastTimer) clearTimeout(state.toastTimer);
-        state.toastTimer = setTimeout(() => { el.hidden = true; }, 2600);
+        if (toastTimer) clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => { el.hidden = true; }, isError ? 4500 : 2200);
     }
 
     async function apiJson(url, init) {
         const resp = await fetch(url, init);
-        const data = await resp.json();
+        const data = await resp.json().catch(() => ({}));
         if (!resp.ok || data.status === 'error') {
             throw new Error(data.message || `HTTP ${resp.status}`);
         }
@@ -70,14 +88,6 @@
         });
     }
 
-    function langLabel(code) {
-        if (!code) return t('speak_lang_none');
-        if (code === 'auto') return t('speak_lang_auto');
-        const key = `lang_${String(code).toLowerCase().replace(/-/g, '_')}`;
-        const localized = t(key);
-        return (localized && localized !== key) ? localized : code.toUpperCase();
-    }
-
     function populateSelect(selectEl, options, selectedValue) {
         if (!selectEl) return;
         selectEl.replaceChildren();
@@ -90,11 +100,38 @@
         selectEl.value = selectedValue != null ? String(selectedValue) : '';
     }
 
+    function mountStarredLangPicker(hostId, currentValue, { customLanguages = null, fallback = 'zh', emptyOption = null, onChange }) {
+        const host = $(hostId);
+        if (!host) return null;
+        host.replaceChildren();
+        if (languageUi && typeof languageUi.buildPicker === 'function') {
+            const picker = languageUi.buildPicker(currentValue, fallback, {
+                customLanguages,
+                emptyOption,
+            });
+            picker.addEventListener('change', () => onChange(picker.value));
+            host.appendChild(picker);
+            return picker;
+        }
+        const sel = document.createElement('select');
+        sel.className = 'select-input';
+        const list = customLanguages || speakLangList;
+        const opts = [];
+        if (emptyOption) opts.push(emptyOption);
+        list.forEach((l) => opts.push({ value: l.code, label: l.native && l.en && l.native !== l.en ? `${l.native} · ${l.en}` : (l.native || l.code) }));
+        populateSelect(sel, opts, currentValue);
+        sel.addEventListener('change', (e) => onChange(e.target.value));
+        host.appendChild(sel);
+        return sel;
+    }
+
     // ── Section Navigation ───────────────────────────────────────────
 
     function selectSection(section) {
-        const valid = ['listen', 'speak', 'output', 'account', 'about'];
+        const vrchatOn = !!state.packs.vrchat;
+        const valid = vrchatOn ? ['listen', 'speak', 'output', 'account', 'about'] : ['listen', 'output', 'account', 'about'];
         const target = valid.includes(section) ? section : 'listen';
+        if (languageUi) languageUi.closeSelectMenu();
         document.querySelectorAll('.nav-item').forEach((btn) => {
             const active = btn.dataset.section === target;
             btn.classList.toggle('active', active);
@@ -112,17 +149,12 @@
         const map = {
             navAppTitle: 'settings',
             navListenLabel: 'settings_nav_listen',
-            navListenSub: 'settings_nav_listen_sub',
             navSpeakLabel: 'settings_nav_speak',
-            navSpeakSub: 'settings_nav_speak_sub',
             navOutputLabel: 'settings_nav_output',
-            navOutputSub: 'settings_nav_output_sub',
             navAccountLabel: 'settings_nav_account',
-            navAccountSub: 'settings_nav_account_sub',
             navAboutLabel: 'settings_nav_about',
-            navAboutSub: 'settings_nav_about_sub',
+
             listenPageTitle: 'settings_nav_listen',
-            listenPageDesc: 'settings_listen_desc',
             listenMasterLabel: 'settings_enabled',
             listenSourceCardTitle: 'settings_card_audio_source',
             listenSourceModeLabel: 'settings_capture_mode',
@@ -150,8 +182,7 @@
             listenFlowDirLabel: 'subtitle_flow_setting',
             listenFlowUpBtn: 'subtitle_flow_option_up',
             listenFlowDownBtn: 'subtitle_flow_option_down',
-            listenOscLabel: 'settings_listen_osc_label',
-            listenOscHint: 'settings_listen_osc_hint',
+            listenOscLabel: 'listen_send_to_chatbox',
             listenMoreSummary: 'settings_more',
             listenSegmentModeLabel: 'segment_mode_setting',
             listenInterruptRepairLabel: 'interrupt_repair_setting',
@@ -159,40 +190,31 @@
             listenAutoRestartLabel: 'auto_restart_setting',
 
             speakPageTitle: 'settings_nav_speak',
-            speakPageDesc: 'settings_speak_desc',
             speakMasterLabel: 'settings_enabled',
-            speakInputCardTitle: 'settings_card_speak_input',
+            speakInputCardTitle: 'settings_card_audio_source',
             speakMicSelectLabel: 'speak_mic_device_label',
             speakRefreshMicsBtn: 'audio_refresh_sources',
-            speakAsrProviderLabel: 'settings_speak_asr_label',
+            speakModelLangCardTitle: 'settings_card_models',
+            speakAsrProviderLabel: 'speak_model_label',
             speakAsrQwenBtn: 'speak_asr_qwen',
             speakAsrLocalBtn: 'provider_local',
-            speakLocalMtLabel: 'settings_speak_local_mt_label',
-            speakLocalMtHint: 'settings_speak_local_mt_hint',
-            speakMtLocalBtn: 'provider_local',
-            speakMtCloudBtn: 'speak_mt_cloud',
-            speakLangCardTitle: 'settings_card_languages',
             speakModeLabel: 'settings_speak_mode_label',
             speakModeTranslateBtn: 'speak_mode_translate',
             speakModeAsrOnlyBtn: 'speak_mode_asr_only',
             speakSourceLangLabel: 'settings_speak_source_lang',
             speakTargetLangLabel: 'speak_target_lang_label',
-            speakSecondaryLangLabel: 'speak_secondary_lang_label',
-            speakSecondaryLangHint: 'settings_speak_secondary_hint',
             speakFallbackLangLabel: 'speak_fallback_lang_label',
-            speakFallbackLangHint: 'settings_speak_fallback_hint',
+            speakSecondaryLangLabel: 'speak_secondary_lang_label',
             speakSmartPrimaryLabel: 'speak_smart_target_label',
-            speakSmartPrimaryHint: 'settings_speak_smart_hint',
-            speakSmartSecondaryLabel: 'settings_speak_smart_secondary',
+            speakSmartSecondaryLabel: 'speak_smart_secondary',
             speakChatboxCardTitle: 'settings_card_chatbox',
-            speakChatboxInfoBanner: 'settings_speak_chatbox_info',
             speakShowOriginalLabel: 'settings_speak_show_original',
             speakSendPartialLabel: 'settings_speak_send_partial',
+            speakSendPartialHint: 'settings_speak_send_partial_hint',
+            speakFollowMuteLabel: 'settings_speak_follow_mute',
             sharedSensitiveFilterLabel: 'osc_sensitive_filter_setting',
             sharedSensitiveNoticeLabel: 'osc_sensitive_filter_notice_setting',
             speakMoreSummary: 'settings_more',
-            speakFollowMuteLabel: 'settings_speak_follow_mute',
-            speakFollowMuteHint: 'settings_speak_follow_mute_hint',
             speakVadEnabledLabel: 'settings_speak_vad_enabled',
             speakVadThresholdLabel: 'settings_speak_vad_threshold',
             speakVadSilenceLabel: 'local_vad_silence_duration',
@@ -207,26 +229,20 @@
             speakSaveHotwordsBtn: 'save',
 
             outputPageTitle: 'settings_nav_output',
-            outputPageDesc: 'settings_output_desc',
             outputMainWindowCardTitle: 'settings_card_main_window',
             outputThemeLabel: 'settings_theme_label',
             outputThemeLightBtn: 'settings_theme_light',
             outputThemeDarkBtn: 'settings_theme_dark',
             outputThemeChromaBtn: 'settings_theme_chroma',
             outputAlwaysOnTopLabel: 'settings_always_on_top',
-            outputAlwaysOnTopHint: 'settings_always_on_top_hint',
             outputCjkFontLabel: 'bundled_cjk_font',
-            outputSelfTimelineLabel: 'settings_self_timeline',
-            outputSelfTimelineHint: 'settings_self_timeline_hint',
-            outputDesktopOverlayCardTitle: 'settings_card_desktop_overlays',
-            outputListenOverlayLabel: 'settings_overlay_others',
-            outputListenOverlayHint: 'settings_overlay_others_hint',
-            outputSpeakOverlayLabel: 'settings_overlay_self',
-            outputSpeakOverlayHint: 'settings_overlay_self_hint',
-            outputVrOverlayCardTitle: 'settings_card_vr_overlays',
-            outputListenVrLabel: 'settings_vr_overlay_others',
-            outputSpeakVrLabel: 'settings_vr_overlay_self',
+            outputOverlayCardTitle: 'settings_card_overlays',
+            outputListenOverlayLabel: 'settings_overlay_desktop',
+            outputListenVrLabel: 'settings_overlay_vr',
             outputVrAttachLabel: 'vr_attach_mode_setting',
+            optVrBody: 'vr_attach_body',
+            optVrHead: 'vr_attach_head',
+            optVrWorld: 'vr_attach_world',
             outputVrResetBtn: 'vr_reset_position',
             outputObsCardTitle: 'obs_dialog_title',
             outputCopyObsUrlBtn: 'obs_copy_link_btn',
@@ -251,6 +267,10 @@
             aboutResetLabel: 'reset_all',
             aboutResetHint: 'settings_reset_hint',
             aboutResetBtn: 'reset_all',
+
+            localMissingTitle: 'speak_local_missing_title',
+            localMissingCancelBtn: 'cancel',
+            localMissingDownloadBtn: 'local_dialog_download',
         };
         Object.entries(map).forEach(([id, key]) => {
             const el = $(id);
@@ -259,6 +279,71 @@
             if (text && text !== key) el.textContent = text;
         });
         document.title = `${t('settings')} - Realtime Subtitle`;
+    }
+
+    // ── Missing local model modal ────────────────────────────────────
+
+    let downloadPollTimer = null;
+    function stopDownloadPoll() {
+        if (downloadPollTimer) {
+            clearInterval(downloadPollTimer);
+            downloadPollTimer = null;
+        }
+    }
+
+    function openLocalMissingModal(missingNames, onDownloaded, onCancelled) {
+        const modal = $('localMissingModal');
+        if (!modal) return;
+        $('localMissingDesc').textContent = t('speak_local_missing_desc', { models: missingNames.join(' / ') });
+        $('localMissingProgress').hidden = true;
+        $('localMissingDownloadBtn').disabled = false;
+        modal.hidden = false;
+
+        const cancelBtn = $('localMissingCancelBtn');
+        const dlBtn = $('localMissingDownloadBtn');
+        const cleanup = () => {
+            stopDownloadPoll();
+            modal.hidden = true;
+            cancelBtn.onclick = null;
+            dlBtn.onclick = null;
+        };
+        cancelBtn.onclick = async () => {
+            try { await fetch('/local-inference/download/cancel', { method: 'POST' }); } catch (_) {}
+            cleanup();
+            if (onCancelled) onCancelled();
+        };
+        dlBtn.onclick = async () => {
+            dlBtn.disabled = true;
+            $('localMissingProgress').hidden = false;
+            $('localMissingProgressFill').style.width = '5%';
+            $('localMissingProgressText').textContent = t('local_downloading');
+            try {
+                await apiJson('/local-inference/download', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ targets: ['asr', 'translation'] }),
+                });
+                downloadPollTimer = setInterval(async () => {
+                    try {
+                        const prog = await apiJson('/local-inference/download/progress', { cache: 'no-store' });
+                        const pct = Math.max(0, Math.min(100, Math.round((prog.progress || 0) * 100)));
+                        $('localMissingProgressFill').style.width = `${pct}%`;
+                        $('localMissingProgressText').textContent = prog.message || `${pct}%`;
+                        if (prog.status === 'done' || prog.done) {
+                            cleanup();
+                            if (onDownloaded) onDownloaded();
+                        } else if (prog.status === 'error' || prog.error) {
+                            stopDownloadPoll();
+                            dlBtn.disabled = false;
+                            showToast(prog.error || t('local_download_failed'), true);
+                        }
+                    } catch (_) {}
+                }, 800);
+            } catch (err) {
+                dlBtn.disabled = false;
+                showToast(err.message, true);
+            }
+        };
     }
 
     // ── Renderers ────────────────────────────────────────────────────
@@ -294,13 +379,14 @@
 
     function renderListenSection() {
         const cfg = state.uiConfig || {};
-        const paused = !!cfg.recognition_paused;
-        $('listenEnabledToggle').checked = !paused;
-        $('navListenDot').className = `nav-status-dot ${paused ? '' : 'on'}`;
+        const listenOn = cfg.listen_enabled !== false;
+        $('listenEnabledToggle').checked = listenOn;
+        $('navListenDot').className = `nav-status-dot ${listenOn && !cfg.recognition_paused ? 'on' : ''}`;
 
         const provider = cfg.provider || 'soniox';
         setSegActive('listenProviderSeg', provider);
-        $('listenProviderDesc').textContent = t(`provider_${provider}_desc`);
+        const providerDescEl = $('listenProviderDesc');
+        if (providerDescEl) providerDescEl.textContent = '';
 
         const isRelay = cfg.mode === 'relay';
         $('listenApiKeyRow').hidden = isRelay || provider === 'local';
@@ -334,12 +420,23 @@
             );
         }
 
-        const langs = Array.isArray(cfg.languages) && cfg.languages.length ? cfg.languages : SPEAK_LANGS;
-        populateSelect(
-            $('listenTargetLangSelect'),
-            langs.map((code) => ({ value: code, label: langLabel(code) })),
-            cfg.translation_target_lang || 'zh',
-        );
+        if (langCatalog && Array.isArray(cfg.languages) && cfg.languages.length) {
+            langCatalog.setCodes(cfg.languages);
+        }
+        mountStarredLangPicker('listenTargetLangHost', cfg.translation_target_lang || 'zh', {
+            fallback: 'zh',
+            onChange: async (lang) => {
+                try {
+                    await apiJson('/translation-lang', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ target_lang: lang }),
+                    });
+                    if (state.uiConfig) state.uiConfig.translation_target_lang = lang;
+                    showToast(t('settings_saved'));
+                } catch (err) { showToast(err.message, true); }
+            },
+        });
 
         $('listenTranslationModeSelect').value = cfg.translation_ui_mode || 'hybrid';
         $('listenSpeakerLabelsToggle').checked = !cfg.hide_speaker_labels;
@@ -358,6 +455,12 @@
     }
 
     function renderSpeakSection() {
+        const vrchatOn = !!state.packs.vrchat;
+        $('navSpeak').hidden = !vrchatOn;
+        if (!vrchatOn && $('pageSpeak').classList.contains('active')) {
+            selectSection('listen');
+        }
+
         const sp = state.speak;
         if (!sp || !sp.config) return;
         const c = sp.config;
@@ -368,7 +471,7 @@
         let dotClass = '';
         if (st.state === 'error' && st.error) dotClass = 'error';
         else if (c.enabled && st.muted_by_vrchat) dotClass = 'muted';
-        else if (c.enabled) dotClass = 'on';
+        else if (c.enabled && !st.paused) dotClass = 'on';
         $('navSpeakDot').className = `nav-status-dot ${dotClass}`;
 
         const micEntries = [
@@ -383,35 +486,26 @@
         populateSelect($('speakMicSelect'), micEntries, c.microphone_device_id || '');
 
         setSegActive('speakAsrProviderSeg', c.asr_provider || 'qwen');
-        $('speakAsrProviderHint').textContent = c.asr_provider === 'local'
-            ? t('speak_asr_local_hint')
-            : t('speak_asr_qwen_hint');
-        $('speakLocalMtRow').hidden = c.asr_provider !== 'local';
-        setSegActive('speakLocalMtSeg', c.local_translation_model || 'local');
         $('speakIntlRow').hidden = c.asr_provider !== 'qwen';
 
-        // Env / local readiness pills
+        // Compact env / local readiness pills (reusing existing LLM_*, no DEEPSEEK_API_KEY)
         const pillHost = $('speakEnvStatusRow');
         pillHost.replaceChildren();
         const addPill = (label, ok) => {
             const el = document.createElement('span');
             el.className = `env-pill ${ok ? 'ok' : 'missing'}`;
-            el.textContent = `${ok ? '✓' : '!' } ${label}`;
+            el.textContent = `${ok ? '✓' : '!'} ${label}`;
             pillHost.appendChild(el);
         };
         if (c.asr_provider === 'qwen') {
             addPill('DASHSCOPE_API_KEY', !!env.dashscope_env_present);
             if (c.mode !== 'asr_only') {
-                addPill(env.deepseek_env_source || 'DEEPSEEK_API_KEY', !!env.deepseek_env_present);
+                addPill(env.llm_model ? `LLM (${env.llm_model})` : 'LLM_API_KEY / LLM_BASE_URL', !!env.llm_env_present);
             }
         } else {
-            addPill('Qwen3-ASR (Local)', !!env.local_asr_ready);
+            addPill('Qwen3-ASR', !!env.local_asr_ready);
             if (c.mode !== 'asr_only') {
-                if (c.local_translation_model === 'cloud') {
-                    addPill(env.deepseek_env_source || 'DEEPSEEK_API_KEY', !!env.deepseek_env_present);
-                } else {
-                    addPill('Hy-MT (Local)', !!env.local_mt_ready);
-                }
+                addPill('Hy-MT', !!env.local_mt_ready);
             }
         }
 
@@ -420,11 +514,29 @@
             el.hidden = c.mode === 'asr_only';
         });
 
-        const langOpts = SPEAK_LANGS.map((code) => ({ value: code, label: langLabel(code) }));
-        populateSelect($('speakSourceLangSelect'), [{ value: 'auto', label: t('speak_lang_auto') }, ...langOpts], c.source_language || 'auto');
-        populateSelect($('speakTargetLangSelect'), langOpts, c.target_language || 'ja');
-        populateSelect($('speakSecondaryLangSelect'), [{ value: '', label: t('speak_lang_none') }, ...langOpts], c.secondary_target_language || '');
-        populateSelect($('speakFallbackLangSelect'), [{ value: '', label: t('speak_lang_none') }, ...langOpts], c.fallback_language || '');
+        mountStarredLangPicker('speakSourceLangHost', c.source_language || 'auto', {
+            customLanguages: speakLangList,
+            fallback: 'auto',
+            emptyOption: { value: 'auto', label: t('speak_lang_auto') },
+            onChange: (val) => { void patchSpeak({ source_language: val }); },
+        });
+        mountStarredLangPicker('speakTargetLangHost', c.target_language || 'ja', {
+            customLanguages: speakLangList,
+            fallback: 'ja',
+            onChange: (val) => { void patchSpeak({ target_language: val }); },
+        });
+        mountStarredLangPicker('speakFallbackLangHost', c.fallback_language || '', {
+            customLanguages: speakLangList,
+            fallback: '',
+            emptyOption: { value: '', label: t('speak_fallback_none') },
+            onChange: (val) => { void patchSpeak({ fallback_language: val }); },
+        });
+        mountStarredLangPicker('speakSecondaryLangHost', c.secondary_target_language || '', {
+            customLanguages: speakLangList,
+            fallback: '',
+            emptyOption: { value: '', label: t('speak_lang_none') },
+            onChange: (val) => { void patchSpeak({ secondary_target_language: val }); },
+        });
 
         $('speakSmartPrimaryToggle').checked = !!c.smart_target_primary;
         $('speakSmartSecondaryToggle').checked = !!c.smart_target_secondary;
@@ -452,9 +564,10 @@
         $('outputAlwaysOnTopToggle').checked = !!cfg.window_on_top;
         $('outputCjkFontToggle').checked = localStorage.getItem('useBundledCjkFont') === 'true';
         $('outputCjkFontToggle').disabled = !cfg.custom_font_available;
-        $('outputSelfTimelineToggle').checked = localStorage.getItem('showSelfInTimeline') !== 'false';
 
-        $('outputVrCard').hidden = !state.packs.vrchat;
+        const vrchatOn = !!state.packs.vrchat;
+        $('outputVrRow').hidden = !vrchatOn;
+        $('outputVrAttachRow').hidden = !vrchatOn;
         $('outputObsCard').hidden = !state.packs.obs;
         $('outputObsUrlValue').textContent = cfg.obs_url || '';
         $('outputTranscriptCard').hidden = !state.packs.transcript;
@@ -477,7 +590,7 @@
             ['SONIOX_API_KEY', !!listenEnv.soniox],
             ['GEMINI_API_KEY', !!listenEnv.gemini],
             ['DASHSCOPE_API_KEY', !!env.dashscope_env_present],
-            [env.deepseek_env_source || 'DEEPSEEK_API_KEY', !!env.deepseek_env_present],
+            ['LLM_API_KEY', !!env.llm_env_present],
         ];
         const grid = $('accountEnvDiagGrid');
         grid.replaceChildren();
@@ -540,6 +653,7 @@
                         localStorage.setItem('featurePacks.v1', JSON.stringify(raw));
                     } catch (_) {}
                     renderListenSection();
+                    renderSpeakSection();
                     renderOutputSection();
                 } catch (err) {
                     toggle.checked = !toggle.checked;
@@ -564,9 +678,7 @@
             apiJson('/feature-packs', { cache: 'no-store' }),
             apiJson('/osc-translation', { cache: 'no-store' }),
             apiJson('/overlay', { cache: 'no-store' }),
-            apiJson('/speak-overlay', { cache: 'no-store' }),
             apiJson('/vr-overlay', { cache: 'no-store' }),
-            apiJson('/speak-vr-overlay', { cache: 'no-store' }),
         ]);
 
         if (results[0].status === 'fulfilled') state.uiConfig = results[0].value;
@@ -582,17 +694,9 @@
             $('outputListenOverlayToggle').disabled = !results[8].value.available;
         }
         if (results[9].status === 'fulfilled') {
-            $('outputSpeakOverlayToggle').checked = !!results[9].value.open;
-            $('outputSpeakOverlayToggle').disabled = !results[9].value.available;
-        }
-        if (results[10].status === 'fulfilled') {
-            $('outputListenVrToggle').checked = !!results[10].value.open;
-            $('outputListenVrToggle').disabled = !results[10].value.available;
-            if (results[10].value.attach_mode) $('outputVrAttachSelect').value = results[10].value.attach_mode;
-        }
-        if (results[11].status === 'fulfilled') {
-            $('outputSpeakVrToggle').checked = !!results[11].value.open;
-            $('outputSpeakVrToggle').disabled = !results[11].value.available;
+            $('outputListenVrToggle').checked = !!results[9].value.open;
+            $('outputListenVrToggle').disabled = !results[9].value.available;
+            if (results[9].value.attach_mode) $('outputVrAttachSelect').value = results[9].value.attach_mode;
         }
 
         if (state.uiConfig) {
@@ -648,12 +752,22 @@
             btn.addEventListener('click', () => selectSection(btn.dataset.section));
         });
 
+        document.addEventListener('mousedown', (ev) => {
+            if (!ev.target.closest('.custom-select') && !ev.target.closest('.custom-select-menu')) {
+                if (languageUi) languageUi.closeSelectMenu();
+            }
+        }, true);
+
         // Listen
         $('listenEnabledToggle').addEventListener('change', async (e) => {
-            const endpoint = e.target.checked ? '/resume' : '/pause';
             try {
-                await apiJson(endpoint, { method: 'POST' });
-                if (state.uiConfig) state.uiConfig.recognition_paused = !e.target.checked;
+                const res = await apiJson('/listen/enabled', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ enabled: e.target.checked }),
+                });
+                if (state.uiConfig) state.uiConfig.listen_enabled = !!res.enabled;
+                localStorage.setItem('listenEnabled', res.enabled ? 'true' : 'false');
                 renderListenSection();
             } catch (err) {
                 e.target.checked = !e.target.checked;
@@ -732,19 +846,6 @@
             }
         });
 
-        $('listenTargetLangSelect').addEventListener('change', async (e) => {
-            try {
-                await apiJson('/translation-lang', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ target_lang: e.target.value }),
-                });
-                showToast(t('settings_saved'));
-            } catch (err) {
-                showToast(err.message, true);
-            }
-        });
-
         $('listenTranslationModeSelect').addEventListener('change', async (e) => {
             try {
                 await apiJson('/translation-mode', {
@@ -754,9 +855,7 @@
                 });
                 localStorage.setItem('translationUiMode', e.target.value);
                 showToast(t('settings_saved'));
-            } catch (err) {
-                showToast(err.message, true);
-            }
+            } catch (err) { showToast(err.message, true); }
         });
 
         $('listenSpeakerLabelsToggle').addEventListener('change', async (e) => {
@@ -832,13 +931,36 @@
                 renderSpeakSection();
             } catch (_) {}
         });
-        bindSeg('speakAsrProviderSeg', (val) => { void patchSpeak({ asr_provider: val }); });
-        bindSeg('speakLocalMtSeg', (val) => { void patchSpeak({ local_translation_model: val }); });
+
+        // Model switch: Local checks both ASR + MT models and prompts download if missing; Cancel reverts to Qwen
+        bindSeg('speakAsrProviderSeg', async (val) => {
+            if (val === 'local') {
+                let env = state.speak?.env || {};
+                try {
+                    const fresh = await apiJson('/speak/config', { cache: 'no-store' });
+                    if (fresh && fresh.env) env = fresh.env;
+                } catch (_) {}
+                const missing = [];
+                if (!env.local_asr_ready) missing.push('Qwen3-ASR');
+                if (!env.local_mt_ready) missing.push('Hy-MT');
+                if (missing.length > 0) {
+                    openLocalMissingModal(
+                        missing,
+                        async () => {
+                            await patchSpeak({ asr_provider: 'local' });
+                            await loadAll();
+                        },
+                        () => {
+                            setSegActive('speakAsrProviderSeg', 'qwen');
+                        },
+                    );
+                    return;
+                }
+            }
+            void patchSpeak({ asr_provider: val });
+        });
+
         bindSeg('speakModeSeg', (val) => { void patchSpeak({ mode: val }); });
-        $('speakSourceLangSelect').addEventListener('change', (e) => { void patchSpeak({ source_language: e.target.value }); });
-        $('speakTargetLangSelect').addEventListener('change', (e) => { void patchSpeak({ target_language: e.target.value }); });
-        $('speakSecondaryLangSelect').addEventListener('change', (e) => { void patchSpeak({ secondary_target_language: e.target.value }); });
-        $('speakFallbackLangSelect').addEventListener('change', (e) => { void patchSpeak({ fallback_language: e.target.value }); });
         $('speakSmartPrimaryToggle').addEventListener('change', (e) => { void patchSpeak({ smart_target_primary: e.target.checked }); });
         $('speakSmartSecondaryToggle').addEventListener('change', (e) => { void patchSpeak({ smart_target_secondary: e.target.checked }); });
         $('speakShowOriginalToggle').addEventListener('change', (e) => { void patchSpeak({ show_original_in_chatbox: e.target.checked }); });
@@ -918,22 +1040,10 @@
                 });
             } catch (err) { showToast(err.message, true); }
         });
-        $('outputSelfTimelineToggle').addEventListener('change', (e) => {
-            localStorage.setItem('showSelfInTimeline', String(e.target.checked));
-        });
 
         $('outputListenOverlayToggle').addEventListener('change', async (e) => {
             try {
                 await apiJson('/overlay', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ action: e.target.checked ? 'open' : 'close' }),
-                });
-            } catch (err) { e.target.checked = !e.target.checked; showToast(err.message, true); }
-        });
-        $('outputSpeakOverlayToggle').addEventListener('change', async (e) => {
-            try {
-                await apiJson('/speak-overlay', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ action: e.target.checked ? 'open' : 'close' }),
@@ -949,28 +1059,19 @@
                 });
             } catch (err) { e.target.checked = !e.target.checked; showToast(err.message, true); }
         });
-        $('outputSpeakVrToggle').addEventListener('change', async (e) => {
-            try {
-                await apiJson('/speak-vr-overlay', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ action: e.target.checked ? 'open' : 'close' }),
-                });
-            } catch (err) { e.target.checked = !e.target.checked; showToast(err.message, true); }
-        });
         $('outputVrAttachSelect').addEventListener('change', async (e) => {
-            const payload = JSON.stringify({ action: 'config', attach_mode: e.target.value });
-            await Promise.allSettled([
-                fetch('/vr-overlay', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: payload }),
-                fetch('/speak-vr-overlay', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: payload }),
-            ]);
+            await fetch('/vr-overlay', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ action: 'config', attach_mode: e.target.value }),
+            }).catch(() => {});
         });
         $('outputVrResetBtn').addEventListener('click', async () => {
-            const payload = JSON.stringify({ action: 'reset_position' });
-            await Promise.allSettled([
-                fetch('/vr-overlay', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: payload }),
-                fetch('/speak-vr-overlay', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: payload }),
-            ]);
+            await fetch('/vr-overlay', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ action: 'reset_position' }),
+            }).catch(() => {});
             showToast(t('vr_reset_position'));
         });
 
@@ -1039,7 +1140,7 @@
         // Live cross-window sync
         window.addEventListener('storage', (ev) => {
             if (ev.key === 'theme') applyThemeFromStorage();
-            if (ev.key === 'speakSettings.v1') void loadAll();
+            if (ev.key === 'speakSettings.v1' || ev.key === 'listenEnabled') void loadAll();
         });
         window.addEventListener('hashchange', () => {
             const hash = window.location.hash.replace(/^#/, '');
@@ -1061,17 +1162,16 @@
                         state.speak.status = { ...state.speak.status, ...frame };
                         if (typeof frame.enabled === 'boolean') state.speak.config.enabled = frame.enabled;
                         renderSpeakSection();
+                    } else if (frame.type === 'listen_enabled' && state.uiConfig) {
+                        state.uiConfig.listen_enabled = !!frame.enabled;
+                        renderListenSection();
                     } else if (frame.type === 'recognition_paused' && state.uiConfig) {
                         state.uiConfig.recognition_paused = !!frame.paused;
                         renderListenSection();
                     } else if (frame.type === 'overlay_visibility') {
                         $('outputListenOverlayToggle').checked = !!frame.visible;
-                    } else if (frame.type === 'speak_overlay_visibility') {
-                        $('outputSpeakOverlayToggle').checked = !!frame.visible;
                     } else if (frame.type === 'vr_overlay_visibility') {
                         $('outputListenVrToggle').checked = !!frame.visible;
-                    } else if (frame.type === 'speak_vr_overlay_visibility') {
-                        $('outputSpeakVrToggle').checked = !!frame.visible;
                     } else if (frame.type === 'window_on_top') {
                         $('outputAlwaysOnTopToggle').checked = !!frame.on_top;
                     }
@@ -1085,11 +1185,9 @@
         applyThemeFromStorage();
         applyStaticI18n();
         bindEvents();
-        const initialSection = window.location.hash.replace(/^#/, '') || 'listen';
-        selectSection(initialSection);
+        const initialHash = window.location.hash.replace(/^#/, '');
+        selectSection(initialHash || 'listen');
         void loadAll();
         connectWs();
     });
-
-    root.SettingsApp = { selectSection, loadAll };
-})(typeof window !== 'undefined' ? window : globalThis);
+})();

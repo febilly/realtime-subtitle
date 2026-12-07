@@ -881,6 +881,7 @@ const subtitleRenderer = SubtitleRenderer.create({
         speakerDiarizationEnabled: speakerLabelController.isDiarizationEnabled(),
         hideSpeakerLabels: speakerLabelController.isHidden(),
         flowDirection: subtitleFlowDirection,
+        bothSwitchesOff: isBothSwitchesOff(),
     }),
 });
 const subtitleRuntimeController = SubtitleRuntimeController.create({
@@ -916,7 +917,53 @@ const subtitleFrameController = SubtitleFrameController.create({
 let shouldReconnect = true;  // 是否应该自动重连
 let isRestarting = false;    // 是否正在重启中
 let isPaused = false;        // 是否暂停中
+let listenEnabled = localStorage.getItem('listenEnabled') !== 'false';
 let audioSource = 'system';  // 音频输入来源
+
+function isVrchatPackOn() {
+    return featurePacks ? featurePacks.isEnabled('vrchat') : true;
+}
+
+function isBothSwitchesOff() {
+    if (!isVrchatPackOn()) return false;
+    const speakOn = !!(speakUi && speakUi.getConfig().enabled);
+    return !listenEnabled && !speakOn;
+}
+
+function syncSwitchIndicators() {
+    if (audioSourceButton) {
+        audioSourceButton.classList.toggle('listen-active', listenEnabled && !isPaused);
+    }
+    const bothOff = isBothSwitchesOff();
+    if (pauseButton) {
+        pauseButton.disabled = bothOff || lockManualControls;
+        pauseButton.classList.toggle('is-disabled', bothOff);
+        if (bothOff) {
+            pauseButton.title = t('pause_disabled_both_off');
+        }
+    }
+    if (subtitleSession.buildRenderTokens().length === 0) {
+        subtitleRuntimeController.render();
+    }
+}
+
+async function setListenEnabled(enabled) {
+    const next = !!enabled;
+    try {
+        const resp = await fetch('/listen/enabled', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ enabled: next }),
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (resp.ok) {
+            listenEnabled = typeof data.enabled === 'boolean' ? data.enabled : next;
+            localStorage.setItem('listenEnabled', listenEnabled ? 'true' : 'false');
+        }
+    } catch (_) {}
+    syncSwitchIndicators();
+    return listenEnabled;
+}
 
 const webSocketController = WebSocketController.create({
     window,
@@ -964,16 +1011,28 @@ const runtimeControls = RuntimeControls.create({
 const audioSourceUi = AudioSourceUI.create({
     document, window, fetch, t, button: audioSourceButton,
     listenOnly: !!speakButton,
+    languageUI: languageUi,
+    getLanguageState: () => ({
+        translationDisabled: translationModeController.getTranslationUiMode() === 'off',
+        twoWaySupported: !!twoWaySupported,
+        defaultTranslationTargetLang: currentTranslationTargetLang || 'zh',
+    }),
+    getOscEnabled: () => !!(oscTranslationButton && oscTranslationButton.classList.contains('active')),
+    setOscEnabled: async (enabled) => {
+        try {
+            await fetch('/osc-translation', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ enabled: !!enabled }),
+            });
+            await oscTranslationController.fetchStatus();
+        } catch (_) {}
+    },
     isLocked: () => lockManualControls || isRemoteClient,
-    isVrchatPackEnabled: () => (featurePacks ? featurePacks.isEnabled('vrchat') : true),
-    isListenActive: () => !isPaused,
+    isVrchatPackEnabled: () => isVrchatPackOn(),
+    isListenActive: () => listenEnabled,
     onToggleListen: async (enabled) => {
-        if (enabled && isPaused) {
-            await runtimeControls.togglePause();
-        } else if (!enabled && !isPaused) {
-            await runtimeControls.togglePause();
-        }
-        if (audioSourceButton) audioSourceButton.classList.toggle('listen-active', !isPaused);
+        await setListenEnabled(enabled);
     },
     onOpenMoreSettings: (section) => { void openDedicatedSettingsWindow(section || 'listen'); },
     onApplied: (source) => {
@@ -990,11 +1049,18 @@ const speakUi = (typeof SpeakUI !== 'undefined' && speakButton)
         storage: localStorage,
         t,
         settingsUI: SettingsUI,
+        languageUI: languageUi,
         button: speakButton,
         speakBar,
-        subtitleContainer,
         isLocked: () => lockManualControls || isRemoteClient,
+        isVrchatPackEnabled: () => isVrchatPackOn(),
         onOpenMoreSettings: (section) => { void openDedicatedSettingsWindow(section || 'speak'); },
+        onSpeakUpdate: (frame) => {
+            if (subtitleSession.applySpeakUpdate(frame).changed) {
+                subtitleRuntimeController.render();
+            }
+        },
+        onStateChanged: () => { syncSwitchIndicators(); },
         onToast: (msg, type) => showToast(msg, type === 'error'),
     })
     : null;
@@ -1471,8 +1537,11 @@ featurePacks = FeaturePacks.create({
                     void oscTranslationController.disable();
                     void runtimeControls.closeVrOverlayForPack();
                 }
+                if (speakUi) speakUi.setVrchatPackEnabled(false);
                 settingsRuntime.renderVrAttachModePicker();
                 audioSourceUi.refreshView();
+                runtimeControls.updateAudioSourceButton();
+                syncSwitchIndicators();
             },
             onEnable: () => {
                 oscTranslationController.updateButton();
@@ -1480,8 +1549,11 @@ featurePacks = FeaturePacks.create({
                 if (featurePacksRuntimeActive) {
                     void runtimeControls.restoreVrOverlayState();
                 }
+                if (speakUi) speakUi.setVrchatPackEnabled(true);
                 settingsRuntime.renderVrAttachModePicker();
                 audioSourceUi.refreshView();
+                runtimeControls.updateAudioSourceButton();
+                syncSwitchIndicators();
             },
         },
         learning: {
@@ -1634,12 +1706,14 @@ const uiConfigController = UiConfigController.create({
             if (typeof data.settings_window_available === 'boolean') {
                 settingsWindowAvailable = data.settings_window_available;
             }
-            if (speakUi && data.speak) {
-                speakUi.applyFullState(data.speak);
+            if (typeof data.listen_enabled === 'boolean') {
+                listenEnabled = data.listen_enabled;
             }
-            if (audioSourceButton) {
-                audioSourceButton.classList.toggle('listen-active', !isPaused);
+            if (speakUi) {
+                speakUi.setVrchatPackEnabled(isVrchatPackOn());
+                if (data.speak) speakUi.applyFullState(data.speak);
             }
+            syncSwitchIndicators();
         },
     },
 });
@@ -1687,8 +1761,15 @@ function handleMessageFrame(data) {
         void hostedAccount.maybeShowTicketUnreadReminder();
         return;
     }
-    if (data && data.type === 'recognition_paused' && audioSourceButton) {
-        audioSourceButton.classList.toggle('listen-active', !data.paused);
+    if (data && data.type === 'listen_enabled' && typeof data.enabled === 'boolean') {
+        listenEnabled = data.enabled;
+        audioSourceUi.refreshView();
+        syncSwitchIndicators();
+        return;
+    }
+    if (data && data.type === 'recognition_paused') {
+        if (typeof data.listen_enabled === 'boolean') listenEnabled = data.listen_enabled;
+        syncSwitchIndicators();
     }
     if (speakUi && speakUi.handleWsFrame(data)) return;
     if (subtitleFrameController.handle(data)) return;

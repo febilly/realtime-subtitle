@@ -63,7 +63,8 @@ class HistoryMessage:
     """历史消息实体，用于拼接发送
 
     - speaker: 说话人标签（Soniox 分离说话人时使用，渲染为 S{speaker}：前缀）
-    - own: True 表示自己说的话（从 yakutan 接收），用 >...< 标记，优先级高于 speaker
+    - own: True 表示自己说的话（外部 yakutan IPC），用 >...< 标记，优先级高于 speaker
+    - prefix: 可选显式行前缀（内置"翻译自己声音"与别人混排时使用 ">>> "）
     - msg_id: 已记录消息的稳定句柄，供 update_message_and_send 事后替换文本使用
     """
     text: str
@@ -71,6 +72,7 @@ class HistoryMessage:
     speaker: str = "?"
     own: bool = False
     msg_id: Optional[int] = None
+    prefix: Optional[str] = None
 
 
 class OSCManager:
@@ -516,10 +518,13 @@ class OSCManager:
     def _format_line(self, msg: HistoryMessage) -> str:
         """根据消息来源格式化单行文本。
 
-        优先级：自己说的话（own）用 >...< 包裹；否则在启用说话人标签且存在有效
-        说话人时加 S{speaker}：前缀；其余直接输出。
+        优先级：显式 prefix（如内置自己说话混排时的 ">>> "）> 外部 yakutan own（>...<）
+        > 说话人标签 S{speaker}： > 原文直出。
         """
         text = getattr(msg, "text", "") or ""
+        prefix = getattr(msg, "prefix", None)
+        if prefix:
+            return f"{prefix}{text}"
         if getattr(msg, "own", False):
             return f">{text}<"
         speaker = (getattr(msg, "speaker", "") or "").strip()
@@ -529,6 +534,9 @@ class OSCManager:
 
     def _line_decoration_len(self, msg: HistoryMessage) -> int:
         """计算 _format_line 在原始文本外额外占用的字符数（用于截断预算）。"""
+        prefix = getattr(msg, "prefix", None)
+        if prefix:
+            return len(prefix)
         if getattr(msg, "own", False):
             return 2  # >...<
         speaker = (getattr(msg, "speaker", "") or "").strip()
@@ -603,6 +611,7 @@ class OSCManager:
                     speaker=getattr(msg, "speaker", "?"),
                     own=getattr(msg, "own", False),
                     msg_id=getattr(msg, "msg_id", None),
+                    prefix=getattr(msg, "prefix", None),
                 )
                 lines[latest_idx] = self._format_line(history[-1])
                 combined = assemble(lines)
@@ -697,6 +706,91 @@ class OSCManager:
     def send_preview_message_with_history(self, text: str, ongoing: bool = True, speaker: Optional[str] = None, own: bool = False):
         """按与最终消息相同格式发送中间结果，但不写入历史记录"""
         self._add_message_with_history(text, ongoing, speaker, own, record_history=False)
+
+    def add_speak_lines_and_send(
+        self,
+        lines,
+        *,
+        ongoing: bool = False,
+        combined_with_others: bool = False,
+        record_history: bool = True,
+        own_prefix: str = ">>> ",
+    ) -> str:
+        """Send built-in Speak lines (one line per language) to VRChat chatbox.
+
+        - When ``combined_with_others`` is False (only Speak is sending):
+          replaces the whole chatbox with just this utterance, one language per
+          line, no prefix and no parentheses.
+        - When ``combined_with_others`` is True (both Listen and Speak send):
+          merges each line into the shared chronological chatbox history with
+          ``own_prefix`` (``>>> ``) at the start of every line.
+
+        Returns the final formatted text passed to ``send_text_sync`` (empty if nothing sent).
+        """
+        safe_lines = [str(line or "").strip() for line in (lines or [])]
+        safe_lines = [line for line in safe_lines if line]
+        if not safe_lines:
+            return ""
+
+        if not combined_with_others:
+            # Single-utterance mode: fit lines within MAX_LENGTH (144) & 9 lines,
+            # preserving earlier lines (primary translation) first.
+            capped = safe_lines[:9]
+            built: list[str] = []
+            used = 0
+            for idx, line in enumerate(capped):
+                sep = 1 if idx > 0 else 0
+                remaining = MAX_LENGTH - used - sep
+                if remaining <= 0:
+                    break
+                if len(line) <= remaining:
+                    built.append(line)
+                    used += sep + len(line)
+                else:
+                    truncated = self._truncate_text(line, max_length=remaining)
+                    if truncated:
+                        built.append(truncated)
+                    break
+            combined = "\n".join(built)
+            if combined:
+                self.send_text_sync(combined, ongoing)
+            return combined
+
+        now = time.time()
+        with self._state_lock:
+            self._prune_history_locked(now)
+            if record_history:
+                for line in safe_lines:
+                    msg_id = self._next_msg_id
+                    self._next_msg_id += 1
+                    self._message_history.append(
+                        HistoryMessage(
+                            text=line,
+                            timestamp=now,
+                            speaker="?",
+                            own=False,
+                            msg_id=msg_id,
+                            prefix=own_prefix,
+                        )
+                    )
+                combined = self._build_combined_history_locked()
+            else:
+                preview_history = list(self._message_history)
+                for line in safe_lines:
+                    preview_history.append(
+                        HistoryMessage(
+                            text=line,
+                            timestamp=now,
+                            speaker="?",
+                            own=False,
+                            prefix=own_prefix,
+                        )
+                    )
+                combined = self._build_combined_history_from_messages(preview_history)
+
+        if combined:
+            self.send_text_sync(combined, ongoing)
+        return combined
 
     def send_preview_messages_with_history(self, texts, ongoing: bool = True, speaker: Optional[str] = None, own: bool = False):
         """发送多行中间结果（每行一句），不写入历史记录。

@@ -58,9 +58,8 @@
         'obsLastPort': true,
         'transcriptSettings.v1': true,
         'speakSettings.v1': true,
+        'listenEnabled': true,
         'windowAlwaysOnTop': true,
-        'showSelfInTimeline': true,
-        'speakBarCollapsed': true,
     };
 
     function isShared(key) {

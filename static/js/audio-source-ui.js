@@ -24,8 +24,12 @@
 
         const clone = (value) => JSON.parse(JSON.stringify(value));
         const locked = () => options.isLocked && options.isLocked();
-        const listenOnly = !!options.listenOnly;
         const vrchatPackEnabled = () => (typeof options.isVrchatPackEnabled === 'function' ? !!options.isVrchatPackEnabled() : false);
+        const listenOnly = () => !!options.listenOnly && (typeof options.isVrchatPackEnabled !== 'function' || vrchatPackEnabled());
+        const languageUI = options.languageUI || null;
+        let langDraft = null;
+        let oscDraft = false;
+        let oscInitial = false;
         const node = (tag, className, text) => {
             const result = document.createElement(tag);
             result.className = className;
@@ -84,6 +88,9 @@
         function closePickers() {
             pickers.forEach((picker) => picker.close());
             pickers = [];
+            if (languageUI && typeof languageUI.closeSelectMenu === 'function') {
+                languageUI.closeSelectMenu();
+            }
         }
 
         function hide() {
@@ -94,6 +101,7 @@
             panel = null;
             view = null;
             draft = null;
+            langDraft = null;
             document.removeEventListener('mousedown', outside, true);
             document.removeEventListener('keydown', escape, true);
             window.removeEventListener('resize', position, true);
@@ -302,6 +310,7 @@
         }
 
         function render() {
+            const isListenMode = listenOnly();
             if (view && panel.contains(view.desktopContent)) {
                 if (view.listenMasterToggle && typeof options.isListenActive === 'function') {
                     view.listenMasterToggle.value = String(!!options.isListenActive());
@@ -317,7 +326,7 @@
                 view.rememberSwitch.value = String(draft.remember);
                 syncDesktopModeButtons();
                 renderDesktopPicker();
-                if (!listenOnly) {
+                if (!isListenMode) {
                     renderMicrophonePicker();
                     syncVrchatMuteRow();
                 }
@@ -328,8 +337,11 @@
             closePickers();
             panel.replaceChildren();
 
+            const scrollBody = node('div', 'popover-scroll-body');
+            const stickyFooter = node('div', 'popover-sticky-footer');
+
             let listenMasterToggle = null;
-            if (listenOnly) {
+            if (isListenMode) {
                 const header = node('div', 'popover-header-row');
                 header.appendChild(node('h2', 'lang-popover-title', t('listen_popover_title')));
                 if (typeof options.onToggleListen === 'function') {
@@ -348,7 +360,7 @@
             }
 
             let desktopSection;
-            if (listenOnly) {
+            if (isListenMode) {
                 draft.desktop_enabled = true;
                 draft.microphone_enabled = false;
                 const box = node('section', 'settings-card audio-source-section');
@@ -378,28 +390,119 @@
                 desktopModes.appendChild(option);
             }
             desktopSection.content.appendChild(desktopModes);
-            panel.appendChild(desktopSection.box);
+            scrollBody.appendChild(desktopSection.box);
 
             let micSection = null;
-            if (!listenOnly) {
+            if (!isListenMode) {
                 micSection = section('audio_microphone_capture', 'microphone_enabled');
-                panel.appendChild(micSection.box);
+                scrollBody.appendChild(micSection.box);
+            }
+
+            // Merged Translation language section (replaces standalone sidebar translation button)
+            let langControls = null;
+            if (languageUI && langDraft) {
+                const langState = typeof options.getLanguageState === 'function' ? (options.getLanguageState() || {}) : {};
+                const langDisabled = !!langState.translationDisabled;
+                const twoWaySupported = !!langState.twoWaySupported;
+                const langBox = node('section', 'settings-card audio-source-section listen-lang-section');
+                const langTitle = node('div', 'speak-field-label', t('translation_section_title'));
+                langBox.appendChild(langTitle);
+
+                const modeSeg = node('div', 'segmented-control listen-lang-mode-seg');
+                const modeEntries = twoWaySupported
+                    ? [['none', 'translation_mode_off'], ['one_way', 'one_way_short'], ['two_way', 'two_way_short']]
+                    : [['none', 'translation_mode_off'], ['one_way', 'one_way_short']];
+                const modeBtns = [];
+                const oneWayWrap = node('div', 'lang-popover-oneway');
+                const twoWayWrap = node('div', 'lang-popover-twoway');
+
+                const syncLangModeUi = () => {
+                    modeBtns.forEach((btn) => {
+                        const sel = btn.dataset.mode === langDraft.mode;
+                        btn.classList.toggle('selected', sel);
+                        btn.setAttribute('aria-pressed', String(sel));
+                    });
+                    oneWayWrap.hidden = langDraft.mode !== 'one_way';
+                    twoWayWrap.hidden = langDraft.mode !== 'two_way';
+                };
+
+                modeEntries.forEach(([modeVal, key]) => {
+                    const btn = node('button', 'segmented-option', t(key));
+                    btn.type = 'button';
+                    btn.dataset.mode = modeVal;
+                    btn.disabled = langDisabled;
+                    btn.addEventListener('click', () => {
+                        langDraft.mode = modeVal;
+                        syncLangModeUi();
+                        clearError();
+                    });
+                    modeBtns.push(btn);
+                    modeSeg.appendChild(btn);
+                });
+                langBox.appendChild(modeSeg);
+
+                const targetPicker = languageUI.buildPicker(langDraft.targetLang, langState.defaultTranslationTargetLang || 'zh');
+                targetPicker.dataset.role = 'listenTarget';
+                targetPicker.addEventListener('change', () => {
+                    langDraft.targetLang = targetPicker.value;
+                    clearError();
+                });
+                oneWayWrap.appendChild(targetPicker);
+
+                const langAPicker = languageUI.buildPicker(langDraft.targetLang1, 'en');
+                langAPicker.dataset.role = 'listenLangA';
+                langAPicker.addEventListener('change', () => {
+                    langDraft.targetLang1 = langAPicker.value;
+                    clearError();
+                });
+                const langBPicker = languageUI.buildPicker(langDraft.targetLang2, 'ja');
+                langBPicker.dataset.role = 'listenLangB';
+                langBPicker.addEventListener('change', () => {
+                    langDraft.targetLang2 = langBPicker.value;
+                    clearError();
+                });
+                twoWayWrap.append(langAPicker, langBPicker);
+                langBox.append(oneWayWrap, twoWayWrap);
+                syncLangModeUi();
+                scrollBody.appendChild(langBox);
+                langControls = { modeBtns, targetPicker, langAPicker, langBPicker };
+            }
+
+            // VRChat chatbox switch belonging exclusively to "Translate others"
+            let oscSwitch = null;
+            if (isListenMode && typeof options.getOscEnabled === 'function' && typeof options.setOscEnabled === 'function') {
+                const oscRow = node('label', 'settings-row popover-osc-row');
+                const oscText = node('span', 'settings-row-text', t('listen_send_to_chatbox'));
+                oscText.id = 'listenOscPopoverLabel';
+                oscSwitch = ui.buildToggleSwitch({
+                    value: String(oscDraft),
+                    onChange: (val) => { oscDraft = val === 'true'; },
+                });
+                oscSwitch.id = 'listenOscPopoverToggle';
+                oscSwitch.setAttribute('aria-labelledby', oscText.id);
+                oscRow.append(oscText, oscSwitch);
+                scrollBody.appendChild(oscRow);
             }
 
             const remember = node('label', 'settings-row popover-remember');
             const rememberText = node('span', 'settings-row-text', t('remember_my_settings'));
             rememberText.id = 'rememberAudioSettingsLabel';
             const rememberSwitch = ui.buildToggleSwitch({ value: String(draft.remember),
-                onChange: (value) => { draft.remember = value === 'true'; } });
+                onChange: (value) => {
+                    draft.remember = value === 'true';
+                    if (langDraft) langDraft.remember = draft.remember;
+                } });
             rememberSwitch.id = 'rememberAudioSettings';
             rememberSwitch.setAttribute('aria-labelledby', rememberText.id);
             remember.append(rememberText, rememberSwitch);
-            panel.appendChild(remember);
+            scrollBody.appendChild(remember);
+
+            panel.appendChild(scrollBody);
 
             const message = node('p', 'field-hint audio-source-error');
             message.setAttribute('role', 'alert');
             message.hidden = true;
-            panel.appendChild(message);
+            stickyFooter.appendChild(message);
 
             const actions = node('div', 'lang-popover-actions');
             const refresh = node('button', 'secondary-button', t('audio_refresh_sources'));
@@ -414,9 +517,9 @@
             apply.id = 'applyAudioSettings';
             apply.addEventListener('click', () => { void applyDraft(); });
             actions.append(refresh, cancel, apply);
-            panel.appendChild(actions);
+            stickyFooter.appendChild(actions);
 
-            if (listenOnly && typeof options.onOpenMoreSettings === 'function') {
+            if (typeof options.onOpenMoreSettings === 'function') {
                 const moreRow = node('div', 'popover-more-row');
                 const moreBtn = node('button', 'link-button popover-more-button', t('popover_more_settings'));
                 moreBtn.type = 'button';
@@ -426,8 +529,9 @@
                     options.onOpenMoreSettings('listen');
                 });
                 moreRow.appendChild(moreBtn);
-                panel.appendChild(moreRow);
+                stickyFooter.appendChild(moreRow);
             }
+            panel.appendChild(stickyFooter);
 
             view = {
                 listenMasterToggle,
@@ -441,10 +545,12 @@
                 micPicker: null,
                 followRow: null,
                 followToggle: null,
+                oscSwitch,
+                langControls,
                 rememberSwitch,
             };
             renderDesktopPicker();
-            if (!listenOnly) {
+            if (!isListenMode) {
                 renderMicrophonePicker();
                 syncVrchatMuteRow();
             }
@@ -472,9 +578,13 @@
             const token = ++generation;
             if (!await fetchState() || token !== generation || locked()) return false;
             draft = clone(settings);
-            panel = node('div', 'lang-popover audio-source-popover');
+            langDraft = languageUI && typeof languageUI.createDraft === 'function' ? languageUI.createDraft() : null;
+            if (langDraft && draft.remember) langDraft.remember = true;
+            oscInitial = typeof options.getOscEnabled === 'function' ? !!options.getOscEnabled() : false;
+            oscDraft = oscInitial;
+            panel = node('div', 'lang-popover audio-source-popover popover-flex-dialog');
             panel.setAttribute('role', 'dialog');
-            panel.setAttribute('aria-label', t('audio_capture_title'));
+            panel.setAttribute('aria-label', t(listenOnly() ? 'listen_popover_title' : 'audio_capture_title'));
             lists = { outputs: {}, microphones: {}, windows: { available: false, windows: [] } };
             document.body.appendChild(panel);
             render();
@@ -498,6 +608,10 @@
                 error('audio_window_required');
                 return false;
             }
+            if (langDraft && langDraft.mode === 'two_way' && langDraft.targetLang1 === langDraft.targetLang2) {
+                error('two_way_same_language');
+                return false;
+            }
             busy = true;
             stateRequest += 1;
             syncControlsEnabled(true);
@@ -505,6 +619,23 @@
                 accept(await request('/audio-source', {
                     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ settings: draft }),
                 }));
+                if (languageUI && langDraft && typeof languageUI.setDraft === 'function' && typeof languageUI.applyDraft === 'function') {
+                    const prev = languageUI.createDraft();
+                    const langChanged = (
+                        prev.mode !== langDraft.mode
+                        || prev.targetLang !== langDraft.targetLang
+                        || prev.targetLang1 !== langDraft.targetLang1
+                        || prev.targetLang2 !== langDraft.targetLang2
+                        || prev.remember !== langDraft.remember
+                    );
+                    if (langChanged) {
+                        languageUI.setDraft(langDraft);
+                        await languageUI.applyDraft();
+                    }
+                }
+                if (typeof options.setOscEnabled === 'function' && oscDraft !== oscInitial) {
+                    await options.setOscEnabled(oscDraft);
+                }
                 busy = false;
                 hide();
                 return true;

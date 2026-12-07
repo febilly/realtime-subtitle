@@ -35,38 +35,11 @@
                 </div>
                 <div class="toast-container" id="toast" role="region" aria-live="polite" hidden></div>
             </div>
-            <section class="speak-bar" id="speakBar" aria-label="Speak status" hidden>
-                <div class="speak-bar-header">
-                    <span class="speak-bar-status-dot" aria-hidden="true"></span>
-                    <span class="speak-bar-status-text" id="speakBarStatusText">Mic ready</span>
-                    <span class="speak-meter" aria-hidden="true">
-                        <span class="speak-meter-bar"></span>
-                        <span class="speak-meter-bar"></span>
-                        <span class="speak-meter-bar"></span>
-                        <span class="speak-meter-bar"></span>
-                        <span class="speak-meter-bar"></span>
-                    </span>
-                    <span class="speak-bar-timer" hidden></span>
-                    <button class="speak-bar-icon-button" id="speakBarSettingsButton" type="button" title="Microphone settings" aria-label="Microphone settings">
-                        <svg class="speak-bar-icon" aria-hidden="true">
-                            <use href="icons/lucide-sprite.svg#sliders-horizontal"></use>
-                        </svg>
-                    </button>
-                    <button class="speak-bar-icon-button speak-bar-collapse-button" id="speakBarCollapseButton" type="button" aria-expanded="true" title="Collapse speak bar" aria-label="Collapse speak bar">
-                        <span class="speak-bar-chevron" aria-hidden="true"></span>
-                    </button>
-                </div>
-                <div class="speak-bar-body" id="speakBarBody">
-                    <div class="speak-bar-lines">
-                        <div class="speak-bar-source" id="speakBarSource"></div>
-                        <div class="speak-bar-translation-row">
-                            <div class="speak-bar-translation" id="speakBarTranslation"></div>
-                            <span class="speak-bar-osc-badge" id="speakBarOscBadge" hidden>✓</span>
-                        </div>
-                    </div>
-                    <div class="speak-quick-langs" id="speakQuickLangs" role="group" aria-label="Quick target language"></div>
-                </div>
-            </section>
+            <!-- Single-line Speak status bar (visible when VRChat pack & Speak enabled) -->
+            <button class="speak-bar" id="speakBar" type="button" hidden aria-label="Translate my voice status">
+                <span class="speak-bar-status-dot" aria-hidden="true"></span>
+                <span class="speak-bar-status-text" id="speakBarStatusText"></span>
+            </button>
         </div>
 
         <div class="button-bar">
@@ -131,13 +104,14 @@
                 </svg>
             </button>
 
-            <button class="control-button" id="translationLangButton" type="button" title="Translation language">
+            <!-- Translation language & Listen OSC controls are merged into the Listen popover -->
+            <button class="control-button" id="translationLangButton" type="button" title="Translation language" hidden>
                 <svg class="control-icon" id="translationLangIcon" aria-hidden="true">
                     <use href="icons/lucide-sprite.svg#languages"></use>
                 </svg>
             </button>
 
-            <button class="control-button" id="oscTranslationButton" type="button" title="Send translation to VRChat via OSC">
+            <button class="control-button" id="oscTranslationButton" type="button" title="Send translation to VRChat via OSC" hidden>
                 <svg class="control-icon" id="oscTranslationIcon" aria-hidden="true">
                     <use href="icons/lucide-sprite.svg#send-horizontal"></use>
                 </svg>

@@ -105,7 +105,9 @@
                 currentKey = 'audio_source_system';
             }
             const currentName = t(currentKey);
-            audioSourceButton.title = t('audio_capture_tooltip', { current: currentName });
+            audioSourceButton.title = state().vrchatPackEnabled
+                ? t('listen_button_tooltip', { current: currentName })
+                : t('audio_capture_tooltip', { current: currentName });
         }
 
         function updateOverlayButton() {

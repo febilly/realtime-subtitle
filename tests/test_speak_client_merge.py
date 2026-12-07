@@ -148,15 +148,9 @@ def test_speak_config_combinations_and_hotwords(monkeypatch):
     assert cfg.asr_provider == "qwen"
     assert cfg.effective_translation_backend() == "cloud"
 
-    # Qwen + Local MT is intentionally not offered even if local_translation_model == "local"
-    cfg.local_translation_model = "local"
-    assert cfg.effective_translation_backend() == "cloud"
-
-    # Local ASR defaults to Local MT, can switch to Cloud DeepSeek
+    # Local ASR is pure local (local ASR + local MT, no secondary translation toggle)
     assert cfg.apply_patch({"asr_provider": "local"}) is True
     assert cfg.effective_translation_backend() == "local"
-    assert cfg.apply_patch({"local_translation_model": "cloud"}) is True
-    assert cfg.effective_translation_backend() == "cloud"
 
     # ASR-only disables translation
     cfg.apply_patch({"mode": "asr_only"})
@@ -169,14 +163,18 @@ def test_speak_config_combinations_and_hotwords(monkeypatch):
         {"text": "SuperWord", "weight": 50},
     ]
 
-    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
-    monkeypatch.setenv("LLM_API_KEY", "sk-llm-fallback")
+    # Cloud translation strictly reuses existing LLM_* settings (ignores DEEPSEEK_API_KEY)
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-ignored")
+    monkeypatch.setenv("LLM_API_KEY", "sk-llm-key-1, sk-llm-key-2")
     monkeypatch.setenv("LLM_BASE_URL", "https://example.invalid/v1")
-    monkeypatch.setenv("LLM_MODEL", "custom-model")
+    monkeypatch.setenv("LLM_MODEL", "deepseek-chat")
+    monkeypatch.setenv("LLM_REQUEST_JSON", '{"thinking": {"type": "disabled"}}')
     resolved = resolve_speak_cloud_llm_config()
-    assert resolved["api_key"] == "sk-llm-fallback"
+    assert resolved["ready"] is True
+    assert resolved["api_key"] == "sk-llm-key-1"
     assert resolved["source"] == "LLM_API_KEY"
-    assert resolved["model"] == "custom-model"
+    assert resolved["model"] == "deepseek-chat"
+    assert resolved["extra_json"] == {"thinking": {"type": "disabled"}}
 
 
 # ── 3. Qwen WS Protocol & Relay Readiness ────────────────────────────
@@ -286,52 +284,104 @@ class _FakeTranslator(SpeakTranslator):
 
 
 @pytest.mark.asyncio
-async def test_speak_session_emits_own_osc_and_ws_events():
+async def test_speak_session_osc_formats_single_vs_combined_and_sync():
     broadcasts = []
 
     async def broadcast(frame):
         broadcasts.append(frame)
 
-    osc = MagicMock()
-    osc.get_last_mute_value.return_value = False
-    fake_tr = _FakeTranslator()
+    mgr = OSCManager()
+    sent_texts = []
+    typing_calls = []
+    mgr.clear_history()
+    orig_send = mgr.send_text_sync
+    orig_typing = mgr.set_typing_sync
+    mgr.send_text_sync = lambda text, ongoing: sent_texts.append((text, ongoing))
+    mgr.set_typing_sync = lambda val: typing_calls.append(val)
 
-    session = SpeakSession(
-        broadcast,
-        osc_mgr=osc,
-        translator_factory=lambda _backend: fake_tr,
-    )
-    session.loop = asyncio.get_running_loop()
-    session._running = True
-    session.config.enabled = True
-    session.config.target_language = "ja"
-    session.config.secondary_target_language = "en"
-    session._translator = fake_tr
-    session._secondary_translator = fake_tr
+    try:
+        fake_tr = _FakeTranslator()
+        others_sending = {"value": False}
 
-    # Partial speech -> preview OSC with own=True
-    await session._process_utterance("你好", False, {"language": "zh"}, session._session_generation)
-    osc.send_preview_message_with_history.assert_called_once()
-    args, kwargs = osc.send_preview_message_with_history.call_args
-    assert kwargs["own"] is True
-    assert kwargs["ongoing"] is True
-    assert "[ja]你好" in args[0]
-    assert "[en]你好" in args[0]
+        session = SpeakSession(
+            broadcast,
+            osc_mgr=mgr,
+            translator_factory=lambda _backend: fake_tr,
+            is_others_sending_osc=lambda: others_sending["value"],
+        )
+        session.loop = asyncio.get_running_loop()
+        session._running = True
+        session.config.enabled = True
+        session.config.target_language = "ja"
+        session.config.secondary_target_language = "en"
+        session.config.show_original_in_chatbox = True
+        session._translator = fake_tr
+        session._secondary_translator = fake_tr
 
-    # Final speech -> history OSC with own=True
-    await session._process_utterance("你好世界", True, {"language": "zh"}, session._session_generation)
-    osc.add_message_and_send.assert_called_once()
-    f_args, f_kwargs = osc.add_message_and_send.call_args
-    assert f_kwargs["own"] is True
-    assert f_kwargs["ongoing"] is False
-    assert "[ja]你好世界" in f_args[0]
+        # Case 2 (only Speak sending): each language on its own line, NO parentheses, NO >>>, single utterance
+        await session._process_utterance("你好", False, {"language": "zh"}, session._session_generation)
+        assert sent_texts[-1] == ("[ja]你好\n[en]你好\n你好", True)
 
-    speak_updates = [b for b in broadcasts if b.get("type") == "speak_update"]
-    assert len(speak_updates) == 2
-    assert speak_updates[0]["is_final"] is False
-    assert speak_updates[1]["is_final"] is True
-    assert speak_updates[1]["side"] == "speak"
-    assert len(session._recent_utterances) == 1
+        await session._process_utterance("你好世界", True, {"language": "zh"}, session._session_generation)
+        assert sent_texts[-1] == ("[ja]你好世界\n[en]你好世界\n你好世界", False)
+        # Single utterance mode does NOT stack prior own sentences
+        assert "你好\n" not in sent_texts[-1][0]
+
+        # Case 3 (both Listen and Speak sending): merges with others' history, every Speak line starts with ">>> "
+        others_sending["value"] = True
+        mgr.add_message_and_send("大家好", ongoing=False, speaker="1", own=False)
+        session.config.secondary_target_language = ""
+        await session._process_utterance("马上到", True, {"language": "zh"}, session._session_generation)
+        combined_text, combined_ongoing = sent_texts[-1]
+        assert combined_ongoing is False
+        assert combined_text == "S1：大家好\n>>> [ja]马上到\n>>> 马上到"
+
+        speak_updates = [b for b in broadcasts if b.get("type") == "speak_update"]
+        assert len(speak_updates) == 3
+        assert speak_updates[-1]["is_self"] is True
+        assert speak_updates[-1]["side"] == "speak"
+    finally:
+        mgr.send_text_sync = orig_send
+        mgr.set_typing_sync = orig_typing
+        mgr.clear_history()
+
+
+@pytest.mark.asyncio
+async def test_speak_session_never_sends_bare_source_before_translation():
+    mgr = OSCManager()
+    sent_texts = []
+    typing_calls = []
+    orig_send = mgr.send_text_sync
+    orig_typing = mgr.set_typing_sync
+    mgr.send_text_sync = lambda text, ongoing: sent_texts.append((text, ongoing))
+    mgr.set_typing_sync = lambda val: typing_calls.append(val)
+
+    class _EmptyTranslator(SpeakTranslator):
+        async def translate(self, text, **kwargs):
+            return SpeakTranslationResult(text="", is_partial=kwargs["is_partial"], backend="empty")
+
+    try:
+        async def _noop(_):
+            pass
+
+        session = SpeakSession(_noop, osc_mgr=mgr)
+        session.loop = asyncio.get_running_loop()
+        session._running = True
+        session.config.enabled = True
+        session.config.target_language = "ja"
+        session._translator = _EmptyTranslator()
+
+        # Partial with empty translation -> only typing indicator, no bare source sent
+        await session._process_utterance("测试中", False, {"language": "zh"}, session._session_generation)
+        assert sent_texts == []
+        assert True in typing_calls
+
+        # Final with failed/empty translation -> falls back to source so sentence isn't lost
+        await session._process_utterance("测试完毕", True, {"language": "zh"}, session._session_generation)
+        assert sent_texts == [("测试完毕", False)]
+    finally:
+        mgr.send_text_sync = orig_send
+        mgr.set_typing_sync = orig_typing
 
 
 def test_osc_manager_multi_mute_listeners():
@@ -358,7 +408,12 @@ def test_osc_manager_multi_mute_listeners():
 # ── 6. WebServer New Routes (/settings, /open-settings, /speak/*) ────
 
 @pytest.mark.asyncio
-async def test_web_server_speak_and_settings_routes():
+async def test_web_server_speak_and_settings_routes(monkeypatch):
+    from realtime_subtitle.web import web_server as web_server_mod
+
+    monkeypatch.setattr(web_server_mod.local_store, "load", lambda: {})
+    monkeypatch.setattr(web_server_mod.local_store, "merge", lambda updates=None, removals=None: {})
+
     dummy_session = MagicMock()
     dummy_session.is_paused = False
     dummy_session.get_translation_target_lang.return_value = "zh"
@@ -373,6 +428,7 @@ async def test_web_server_speak_and_settings_routes():
     }
 
     ws_srv = WebServer(dummy_session, MagicMock())
+    ws_srv.feature_packs["vrchat"] = True
     opened_sections = []
     ws_srv.set_open_settings_callback(lambda sec: (opened_sections.append(sec) or True))
     app = ws_srv.create_app()
@@ -390,6 +446,17 @@ async def test_web_server_speak_and_settings_routes():
         assert patched["config"]["asr_provider"] == "local"
         assert patched["config"]["target_language"] == "ko"
         assert patched["config"]["effective_translation_backend"] == "local"
+
+        # Independent persistent listen_enabled switch + 409 on /resume when both switches are off
+        r_listen_off = await client.post("/listen/enabled", json={"enabled": False})
+        assert r_listen_off.status == 200
+        assert (await r_listen_off.json())["enabled"] is False
+        r_resume_blocked = await client.post("/resume")
+        assert r_resume_blocked.status == 409
+
+        r_listen_on = await client.post("/listen/enabled", json={"enabled": True})
+        assert r_listen_on.status == 200
+        assert (await r_listen_on.json())["enabled"] is True
 
         r_lang = await client.post("/speak/target-language", json={"target_language": "en"})
         assert r_lang.status == 200

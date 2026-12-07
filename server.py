@@ -1170,12 +1170,9 @@ def main():
 
     # 原生字幕悬浮窗始终走本地回环地址连接，避免依赖 LAN host 解析。
     web_server.overlay_manager = OverlayManager(f"http://127.0.0.1:{actual_port}", web_server=web_server, channel="listen")
-    web_server.speak_overlay_manager = OverlayManager(f"http://127.0.0.1:{actual_port}", web_server=web_server, channel="speak")
     if VrOverlayManager.available():
         web_server.vr_overlay_manager = VrOverlayManager(
             f"http://127.0.0.1:{actual_port}", web_server=web_server, channel="listen")
-        web_server.speak_vr_overlay_manager = VrOverlayManager(
-            f"http://127.0.0.1:{actual_port}", web_server=web_server, channel="speak")
 
     debug = bool(args.debug)
 

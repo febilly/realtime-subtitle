@@ -1,59 +1,55 @@
 const { JSDOM } = require('jsdom');
 const SettingsUI = require('../../static/js/settings-ui.js');
 const AudioSourceUI = require('../../static/js/audio-source-ui.js');
+const LanguageCatalog = require('../../static/js/language-catalog.js');
+const LanguageUI = require('../../static/js/language-ui.js');
 const SpeakUI = require('../../static/js/speak-ui.js');
+const TokenStream = require('../../static/js/token-stream.js');
+const Segmentation = require('../../static/js/segmentation.js');
+const RenderModel = require('../../static/js/render-model.js');
+const RenderHtml = require('../../static/js/render-html.js');
+const RefineState = require('../../static/js/refine-state.js');
+const SubtitleSession = require('../../static/js/subtitle-session.js');
+const SubtitleRenderer = require('../../static/js/subtitle-renderer.js');
 
 function buildSpeakDom() {
-    return new JSDOM(`
-        <div id="subtitleContainer"><div class="empty-state">Waiting</div></div>
-        <button id="speakButton" type="button"><span class="source-status-dot"></span></button>
-        <section id="speakBar" hidden>
-            <div class="speak-bar-header">
-                <span class="speak-bar-status-dot"></span>
-                <span id="speakBarStatusText"></span>
-                <span class="speak-meter">
-                    <span class="speak-meter-bar"></span>
-                    <span class="speak-meter-bar"></span>
-                    <span class="speak-meter-bar"></span>
-                </span>
-                <span class="speak-bar-timer" hidden></span>
-                <button id="speakBarSettingsButton" type="button"></button>
-                <button id="speakBarCollapseButton" type="button"></button>
-            </div>
-            <div id="speakBarBody">
-                <div id="speakBarSource"></div>
-                <div id="speakBarTranslation"></div>
-                <span id="speakBarOscBadge" hidden></span>
-                <div id="speakQuickLangs"></div>
-            </div>
-        </section>
-    `, { url: 'http://localhost' });
+    return new JSDOM(`<!doctype html><html><body>
+        <div id="subtitleContainer">
+            <div class="empty-state">Waiting...</div>
+        </div>
+        <button id="speakBar" class="speak-bar" type="button" hidden>
+            <span class="speak-bar-status-dot"></span>
+            <span id="speakBarStatusText"></span>
+        </button>
+        <button id="audioSourceButton" type="button"></button>
+        <button id="speakButton" type="button"></button>
+    </body></html>`, { url: 'http://127.0.0.1:8080/' });
 }
 
-describe('SpeakUI popover and bottom speak bar', () => {
-    it('renders Yakutan simple mode popover, toggles Speak, and jumps to more settings', async () => {
+describe('SpeakUI single-line status bar and symmetric popover', () => {
+    it('renders symmetric popover with starred pickers, toggles Speak, applies changes, and opens more settings', async () => {
         const dom = buildSpeakDom();
         const { document } = dom.window;
         let currentCfg = {
             enabled: false,
             asr_provider: 'qwen',
-            local_translation_model: 'local',
             mode: 'translate',
             microphone_device_id: '',
             target_language: 'ja',
-            secondary_target_language: '',
-            fallback_language: 'en',
-            smart_target_primary: false,
-            quick_languages: ['ja', 'en', 'ko', 'zh'],
+            fallback_language: '',
         };
-        const fetchMock = vi.fn(async (url, init = {}) => {
+        const fetchMock = vi.fn(async (url, init) => {
             if (url === '/microphones') {
-                return { ok: true, json: async () => ({ available: true, default: { id: 'm1', name: 'Mic 1' }, devices: [{ id: 'm1', name: 'Mic 1' }] }) };
+                return {
+                    ok: true,
+                    json: async () => ({
+                        available: true,
+                        default: { id: 'mic-0', name: 'Default Mic' },
+                        devices: [{ id: 'mic-1', name: 'USB Mic' }],
+                    }),
+                };
             }
-            if (url === '/speak/config' && init.method === 'POST') {
-                currentCfg = { ...currentCfg, ...JSON.parse(init.body) };
-            }
-            if (url === '/speak/target-language' && init.method === 'POST') {
+            if (url === '/speak/config' && init?.method === 'POST') {
                 currentCfg = { ...currentCfg, ...JSON.parse(init.body) };
             }
             return {
@@ -62,11 +58,21 @@ describe('SpeakUI popover and bottom speak bar', () => {
                     status: 'ok',
                     config: currentCfg,
                     status_info: {},
-                    env: { dashscope_env_present: false, deepseek_env_present: false },
+                    env: { dashscope_env_present: false, llm_env_present: false },
                 }),
             };
         });
+        const catalog = LanguageCatalog.create();
+        const languageUi = LanguageUI.create({
+            document,
+            window: dom.window,
+            storage: dom.window.localStorage,
+            t: (key) => key,
+            catalog,
+            getState: () => ({ currentTranslationTargetLang: 'zh', defaultTranslationTargetLang: 'zh' }),
+        });
         const onMore = vi.fn();
+        const onSpeakUpdate = vi.fn();
         const speakUi = SpeakUI.create({
             document,
             window: dom.window,
@@ -74,33 +80,37 @@ describe('SpeakUI popover and bottom speak bar', () => {
             storage: dom.window.localStorage,
             t: (key) => key,
             settingsUI: SettingsUI,
+            languageUI: languageUi,
             button: document.getElementById('speakButton'),
             speakBar: document.getElementById('speakBar'),
-            subtitleContainer: document.getElementById('subtitleContainer'),
             onOpenMoreSettings: onMore,
+            onSpeakUpdate,
         });
         speakUi.init();
 
         await speakUi.showPopover();
         expect(speakUi.isOpen()).toBe(true);
         expect(document.getElementById('speakMasterToggle')).not.toBeNull();
+        expect(document.getElementById('applySpeakSettings')).not.toBeNull();
         expect(document.querySelector('.speak-env-warning')).not.toBeNull();
 
-        // Click master switch to enable Speak
+        // Click master switch to enable Speak -> single-line status bar appears
         document.getElementById('speakMasterToggle').click();
         await new Promise((r) => setTimeout(r, 0));
         expect(currentCfg.enabled).toBe(true);
         expect(document.getElementById('speakBar').hidden).toBe(false);
 
-        // Quick target language chip switches via /speak/target-language
-        const enChip = document.querySelector('.speak-lang-chip[data-lang="en"]');
-        expect(enChip).not.toBeNull();
-        enChip.click();
-        await new Promise((r) => setTimeout(r, 0));
-        expect(fetchMock).toHaveBeenCalledWith(
-            '/speak/target-language',
-            expect.objectContaining({ method: 'POST' }),
-        );
+        // Speak update forwards to unified subtitle pipeline callback
+        speakUi.handleWsFrame({
+            type: 'speak_update',
+            utterance_id: 'spk-1',
+            source: '你好',
+            translation: 'こんにちは',
+            source_language: 'zh',
+            target_language: 'ja',
+            is_final: true,
+        });
+        expect(onSpeakUpdate).toHaveBeenCalledTimes(1);
 
         // "More settings ->" opens settings on the 'speak' tab
         document.getElementById('speakMoreSettingsButton').click();
@@ -109,73 +119,119 @@ describe('SpeakUI popover and bottom speak bar', () => {
         dom.window.close();
     });
 
-    it('updates speak bar and inline self timeline on speak_update WebSocket frames', () => {
+    it('renders own speech via unified SubtitleSession/SubtitleRenderer without greying out in hybrid mode', () => {
         const dom = buildSpeakDom();
         const { document } = dom.window;
-        const speakUi = SpeakUI.create({
+        const container = document.getElementById('subtitleContainer');
+        const session = SubtitleSession.create({
+            TokenStream,
+            RenderModel,
+            RefineState,
+            translationUiMode: 'hybrid',
+        });
+        session.noteHybridBoundary();
+        const renderer = SubtitleRenderer.create({
             document,
-            window: dom.window,
-            fetch: vi.fn(),
-            storage: dom.window.localStorage,
-            t: (key) => key,
-            settingsUI: SettingsUI,
-            button: document.getElementById('speakButton'),
-            speakBar: document.getElementById('speakBar'),
-            subtitleContainer: document.getElementById('subtitleContainer'),
+            container,
+            session,
+            scroll: { capture: () => ({}), restoreAfterEmpty: () => {}, completeRender: () => {}, reset: () => {} },
+            furiganaService: { getCached: () => undefined, request: () => {}, clearPending: () => {} },
+            RenderModel,
+            RenderHtml,
+            Segmentation,
+            t: (key) => (key === 'speak_me_badge' ? '我' : key),
+            escapeHtml: (s) => String(s),
+            getViewState: () => ({
+                displayMode: 'both',
+                translationUiMode: 'hybrid',
+                translateMode: true,
+                speakerDiarizationEnabled: true,
+                hideSpeakerLabels: false,
+                flowDirection: 'up',
+            }),
         });
-        speakUi.init();
 
-        speakUi.handleWsFrame({
-            type: 'speak_update',
-            utterance_id: 'spk-1',
-            source: '你好',
-            translation: 'こんにちは',
+        session.applySpeakUpdate({
+            utterance_id: 'spk-99',
+            source: '好呀，我马上过去！',
+            source_language: 'zh',
+            translation: 'いいですね、すぐ行きます！',
+            target_language: 'ja',
             is_final: true,
-            sent_to_osc: true,
         });
+        renderer.render();
 
-        expect(document.getElementById('speakBar').hidden).toBe(false);
-        expect(document.getElementById('speakBarSource').textContent).toBe('你好');
-        expect(document.getElementById('speakBarTranslation').textContent).toBe('こんにちは');
-        const bubble = document.querySelector('.speak-timeline-entry[data-utterance-id="spk-1"]');
-        expect(bubble).not.toBeNull();
-        expect(bubble.querySelector('.speak-timeline-translation').textContent).toBe('こんにちは');
+        const selfBadge = container.querySelector('.speaker-label.speaker-self');
+        expect(selfBadge).not.toBeNull();
+        expect(selfBadge.textContent).toBe('我');
+        expect(container.textContent).toContain('好呀，我马上过去！');
+        expect(container.textContent).toContain('いいですね、すぐ行きます！');
+        // Finalized own speech is NOT greyed out by Listen's hybrid interim class
+        expect(container.querySelector('.subtitle-line--stt-interim')).toBeNull();
         dom.window.close();
     });
 });
 
-describe('AudioSourceUI listenOnly mode', () => {
-    it('hides microphone section and renders top Listen switch + More settings link', async () => {
-        const dom = new JSDOM('<button id="audio"></button>', { url: 'http://localhost' });
+describe('AudioSourceUI merged listen popover', () => {
+    it('renders Listen switch, merged translation section, Listen OSC switch, and More settings link', async () => {
+        const dom = buildSpeakDom();
         const { document } = dom.window;
-        const fetchMock = vi.fn(async (url) => {
-            if (url === '/audio-source') {
-                return { ok: true, json: async () => ({ source: 'system', settings: { desktop_enabled: true, microphone_enabled: false, desktop_mode: 'output', output_device_id: '', microphone_device_id: '', window: null, remember: false } }) };
-            }
-            if (url === '/audio-windows') return { ok: true, json: async () => ({ available: true, windows: [] }) };
-            return { ok: true, json: async () => ({ available: true, devices: [] }) };
-        });
         const onToggleListen = vi.fn();
-        const onOpenMore = vi.fn();
+        const onMore = vi.fn();
+        const setOsc = vi.fn();
+        const catalog = LanguageCatalog.create();
+        const languageUi = LanguageUI.create({
+            document,
+            window: dom.window,
+            storage: dom.window.localStorage,
+            t: (key) => key,
+            catalog,
+            getState: () => ({ currentTranslationTargetLang: 'zh', defaultTranslationTargetLang: 'zh', twoWaySupported: true }),
+        });
         const ui = AudioSourceUI.create({
             document,
             window: dom.window,
-            fetch: fetchMock,
+            t: (key) => key,
             settingsUI: SettingsUI,
-            t: (k) => k,
-            button: document.getElementById('audio'),
+            languageUI: languageUi,
+            getLanguageState: () => ({ translationDisabled: false, twoWaySupported: true, defaultTranslationTargetLang: 'zh' }),
+            getOscEnabled: () => false,
+            setOscEnabled: setOsc,
+            button: document.getElementById('audioSourceButton'),
             listenOnly: true,
+            isVrchatPackEnabled: () => true,
             isListenActive: () => true,
             onToggleListen,
-            onOpenMoreSettings: onOpenMore,
+            onOpenMoreSettings: onMore,
+            fetch: async (url) => {
+                if (url === '/audio-source') {
+                    return {
+                        ok: true,
+                        json: async () => ({
+                            status: 'ok',
+                            source: 'system',
+                            settings: {
+                                desktop_enabled: true, microphone_enabled: false, desktop_mode: 'output',
+                                output_device_id: '', microphone_device_id: '', window: null, remember: false,
+                            },
+                        }),
+                    };
+                }
+                return { ok: true, json: async () => ({ available: true, devices: [], windows: [] }) };
+            },
         });
+
         await ui.show();
         expect(document.getElementById('listenMasterToggle')).not.toBeNull();
         expect(document.getElementById('audio-microphone_enabled')).toBeNull();
+        expect(document.querySelector('.listen-lang-section')).not.toBeNull();
+        expect(document.getElementById('listenOscPopoverToggle')).not.toBeNull();
+        expect(document.getElementById('listenMoreSettingsButton')).not.toBeNull();
+
         document.getElementById('listenMasterToggle').click();
         expect(onToggleListen).toHaveBeenCalledWith(false);
         document.getElementById('listenMoreSettingsButton').click();
-        expect(onOpenMore).toHaveBeenCalledWith('listen');
+        expect(onMore).toHaveBeenCalledWith('listen');
         dom.window.close();
     });
 });

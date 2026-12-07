@@ -83,8 +83,41 @@
             return selectMenu;
         }
 
+        function pickerLanguages(picker) {
+            if (picker && Array.isArray(picker._customLanguages) && picker._customLanguages.length > 0) {
+                return picker._customLanguages;
+            }
+            return languages();
+        }
+
+        function formatLangOptionLabel(lang) {
+            if (!lang) return '';
+            if (lang.en && lang.native && lang.native !== lang.en) {
+                return `${lang.en} - ${lang.native}`;
+            }
+            return lang.en || lang.native || lang.code;
+        }
+
         function setPickerValue(picker, code) {
             if (!picker) return;
+            const raw = code === null || code === undefined ? '' : String(code);
+            if (picker._emptyOption && raw === String(picker._emptyOption.value)) {
+                picker.dataset.value = raw;
+                const label = picker.querySelector('.custom-select-label');
+                if (label) label.textContent = picker._emptyOption.label;
+                return;
+            }
+            const list = pickerLanguages(picker);
+            if (picker._customLanguages) {
+                const match = list.find((item) => String(item.code).toLowerCase() === raw.toLowerCase())
+                    || list.find((item) => String(item.code).toLowerCase() === String(picker.dataset.fallback || '').toLowerCase())
+                    || list[0];
+                const resolved = match ? match.code : raw;
+                picker.dataset.value = resolved;
+                const label = picker.querySelector('.custom-select-label');
+                if (label) label.textContent = match ? formatLangOptionLabel(match) : resolved;
+                return;
+            }
             const selected = coerceSupportedLanguageCode(code, picker.dataset.fallback || 'en');
             picker.dataset.value = selected;
             const label = picker.querySelector('.custom-select-label');
@@ -144,8 +177,16 @@
                 state.backendTargetLang2,
             ].filter(Boolean).map((code) => String(code).toLowerCase());
             for (const code of current) if (!favorites.includes(code)) favorites.push(code);
-            for (const seed of ['zh-hans', 'zh', 'en', 'ja', 'ko']) {
-                if (!favorites.includes(seed) && languages().some((lang) => String(lang.code).toLowerCase() === seed)) {
+            const list = languages();
+            const hasChinese = favorites.some((code) => code === 'zh' || code === 'zh-hans');
+            if (!hasChinese) {
+                const zhSeed = list.some((lang) => String(lang.code).toLowerCase() === 'zh')
+                    ? 'zh'
+                    : (list.some((lang) => String(lang.code).toLowerCase() === 'zh-hans') ? 'zh-hans' : null);
+                if (zhSeed) favorites.push(zhSeed);
+            }
+            for (const seed of ['en', 'ja', 'ko']) {
+                if (!favorites.includes(seed) && list.some((lang) => String(lang.code).toLowerCase() === seed)) {
                     favorites.push(seed);
                 }
             }
@@ -189,7 +230,7 @@
         }
 
         function createOptionRow(lang, picker, section = 'all') {
-            const selected = lang.code === picker.value;
+            const selected = String(lang.code).toLowerCase() === String(picker.value || '').toLowerCase();
             const favorited = getFavoriteLanguages().includes(String(lang.code).toLowerCase());
             const option = documentRef.createElement('div');
             option.className = 'custom-select-option';
@@ -201,7 +242,9 @@
             selectButton.classList.toggle('selected', selected);
             selectButton.setAttribute('role', 'option');
             selectButton.setAttribute('aria-selected', selected ? 'true' : 'false');
-            selectButton.textContent = `${lang.en} - ${lang.native}`;
+            selectButton.textContent = picker._customLanguages
+                ? formatLangOptionLabel(lang)
+                : `${lang.en} - ${lang.native}`;
             selectButton.addEventListener('click', () => {
                 setPickerValue(picker, lang.code);
                 closeSelectMenu();
@@ -223,8 +266,32 @@
         function renderSelectMenu(picker) {
             const menu = ensureSelectMenu();
             menu.innerHTML = '';
+            const list = pickerLanguages(picker);
+            if (picker && picker._emptyOption) {
+                const emptyVal = String(picker._emptyOption.value);
+                const isSel = String(picker.value || '') === emptyVal;
+                const row = documentRef.createElement('div');
+                row.className = 'custom-select-option custom-select-option--special';
+                const btn = documentRef.createElement('button');
+                btn.type = 'button';
+                btn.className = 'custom-select-option-btn';
+                btn.classList.toggle('selected', isSel);
+                btn.setAttribute('role', 'option');
+                btn.setAttribute('aria-selected', isSel ? 'true' : 'false');
+                btn.textContent = picker._emptyOption.label;
+                btn.addEventListener('click', () => {
+                    setPickerValue(picker, emptyVal);
+                    closeSelectMenu();
+                    picker.dispatchEvent(new windowRef.Event('change'));
+                });
+                row.appendChild(btn);
+                menu.appendChild(row);
+                const sep = documentRef.createElement('div');
+                sep.className = 'custom-select-divider';
+                menu.appendChild(sep);
+            }
             const favoriteCodes = getFavoriteLanguages();
-            const favoriteLanguages = languages().filter(
+            const favoriteLanguages = list.filter(
                 (lang) => favoriteCodes.includes(String(lang.code).toLowerCase()),
             );
             if (favoriteLanguages.length) {
@@ -241,7 +308,7 @@
                 allHeader.textContent = t('all_languages_section_title');
                 menu.appendChild(allHeader);
             }
-            languages().forEach((lang) => menu.appendChild(createOptionRow(lang, picker, 'all')));
+            list.forEach((lang) => menu.appendChild(createOptionRow(lang, picker, 'all')));
         }
 
         function openSelectMenu(picker) {
@@ -270,10 +337,16 @@
             }
         }
 
-        function buildPicker(selectedCode, fallbackCode = 'en') {
+        function buildPicker(selectedCode, fallbackCode = 'en', pickerOpts = {}) {
             const picker = documentRef.createElement('div');
             picker.className = 'custom-select';
             picker.dataset.fallback = fallbackCode;
+            if (Array.isArray(pickerOpts.customLanguages) && pickerOpts.customLanguages.length > 0) {
+                picker._customLanguages = pickerOpts.customLanguages;
+            }
+            if (pickerOpts.emptyOption) {
+                picker._emptyOption = pickerOpts.emptyOption;
+            }
             Object.defineProperty(picker, 'value', {
                 get: () => picker.dataset.value || '',
                 set: (value) => setPickerValue(picker, value),

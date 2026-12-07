@@ -602,3 +602,218 @@ body {
     background: rgba(148, 163, 184, 0.35);
     border-radius: 3px;
 }
+
+/* ── Shared starred language pickers inside Settings ── */
+.lang-picker-host {
+    min-width: 210px;
+    max-width: 280px;
+}
+
+.custom-select {
+    position: relative;
+    width: 100%;
+}
+
+.custom-select-button {
+    width: 100%;
+    min-height: 34px;
+    padding: 6px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--input-bg);
+    color: var(--text);
+    font-family: inherit;
+    font-size: 13px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    cursor: pointer;
+    text-align: left;
+}
+
+.custom-select-button:hover {
+    border-color: var(--accent);
+}
+
+.custom-select-label {
+    flex: 1;
+    min-width: 0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.custom-select-chevron {
+    width: 7px;
+    height: 7px;
+    border-right: 1.8px solid var(--muted);
+    border-bottom: 1.8px solid var(--muted);
+    transform: rotate(45deg) translateY(-1px);
+    flex-shrink: 0;
+}
+
+.custom-select-menu {
+    position: fixed;
+    z-index: 2000;
+    background: #ffffff;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 6px;
+    overflow-y: auto;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28);
+}
+
+body.dark-theme .custom-select-menu {
+    background: #1e2030;
+    border-color: rgba(255, 255, 255, 0.14);
+}
+
+.custom-select-section-title {
+    font-size: 11px;
+    font-weight: 700;
+    color: var(--muted);
+    padding: 4px 8px 3px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+}
+
+.custom-select-divider {
+    height: 1px;
+    background: var(--border);
+    margin: 5px 4px;
+}
+
+.custom-select-option {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+}
+
+.custom-select-option-btn {
+    flex: 1;
+    min-width: 0;
+    border: none;
+    background: transparent;
+    color: var(--text);
+    font-family: inherit;
+    font-size: 12.5px;
+    padding: 6px 8px;
+    border-radius: 6px;
+    cursor: pointer;
+    text-align: left;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.custom-select-option-btn:hover {
+    background: rgba(127, 127, 160, 0.14);
+}
+
+.custom-select-option-btn.selected {
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-weight: 600;
+}
+
+.lang-favorite-btn {
+    width: 26px;
+    height: 26px;
+    border: none;
+    background: transparent;
+    color: var(--muted);
+    cursor: pointer;
+    border-radius: 6px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+}
+
+.lang-favorite-btn:hover {
+    background: rgba(127, 127, 160, 0.14);
+    color: #f59e0b;
+}
+
+.lang-favorite-btn svg {
+    width: 14px;
+    height: 14px;
+}
+
+/* ── Local model download modal ── */
+.modal-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 3000;
+    background: rgba(9, 11, 20, 0.72);
+    backdrop-filter: blur(4px);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+}
+
+.modal-backdrop[hidden] {
+    display: none !important;
+}
+
+.modal-dialog {
+    width: min(420px, 100%);
+    background: #ffffff;
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 20px;
+    box-shadow: 0 24px 56px rgba(0, 0, 0, 0.45);
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+}
+
+body.dark-theme .modal-dialog {
+    background: #1e2030;
+    border-color: rgba(255, 255, 255, 0.14);
+}
+
+.modal-title {
+    font-size: 16px;
+    font-weight: 700;
+}
+
+.modal-body {
+    font-size: 13px;
+    color: var(--muted);
+    line-height: 1.5;
+}
+
+.modal-progress {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.modal-progress-bar {
+    width: 100%;
+    height: 7px;
+    border-radius: 999px;
+    background: var(--input-bg);
+    overflow: hidden;
+}
+
+.modal-progress-fill {
+    height: 100%;
+    width: 0%;
+    background: var(--accent);
+    transition: width 0.25s ease;
+}
+
+.modal-progress-text {
+    font-size: 12px;
+    color: var(--muted);
+}
+
+.modal-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+}

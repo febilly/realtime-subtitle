@@ -15,11 +15,7 @@ DASHSCOPE_RECOGNITION_URL_CN = "wss://dashscope.aliyuncs.com/api-ws/v1/inference
 DASHSCOPE_RECOGNITION_URL_INTL = "wss://dashscope-intl.aliyuncs.com/api-ws/v1/inference"
 QWEN_AUDIO3_MODEL = "qwen-audio-3.1-asr-flash-streaming"
 
-DEFAULT_DEEPSEEK_BASE_URL = "https://api.deepseek.com/v1"
-DEFAULT_DEEPSEEK_MODEL = "deepseek-chat"
-
 VALID_ASR_PROVIDERS = ("qwen", "local")
-VALID_LOCAL_TRANSLATION_MODELS = ("local", "cloud")
 VALID_MODES = ("translate", "asr_only")
 VALID_FORMALITIES = ("low", "medium", "high")
 
@@ -132,46 +128,63 @@ def resolve_dashscope_api_key() -> str:
 
 
 def resolve_dashscope_ws_url(use_international: bool = False) -> str:
-    custom = os.environ.get("DASHSCOPE_RECOGNITION_URL", "").strip()
+    custom = (
+        os.environ.get("SPEAK_DASHSCOPE_WS_URL", "").strip()
+        or os.environ.get("DASHSCOPE_RECOGNITION_URL", "").strip()
+    )
     if custom:
         return custom
-    env_intl = os.environ.get("DASHSCOPE_USE_INTERNATIONAL", "").strip().lower() in ("1", "true", "yes", "on")
+    region = os.environ.get("DASHSCOPE_REGION", "").strip().lower()
+    env_intl = (
+        region in ("intl", "international", "sg", "singapore")
+        or os.environ.get("DASHSCOPE_USE_INTERNATIONAL", "").strip().lower() in ("1", "true", "yes", "on")
+    )
     return DASHSCOPE_RECOGNITION_URL_INTL if (use_international or env_intl) else DASHSCOPE_RECOGNITION_URL_CN
 
 
 def resolve_dashscope_model() -> str:
-    return os.environ.get("QWEN_AUDIO3_ASR_MODEL", "").strip() or QWEN_AUDIO3_MODEL
+    return (
+        os.environ.get("SPEAK_QWEN_ASR_MODEL", "").strip()
+        or os.environ.get("QWEN_AUDIO3_ASR_MODEL", "").strip()
+        or QWEN_AUDIO3_MODEL
+    )
 
 
-def resolve_speak_cloud_llm_config() -> Dict[str, str]:
-    """Resolve cloud translation config for Speak (DeepSeek first, then LLM_*)."""
-    deepseek_key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
-    if deepseek_key:
-        base_url = os.environ.get("DEEPSEEK_BASE_URL", "").strip() or DEFAULT_DEEPSEEK_BASE_URL
-        model = os.environ.get("DEEPSEEK_MODEL", "").strip() or DEFAULT_DEEPSEEK_MODEL
-        return {
-            "api_key": deepseek_key,
-            "base_url": base_url,
-            "model": model,
-            "source": "DEEPSEEK_API_KEY",
-        }
+def _parse_json_dict_env(name: str) -> Optional[Dict[str, Any]]:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return None
+    try:
+        import json
 
-    llm_key = os.environ.get("LLM_API_KEY", "").strip()
-    if llm_key:
-        base_url = os.environ.get("LLM_BASE_URL", "").strip() or DEFAULT_DEEPSEEK_BASE_URL
-        model = os.environ.get("LLM_MODEL", "").strip() or DEFAULT_DEEPSEEK_MODEL
-        return {
-            "api_key": llm_key,
-            "base_url": base_url,
-            "model": model,
-            "source": "LLM_API_KEY",
-        }
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else None
+    except Exception:
+        return None
 
+
+def resolve_speak_cloud_llm_config() -> Dict[str, Any]:
+    """Resolve cloud translation config directly from existing LLM_* settings."""
+    raw_keys = os.environ.get("LLM_API_KEY", "")
+    keys = [
+        p.strip()
+        for p in raw_keys.split(",")
+        if p.strip() and p.strip() != "LLM_API_KEY"
+    ]
+    api_key = keys[0] if keys else ""
+    base_url = os.environ.get("LLM_BASE_URL", "").strip()
+    model = os.environ.get("LLM_MODEL", "").strip()
+    extra_headers = _parse_json_dict_env("LLM_REQUEST_HEADERS")
+    extra_json = _parse_json_dict_env("LLM_REQUEST_JSON")
+    ready = bool(api_key and base_url and model)
     return {
-        "api_key": "",
-        "base_url": os.environ.get("DEEPSEEK_BASE_URL", "").strip() or DEFAULT_DEEPSEEK_BASE_URL,
-        "model": os.environ.get("DEEPSEEK_MODEL", "").strip() or DEFAULT_DEEPSEEK_MODEL,
-        "source": "",
+        "api_key": api_key,
+        "base_url": base_url,
+        "model": model,
+        "extra_headers": extra_headers,
+        "extra_json": extra_json,
+        "ready": ready,
+        "source": "LLM_API_KEY" if api_key else "",
     }
 
 
@@ -192,9 +205,10 @@ def get_speak_env_status() -> Dict[str, Any]:
         pass
     return {
         "dashscope_env_present": bool(dashscope_key),
-        "deepseek_env_present": bool(llm_cfg["api_key"]),
-        "deepseek_env_source": llm_cfg["source"],
-        "deepseek_model": llm_cfg["model"],
+        "llm_env_present": bool(llm_cfg["ready"]),
+        "llm_api_key_present": bool(llm_cfg["api_key"]),
+        "llm_base_url_present": bool(llm_cfg["base_url"]),
+        "llm_model": llm_cfg["model"],
         "local_asr_ready": local_asr_ready,
         "local_mt_ready": local_mt_ready,
     }
@@ -203,14 +217,13 @@ def get_speak_env_status() -> Dict[str, Any]:
 @dataclass
 class SpeakConfig:
     enabled: bool = False
-    asr_provider: str = "qwen"              # "qwen" | "local"
-    local_translation_model: str = "local"  # "local" | "cloud" (only when asr_provider == "local")
+    asr_provider: str = "qwen"              # "qwen" | "local" (local = pure local ASR + local MT)
     mode: str = "translate"                 # "translate" | "asr_only"
     microphone_device_id: str = ""
     source_language: str = "auto"
     target_language: str = "ja"
     secondary_target_language: str = ""
-    fallback_language: str = "en"
+    fallback_language: str = ""             # "" = do not translate when speaking target language
     smart_target_primary: bool = False
     smart_target_secondary: bool = False
     show_original_in_chatbox: bool = False
@@ -223,19 +236,16 @@ class SpeakConfig:
     formality: str = "medium"
     hotwords: str = ""
     use_international_endpoint: bool = False
-    quick_languages: List[str] = field(default_factory=lambda: ["ja", "en", "ko", "zh"])
 
     def effective_translation_backend(self) -> str:
         """Return effective translation backend: 'none' | 'cloud' | 'local'.
 
-        Qwen ASR + Local MT is intentionally not offered: Qwen ASR always pairs
-        with cloud DeepSeek streaming translation.
+        Qwen (cloud) pairs with existing cloud LLM_* settings;
+        Local is pure local (shared Qwen3-ASR + shared Hy-MT weights).
         """
         if self.mode == "asr_only":
             return "none"
-        if self.asr_provider == "qwen":
-            return "cloud"
-        return "cloud" if self.local_translation_model == "cloud" else "local"
+        return "local" if self.asr_provider == "local" else "cloud"
 
     def to_dict(self) -> Dict[str, Any]:
         data = asdict(self)
@@ -249,7 +259,6 @@ class SpeakConfig:
 
         restart_keys = {
             "asr_provider",
-            "local_translation_model",
             "microphone_device_id",
             "use_international_endpoint",
             "source_language",
@@ -264,12 +273,6 @@ class SpeakConfig:
             val = str(patch["asr_provider"] or "").strip().lower()
             if val in VALID_ASR_PROVIDERS and val != self.asr_provider:
                 self.asr_provider = val
-                needs_restart = True
-
-        if "local_translation_model" in patch:
-            val = str(patch["local_translation_model"] or "").strip().lower()
-            if val in VALID_LOCAL_TRANSLATION_MODELS and val != self.local_translation_model:
-                self.local_translation_model = val
                 needs_restart = True
 
         if "mode" in patch:
@@ -343,14 +346,5 @@ class SpeakConfig:
 
         if "hotwords" in patch:
             self.hotwords = normalize_hotwords_text(patch["hotwords"])
-
-        if "quick_languages" in patch and isinstance(patch["quick_languages"], list):
-            cleaned: List[str] = []
-            for item in patch["quick_languages"]:
-                norm = normalize_speak_lang(item, allow_empty=True)
-                if norm and norm not in cleaned:
-                    cleaned.append(norm)
-            if cleaned:
-                self.quick_languages = cleaned[:6]
 
         return needs_restart

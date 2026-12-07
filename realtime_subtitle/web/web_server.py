@@ -297,7 +297,15 @@ class WebServer:
         self._login_states = {}
         from realtime_subtitle.speak import SpeakSession
 
-        self.speak_session = SpeakSession(self.broadcast_to_clients, osc_mgr=osc_manager)
+        self.listen_enabled = str(
+            (stored_settings or {}).get("listenEnabled", "true")
+        ).strip().lower() != "false"
+        self._global_paused = False
+        self.speak_session = SpeakSession(
+            self.broadcast_to_clients,
+            osc_mgr=osc_manager,
+            is_others_sending_osc=self._is_others_sending_osc,
+        )
         raw_speak = stored_settings.get("speakSettings.v1") if isinstance(stored_settings, dict) else None
         if isinstance(raw_speak, str) and raw_speak.strip():
             try:
@@ -312,6 +320,16 @@ class WebServer:
 
     def set_window_on_top_callback(self, callback):
         self.window_on_top_callback = callback
+
+    def _is_others_sending_osc(self) -> bool:
+        """True when Listen is actively sending others' subtitles to VRChat chatbox."""
+        if not self.is_pack_enabled("vrchat"):
+            return False
+        if not self.listen_enabled or self._global_paused:
+            return False
+        if self.session is not None and bool(getattr(self.session, "is_paused", False)):
+            return False
+        return bool(osc_manager.get_enabled())
 
     def set_open_settings_callback(self, callback):
         self.open_settings_callback = callback
@@ -802,7 +820,16 @@ class WebServer:
             await self._refresh_hosted_llm_config()
         payload = {
             "offline_mode": bool(getattr(self, "offline_mode", False)),
-            "recognition_paused": bool(getattr(self.session, "is_paused", False)),
+            "recognition_paused": bool(
+                self._global_paused
+                or (
+                    bool(getattr(self.session, "is_paused", False))
+                    and not bool(getattr(getattr(self, "speak_session", None), "config", None) and self.speak_session.config.enabled)
+                )
+            ),
+            "listen_enabled": bool(self.listen_enabled),
+            "speak_enabled": bool(getattr(self, "speak_session", None) and self.speak_session.config.enabled),
+            "global_paused": bool(self._global_paused),
             "provider": provider,
             "providers": ["soniox", "gemini", "local"],
             "capabilities": capabilities,
@@ -2817,12 +2844,17 @@ class WebServer:
         # pause() -> stop() 会同步 join 会话/音频线程（最长约 4.5s），
         # 移出事件循环避免阻塞其他请求。
         async with self._session_lifecycle_lock():
+            self._global_paused = True
             paused = await asyncio.to_thread(self.session.pause)
+            if getattr(self, "speak_session", None) is not None and self.speak_session.config.enabled:
+                await self.speak_session.set_paused(True)
 
         # 广播暂停状态给所有 WebSocket 客户端
         await self.broadcast_to_clients({
             "type": "recognition_paused",
-            "paused": True
+            "paused": True,
+            "listen_enabled": bool(self.listen_enabled),
+            "speak_enabled": bool(getattr(self, "speak_session", None) and self.speak_session.config.enabled),
         })
 
         if paused:
@@ -2846,15 +2878,39 @@ class WebServer:
                 status=403
             )
 
+        speak_on = bool(getattr(self, "speak_session", None) and self.speak_session.config.enabled)
+        if self.is_pack_enabled("vrchat") and not self.listen_enabled and not speak_on:
+            return web.json_response(
+                {"status": "error", "code": "both_disabled", "message": "Both Listen and Speak switches are off"},
+                status=409,
+            )
+
         print("\n[Server] Received resume request...")
         async with self._session_lifecycle_lock():
+            self._global_paused = False
+            if speak_on:
+                await self.speak_session.set_paused(False)
+
+            # When Listen switch is off (with VRChat pack enabled), keep Listen stopped
+            # and only resume Speak.
+            if self.is_pack_enabled("vrchat") and not self.listen_enabled:
+                await self.broadcast_to_clients({
+                    "type": "recognition_paused",
+                    "paused": False,
+                    "listen_enabled": False,
+                    "speak_enabled": speak_on,
+                })
+                return web.json_response({"status": "ok", "message": "Speak resumed"})
+
             get_api_key = self.get_api_key
 
             if not self.session.is_paused:
                 # 即使已经运行，也确保状态同步
                 await self.broadcast_to_clients({
                     "type": "recognition_paused",
-                    "paused": False
+                    "paused": False,
+                    "listen_enabled": bool(self.listen_enabled),
+                    "speak_enabled": speak_on,
                 })
                 return web.json_response({"status": "ok", "message": "Recognition already running"})
 
@@ -2883,7 +2939,9 @@ class WebServer:
             # 广播恢复状态给所有 WebSocket 客户端
             await self.broadcast_to_clients({
                 "type": "recognition_paused",
-                "paused": False
+                "paused": False,
+                "listen_enabled": bool(self.listen_enabled),
+                "speak_enabled": speak_on,
             })
 
             if resumed:
@@ -2891,6 +2949,54 @@ class WebServer:
 
             # resume 请求失败但仍处于暂停状态，返回错误
             return web.json_response({"status": "error", "message": "Failed to resume recognition"}, status=500)
+
+    async def listen_enabled_get_handler(self, request):
+        return web.json_response({"status": "ok", "enabled": bool(self.listen_enabled)})
+
+    async def listen_enabled_post_handler(self, request):
+        if not self._is_loopback_request(request):
+            return web.json_response({"status": "error", "message": "localhost only"}, status=403)
+        if LOCK_MANUAL_CONTROLS:
+            return web.json_response({"status": "error", "message": "Manual controls are locked"}, status=403)
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = {}
+        enabled = bool(payload.get("enabled")) if isinstance(payload, dict) and "enabled" in payload else (not self.listen_enabled)
+        async with self._session_lifecycle_lock():
+            self.listen_enabled = enabled
+            try:
+                local_store.merge(updates={"listenEnabled": "true" if enabled else "false"})
+            except Exception:
+                pass
+            if not enabled:
+                await asyncio.to_thread(self.session.pause)
+            elif not self._global_paused and getattr(self.session, "is_paused", False):
+                get_api_key = self.get_api_key
+                if callable(get_api_key):
+                    try:
+                        api_key = get_api_key()
+                        loop = asyncio.get_event_loop()
+                        resume_translation = (
+                            self.provider_manager.translation_mode
+                            if self.provider_manager is not None
+                            else (getattr(self.session, "translation", None) or TRANSLATION_MODE)
+                        )
+                        resumed = self.session.resume(
+                            api_key=api_key,
+                            audio_format="pcm_s16le",
+                            translation=resume_translation,
+                            loop=loop,
+                        )
+                        if resumed and self.provider_manager is not None:
+                            await self.provider_manager._sync_ipc(True)
+                    except Exception as err:
+                        logger.warning("Failed to resume listen on toggle: %s", err)
+        await self.broadcast_to_clients({
+            "type": "listen_enabled",
+            "enabled": bool(self.listen_enabled),
+        })
+        return web.json_response({"status": "ok", "enabled": bool(self.listen_enabled)})
 
     async def get_audio_source_handler(self, request):
         """获取当前音频源"""
@@ -4522,6 +4628,8 @@ class WebServer:
         app.router.add_post('/restart', self.restart_handler)
         app.router.add_post('/pause', self.pause_handler)
         app.router.add_post('/resume', self.resume_handler)
+        app.router.add_get('/listen/enabled', self.listen_enabled_get_handler)
+        app.router.add_post('/listen/enabled', self.listen_enabled_post_handler)
         app.router.add_get('/osc-translation', self.osc_translation_get_handler)
         app.router.add_post('/osc-translation', self.osc_translation_set_handler)
         app.router.add_get('/osc-sensitive-filter', self.osc_sensitive_filter_get_handler)

@@ -24,7 +24,13 @@ const SHARED_COPY = {
 };
 const SAME_AS_ENGLISH = {
     zh: { api_key: 'API Key' },
-    es: { error_title: 'Error', provider_local: 'Local', speak_asr_qwen: 'Qwen Audio', speak_formality_high: 'Formal' },
+    es: {
+        error_title: 'Error',
+        provider_local: 'Local',
+        speak_asr_qwen: 'Qwen Audio',
+        speak_formality_high: 'Formal',
+        speak_status_error_fmt: 'Error: {error}',
+    },
     pt: {
         provider_local: 'Local', login_method_status: 'Status', speak_formality_high: 'Formal',
     },

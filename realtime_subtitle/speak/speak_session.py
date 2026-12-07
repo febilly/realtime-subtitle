@@ -133,18 +133,21 @@ class SpeakSession:
         osc_mgr=None,
         endpoint_resolver: Optional[Callable[[str], QwenEndpointInfo]] = None,
         translator_factory: Optional[Callable[[str], SpeakTranslator]] = None,
+        is_others_sending_osc: Optional[Callable[[], bool]] = None,
     ) -> None:
         self._broadcast_callback = broadcast_callback
         self._osc_manager = osc_mgr if osc_mgr is not None else osc_manager
         self._endpoint_resolver = endpoint_resolver
         self._translator_factory = translator_factory
+        self._is_others_sending_osc = is_others_sending_osc
 
         self.config = SpeakConfig()
         self.loop: Optional[asyncio.AbstractEventLoop] = None
         self._lifecycle_lock = asyncio.Lock()
 
         self._running = False
-        self._state = "idle"  # idle | connecting | listening | speaking | muted | error
+        self._paused = False
+        self._state = "idle"  # idle | connecting | listening | speaking | muted | paused | error
         self._error_code = ""
         self._error_message = ""
         self._muted_by_vrchat = False
@@ -161,6 +164,7 @@ class SpeakSession:
 
         self._current_utterance_id: Optional[str] = None
         self._last_partial_source = ""
+        self._last_translated_source = ""
         self._last_partial_translation = ""
         self._last_partial_secondary = ""
         self._last_partial_translate_time = 0.0
@@ -197,6 +201,7 @@ class SpeakSession:
             "side": "speak",
             "enabled": bool(self.config.enabled),
             "running": bool(self._running),
+            "paused": bool(self._paused),
             "state": self._state,
             "asr_provider": self.config.asr_provider,
             "effective_translation_backend": self.config.effective_translation_backend(),
@@ -276,6 +281,26 @@ class SpeakSession:
 
     async def set_target_language(self, lang: str) -> Dict[str, Any]:
         return await self.apply_config({"target_language": lang})
+
+    async def set_paused(self, paused: bool) -> Dict[str, Any]:
+        """Temporarily pause/resume Speak audio input without changing config.enabled."""
+        async with self._lifecycle_lock:
+            self._paused = bool(paused)
+            effective_mute = self._paused or (self.config.follow_vrchat_mute and self._muted_by_vrchat)
+            if self._audio_sink is not None:
+                self._audio_sink.set_muted(effective_mute)
+            if self._running:
+                if self._paused:
+                    self._state = "paused"
+                elif self.config.follow_vrchat_mute and self._muted_by_vrchat:
+                    self._state = "muted"
+                else:
+                    self._state = "listening"
+            await self._broadcast(self.get_status_payload())
+            return self.get_full_state()
+
+    def set_others_sending_osc_checker(self, checker: Optional[Callable[[], bool]]) -> None:
+        self._is_others_sending_osc = checker
 
     async def stop(self) -> None:
         async with self._lifecycle_lock:
@@ -383,10 +408,14 @@ class SpeakSession:
                 self._osc_manager.add_mute_listener(self._on_vrchat_mute_changed)
                 self._mute_listener_registered = True
 
-            # Apply current VRChat mute state immediately if already muted.
+            # Apply current VRChat mute or global pause state immediately.
             current_mute = self._osc_manager.get_last_mute_value()
             if self.config.follow_vrchat_mute and current_mute is True:
                 self._apply_vrchat_mute(True)
+            if self._paused:
+                if self._audio_sink is not None:
+                    self._audio_sink.set_muted(True)
+                self._state = "paused"
 
             self._running = True
             logger.info(
@@ -445,25 +474,29 @@ class SpeakSession:
 
     def _apply_vrchat_mute(self, muted: bool) -> None:
         self._muted_by_vrchat = bool(muted)
+        effective_mute = self._paused or self._muted_by_vrchat
         if self._audio_sink is not None:
-            self._audio_sink.set_muted(muted)
+            self._audio_sink.set_muted(effective_mute)
         asr = self._asr_client
         if asr is not None:
             try:
-                if muted and hasattr(asr, "pause"):
+                if effective_mute and hasattr(asr, "pause"):
                     asr.pause()
-                elif not muted and hasattr(asr, "resume"):
+                elif not effective_mute and hasattr(asr, "resume"):
                     asr.resume()
             except Exception:
                 logger.debug("[Speak] Mute transition error", exc_info=True)
-        self._state = "muted" if muted else "listening"
+        if self._paused:
+            self._state = "paused"
+        else:
+            self._state = "muted" if self._muted_by_vrchat else "listening"
         self._broadcast_async(self.get_status_payload())
 
     # ── Audio level & ASR callbacks ───────────────────────────────────
 
     def _on_mic_level(self, level: float) -> None:
         self._mic_level = level
-        if self._running and not self._muted_by_vrchat:
+        if self._running and not self._muted_by_vrchat and not self._paused:
             self._broadcast_async({
                 "type": "speak_level",
                 "level": round(level, 3),
@@ -472,7 +505,9 @@ class SpeakSession:
     def _on_asr_state_change(self, state: str) -> None:
         if not self._running:
             return
-        if self._muted_by_vrchat:
+        if self._paused:
+            self._state = "paused"
+        elif self._muted_by_vrchat:
             self._state = "muted"
         else:
             self._state = state
@@ -542,21 +577,29 @@ class SpeakSession:
             or detect_simple_language(source_text)
         )
 
-        # Debounce rapid partial translations to avoid flooding DeepSeek / GPU.
+        # Debounce rapid partial translations to avoid flooding the LLM / GPU.
         now = time.monotonic()
         if not is_final:
             if source_text == self._last_partial_source:
                 return
             if now - self._last_partial_translate_time < 0.35 and len(source_text) - len(self._last_partial_source) < 4:
+                # Signal typing in VRChat without prematurely pushing untranslated source.
+                if self.config.mode != "asr_only" and self.config.send_partial_to_chatbox:
+                    try:
+                        self._osc_manager.set_typing_sync(True)
+                    except Exception:
+                        pass
                 await self._emit_update(
                     utterance_id=utterance_id,
                     source=source_text,
                     source_language=detected_lang,
                     translation=self._last_partial_translation,
+                    translated_source=self._last_translated_source,
                     target_language=self.config.target_language,
                     secondary_translation=self._last_partial_secondary,
                     secondary_target_language=self.config.secondary_target_language,
                     is_final=False,
+                    expect_translation=self.config.mode != "asr_only",
                     send_osc=False,
                 )
                 return
@@ -569,6 +612,7 @@ class SpeakSession:
         secondary_target: Optional[str] = None
         translation_text = ""
         secondary_text = ""
+        expect_translation = False
 
         if self.config.mode != "asr_only" and self._translator is not None:
             primary_target, secondary_target = resolve_effective_targets(
@@ -580,6 +624,14 @@ class SpeakSession:
                 smart_secondary=self.config.smart_target_secondary,
                 smart_selector=self._smart_selector,
             )
+            expect_translation = bool(primary_target)
+
+            # While translating a partial utterance with no translation yet, show typing indicator.
+            if expect_translation and not is_final and not self._last_partial_translation:
+                try:
+                    self._osc_manager.set_typing_sync(True)
+                except Exception:
+                    pass
 
             tasks = []
             if primary_target:
@@ -639,12 +691,15 @@ class SpeakSession:
             return
         self._applied_seq = seq
 
+        translated_source = source_text if translation_text else self._last_translated_source
+
         if is_final:
             self._asr_context_lines.append((time.monotonic(), f"自己：{source_text[:380]}"))
             if translation_text:
                 self._context_pairs.append((source_text, translation_text))
             self._current_utterance_id = None
             self._last_partial_source = ""
+            self._last_translated_source = ""
             self._last_partial_translation = ""
             self._last_partial_secondary = ""
             if self._translator is not None:
@@ -654,6 +709,7 @@ class SpeakSession:
         else:
             self._last_partial_source = source_text
             if translation_text:
+                self._last_translated_source = source_text
                 self._last_partial_translation = translation_text
             if secondary_text:
                 self._last_partial_secondary = secondary_text
@@ -663,10 +719,12 @@ class SpeakSession:
             source=source_text,
             source_language=detected_lang,
             translation=translation_text,
+            translated_source=translated_source,
             target_language=primary_target or "",
             secondary_translation=secondary_text,
             secondary_target_language=secondary_target or "",
             is_final=is_final,
+            expect_translation=expect_translation,
             send_osc=is_final or self.config.send_partial_to_chatbox,
         )
 
@@ -680,22 +738,65 @@ class SpeakSession:
             "message": message,
         })
 
+    def _build_chatbox_lines(
+        self,
+        *,
+        source: str,
+        translated_source: str,
+        translation: str,
+        secondary_translation: str,
+        is_final: bool,
+        expect_translation: bool,
+    ) -> List[str]:
+        """Build chatbox lines (one line per language, no parentheses).
+
+        - In translate mode when translation is expected:
+          * Never send bare source text before translation arrives (returns [] so
+            caller only sends VRChat's native typing indicator).
+          * Pair translation strictly with ``translated_source`` (the exact source
+            revision that produced it).
+          * Only fall back to ``source`` on ``is_final`` if translation failed.
+        - In asr_only or same-language "do not translate": send ``[source]``.
+        """
+        if not expect_translation:
+            return [source] if source else []
+
+        lines: List[str] = []
+        if translation:
+            lines.append(translation)
+        if secondary_translation:
+            lines.append(secondary_translation)
+
+        if not lines:
+            # Translation missing: on final fall back to source; on partial wait (typing indicator only).
+            return [source] if (is_final and source) else []
+
+        if self.config.show_original_in_chatbox:
+            matched_source = (translated_source or source).strip()
+            if matched_source:
+                lines.append(matched_source)
+        return lines
+
     def _format_chatbox_text(
         self,
         source: str,
         translation: str,
         secondary_translation: str,
+        *,
+        is_final: bool = True,
+        expect_translation: Optional[bool] = None,
+        translated_source: str = "",
     ) -> str:
-        parts: List[str] = []
-        if translation:
-            parts.append(translation)
-        if secondary_translation:
-            parts.append(secondary_translation)
-        if not parts:
-            return source
-        if self.config.show_original_in_chatbox and source:
-            parts.append(f"({source})")
-        return "\n".join(parts)
+        exp = (self.config.mode != "asr_only") if expect_translation is None else bool(expect_translation)
+        lines = self._build_chatbox_lines(
+            source=source,
+            translated_source=translated_source or source,
+            translation=translation,
+            secondary_translation=secondary_translation,
+            is_final=is_final,
+            expect_translation=exp,
+        )
+        return "\n".join(lines)
 
     async def _emit_update(
         self,
@@ -704,30 +805,59 @@ class SpeakSession:
         source: str,
         source_language: str,
         translation: str,
+        translated_source: str = "",
         target_language: str,
         secondary_translation: str,
         secondary_target_language: str,
         is_final: bool,
+        expect_translation: bool = False,
         send_osc: bool,
     ) -> None:
         sent_to_osc = False
         if send_osc:
-            chatbox_text = self._format_chatbox_text(source, translation, secondary_translation)
-            if chatbox_text:
+            lines = self._build_chatbox_lines(
+                source=source,
+                translated_source=translated_source,
+                translation=translation,
+                secondary_translation=secondary_translation,
+                is_final=is_final,
+                expect_translation=expect_translation,
+            )
+            if lines:
+                combined_with_others = bool(
+                    callable(self._is_others_sending_osc) and self._is_others_sending_osc()
+                )
                 try:
-                    if is_final:
-                        self._osc_manager.add_message_and_send(chatbox_text, ongoing=False, own=True)
+                    if hasattr(self._osc_manager, "add_speak_lines_and_send"):
+                        res = self._osc_manager.add_speak_lines_and_send(
+                            lines,
+                            ongoing=not is_final,
+                            combined_with_others=combined_with_others,
+                            record_history=is_final,
+                        )
+                        sent_to_osc = bool(res)
                     else:
-                        self._osc_manager.send_preview_message_with_history(chatbox_text, ongoing=True, own=True)
-                    sent_to_osc = True
+                        chatbox_text = "\n".join(lines)
+                        if is_final:
+                            self._osc_manager.add_message_and_send(chatbox_text, ongoing=False, own=True)
+                        else:
+                            self._osc_manager.send_preview_message_with_history(chatbox_text, ongoing=True, own=True)
+                        sent_to_osc = True
                 except Exception as exc:
                     logger.warning("[Speak] Failed to send OSC chatbox message: %s", exc)
+            elif not is_final:
+                try:
+                    self._osc_manager.set_typing_sync(True)
+                except Exception:
+                    pass
 
         payload = {
             "type": "speak_update",
             "side": "speak",
+            "is_self": True,
             "utterance_id": utterance_id,
             "source": source,
+            "translated_source": translated_source or source,
             "source_language": source_language,
             "translation": translation,
             "target_language": target_language,

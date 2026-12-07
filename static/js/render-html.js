@@ -411,6 +411,9 @@
         }
 
         function renderSpeakerLabelHtml(speaker) {
+            if (speaker === '__self__') {
+                return `<div class="speaker-label speaker-self">${escape(translate('speak_me_badge'))}</div>`;
+            }
             return `<div class="speaker-label ${getSpeakerClass(speaker)}">${escape(translate('speaker_label', { speaker }))}</div>`;
         }
 

@@ -196,6 +196,7 @@
                 order: Number.isFinite(Number(segment.order)) ? Number(segment.order) : null,
                 revision,
                 is_final: !!segment.is_final,
+                is_self: !!segment.is_self,
                 requires_translation: segment.requires_translation !== false,
             };
         }
@@ -249,7 +250,8 @@
                         // The historical local provider and local IPC both
                         // render as speaker 0. Keep these row snapshots in
                         // that same block when the two protocols coexist.
-                        speaker: '0',
+                        speaker: segment.is_self ? '__self__' : '0',
+                        is_self: !!segment.is_self,
                         language: '',
                         source_language: '',
                         translation_status: 'original',
@@ -312,6 +314,8 @@
             const sourceToken = entry.originalToken;
             sourceToken.text = entry.source;
             sourceToken.is_final = entry.is_final;
+            sourceToken.is_self = !!entry.is_self;
+            sourceToken.speaker = entry.is_self ? '__self__' : '0';
             sourceToken.language = entry.source_language;
             sourceToken.source_language = entry.source_language;
             sourceToken.translation_status = entry.requires_translation ? 'original' : 'none';
@@ -322,6 +326,7 @@
                     entry.translationToken = {
                         text: '',
                         is_final: entry.is_final,
+                        is_self: !!entry.is_self,
                         speaker: sourceToken.speaker,
                         language: entry.target_language,
                         source_language: entry.source_language,
@@ -335,6 +340,8 @@
                 }
                 entry.translationToken.text = entry.translation;
                 entry.translationToken.is_final = entry.is_final;
+                entry.translationToken.is_self = !!entry.is_self;
+                entry.translationToken.speaker = sourceToken.speaker;
                 entry.translationToken.language = entry.target_language;
                 entry.translationToken.source_language = entry.source_language;
                 entry.translationToken.llm_sentence_id = entry.id;
@@ -503,6 +510,47 @@
             );
         }
 
+        const speakOrders = new Map();
+        const speakRevisions = new Map();
+        let speakOrderCounter = 0;
+
+        function applySpeakUpdate(frame = {}) {
+            if (!frame || typeof frame !== 'object') return { changed: false, arrived: false };
+            const source = frame.source === null || frame.source === undefined ? '' : String(frame.source).trim();
+            if (!source) return { changed: false, arrived: false };
+            const uid = String(frame.utterance_id || '').trim() || `spk-${++speakOrderCounter}`;
+            if (!speakOrders.has(uid)) {
+                speakOrderCounter += 1;
+                speakOrders.set(uid, 1000000 + speakOrderCounter);
+            }
+            const nextRev = (speakRevisions.get(uid) || 0) + 1;
+            speakRevisions.set(uid, nextRev);
+            const trParts = [];
+            if (frame.translation && String(frame.translation).trim()) {
+                trParts.push(String(frame.translation).trim());
+            }
+            if (frame.secondary_translation && String(frame.secondary_translation).trim()) {
+                trParts.push(String(frame.secondary_translation).trim());
+            }
+            const combinedTranslation = trParts.join(' · ');
+            const result = applyLocalSegments({
+                local_segments: [{
+                    id: uid,
+                    order: speakOrders.get(uid),
+                    revision: nextRev,
+                    source,
+                    source_language: String(frame.source_language || frame.source_lang || ''),
+                    translation: combinedTranslation,
+                    target_language: String(frame.target_language || frame.target_lang || ''),
+                    is_final: !!frame.is_final,
+                    is_self: true,
+                    requires_translation: combinedTranslation.length > 0,
+                }],
+            });
+            if (result.arrived) lastArrivalKind = 'local';
+            return result;
+        }
+
         function getDebugState() {
             return {
                 allFinalTokens,
@@ -518,6 +566,7 @@
         return {
             applyLlmMode,
             applyRefineResult,
+            applySpeakUpdate,
             applySpecTranslation,
             applyUpdateFrame,
             assignRenderTokenSequences,

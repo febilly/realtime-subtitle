@@ -156,12 +156,16 @@ class DeepSeekStreamingTranslator(SpeakTranslator):
         api_key: Optional[str] = None,
         base_url: Optional[str] = None,
         model: Optional[str] = None,
+        extra_headers: Optional[Dict[str, str]] = None,
+        extra_json: Optional[Dict[str, Any]] = None,
         timeout_seconds: float = 20.0,
     ) -> None:
         cfg = resolve_speak_cloud_llm_config()
         self.api_key = (api_key if api_key is not None else cfg["api_key"]).strip()
         self.base_url = (base_url if base_url is not None else cfg["base_url"]).strip().rstrip("/")
         self.model = (model if model is not None else cfg["model"]).strip()
+        self.extra_headers = extra_headers if extra_headers is not None else cfg.get("extra_headers")
+        self.extra_json = extra_json if extra_json is not None else cfg.get("extra_json")
         self.timeout_seconds = float(timeout_seconds)
         self._session: Optional[aiohttp.ClientSession] = None
 
@@ -224,22 +228,27 @@ class DeepSeekStreamingTranslator(SpeakTranslator):
         return False
 
     async def _call_chat(self, messages: List[Dict[str, str]]) -> str:
-        if not self.api_key:
+        if not self.api_key or not self.base_url or not self.model:
             raise RuntimeError(
-                "DEEPSEEK_API_KEY (or LLM_API_KEY) is not configured in environment variables."
+                "LLM_API_KEY, LLM_BASE_URL, and LLM_MODEL must be configured in environment variables."
             )
         session = await self._get_session()
-        payload = {
+        payload: Dict[str, Any] = {
             "model": self.model,
             "messages": messages,
             "temperature": 0.2,
             "max_tokens": 512,
             "stream": False,
         }
-        headers = {
+        if isinstance(self.extra_json, dict):
+            payload.update(self.extra_json)
+        headers: Dict[str, str] = {
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
         }
+        if isinstance(self.extra_headers, dict):
+            for k, v in self.extra_headers.items():
+                headers[str(k)] = str(v)
         timeout = aiohttp.ClientTimeout(total=self.timeout_seconds)
         async with session.post(
             self._endpoint_url(), json=payload, headers=headers, timeout=timeout

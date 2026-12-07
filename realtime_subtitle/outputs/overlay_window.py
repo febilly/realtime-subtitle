@@ -2475,6 +2475,36 @@ class OverlayWindow(QWidget):
         if ws_client is not None and ws_client.send_json({"type": "feature_used", "feature": feature}):
             reported.add(feature)
 
+    def _apply_speak_update_to_model(self, data: dict):
+        orders = getattr(self, "_speak_orders", None)
+        if orders is None:
+            orders = {}
+            self._speak_orders = orders
+            self._speak_order_seq = 0
+        uid = str(data.get("utterance_id") or "").strip() or f"spk-{self._speak_order_seq}"
+        if uid not in orders:
+            self._speak_order_seq += 1
+            orders[uid] = self._speak_order_seq
+            if len(orders) > 80:
+                oldest = next(iter(orders))
+                orders.pop(oldest, None)
+        translation = str(data.get("translation") or "").strip()
+        secondary = str(data.get("secondary_translation") or "").strip()
+        combined_tr = f"{translation}\n{secondary}" if (translation and secondary) else (translation or secondary)
+        segment = {
+            "id": f"speak:{uid}",
+            "order": orders[uid],
+            "revision": int(time.time() * 1000),
+            "source": str(data.get("source") or ""),
+            "source_language": str(data.get("source_language") or ""),
+            "translation": combined_tr,
+            "target_language": str(data.get("target_language") or ""),
+            "is_final": bool(data.get("is_final")),
+            "requires_translation": bool(combined_tr),
+        }
+        self.model.apply_update({"local_segments": [segment]})
+        self._render()
+
     def _on_message(self, raw: str):
         try:
             data = json.loads(raw)
@@ -2488,6 +2518,8 @@ class OverlayWindow(QWidget):
         elif mtype == "update":
             self.model.apply_update(data)
             self._render()
+        elif mtype == "speak_update":
+            self._apply_speak_update_to_model(data)
         elif mtype == "spec_translation_pending":
             source = (data.get("source") or "").strip()
             if source:
