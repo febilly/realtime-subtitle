@@ -140,9 +140,6 @@
         document.querySelectorAll('.settings-page').forEach((page) => {
             page.classList.toggle('active', page.dataset.page === target);
         });
-        if (window.location.hash !== `#${target}`) {
-            try { history.replaceState(null, '', `#${target}`); } catch (_) {}
-        }
     }
 
     function applyStaticI18n() {
@@ -1174,6 +1171,8 @@
                         $('outputListenVrToggle').checked = !!frame.visible;
                     } else if (frame.type === 'window_on_top') {
                         $('outputAlwaysOnTopToggle').checked = !!frame.on_top;
+                    } else if (frame.type === 'settings_navigate' && frame.section) {
+                        selectSection(frame.section);
                     }
                 } catch (_) {}
             };

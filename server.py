@@ -859,6 +859,9 @@ def main():
     if "--run-vr-overlay" in sys.argv:
         from realtime_subtitle.outputs.vr_overlay import main as vr_overlay_main
         sys.exit(vr_overlay_main())
+    if "--run-settings-window" in sys.argv:
+        from realtime_subtitle.web.settings_window import main as settings_window_main
+        sys.exit(settings_window_main())
 
     # Existing desktop shortcuts follow the currently running downloaded version.
     # This never creates a shortcut; creation remains an explicit post-login choice.
@@ -900,9 +903,7 @@ def main():
     # 创建Web服务器（会在创建session时传入）
     web_server = None
     window = None
-    settings_window = None
     window_title = "Realtime Subtitle"
-    settings_window_title = "Realtime Subtitle - Settings"
     window_commands: queue.SimpleQueue[tuple[str, object] | None] = queue.SimpleQueue()
 
     # broadcast 回调引用 web_server（在 ProviderManager 重建 session 后仍然有效，
@@ -984,9 +985,10 @@ def main():
             SWP_NOSIZE = 0x0001
             SWP_NOMOVE = 0x0002
             SWP_NOACTIVATE = 0x0010
+            SWP_ASYNCWINDOWPOS = 0x4000
 
             insert_after = HWND_TOPMOST if bool(on_top) else HWND_NOTOPMOST
-            flags = SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE
+            flags = SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS
 
             return bool(user32.SetWindowPos(hwnd, insert_after, 0, 0, 0, 0, flags))
         except Exception:
@@ -1004,25 +1006,29 @@ def main():
             return False
 
     def open_settings_window(section: str = "listen") -> bool:
-        """请求打开或聚焦独立设置大窗口。"""
-        if not AUTO_OPEN_WEBVIEW or window is None:
+        """请求打开或聚焦独立设置大窗口（独立子进程，避免阻塞主窗口 GUI 线程）。"""
+        if not AUTO_OPEN_WEBVIEW:
             return False
-        try:
-            window_commands.put_nowait(("open_settings", str(section or "listen")))
-            return True
-        except Exception:
+        mgr = getattr(web_server, "settings_window_manager", None)
+        if mgr is None:
             return False
+        return mgr.open(
+            section=str(section or "listen"),
+            on_top=bool(getattr(web_server, "window_on_top_state", False)),
+            debug=bool(args.debug),
+        )
 
     web_server.set_window_on_top_callback(set_window_on_top)
     web_server.set_open_settings_callback(open_settings_window)
 
     def close_overlay() -> None:
-        """退出前关闭原生字幕悬浮窗子进程，避免遗留孤儿进程。"""
+        """退出前关闭原生字幕悬浮窗与设置子进程，避免遗留孤儿进程。"""
         for name in (
             "overlay_manager",
             "speak_overlay_manager",
             "vr_overlay_manager",
             "speak_vr_overlay_manager",
+            "settings_window_manager",
         ):
             manager = getattr(web_server, name, None)
             if manager is not None:
@@ -1169,6 +1175,13 @@ def main():
     print(f"🚀 Server starting on {bind_host}:{actual_port}")
 
     # 原生字幕悬浮窗始终走本地回环地址连接，避免依赖 LAN host 解析。
+    from realtime_subtitle.web.settings_window import SettingsWindowManager
+
+    web_server.settings_window_manager = SettingsWindowManager(
+        f"http://127.0.0.1:{actual_port}",
+        web_server=web_server,
+        repo_root=os.path.dirname(os.path.abspath(__file__)),
+    )
     web_server.overlay_manager = OverlayManager(f"http://127.0.0.1:{actual_port}", web_server=web_server, channel="listen")
     if VrOverlayManager.available():
         web_server.vr_overlay_manager = VrOverlayManager(
@@ -1309,82 +1322,35 @@ def main():
         window.events.closed += on_closed
 
         def process_window_commands(window_instance):
-            nonlocal settings_window
             last_applied = initial_on_top
-
-            def _apply_on_top(target_win, value: bool) -> bool:
-                try:
-                    target_win.on_top = value
-                    return True
-                except Exception:
-                    return False
-
-            def _open_or_focus_settings(section: str) -> None:
-                nonlocal settings_window
-                target_url = f"{server_url}/settings#{section}"
-                if settings_window is not None:
-                    try:
-                        settings_window.show()
-                        _apply_on_top(settings_window, last_applied)
-                        try:
-                            settings_window.evaluate_js(
-                                f"window.location.hash = {section!r};"
-                                "if (window.SettingsApp && window.SettingsApp.selectSection) "
-                                f"window.SettingsApp.selectSection({section!r});"
-                            )
-                        except Exception:
-                            settings_window.load_url(target_url)
-                        return
-                    except Exception:
-                        settings_window = None
-
-                sw_w, sw_h = _linux_webview_window_size(860, 620)
-                sw = webview.create_window(
-                    settings_window_title,
-                    target_url,
-                    width=sw_w,
-                    height=sw_h,
-                    min_size=(680, 480),
-                    resizable=True,
-                    on_top=last_applied,
-                    text_select=True,
-                )
-
-                def _on_settings_closing():
-                    try:
-                        sw.hide()
-                    except Exception:
-                        pass
-                    return False
-
-                sw.events.closing += _on_settings_closing
-                settings_window = sw
 
             while True:
                 cmd = window_commands.get()
                 if cmd is None:
                     return
                 kind, payload = cmd
-                if kind == "open_settings":
-                    try:
-                        _open_or_focus_settings(str(payload or "listen"))
-                    except Exception as exc:
-                        print(f"⚠️  Failed to open settings window: {exc}")
-                    continue
-
                 if kind == "on_top":
                     requested = bool(payload)
                     if requested == last_applied:
                         continue
 
-                    applied = _apply_on_top(window_instance, requested)
-                    if not applied:
+                    # On Windows, prefer asynchronous Win32 SetWindowPos over
+                    # pywebview's direct cross-thread Form.TopMost assignment,
+                    # which can deadlock the WinForms + WebView2 STA thread.
+                    if os.name == "nt":
                         applied = apply_window_on_top_fallback(requested)
+                    else:
+                        try:
+                            window_instance.on_top = requested
+                            applied = True
+                        except Exception:
+                            applied = False
 
                     if applied:
                         last_applied = requested
-                        if settings_window is not None:
-                            _apply_on_top(settings_window, requested)
+                        sw_mgr = getattr(web_server, "settings_window_manager", None)
+                        if sw_mgr is not None:
+                            sw_mgr.set_on_top(requested)
 
         try:
             start_kwargs = {"debug": debug, "private_mode": False}
@@ -1405,11 +1371,6 @@ def main():
             except Exception:
                 pass
             close_overlay()
-            if settings_window:
-                try:
-                    settings_window.destroy()
-                except Exception:
-                    pass
             if window:
                 window.destroy()
             logger.close_log_file()

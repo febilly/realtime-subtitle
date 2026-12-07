@@ -60,6 +60,7 @@
         'speakSettings.v1': true,
         'listenEnabled': true,
         'windowAlwaysOnTop': true,
+        'favoriteLanguages': true,
     };
 
     function isShared(key) {

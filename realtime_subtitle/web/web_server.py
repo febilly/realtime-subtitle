@@ -3093,7 +3093,7 @@ class WebServer:
 
     async def microphones_handler(self, request):
         """List available microphone devices for the settings UI."""
-        payload = self._microphone_payload()
+        payload = await asyncio.to_thread(self._microphone_payload)
         payload["status"] = "ok"
         return web.json_response(payload)
 
@@ -3113,7 +3113,7 @@ class WebServer:
         return data
 
     async def output_devices_handler(self, request):
-        payload = self._output_device_payload()
+        payload = await asyncio.to_thread(self._output_device_payload)
         payload["status"] = "ok"
         return web.json_response(payload)
 
@@ -3258,6 +3258,8 @@ class WebServer:
         if callable(cb):
             try:
                 opened = bool(cb(section))
+                if opened:
+                    await self.broadcast_to_clients({"type": "settings_navigate", "section": section})
                 return web.json_response({"status": "ok", "opened": opened, "section": section, "url": f"/settings#{section}"})
             except Exception as error:
                 logger.warning("Failed to open native settings window: %s", error)
