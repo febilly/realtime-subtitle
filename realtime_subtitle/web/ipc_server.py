@@ -47,9 +47,14 @@ class IPCServer:
         self._running = False
         self._lock = asyncio.Lock()
         self._session = None
+        self._foreign_speech_listeners = []
 
     def set_session(self, session):
         self._session = session
+
+    def add_foreign_speech_listener(self, callback):
+        if callback is not None and callback not in self._foreign_speech_listeners:
+            self._foreign_speech_listeners.append(callback)
 
     async def start(
         self,
@@ -198,7 +203,12 @@ class IPCServer:
     async def broadcast_foreign_speech(
         self, source_text: str, detected_language: Optional[str] = None
     ) -> None:
-        """Broadcast a ForeignSpeech message to all connected clients."""
+        """Broadcast a ForeignSpeech message to all connected clients and in-process listeners."""
+        for listener in list(self._foreign_speech_listeners):
+            try:
+                listener(source_text, detected_language)
+            except Exception:
+                logger.debug("[IPC] Foreign speech listener failed", exc_info=True)
         if not self._clients:
             return
 

@@ -205,6 +205,7 @@
             call('syncTranslationModeWithBackend');
             call('applyTranscriptConfig', data);
             call('applyObsConfig', data);
+            call('applyMergeClientConfig', data);
             return data;
         }
 

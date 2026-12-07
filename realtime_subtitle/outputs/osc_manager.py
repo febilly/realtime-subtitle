@@ -88,7 +88,9 @@ class OSCManager:
         if not hasattr(self, '_initialized'):
             self._initialized = True
             self._client = None
-            self._mute_callback = None  # 静音状态变化的回调函数
+            self._mute_callback = None  # 静音状态变化的回调函数（向后兼容单回调）
+            self._mute_listeners = []   # 多订阅者列表（听/说两条流水线同时监听 MuteSelf）
+            self._mute_listeners_lock = threading.Lock()
             self._on_message_sent_callback = None
             self._oscquery_enabled = str(os.environ.get("OSC_QUERY_ENABLED", "1")).strip().lower() in ("1", "true", "yes", "on")
             self._oscquery_app_name = str(os.environ.get("OSCQUERY_APP_NAME", "DeafaultAppName")).strip() or "DeafaultAppName"
@@ -154,6 +156,22 @@ class OSCManager:
         """清除静音状态回调函数"""
         self._mute_callback = None
         self._emit("[OSC] Mute callback cleared")
+
+    def add_mute_listener(self, callback) -> None:
+        """Register an additional MuteSelf listener (e.g. Speak pipeline)."""
+        if callback is None:
+            return
+        with self._mute_listeners_lock:
+            if callback not in self._mute_listeners:
+                self._mute_listeners.append(callback)
+
+    def remove_mute_listener(self, callback) -> None:
+        """Unregister a previously added MuteSelf listener."""
+        with self._mute_listeners_lock:
+            try:
+                self._mute_listeners.remove(callback)
+            except ValueError:
+                pass
 
     def set_message_sent_callback(self, callback):
         """Register callback invoked after an OSC chatbox message is sent."""
@@ -236,22 +254,29 @@ class OSCManager:
             except Exception:
                 pass
 
-    def _notify_mute_callback(self, mute_value: bool):
-        if self._mute_callback is None:
-            logger.debug("[OSC] Mute callback is not set; ignoring MuteSelf update")
-            return
-
+    def _invoke_mute_listener(self, listener, mute_value: bool):
         try:
-            if asyncio.iscoroutinefunction(self._mute_callback):
+            if asyncio.iscoroutinefunction(listener):
                 try:
                     running_loop = asyncio.get_running_loop()
-                    running_loop.create_task(self._mute_callback(mute_value))
+                    running_loop.create_task(listener(mute_value))
                 except RuntimeError:
-                    asyncio.run(self._mute_callback(mute_value))
+                    asyncio.run(listener(mute_value))
             else:
-                self._mute_callback(mute_value)
+                listener(mute_value)
         except Exception as e:
             self._emit(f"[OSC] Error while invoking mute callback: {e}", level="error")
+
+    def _notify_mute_callback(self, mute_value: bool):
+        with self._mute_listeners_lock:
+            extra = list(self._mute_listeners)
+        if self._mute_callback is None and not extra:
+            logger.debug("[OSC] Mute callback is not set; ignoring MuteSelf update")
+            return
+        if self._mute_callback is not None:
+            self._invoke_mute_listener(self._mute_callback, mute_value)
+        for listener in extra:
+            self._invoke_mute_listener(listener, mute_value)
     
     def _handle_mute_self(self, address, *args):
         """处理来自OSC的MuteSelf消息"""

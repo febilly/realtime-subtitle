@@ -215,8 +215,11 @@ class LocalQwenRecognizer:
                     "Qwen3-ASR 模型已找到，但缺少本地推理依赖: " + ", ".join(issues)
                 )
             raise RuntimeError("Qwen3-ASR 模型或 llama.cpp 运行时尚未就绪。")
-        engine = Qwen3ASREngine(corpus_text=self._corpus_text or None)
-        engine.set_language(self._source_language)
+        from .shared_asr import acquire_shared_qwen_asr
+        engine = acquire_shared_qwen_asr(
+            corpus_text=self._corpus_text or None,
+            source_language=self._source_language,
+        )
         self._engine = engine
         return engine
 

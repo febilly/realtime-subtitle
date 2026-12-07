@@ -2905,6 +2905,74 @@ class OverlayWindow(QWidget):
         threading.Thread(target=self._notify_closed_to_server, daemon=True).start()
 
 
+class SpeakOverlayWindow(OverlayWindow):
+    """独立显示自己说话字幕的桌面悬浮窗（与听别人说话的悬浮窗分离）。"""
+
+    SETTINGS_NAME = "SpeakOverlay"
+    WS_CLIENT = "speak_overlay"
+    DEFAULT_FONT_SIZE = 18
+
+    def __init__(self, server_url: str):
+        self._speak_order = 0
+        self._speak_orders: dict[str, int] = {}
+        super().__init__(server_url)
+        # 首次打开时使用更紧凑的默认尺寸，适合放在角落做发言确认
+        if not self.settings.value("geometry"):
+            self.resize(440, 150)
+
+    def _on_message(self, raw: str):
+        try:
+            data = json.loads(raw)
+        except Exception:
+            return
+        mtype = data.get("type")
+        if mtype in (
+            "update",
+            "spec_translation_pending",
+            "spec_translation",
+            "refine_result",
+            "subtitle_retract",
+            "overlay_visibility",
+        ):
+            return
+        if mtype == "speak_overlay_visibility":
+            if bool(data.get("visible")):
+                self.show()
+            else:
+                self.hide()
+            return
+        if mtype == "speak_update":
+            self._apply_speak_update(data)
+            return
+        super()._on_message(raw)
+
+    def _apply_speak_update(self, data: dict):
+        uid = str(data.get("utterance_id") or "").strip() or f"spk-{self._speak_order}"
+        if uid not in self._speak_orders:
+            self._speak_order += 1
+            self._speak_orders[uid] = self._speak_order
+            if len(self._speak_orders) > 80:
+                oldest = next(iter(self._speak_orders))
+                self._speak_orders.pop(oldest, None)
+        translation = str(data.get("translation") or "").strip()
+        secondary = str(data.get("secondary_translation") or "").strip()
+        combined_tr = f"{translation}\n{secondary}" if (translation and secondary) else (translation or secondary)
+        segment = {
+            "id": uid,
+            "order": self._speak_orders[uid],
+            "source": str(data.get("source") or "").strip(),
+            "source_language": str(data.get("source_language") or "").strip(),
+            "translation": combined_tr,
+            "target_language": str(data.get("target_language") or "").strip(),
+            "is_final": bool(data.get("is_final")),
+        }
+        self.model.apply_update({"type": "update", "local_segments": [segment]})
+        self._render()
+
+    def _notify_closed_to_server(self):
+        self._post("/speak-overlay", {"action": "close"})
+
+
 def _configure_qt_platform():
     """Prefer XCB on Linux when DISPLAY is available.
 
@@ -2923,6 +2991,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="Realtime subtitle native overlay")
     parser.add_argument("--url", required=True, help="服务器地址，如 http://127.0.0.1:8000")
     parser.add_argument("--hidden", action="store_true", help="Start the window hidden")
+    parser.add_argument("--channel", choices=("listen", "speak"), default="listen",
+                        help="Subtitle channel: listen (others) or speak (self)")
     parser.add_argument("--parent-pid", type=int, default=None,
                         help="PID of the main app; the overlay quits when it exits")
     args, _ = parser.parse_known_args(argv if argv is not None else sys.argv[1:])
@@ -2933,7 +3003,7 @@ def main(argv=None):
     load_bundled_fonts()
     app.setStyle(InstantToolTipStyle(app.style()))
     app.setQuitOnLastWindowClosed(False)
-    win = OverlayWindow(args.url)
+    win = SpeakOverlayWindow(args.url) if args.channel == "speak" else OverlayWindow(args.url)
     if not args.hidden:
         win.show()
     return app.exec()

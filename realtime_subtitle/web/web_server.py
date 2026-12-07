@@ -203,6 +203,8 @@ class WebServer:
         self.api_key_error_message = None # 新增属性
         self.window_on_top_callback = None
         self.shutdown_callback = None
+        self.open_settings_callback = None
+        self.window_on_top_state = True
         self.transcript_save_dialog_callback = None
         self.transcript_folder_dialog_callback = None
         self.transcript_open_folder_callback = None
@@ -211,9 +213,15 @@ class WebServer:
         # 原生（PySide6）字幕悬浮窗进程管理器；由 server.py 注入。
         self.overlay_manager = None
         self.overlay_ws = None
+        # 独立"我说的话"桌面悬浮窗进程管理器；由 server.py 注入。
+        self.speak_overlay_manager = None
+        self.speak_overlay_ws = None
         # SteamVR 字幕悬浮窗进程管理器；仅在 openvr 可用时由 server.py 注入。
         self.vr_overlay_manager = None
         self.vr_overlay_ws = None
+        # 独立"我说的话"SteamVR 悬浮窗进程管理器；由 server.py 注入。
+        self.speak_vr_overlay_manager = None
+        self.speak_vr_overlay_ws = None
         self.ipc_server = None
         # Provider-specific API key getter; injected by server.py.
         self.get_api_key = None
@@ -287,9 +295,26 @@ class WebServer:
         # The web page bounces the login code back to /account/login-callback and
         # the frontend polls /account/login-poll to complete sign-in.
         self._login_states = {}
+        from realtime_subtitle.speak import SpeakSession
+
+        self.speak_session = SpeakSession(self.broadcast_to_clients, osc_mgr=osc_manager)
+        raw_speak = stored_settings.get("speakSettings.v1") if isinstance(stored_settings, dict) else None
+        if isinstance(raw_speak, str) and raw_speak.strip():
+            try:
+                parsed_speak = json.loads(raw_speak)
+                if isinstance(parsed_speak, dict):
+                    # Restore saved preferences without auto-opening the mic before startup sync.
+                    restored = dict(parsed_speak)
+                    restored["enabled"] = False
+                    self.speak_session.config.apply_patch(restored)
+            except Exception:
+                pass
 
     def set_window_on_top_callback(self, callback):
         self.window_on_top_callback = callback
+
+    def set_open_settings_callback(self, callback):
+        self.open_settings_callback = callback
 
     def set_shutdown_callback(self, callback):
         self.shutdown_callback = callback
@@ -517,9 +542,15 @@ class WebServer:
         if client_type == "overlay":
             self.overlay_ws = ws
             print("Overlay window client connected via WebSocket.")
+        elif client_type == "speak_overlay":
+            self.speak_overlay_ws = ws
+            print("Speak overlay window client connected via WebSocket.")
         elif client_type == "vr_overlay":
             self.vr_overlay_ws = ws
             print("VR overlay client connected via WebSocket.")
+        elif client_type == "speak_vr_overlay":
+            self.speak_vr_overlay_ws = ws
+            print("Speak VR overlay client connected via WebSocket.")
         elif client_type == "obs":
             obs_clients.add(ws)
             print("OBS browser source client connected via WebSocket.")
@@ -531,7 +562,7 @@ class WebServer:
         self.websocket_clients.add(ws)
         print(f"Client connected. Total clients: {len(self.websocket_clients)}")
 
-        if client_type not in ("overlay", "vr_overlay", "obs"):
+        if client_type not in ("overlay", "speak_overlay", "vr_overlay", "speak_vr_overlay", "obs"):
             await self._deliver_osc_sensitive_filter_notice()
         
         try:
@@ -545,9 +576,25 @@ class WebServer:
             if self.overlay_manager is not None:
                 is_visible = getattr(self.overlay_manager, "is_visible", False)
             await ws.send_str(json.dumps({"type": "overlay_visibility", "visible": is_visible}))
+            speak_overlay_visible = bool(
+                self.speak_overlay_manager is not None
+                and getattr(self.speak_overlay_manager, "is_visible", False)
+            )
+            await ws.send_str(json.dumps({"type": "speak_overlay_visibility", "visible": speak_overlay_visible}))
             if self.vr_overlay_manager is not None:
                 await ws.send_str(json.dumps(self._vr_overlay_state_frame()))
                 await ws.send_str(json.dumps(self._vr_overlay_config_frame()))
+            if self.speak_vr_overlay_manager is not None:
+                await ws.send_str(json.dumps(self._speak_vr_overlay_state_frame()))
+                await ws.send_str(json.dumps(self._speak_vr_overlay_config_frame()))
+            if getattr(self, "speak_session", None) is not None:
+                await ws.send_str(json.dumps({
+                    "type": "speak_config",
+                    "config": self.speak_session.config.to_dict(),
+                }))
+                await ws.send_str(json.dumps(self.speak_session.get_status_payload()))
+                for recent_frame in list(self.speak_session._recent_utterances)[-5:]:
+                    await ws.send_str(json.dumps(recent_frame))
 
             # 发送当前识别暂停状态给新连入的客户端
             is_paused = getattr(self.session, "is_paused", False)
@@ -618,10 +665,18 @@ class WebServer:
                 if getattr(self, "overlay_ws", None) == ws:
                     self.overlay_ws = None
                     print("Overlay window client disconnected.")
+            elif client_type == "speak_overlay":
+                if getattr(self, "speak_overlay_ws", None) == ws:
+                    self.speak_overlay_ws = None
+                    print("Speak overlay window client disconnected.")
             elif client_type == "vr_overlay":
                 if getattr(self, "vr_overlay_ws", None) == ws:
                     self.vr_overlay_ws = None
                     print("VR overlay client disconnected.")
+            elif client_type == "speak_vr_overlay":
+                if getattr(self, "speak_vr_overlay_ws", None) == ws:
+                    self.speak_vr_overlay_ws = None
+                    print("Speak VR overlay client disconnected.")
             elif client_type == "obs":
                 obs_clients.discard(ws)
                 print("OBS browser source client disconnected.")
@@ -815,6 +870,12 @@ class WebServer:
             ),
             "obs_settings": self.get_obs_settings(),
             "obs_url": self._obs_url_for_request(request),
+            "is_remote_client": not self._is_loopback_request(request),
+            "settings_window_available": bool(
+                self._is_loopback_request(request) and callable(getattr(self, "open_settings_callback", None))
+            ),
+            "window_on_top": bool(getattr(self, "window_on_top_state", True)),
+            "speak": self.speak_session.get_full_state() if getattr(self, "speak_session", None) is not None else None,
         }
 
         if getattr(self, "offline_mode", False):
@@ -3038,6 +3099,13 @@ class WebServer:
             "id": self.session.get_microphone_device_id(),
         }, status=status_code)
 
+    async def window_on_top_get_handler(self, request):
+        return web.json_response({
+            "status": "ok",
+            "on_top": bool(getattr(self, "window_on_top_state", True)),
+            "available": callable(getattr(self, "window_on_top_callback", None)),
+        })
+
     async def window_on_top_handler(self, request):
         """切换窗口始终置顶状态（仅 WebView 模式有效）"""
         if not self._is_loopback_request(request):
@@ -3055,15 +3123,98 @@ class WebServer:
             return web.json_response({"status": "error", "message": "Missing 'on_top' field"}, status=400)
 
         on_top = bool(payload.get("on_top"))
+        self.window_on_top_state = on_top
 
         if not callable(self.window_on_top_callback):
-            return web.json_response({"status": "ignored", "message": "Window on-top control unavailable"})
+            return web.json_response({"status": "ignored", "on_top": on_top, "message": "Window on-top control unavailable"})
 
         try:
             applied = bool(self.window_on_top_callback(on_top))
+            await self.broadcast_to_clients({"type": "window_on_top", "on_top": on_top})
             return web.json_response({"status": "ok", "on_top": on_top, "applied": applied})
         except Exception as error:
             return web.json_response({"status": "error", "message": str(error)}, status=500)
+
+    async def open_settings_handler(self, request):
+        """Open or focus the dedicated desktop Settings window (loopback only)."""
+        if not self._is_loopback_request(request):
+            return web.json_response({"status": "error", "message": "localhost only"}, status=403)
+        if LOCK_MANUAL_CONTROLS:
+            return web.json_response({"status": "error", "message": "Settings disabled by server config"}, status=403)
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = {}
+        section = str((payload.get("section") if isinstance(payload, dict) else "") or "listen").strip().lower()
+        if section not in ("listen", "speak", "output", "account", "about"):
+            section = "listen"
+        cb = getattr(self, "open_settings_callback", None)
+        if callable(cb):
+            try:
+                opened = bool(cb(section))
+                return web.json_response({"status": "ok", "opened": opened, "section": section, "url": f"/settings#{section}"})
+            except Exception as error:
+                logger.warning("Failed to open native settings window: %s", error)
+        return web.json_response({"status": "ok", "opened": False, "section": section, "url": f"/settings#{section}"})
+
+    async def speak_config_get_handler(self, request):
+        if getattr(self, "speak_session", None) is None:
+            return web.json_response({"status": "error", "message": "Speak session unavailable"}, status=503)
+        return web.json_response({"status": "ok", **self.speak_session.get_full_state()})
+
+    async def speak_config_post_handler(self, request):
+        if not self._is_loopback_request(request):
+            return web.json_response({"status": "error", "message": "localhost only"}, status=403)
+        if LOCK_MANUAL_CONTROLS:
+            return web.json_response({"status": "error", "message": "Manual controls are locked"}, status=403)
+        if getattr(self, "speak_session", None) is None:
+            return web.json_response({"status": "error", "message": "Speak session unavailable"}, status=503)
+        try:
+            payload = await request.json()
+        except Exception:
+            return web.json_response({"status": "error", "message": "Invalid JSON payload"}, status=400)
+        if not isinstance(payload, dict):
+            return web.json_response({"status": "error", "message": "Invalid JSON payload"}, status=400)
+        patch = payload.get("config") if isinstance(payload.get("config"), dict) else payload
+        state = await self.speak_session.apply_config(patch)
+        return web.json_response({"status": "ok", **state})
+
+    async def speak_toggle_handler(self, request):
+        if not self._is_loopback_request(request):
+            return web.json_response({"status": "error", "message": "localhost only"}, status=403)
+        if LOCK_MANUAL_CONTROLS:
+            return web.json_response({"status": "error", "message": "Manual controls are locked"}, status=403)
+        if getattr(self, "speak_session", None) is None:
+            return web.json_response({"status": "error", "message": "Speak session unavailable"}, status=503)
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = {}
+        enabled = bool(payload.get("enabled")) if isinstance(payload, dict) and "enabled" in payload else (not self.speak_session.config.enabled)
+        state = await self.speak_session.toggle(enabled)
+        return web.json_response({"status": "ok", **state})
+
+    async def speak_target_language_handler(self, request):
+        if not self._is_loopback_request(request):
+            return web.json_response({"status": "error", "message": "localhost only"}, status=403)
+        if LOCK_MANUAL_CONTROLS:
+            return web.json_response({"status": "error", "message": "Manual controls are locked"}, status=403)
+        if getattr(self, "speak_session", None) is None:
+            return web.json_response({"status": "error", "message": "Speak session unavailable"}, status=503)
+        try:
+            payload = await request.json()
+        except Exception:
+            return web.json_response({"status": "error", "message": "Invalid JSON payload"}, status=400)
+        lang = str((payload.get("target_language") if isinstance(payload, dict) else "") or "").strip()
+        if not lang:
+            return web.json_response({"status": "error", "message": "Missing target_language"}, status=400)
+        state = await self.speak_session.set_target_language(lang)
+        return web.json_response({"status": "ok", **state})
+
+    async def speak_status_handler(self, request):
+        if getattr(self, "speak_session", None) is None:
+            return web.json_response({"status": "error", "message": "Speak session unavailable"}, status=503)
+        return web.json_response({"status": "ok", **self.speak_session.get_full_state()})
 
     async def desktop_shortcut_get_handler(self, request):
         if not self._is_loopback_request(request):
@@ -3933,13 +4084,141 @@ class WebServer:
             # Ensure the process is alive (spawn it if it died or hasn't started)
             if not manager.is_open():
                 manager.open(hidden=True)
-            
+
+            if is_visible:
+                self.feature_usage.report_feature_used("desktop_overlay")
+
             # Broadcast new visibility state to all websocket clients
             await self.broadcast_to_clients({"type": "overlay_visibility", "visible": is_visible})
 
             return web.json_response({"status": "ok", "available": True, "open": bool(is_visible)})
         except Exception as error:
             self.logger.error(f"Failed to handle overlay request: {error}")
+            return web.json_response({"status": "error", "message": str(error)}, status=500)
+
+    async def speak_overlay_get_handler(self, request):
+        """查询独立"我说的话"桌面悬浮窗状态。"""
+        manager = getattr(self, "speak_overlay_manager", None)
+        if manager is None:
+            return web.json_response({"status": "ok", "available": False, "open": False})
+        return web.json_response({
+            "status": "ok",
+            "available": True,
+            "open": bool(manager.is_open() and manager.is_visible),
+        })
+
+    async def speak_overlay_post_handler(self, request):
+        """打开/关闭/切换独立"我说的话"桌面悬浮窗。"""
+        if not self._is_loopback_request(request):
+            return web.json_response({"status": "error", "message": "localhost only"}, status=403)
+        if LOCK_MANUAL_CONTROLS:
+            return web.json_response({"status": "error", "message": "Overlay control is disabled"}, status=403)
+        manager = getattr(self, "speak_overlay_manager", None)
+        if manager is None:
+            return web.json_response({"status": "ignored", "available": False, "message": "Speak overlay unavailable"})
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = {}
+        action = (payload.get("action") if isinstance(payload, dict) else None) or "toggle"
+        try:
+            if action == "open":
+                is_visible = True
+            elif action == "close":
+                is_visible = False
+            else:
+                is_visible = not getattr(manager, "is_visible", False)
+            manager.is_visible = is_visible
+            if is_visible and not manager.is_open():
+                manager.open(hidden=True)
+            await self.broadcast_to_clients({"type": "speak_overlay_visibility", "visible": is_visible})
+            return web.json_response({"status": "ok", "available": True, "open": bool(is_visible)})
+        except Exception as error:
+            self.logger.error(f"Failed to handle speak overlay request: {error}")
+            return web.json_response({"status": "error", "message": str(error)}, status=500)
+
+    def _speak_vr_overlay_state_frame(self) -> dict:
+        manager = getattr(self, "speak_vr_overlay_manager", None)
+        visible = bool(manager is not None and manager.is_visible)
+        alive = bool(manager is not None and manager.is_open())
+        return {
+            "type": "speak_vr_overlay_visibility",
+            "visible": visible,
+            "connected": bool(visible and alive and manager.connected),
+        }
+
+    def _speak_vr_overlay_config_frame(self) -> dict:
+        manager = getattr(self, "speak_vr_overlay_manager", None)
+        return {
+            "type": "speak_vr_overlay_config",
+            "attach_mode": getattr(manager, "attach_mode", "body"),
+        }
+
+    async def speak_vr_overlay_get_handler(self, request):
+        manager = getattr(self, "speak_vr_overlay_manager", None)
+        if manager is None:
+            return web.json_response({"status": "ok", "available": False, "open": False})
+        frame = self._speak_vr_overlay_state_frame()
+        return web.json_response({
+            "status": "ok",
+            "available": True,
+            "open": frame["visible"],
+            "connected": frame["connected"],
+            "attach_mode": manager.attach_mode,
+        })
+
+    async def speak_vr_overlay_post_handler(self, request):
+        if not self._is_loopback_request(request):
+            return web.json_response({"status": "error", "message": "localhost only"}, status=403)
+        manager = getattr(self, "speak_vr_overlay_manager", None)
+        if manager is None:
+            return web.json_response({"status": "ignored", "available": False, "message": "Speak VR overlay unavailable"})
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = {}
+        if not isinstance(payload, dict):
+            payload = {}
+        action = payload.get("action") or "toggle"
+        if action == "report":
+            manager.connected = bool(payload.get("connected"))
+            await self.broadcast_to_clients(self._speak_vr_overlay_state_frame())
+            return web.json_response({"status": "ok"})
+        if LOCK_MANUAL_CONTROLS:
+            return web.json_response({"status": "error", "message": "Overlay control is disabled"}, status=403)
+        try:
+            if action == "config":
+                mode = str(payload.get("attach_mode") or "").strip().lower()
+                if mode not in self.VR_ATTACH_MODES:
+                    return web.json_response({"status": "error", "message": "Invalid attach_mode"}, status=400)
+                manager.attach_mode = mode
+                await self.broadcast_to_clients(self._speak_vr_overlay_config_frame())
+                return web.json_response({"status": "ok", "attach_mode": mode})
+            if action == "reset_position":
+                await self.broadcast_to_clients({"type": "speak_vr_overlay_reset_position"})
+                return web.json_response({"status": "ok"})
+            if action == "open":
+                is_visible = True
+            elif action == "close":
+                is_visible = False
+            else:
+                is_visible = not (manager.is_visible and manager.is_open())
+            manager.is_visible = is_visible
+            if not is_visible:
+                manager.connected = False
+            elif not manager.is_open():
+                manager.connected = False
+                manager.open(hidden=True)
+            frame = self._speak_vr_overlay_state_frame()
+            await self.broadcast_to_clients(frame)
+            return web.json_response({
+                "status": "ok",
+                "available": True,
+                "open": frame["visible"],
+                "connected": frame["connected"],
+            })
+        except Exception as error:
+            self.logger.error(f"Failed to handle speak VR overlay request: {error}")
             return web.json_response({"status": "error", "message": str(error)}, status=500)
 
     VR_ATTACH_MODES = ("world", "head", "body")
@@ -4078,6 +4357,37 @@ class WebServer:
         asyncio.get_event_loop().call_later(0.3, self.shutdown_callback)
         return web.json_response({"status": "ok"})
 
+    async def settings_page_handler(self, request):
+        """Serve the dedicated desktop Settings window HTML (loopback only)."""
+        if not self._is_loopback_request(request):
+            raise web.HTTPFound("/")
+        settings_path = get_resource_path(os.path.join('static', 'settings.html'))
+        with open(settings_path, 'r', encoding='utf-8') as f:
+            html = f.read()
+        initial_config = {
+            "relay_available": bool(config.RELAY_AVAILABLE),
+            "server_url": config.current_server_url(),
+            "server_official_url": config.SUBTITLE_SERVER_URL,
+            "lock_manual_controls": bool(LOCK_MANUAL_CONTROLS),
+            "is_remote_client": False,
+        }
+        boot_script = (
+            "<script>window.__INITIAL_UI_CONFIG__="
+            + json.dumps(initial_config, ensure_ascii=False)
+            + ";</script>"
+        )
+        if "</head>" in html:
+            html = html.replace("</head>", f"    {boot_script}\n</head>", 1)
+        return web.Response(
+            text=html,
+            content_type='text/html',
+            headers={
+                "Cache-Control": "no-store, no-cache, must-revalidate",
+                "Pragma": "no-cache",
+                "Expires": "0",
+            },
+        )
+
     async def index_handler(self, request):
         """静态文件处理"""
         index_path = get_resource_path(os.path.join('static', 'index.html'))
@@ -4088,6 +4398,7 @@ class WebServer:
                 "server_url": config.current_server_url(),
                 "server_official_url": config.SUBTITLE_SERVER_URL,
                 "lock_manual_controls": bool(LOCK_MANUAL_CONTROLS),
+                "is_remote_client": not self._is_loopback_request(request),
             }
             boot_script = (
                 "<script>"
@@ -4154,6 +4465,8 @@ class WebServer:
 
         # 路由设置
         app.router.add_get('/', self.index_handler)
+        app.router.add_get('/settings', self.settings_page_handler)
+        app.router.add_post('/open-settings', self.open_settings_handler)
         app.router.add_get('/ws', self.websocket_handler)
         app.router.add_get('/health', self.health_handler)
         app.router.add_get('/local-store', self.local_store_get_handler)
@@ -4239,13 +4552,23 @@ class WebServer:
         app.router.add_post('/transcript/export', self.transcript_export_handler)
         app.router.add_post('/transcript/folder', self.transcript_folder_handler)
         app.router.add_post('/transcript/open-folder', self.transcript_open_folder_handler)
+        app.router.add_get('/window-on-top', self.window_on_top_get_handler)
         app.router.add_post('/window-on-top', self.window_on_top_handler)
+        app.router.add_get('/speak/config', self.speak_config_get_handler)
+        app.router.add_post('/speak/config', self.speak_config_post_handler)
+        app.router.add_post('/speak/toggle', self.speak_toggle_handler)
+        app.router.add_post('/speak/target-language', self.speak_target_language_handler)
+        app.router.add_get('/speak/status', self.speak_status_handler)
         app.router.add_get('/desktop-shortcut', self.desktop_shortcut_get_handler)
         app.router.add_post('/desktop-shortcut', self.desktop_shortcut_post_handler)
         app.router.add_get('/overlay', self.overlay_get_handler)
         app.router.add_post('/overlay', self.overlay_post_handler)
+        app.router.add_get('/speak-overlay', self.speak_overlay_get_handler)
+        app.router.add_post('/speak-overlay', self.speak_overlay_post_handler)
         app.router.add_get('/vr-overlay', self.vr_overlay_get_handler)
         app.router.add_post('/vr-overlay', self.vr_overlay_post_handler)
+        app.router.add_get('/speak-vr-overlay', self.speak_vr_overlay_get_handler)
+        app.router.add_post('/speak-vr-overlay', self.speak_vr_overlay_post_handler)
         app.router.add_post('/furigana', self.furigana_handler)
         app.router.add_post('/shutdown', self.shutdown_handler)
         app.router.add_get('/fonts/NotoSansCJK-Regular.ttc', self.custom_font_file_handler)

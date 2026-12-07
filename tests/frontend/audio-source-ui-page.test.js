@@ -31,7 +31,7 @@ describe('full-page audio window startup recovery', () => {
         },
     );
 
-    it('wires VRChat mic mute follow option with tooltip and updates when VRChat pack toggles', async () => {
+    it('uses listen-only desktop popover on main window while moving mic controls to speak popover', async () => {
         const { MESSAGES } = require('../../static/i18n.js');
         expect(MESSAGES.zh.audio_follow_vrchat_mute).toBe('跟随VRChat中麦克风静音状态');
         expect(MESSAGES.zh.audio_follow_vrchat_mute_hint).toBe('请在VRChat中使用切换麦。请勿使用按键麦。');
@@ -48,9 +48,9 @@ describe('full-page audio window startup recovery', () => {
             },
             fetch: async (url, options = {}) => {
                 if (url === '/audio-source') return { ok: true, json: async () => ({
-                    source: 'mix',
+                    source: 'system',
                     settings: {
-                        desktop_enabled: true, microphone_enabled: true, desktop_mode: 'output',
+                        desktop_enabled: true, microphone_enabled: false, desktop_mode: 'output',
                         output_device_id: '', microphone_device_id: '', follow_vrchat_mic_mute: false,
                         window: null, remember: false,
                     },
@@ -62,21 +62,16 @@ describe('full-page audio window startup recovery', () => {
         try {
             page.document.getElementById('audioSourceButton').click();
             await page.flush(6);
-            const label = page.document.getElementById('audio-follow_vrchat_mic_mute-label');
-            const toggle = page.document.getElementById('audio-follow_vrchat_mic_mute');
-            const row = toggle.closest('.audio-follow-vrchat-mute-row');
-            expect(label.textContent).toBe('Follow VRChat microphone mute state');
-            expect(label.classList.contains('audio-tooltip-underline')).toBe(true);
-            expect(toggle.getAttribute('aria-checked')).toBe('false');
-            expect(row.getAttribute('data-custom-title')).toBe('Please use toggle-to-mute in VRChat. Do not use push-to-talk.');
-
-            // Disabling VRChat pack via WebSocket updates the open popover immediately
-            page.sockets[0].onmessage({ data: JSON.stringify({
-                type: 'feature_packs',
-                packs: { vrchat: false, learning: false, obs: false, transcript: false },
-            }) });
-            await page.flush(2);
+            // Listen popover is listen-only: master Listen toggle + desktop output/window + More Settings, no mic section
+            expect(page.document.getElementById('listenMasterToggle')).not.toBeNull();
+            expect(page.document.getElementById('listenMoreSettingsButton')).not.toBeNull();
             expect(page.document.getElementById('audio-follow_vrchat_mic_mute')).toBeNull();
+
+            // Speak button opens the dedicated Microphone / Speak popover
+            page.document.getElementById('speakButton').click();
+            await page.flush(4);
+            expect(page.document.getElementById('speakMasterToggle')).not.toBeNull();
+            expect(page.document.getElementById('speakMoreSettingsButton')).not.toBeNull();
         } finally {
             page.close();
         }

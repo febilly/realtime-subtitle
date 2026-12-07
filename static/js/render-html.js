@@ -217,7 +217,7 @@
 
             container.querySelectorAll('.empty-state').forEach((node) => node.remove());
             Array.from(container.children).forEach((child) => {
-                if (child.classList && child.classList.contains('subtitle-block')) return;
+                if (child.classList && (child.classList.contains('subtitle-block') || child.classList.contains('speak-timeline-entry'))) return;
                 if (child.querySelector && child.querySelector('.sentence-block')) return;
                 child.remove();
             });

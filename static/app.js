@@ -14,6 +14,8 @@ const autoRestartButton = document.getElementById('autoRestartButton');
 const autoRestartIcon = document.getElementById('autoRestartIcon');
 const audioSourceButton = document.getElementById('audioSourceButton');
 const audioSourceIcon = document.getElementById('audioSourceIcon');
+const speakButton = document.getElementById('speakButton');
+const speakBar = document.getElementById('speakBar');
 const overlayButton = document.getElementById('overlayButton');
 const overlayIcon = document.getElementById('overlayIcon');
 const vrOverlayButton = document.getElementById('vrOverlayButton');
@@ -52,6 +54,50 @@ const INITIAL_UI_CONFIG = (window.__INITIAL_UI_CONFIG__ && typeof window.__INITI
 
 // 由后端下发：锁定“手动控制”相关 UI
 let lockManualControls = !!INITIAL_UI_CONFIG.lock_manual_controls;
+let isRemoteClient = !!INITIAL_UI_CONFIG.is_remote_client;
+let settingsWindowAvailable = false;
+
+function applyRemoteReadonlyMode(remote) {
+    isRemoteClient = !!remote;
+    document.body.classList.toggle('remote-readonly', isRemoteClient);
+}
+if (isRemoteClient) applyRemoteReadonlyMode(true);
+
+async function openDedicatedSettingsWindow(section = 'listen', fallbackOptions = undefined) {
+    if (lockManualControls || isRemoteClient) return;
+    if (fallbackOptions && fallbackOptions.forced) {
+        settingsFlowController.open(fallbackOptions);
+        return;
+    }
+    const isJsdom = typeof navigator !== 'undefined' && /jsdom/i.test(navigator.userAgent || '');
+    if (!isJsdom && typeof fetch === 'function') {
+        try {
+            const resp = await fetch('/open-settings', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ section }),
+            });
+            if (resp && resp.ok) {
+                const data = await resp.json();
+                if (data && data.opened) return;
+                if (data && data.status === 'ok' && data.url && typeof window.open === 'function') {
+                    const popup = window.open(
+                        data.url,
+                        'realtime-subtitle-settings',
+                        'width=860,height=620,resizable=yes,scrollbars=yes',
+                    );
+                    if (popup) {
+                        try { popup.focus(); } catch (_) {}
+                        return;
+                    }
+                }
+            }
+        } catch (_) {
+            // Fall back to inline settings drawer below.
+        }
+    }
+    settingsFlowController.open(fallbackOptions);
+}
 
 // 由后端下发：当前 provider 及能力（segment_mode 等）。
 let translationProvider = 'soniox';
@@ -917,13 +963,42 @@ const runtimeControls = RuntimeControls.create({
 
 const audioSourceUi = AudioSourceUI.create({
     document, window, fetch, t, button: audioSourceButton,
-    isLocked: () => lockManualControls,
+    listenOnly: !!speakButton,
+    isLocked: () => lockManualControls || isRemoteClient,
     isVrchatPackEnabled: () => (featurePacks ? featurePacks.isEnabled('vrchat') : true),
+    isListenActive: () => !isPaused,
+    onToggleListen: async (enabled) => {
+        if (enabled && isPaused) {
+            await runtimeControls.togglePause();
+        } else if (!enabled && !isPaused) {
+            await runtimeControls.togglePause();
+        }
+        if (audioSourceButton) audioSourceButton.classList.toggle('listen-active', !isPaused);
+    },
+    onOpenMoreSettings: (section) => { void openDedicatedSettingsWindow(section || 'listen'); },
     onApplied: (source) => {
         audioSource = source;
         runtimeControls.updateAudioSourceButton();
     },
 });
+
+const speakUi = (typeof SpeakUI !== 'undefined' && speakButton)
+    ? SpeakUI.create({
+        document,
+        window,
+        fetch,
+        storage: localStorage,
+        t,
+        settingsUI: SettingsUI,
+        button: speakButton,
+        speakBar,
+        subtitleContainer,
+        isLocked: () => lockManualControls || isRemoteClient,
+        onOpenMoreSettings: (section) => { void openDedicatedSettingsWindow(section || 'speak'); },
+        onToast: (msg, type) => showToast(msg, type === 'error'),
+    })
+    : null;
+if (speakUi) speakUi.init();
 
 const recognitionControls = RecognitionControls.create({
     elements: {
@@ -1340,7 +1415,7 @@ const settingsUi = SettingsUI.create({
     window,
     storage: localStorage,
     actions: {
-        openSettings: (options) => settingsFlowController.open(options),
+        openSettings: (options) => { void openDedicatedSettingsWindow('listen', options); },
         closeSettings: () => settingsFlowController.requestClose(),
         cancelSettings: () => settingsFlowController.close(),
         openFeaturePacks: () => featurePacks.openPicker({ cancellable: true }),
@@ -1552,6 +1627,20 @@ const uiConfigController = UiConfigController.create({
         applyObsConfig: (data) => {
             if (obsController) obsController.applyConfig(data);
         },
+        applyMergeClientConfig: (data) => {
+            if (typeof data.is_remote_client === 'boolean') {
+                applyRemoteReadonlyMode(data.is_remote_client);
+            }
+            if (typeof data.settings_window_available === 'boolean') {
+                settingsWindowAvailable = data.settings_window_available;
+            }
+            if (speakUi && data.speak) {
+                speakUi.applyFullState(data.speak);
+            }
+            if (audioSourceButton) {
+                audioSourceButton.classList.toggle('listen-active', !isPaused);
+            }
+        },
     },
 });
 
@@ -1598,6 +1687,10 @@ function handleMessageFrame(data) {
         void hostedAccount.maybeShowTicketUnreadReminder();
         return;
     }
+    if (data && data.type === 'recognition_paused' && audioSourceButton) {
+        audioSourceButton.classList.toggle('listen-active', !data.paused);
+    }
+    if (speakUi && speakUi.handleWsFrame(data)) return;
     if (subtitleFrameController.handle(data)) return;
     if (sessionFrameController.handle(data)) return;
     runtimeFrameController.handle(data);
@@ -2293,3 +2386,22 @@ document.addEventListener('DOMContentLoaded', () => {
 
 timedNotifications.addUngated('update', () => hostedUpdate.ensure({ background: true }));
 timedNotifications.add('invite', () => hostedAccount.maybeShowInviteReminder());
+
+window.addEventListener('storage', (event) => {
+    if (!event || !event.key) return;
+    if (event.key === 'theme' && event.newValue) {
+        themeController.apply(event.newValue);
+    } else if (event.key === 'subtitleFlowDirection' && event.newValue) {
+        subtitleFlowDirection = settingsStore.loadSubtitleFlowDirection();
+        subtitleRuntimeController.applyFlowDirection(subtitleFlowDirection);
+    } else if (event.key === BUNDLED_CJK_FONT_STORAGE_KEY) {
+        useBundledCjkFont = event.newValue === 'true';
+        applyBundledCjkFontPreference(useBundledCjkFont, { persist: false, syncBackend: false });
+    } else if (event.key === 'providerSettings.v1' || event.key === 'translationUiMode') {
+        void uiConfigController.fetch();
+    } else if (event.key === 'featurePacks.v1' && featurePacks) {
+        void fetch('/feature-packs').then((r) => r.json()).then((d) => {
+            if (d && d.packs) featurePacks.applyBackendPacks(d.packs);
+        }).catch(() => {});
+    }
+});

@@ -24,6 +24,7 @@
 
         const clone = (value) => JSON.parse(JSON.stringify(value));
         const locked = () => options.isLocked && options.isLocked();
+        const listenOnly = !!options.listenOnly;
         const vrchatPackEnabled = () => (typeof options.isVrchatPackEnabled === 'function' ? !!options.isVrchatPackEnabled() : false);
         const node = (tag, className, text) => {
             const result = document.createElement(tag);
@@ -117,13 +118,13 @@
             if (!panel) return;
             ui.positionPopoverAtBaseline(panel, (baseline) => {
                 const contents = baseline.querySelectorAll('.audio-source-options');
-                contents[0].hidden = false;
-                contents[1].hidden = false;
-                // Reference: both desktop output and microphone capture expanded so
-                // expanding microphone never overflows the default window height.
-                // Availability warnings and validation are extra content.
-                contents[0].querySelectorAll('.field-hint').forEach((hint) => hint.remove());
-                baseline.querySelector('.audio-source-error').hidden = true;
+                if (contents[0]) {
+                    contents[0].hidden = false;
+                    contents[0].querySelectorAll('.field-hint').forEach((hint) => hint.remove());
+                }
+                if (contents[1]) contents[1].hidden = false;
+                const err = baseline.querySelector('.audio-source-error');
+                if (err) err.hidden = true;
             }, { verticalRatio: 0.15, minTop: 12 });
         }
 
@@ -302,24 +303,61 @@
 
         function render() {
             if (view && panel.contains(view.desktopContent)) {
-                view.desktopToggle.value = String(draft.desktop_enabled);
-                view.desktopContent.hidden = !draft.desktop_enabled;
-                view.micToggle.value = String(draft.microphone_enabled);
-                view.micContent.hidden = !draft.microphone_enabled;
+                if (view.listenMasterToggle && typeof options.isListenActive === 'function') {
+                    view.listenMasterToggle.value = String(!!options.isListenActive());
+                }
+                if (view.desktopToggle) {
+                    view.desktopToggle.value = String(draft.desktop_enabled);
+                    view.desktopContent.hidden = !draft.desktop_enabled;
+                }
+                if (view.micToggle && view.micContent) {
+                    view.micToggle.value = String(draft.microphone_enabled);
+                    view.micContent.hidden = !draft.microphone_enabled;
+                }
                 view.rememberSwitch.value = String(draft.remember);
                 syncDesktopModeButtons();
                 renderDesktopPicker();
-                renderMicrophonePicker();
-                syncVrchatMuteRow();
+                if (!listenOnly) {
+                    renderMicrophonePicker();
+                    syncVrchatMuteRow();
+                }
                 syncControlsEnabled(busy);
                 clearError();
                 return;
             }
             closePickers();
             panel.replaceChildren();
-            panel.appendChild(node('h2', 'lang-popover-title', t('audio_capture_title')));
 
-            const desktopSection = section('audio_desktop_capture', 'desktop_enabled');
+            let listenMasterToggle = null;
+            if (listenOnly) {
+                const header = node('div', 'popover-header-row');
+                header.appendChild(node('h2', 'lang-popover-title', t('listen_popover_title')));
+                if (typeof options.onToggleListen === 'function') {
+                    const active = typeof options.isListenActive === 'function' ? !!options.isListenActive() : true;
+                    listenMasterToggle = ui.buildToggleSwitch({
+                        value: String(active),
+                        onChange: (val) => { void options.onToggleListen(val === 'true'); },
+                    });
+                    listenMasterToggle.id = 'listenMasterToggle';
+                    listenMasterToggle.setAttribute('aria-label', t('listen_popover_title'));
+                    header.appendChild(listenMasterToggle);
+                }
+                panel.appendChild(header);
+            } else {
+                panel.appendChild(node('h2', 'lang-popover-title', t('audio_capture_title')));
+            }
+
+            let desktopSection;
+            if (listenOnly) {
+                draft.desktop_enabled = true;
+                draft.microphone_enabled = false;
+                const box = node('section', 'settings-card audio-source-section');
+                const content = node('div', 'audio-source-options');
+                box.appendChild(content);
+                desktopSection = { box, toggle: null, content };
+            } else {
+                desktopSection = section('audio_desktop_capture', 'desktop_enabled');
+            }
             const desktopModes = node('div', 'segmented-control');
             const desktopModeButtons = [];
             for (const [mode, label] of [['output', 'audio_output_mode'], ['window', 'audio_window_mode']]) {
@@ -342,8 +380,11 @@
             desktopSection.content.appendChild(desktopModes);
             panel.appendChild(desktopSection.box);
 
-            const micSection = section('audio_microphone_capture', 'microphone_enabled');
-            panel.appendChild(micSection.box);
+            let micSection = null;
+            if (!listenOnly) {
+                micSection = section('audio_microphone_capture', 'microphone_enabled');
+                panel.appendChild(micSection.box);
+            }
 
             const remember = node('label', 'settings-row popover-remember');
             const rememberText = node('span', 'settings-row-text', t('remember_my_settings'));
@@ -375,22 +416,38 @@
             actions.append(refresh, cancel, apply);
             panel.appendChild(actions);
 
+            if (listenOnly && typeof options.onOpenMoreSettings === 'function') {
+                const moreRow = node('div', 'popover-more-row');
+                const moreBtn = node('button', 'link-button popover-more-button', t('popover_more_settings'));
+                moreBtn.type = 'button';
+                moreBtn.id = 'listenMoreSettingsButton';
+                moreBtn.addEventListener('click', () => {
+                    hide();
+                    options.onOpenMoreSettings('listen');
+                });
+                moreRow.appendChild(moreBtn);
+                panel.appendChild(moreRow);
+            }
+
             view = {
+                listenMasterToggle,
                 desktopToggle: desktopSection.toggle,
                 desktopContent: desktopSection.content,
                 desktopModes,
                 desktopModeButtons,
                 desktopPicker: null,
-                micToggle: micSection.toggle,
-                micContent: micSection.content,
+                micToggle: micSection ? micSection.toggle : null,
+                micContent: micSection ? micSection.content : null,
                 micPicker: null,
                 followRow: null,
                 followToggle: null,
                 rememberSwitch,
             };
             renderDesktopPicker();
-            renderMicrophonePicker();
-            syncVrchatMuteRow();
+            if (!listenOnly) {
+                renderMicrophonePicker();
+                syncVrchatMuteRow();
+            }
         }
 
         async function refreshLists() {
@@ -411,6 +468,7 @@
         async function show() {
             if (locked() || busy) return false;
             if (panel) return hide();
+            document.querySelectorAll('.custom-tooltip.visible').forEach((el) => el.classList.remove('visible'));
             const token = ++generation;
             if (!await fetchState() || token !== generation || locked()) return false;
             draft = clone(settings);

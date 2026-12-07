@@ -332,7 +332,11 @@
             });
             const { speakerBlocks, showOriginal, showTranslation } = model;
             if (speakerBlocks.length === 0) {
-                container.innerHTML = `<div class="empty-state">${escapeHtml(emptyStateText())}</div>`;
+                if (container.querySelector('.speak-timeline-entry')) {
+                    container.querySelectorAll('.subtitle-block, .empty-state').forEach((el) => el.remove());
+                } else {
+                    container.innerHTML = `<div class="empty-state">${escapeHtml(emptyStateText())}</div>`;
+                }
                 scroll.restoreAfterEmpty(scrollState);
                 return { rendered: false, empty: true, blocked: false };
             }
@@ -405,7 +409,11 @@
                 return { rendered: false, empty: false, blocked: true };
             }
             if (!html) {
-                container.innerHTML = `<div class="empty-state">${escapeHtml(emptyStateText())}</div>`;
+                if (container.querySelector('.speak-timeline-entry')) {
+                    container.querySelectorAll('.subtitle-block, .empty-state').forEach((el) => el.remove());
+                } else {
+                    container.innerHTML = `<div class="empty-state">${escapeHtml(emptyStateText())}</div>`;
+                }
                 scroll.restoreAfterEmpty(scrollState);
                 return { rendered: false, empty: true, blocked: false };
             }

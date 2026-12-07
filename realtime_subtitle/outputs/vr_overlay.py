@@ -626,7 +626,9 @@ class GlTextureUploader:
 # OpenVR 封装：所有 openvr 调用集中在这里
 # ===========================================================================
 class VrBackend:
-    def __init__(self):
+    def __init__(self, overlay_key: str = OVERLAY_KEY, overlay_name: str = OVERLAY_NAME):
+        self.overlay_key = overlay_key
+        self.overlay_name = overlay_name
         self.system = None
         self.overlay = None
         self.handle = None
@@ -650,10 +652,10 @@ class VrBackend:
             self.system = openvr.init(openvr.VRApplication_Background)
             self.overlay = openvr.VROverlay()
             try:
-                self.handle = self.overlay.createOverlay(OVERLAY_KEY, OVERLAY_NAME)
+                self.handle = self.overlay.createOverlay(self.overlay_key, self.overlay_name)
             except openvr.error_code.OverlayError:
                 # 上次异常退出时 key 可能还被占着
-                self.handle = self.overlay.findOverlay(OVERLAY_KEY)
+                self.handle = self.overlay.findOverlay(self.overlay_key)
             self.overlay.setOverlayInputMethod(self.handle, openvr.VROverlayInputMethod_Mouse)
             self.overlay.setOverlayFlag(self.handle, openvr.VROverlayFlags_IsPremultiplied, True)
             # 菜单打开时读不到摇杆，但激光指着悬浮层推摇杆会以滚动事件发给我们
@@ -812,7 +814,7 @@ class VrBackend:
         if not self.connected:
             return False
         try:
-            return self.overlay.findOverlay(OVERLAY_KEY) == self.handle
+            return self.overlay.findOverlay(self.overlay_key) == self.handle
         except Exception:
             return False
 
@@ -876,10 +878,13 @@ class VrOverlayWindow(ow.OverlayWindow):
     SETTINGS_NAME = "VROverlay"
     WS_CLIENT = "vr_overlay"
     DEFAULT_FONT_SIZE = 24
+    VR_OVERLAY_KEY = OVERLAY_KEY
+    VR_OVERLAY_NAME = OVERLAY_NAME
+    VR_ENDPOINT = "/vr-overlay"
 
     def __init__(self, server_url: str):
         # 这些属性在父类构造期间就会被（重载的方法）用到，必须先建好。
-        self.vr = VrBackend()
+        self.vr = VrBackend(overlay_key=self.VR_OVERLAY_KEY, overlay_name=self.VR_OVERLAY_NAME)
         self._vr_visible = False
         self._reported_connected = False  # 服务端在打开时已默认「未连接」
         self._laser_inside = False
@@ -1148,7 +1153,7 @@ class VrOverlayWindow(ow.OverlayWindow):
             return
         self._reported_connected = connected
         threading.Thread(
-            target=self._post, args=("/vr-overlay", {"action": "report", "connected": connected}),
+            target=self._post, args=(self.VR_ENDPOINT, {"action": "report", "connected": connected}),
             daemon=True,
         ).start()
 
@@ -1549,13 +1554,81 @@ class VrOverlayWindow(ow.OverlayWindow):
         self._save_geometry()
         self._set_vr_visible(False)
         threading.Thread(
-            target=self._post, args=("/vr-overlay", {"action": "close", "source": "vr_overlay"}),
+            target=self._post, args=(self.VR_ENDPOINT, {"action": "close", "source": self.WS_CLIENT}),
             daemon=True,
         ).start()
 
     def shutdown_vr(self):
         self.vr.set_visible(False)
         self.vr.disconnect()
+
+
+class SpeakVrOverlayWindow(VrOverlayWindow):
+    """独立显示自己说话字幕的 SteamVR 悬浮窗。"""
+
+    SETTINGS_NAME = "SpeakVROverlay"
+    WS_CLIENT = "speak_vr_overlay"
+    DEFAULT_FONT_SIZE = 20
+    VR_OVERLAY_KEY = "febilly.realtime-subtitle.speak-vr-overlay"
+    VR_OVERLAY_NAME = "Realtime Subtitle Speak VR"
+    VR_ENDPOINT = "/speak-vr-overlay"
+
+    def __init__(self, server_url: str):
+        self._speak_order = 0
+        self._speak_orders: dict[str, int] = {}
+        super().__init__(server_url)
+
+    def _on_message(self, raw: str):
+        try:
+            data = json.loads(raw)
+        except Exception:
+            return
+        mtype = data.get("type")
+        if mtype in (
+            "update",
+            "spec_translation_pending",
+            "spec_translation",
+            "refine_result",
+            "subtitle_retract",
+            "overlay_visibility",
+            "vr_overlay_visibility",
+            "vr_overlay_config",
+            "vr_overlay_reset_position",
+        ):
+            return
+        if mtype == "speak_vr_overlay_visibility":
+            self._set_vr_visible(bool(data.get("visible")))
+            return
+        if mtype == "speak_vr_overlay_config":
+            self.set_attach_mode(data.get("attach_mode"))
+            return
+        if mtype == "speak_vr_overlay_reset_position":
+            self.reset_position()
+            return
+        if mtype == "speak_update":
+            uid = str(data.get("utterance_id") or "").strip() or f"spk-{self._speak_order}"
+            if uid not in self._speak_orders:
+                self._speak_order += 1
+                self._speak_orders[uid] = self._speak_order
+                if len(self._speak_orders) > 80:
+                    oldest = next(iter(self._speak_orders))
+                    self._speak_orders.pop(oldest, None)
+            translation = str(data.get("translation") or "").strip()
+            secondary = str(data.get("secondary_translation") or "").strip()
+            combined_tr = f"{translation}\n{secondary}" if (translation and secondary) else (translation or secondary)
+            segment = {
+                "id": uid,
+                "order": self._speak_orders[uid],
+                "source": str(data.get("source") or "").strip(),
+                "source_language": str(data.get("source_language") or "").strip(),
+                "translation": combined_tr,
+                "target_language": str(data.get("target_language") or "").strip(),
+                "is_final": bool(data.get("is_final")),
+            }
+            self.model.apply_update({"type": "update", "local_segments": [segment]})
+            self._render()
+            return
+        super()._on_message(raw)
 
 
 def _setup_log_file():
@@ -1585,6 +1658,8 @@ def _setup_log_file():
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Realtime subtitle SteamVR overlay")
     parser.add_argument("--url", required=True, help="服务器地址，如 http://127.0.0.1:8000")
+    parser.add_argument("--channel", choices=("listen", "speak"), default="listen",
+                        help="Subtitle channel: listen (others) or speak (self)")
     parser.add_argument("--parent-pid", type=int, default=None,
                         help="PID of the main app; the overlay quits when it exits")
     args, _ = parser.parse_known_args(argv if argv is not None else sys.argv[1:])
@@ -1595,7 +1670,7 @@ def main(argv=None):
     ow.load_bundled_fonts()
     app.setStyle(ow.InstantToolTipStyle(app.style()))
     app.setQuitOnLastWindowClosed(False)
-    win = VrOverlayWindow(args.url)
+    win = SpeakVrOverlayWindow(args.url) if args.channel == "speak" else VrOverlayWindow(args.url)
     app.aboutToQuit.connect(win.shutdown_vr)
     return app.exec()
 

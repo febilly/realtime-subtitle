@@ -679,9 +679,10 @@ class OverlayManager:
     RUN_FLAG = "--run-overlay"
     MODULE = "realtime_subtitle.outputs.overlay_window"
 
-    def __init__(self, server_url: str, web_server=None):
+    def __init__(self, server_url: str, web_server=None, channel: str = "listen"):
         self.server_url = server_url
         self.web_server = web_server
+        self.channel = "speak" if channel == "speak" else "listen"
         self._proc = None
         self.is_visible = False
 
@@ -691,6 +692,8 @@ class OverlayManager:
     def _build_command(self, hidden: bool = True) -> list[str]:
         # 悬浮窗进程据此监视主程序，主程序没了就自己退出（见 install_parent_watchdog）。
         args = [self.RUN_FLAG, "--url", self.server_url, "--parent-pid", str(os.getpid())]
+        if self.channel != "listen":
+            args.extend(["--channel", self.channel])
         if hidden:
             args.append("--hidden")
         if getattr(sys, "frozen", False):
@@ -750,8 +753,8 @@ class VrOverlayManager(OverlayManager):
     RUN_FLAG = "--run-vr-overlay"
     MODULE = "realtime_subtitle.outputs.vr_overlay"
 
-    def __init__(self, server_url: str, web_server=None):
-        super().__init__(server_url, web_server=web_server)
+    def __init__(self, server_url: str, web_server=None, channel: str = "listen"):
+        super().__init__(server_url, web_server=web_server, channel=channel)
         self.connected = False
         self.attach_mode = "body"
 
@@ -897,8 +900,10 @@ def main():
     # 创建Web服务器（会在创建session时传入）
     web_server = None
     window = None
+    settings_window = None
     window_title = "Realtime Subtitle"
-    window_on_top_requests: queue.SimpleQueue[bool | None] = queue.SimpleQueue()
+    settings_window_title = "Realtime Subtitle - Settings"
+    window_commands: queue.SimpleQueue[tuple[str, object] | None] = queue.SimpleQueue()
 
     # broadcast 回调引用 web_server（在 ProviderManager 重建 session 后仍然有效，
     # 因为广播是 WebServer 的方法而非 session 的）。
@@ -940,6 +945,8 @@ def main():
         session.set_transcript_recorder(web_server.transcript_recorder)
 
     ipc_server.set_session(session)
+    if getattr(web_server, "speak_session", None) is not None:
+        ipc_server.add_foreign_speech_listener(web_server.speak_session.record_foreign_speech)
     import realtime_subtitle.sessions.realtime_session_base as realtime_session_base
     realtime_session_base.ipc_server = ipc_server
     if hasattr(_seed_mod, "bind_ipc_server"):
@@ -991,16 +998,32 @@ def main():
             return False
 
         try:
-            window_on_top_requests.put_nowait(bool(on_top))
+            window_commands.put_nowait(("on_top", bool(on_top)))
+            return True
+        except Exception:
+            return False
+
+    def open_settings_window(section: str = "listen") -> bool:
+        """请求打开或聚焦独立设置大窗口。"""
+        if not AUTO_OPEN_WEBVIEW or window is None:
+            return False
+        try:
+            window_commands.put_nowait(("open_settings", str(section or "listen")))
             return True
         except Exception:
             return False
 
     web_server.set_window_on_top_callback(set_window_on_top)
+    web_server.set_open_settings_callback(open_settings_window)
 
     def close_overlay() -> None:
         """退出前关闭原生字幕悬浮窗子进程，避免遗留孤儿进程。"""
-        for name in ("overlay_manager", "vr_overlay_manager"):
+        for name in (
+            "overlay_manager",
+            "speak_overlay_manager",
+            "vr_overlay_manager",
+            "speak_vr_overlay_manager",
+        ):
             manager = getattr(web_server, name, None)
             if manager is not None:
                 try:
@@ -1030,6 +1053,11 @@ def main():
         loop = getattr(provider_manager, "loop", None)
         if loop and loop.is_running():
             async def async_cleanup():
+                if web_server and getattr(web_server, "speak_session", None) is not None:
+                    try:
+                        await web_server.speak_session.stop()
+                    except Exception:
+                        pass
                 # 优雅关闭所有前端 WebSocket 连接
                 if web_server and hasattr(web_server, "websocket_clients"):
                     clients = list(web_server.websocket_clients)
@@ -1056,7 +1084,7 @@ def main():
 
         # 4. 退出置顶控制队列
         try:
-            window_on_top_requests.put_nowait(None)
+            window_commands.put_nowait(None)
         except Exception:
             pass
 
@@ -1090,6 +1118,8 @@ def main():
     async def start_background_tasks(app_instance):
         loop = asyncio.get_event_loop()
         provider_manager.loop = loop
+        if getattr(web_server, "speak_session", None) is not None:
+            web_server.speak_session.loop = loop
         # 启动 seeding：用环境变量里的 key 起 session；没有就保持等待（前端弹设置面板）。
         await provider_manager.seed_start()
 
@@ -1139,10 +1169,13 @@ def main():
     print(f"🚀 Server starting on {bind_host}:{actual_port}")
 
     # 原生字幕悬浮窗始终走本地回环地址连接，避免依赖 LAN host 解析。
-    web_server.overlay_manager = OverlayManager(f"http://127.0.0.1:{actual_port}", web_server=web_server)
+    web_server.overlay_manager = OverlayManager(f"http://127.0.0.1:{actual_port}", web_server=web_server, channel="listen")
+    web_server.speak_overlay_manager = OverlayManager(f"http://127.0.0.1:{actual_port}", web_server=web_server, channel="speak")
     if VrOverlayManager.available():
         web_server.vr_overlay_manager = VrOverlayManager(
-            f"http://127.0.0.1:{actual_port}", web_server=web_server)
+            f"http://127.0.0.1:{actual_port}", web_server=web_server, channel="listen")
+        web_server.speak_vr_overlay_manager = VrOverlayManager(
+            f"http://127.0.0.1:{actual_port}", web_server=web_server, channel="speak")
 
     debug = bool(args.debug)
 
@@ -1171,8 +1204,26 @@ def main():
             finally:
                 logger.close_log_file()
                 os._exit(0)
+        from realtime_subtitle.core import local_store as _local_store
+        _stored_ui = _local_store.load()
+        if "windowAlwaysOnTop" in _stored_ui:
+            initial_on_top = str(_stored_ui.get("windowAlwaysOnTop", "false")).strip().lower() == "true"
+        else:
+            # New users default to always-on-top OFF; returning installs keep ON.
+            initial_on_top = bool(_stored_ui)
+        web_server.window_on_top_state = initial_on_top
+
         win_width, win_height = _linux_webview_window_size(350, 600)
-        window = webview.create_window(window_title, server_url, width=win_width, height=win_height, resizable=True, on_top=True, text_select=True, zoomable=True)
+        window = webview.create_window(
+            window_title,
+            server_url,
+            width=win_width,
+            height=win_height,
+            resizable=True,
+            on_top=initial_on_top,
+            text_select=True,
+            zoomable=True,
+        )
 
         # 让原生悬浮窗复用本窗口已加载的 kuromoji / pinyin-pro / koroman，不必在 exe 里
         # 另打包一份词典。悬浮窗 -> /furigana -> 这里 evaluate_js -> 网页版注音逻辑。
@@ -1261,29 +1312,82 @@ def main():
         window.events.closed += on_closed
 
         def process_window_commands(window_instance):
-            last_applied = True
+            nonlocal settings_window
+            last_applied = initial_on_top
+
+            def _apply_on_top(target_win, value: bool) -> bool:
+                try:
+                    target_win.on_top = value
+                    return True
+                except Exception:
+                    return False
+
+            def _open_or_focus_settings(section: str) -> None:
+                nonlocal settings_window
+                target_url = f"{server_url}/settings#{section}"
+                if settings_window is not None:
+                    try:
+                        settings_window.show()
+                        _apply_on_top(settings_window, last_applied)
+                        try:
+                            settings_window.evaluate_js(
+                                f"window.location.hash = {section!r};"
+                                "if (window.SettingsApp && window.SettingsApp.selectSection) "
+                                f"window.SettingsApp.selectSection({section!r});"
+                            )
+                        except Exception:
+                            settings_window.load_url(target_url)
+                        return
+                    except Exception:
+                        settings_window = None
+
+                sw_w, sw_h = _linux_webview_window_size(860, 620)
+                sw = webview.create_window(
+                    settings_window_title,
+                    target_url,
+                    width=sw_w,
+                    height=sw_h,
+                    min_size=(680, 480),
+                    resizable=True,
+                    on_top=last_applied,
+                    text_select=True,
+                )
+
+                def _on_settings_closing():
+                    try:
+                        sw.hide()
+                    except Exception:
+                        pass
+                    return False
+
+                sw.events.closing += _on_settings_closing
+                settings_window = sw
 
             while True:
-                requested = window_on_top_requests.get()
-                if requested is None:
+                cmd = window_commands.get()
+                if cmd is None:
                     return
-
-                requested = bool(requested)
-                if requested == last_applied:
+                kind, payload = cmd
+                if kind == "open_settings":
+                    try:
+                        _open_or_focus_settings(str(payload or "listen"))
+                    except Exception as exc:
+                        print(f"⚠️  Failed to open settings window: {exc}")
                     continue
 
-                applied = False
-                try:
-                    window_instance.on_top = requested
-                    applied = True
-                except Exception:
-                    applied = False
+                if kind == "on_top":
+                    requested = bool(payload)
+                    if requested == last_applied:
+                        continue
 
-                if not applied:
-                    applied = apply_window_on_top_fallback(requested)
+                    applied = _apply_on_top(window_instance, requested)
+                    if not applied:
+                        applied = apply_window_on_top_fallback(requested)
 
-                if applied:
-                    last_applied = requested
+                    if applied:
+                        last_applied = requested
+                        if settings_window is not None:
+                            _apply_on_top(settings_window, requested)
 
         try:
             start_kwargs = {"debug": debug, "private_mode": False}
@@ -1300,10 +1404,15 @@ def main():
             print("\n👋 Server closed by user")
         finally:
             try:
-                window_on_top_requests.put_nowait(None)
+                window_commands.put_nowait(None)
             except Exception:
                 pass
             close_overlay()
+            if settings_window:
+                try:
+                    settings_window.destroy()
+                except Exception:
+                    pass
             if window:
                 window.destroy()
             logger.close_log_file()

@@ -38,7 +38,9 @@
         }
 
         async function syncWindowOnTop(theme) {
-            const shouldOnTop = theme !== 'chroma';
+            const prefRaw = storage.getItem('windowAlwaysOnTop');
+            const prefOnTop = prefRaw === null ? true : prefRaw === 'true';
+            const shouldOnTop = theme !== 'chroma' && prefOnTop;
             if (lastWindowOnTopState === shouldOnTop) return false;
             lastWindowOnTopState = shouldOnTop;
             try {

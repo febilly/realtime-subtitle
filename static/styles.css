@@ -270,9 +270,9 @@ body.dark-theme .lang-popover {
 }
 
 .audio-source-popover {
-    width: min(440px, calc(100vw - 36px));
+    width: min(310px, calc(100vw - 64px));
     max-height: calc(100vh - var(--lang-popover-top) - 12px);
-    padding: 14px 16px 16px;
+    padding: 14px 14px 14px;
 }
 .audio-source-popover .lang-popover-title { margin-bottom: 10px; }
 .audio-source-popover .audio-source-section { margin-bottom: 10px; padding: 12px 14px; }
@@ -2682,12 +2682,13 @@ body.dark-theme .custom-select-divider {
     }
 
     .audio-source-popover {
-        padding: 14px 14px 16px;
+        width: min(310px, calc(100vw - 64px));
+        padding: 14px 12px 14px;
     }
 
     .lang-popover-actions .primary-button,
     .lang-popover-actions .secondary-button {
-        min-width: 84px;
+        min-width: 72px;
         flex: 0 0 auto;
     }
 }
@@ -3937,4 +3938,533 @@ body.chroma-theme .custom-tooltip {
 .translation-disabled {
     opacity: 0.45;
     cursor: not-allowed;
+}
+
+
+/* ===================== Merged Speak Client UI ===================== */
+
+.source-control-button {
+    position: relative;
+}
+
+.source-status-dot {
+    position: absolute;
+    right: 4px;
+    bottom: 4px;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: transparent;
+    border: 1.5px solid transparent;
+    pointer-events: none;
+    transition: background 0.18s ease, transform 0.18s ease;
+}
+
+#audioSourceButton.listen-active .source-status-dot {
+    background: #10b981;
+    border-color: rgba(255, 255, 255, 0.9);
+}
+
+body.dark-theme #audioSourceButton.listen-active .source-status-dot {
+    border-color: #1e1e2e;
+}
+
+#speakButton.speak-active {
+    background: rgba(79, 70, 229, 0.15);
+    color: #4f46e5;
+}
+
+body.dark-theme #speakButton.speak-active {
+    background: rgba(124, 131, 255, 0.2);
+    color: #a5b4fc;
+}
+
+#speakButton.speak-active .source-status-dot {
+    background: #10b981;
+    border-color: rgba(255, 255, 255, 0.9);
+}
+
+#speakButton.speak-speaking .source-status-dot {
+    background: #6366f1;
+    transform: scale(1.2);
+    box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.3);
+}
+
+#speakButton.speak-muted .source-status-dot {
+    background: #f59e0b;
+}
+
+#speakButton.speak-error .source-status-dot {
+    background: #ef4444;
+}
+
+body.dark-theme #speakButton .source-status-dot {
+    border-color: #1e1e2e;
+}
+
+/* Popover header & "More settings ->" footer */
+.popover-header-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 10px;
+}
+
+.popover-header-row .lang-popover-title {
+    margin-bottom: 0;
+}
+
+.popover-more-row {
+    display: flex;
+    justify-content: flex-end;
+    margin-top: 8px;
+    padding-top: 8px;
+    border-top: 1px solid rgba(15, 23, 42, 0.08);
+}
+
+body.dark-theme .popover-more-row {
+    border-top-color: rgba(255, 255, 255, 0.08);
+}
+
+.popover-more-button {
+    font-size: 12px;
+    font-weight: 600;
+    color: #4f46e5;
+    padding: 2px 4px;
+}
+
+body.dark-theme .popover-more-button {
+    color: #a5b4fc;
+}
+
+/* Speak popover (Yakutan Simple Mode) */
+.speak-popover {
+    width: min(310px, calc(100vw - 64px));
+    max-height: calc(100vh - var(--lang-popover-top, 40px) - 12px);
+    padding: 13px 14px 12px;
+    overflow-y: auto;
+}
+
+.speak-popover-title-group {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    min-width: 0;
+}
+
+.speak-engine-badge {
+    display: inline-block;
+    align-self: flex-start;
+    font-size: 10.5px;
+    font-weight: 600;
+    padding: 1px 7px;
+    border-radius: 999px;
+    background: rgba(79, 70, 229, 0.12);
+    color: #4f46e5;
+}
+
+body.dark-theme .speak-engine-badge {
+    background: rgba(124, 131, 255, 0.18);
+    color: #c7d2fe;
+}
+
+.speak-env-warning {
+    color: #b45309;
+    background: rgba(245, 158, 11, 0.12);
+    padding: 6px 8px;
+    border-radius: 7px;
+    font-size: 11px;
+    margin-bottom: 8px;
+    line-height: 1.35;
+}
+
+body.dark-theme .speak-env-warning {
+    color: #fcd34d;
+    background: rgba(245, 158, 11, 0.14);
+}
+
+.speak-popover-card {
+    padding: 10px 11px;
+    margin-bottom: 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.speak-compact-field {
+    gap: 4px;
+}
+
+.speak-field-label {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: #4b5563;
+}
+
+body.dark-theme .speak-field-label {
+    color: #cbd5e1;
+}
+
+.speak-mode-seg {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.speak-two-col {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+}
+
+.speak-smart-row {
+    padding: 2px 0 0;
+}
+
+/* Bottom collapsible Speak bar */
+.speak-bar {
+    flex-shrink: 0;
+    background: rgba(248, 250, 252, 0.96);
+    border-top: 1px solid rgba(15, 23, 42, 0.1);
+    color: #111827;
+    padding: 5px 10px 7px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    transition: background 0.2s ease, border-color 0.2s ease;
+}
+
+.speak-bar[hidden] {
+    display: none;
+}
+
+body.dark-theme .speak-bar {
+    background: rgba(22, 26, 42, 0.97);
+    border-top-color: rgba(255, 255, 255, 0.1);
+    color: #f1f5f9;
+}
+
+body.chroma-theme .speak-bar {
+    display: none;
+}
+
+.speak-bar.collapsed {
+    padding-bottom: 5px;
+}
+
+.speak-bar-header {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-height: 20px;
+}
+
+.speak-bar-status-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: #10b981;
+    flex-shrink: 0;
+}
+
+.speak-bar.is-speaking .speak-bar-status-dot {
+    background: #6366f1;
+    box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.28);
+}
+
+.speak-bar.is-muted .speak-bar-status-dot {
+    background: #f59e0b;
+}
+
+.speak-bar.is-error .speak-bar-status-dot {
+    background: #ef4444;
+}
+
+.speak-bar-status-text {
+    font-size: 11px;
+    font-weight: 600;
+    color: #475569;
+    flex: 1;
+    min-width: 0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+body.dark-theme .speak-bar-status-text {
+    color: #cbd5e1;
+}
+
+.speak-bar.is-error .speak-bar-status-text {
+    color: #ef4444;
+}
+
+.speak-meter {
+    display: inline-flex;
+    align-items: flex-end;
+    gap: 2px;
+    height: 12px;
+    padding: 0 2px;
+}
+
+.speak-meter-bar {
+    width: 2.5px;
+    height: 20%;
+    border-radius: 2px;
+    background: rgba(148, 163, 184, 0.4);
+    transition: height 0.08s ease, background 0.1s ease;
+}
+
+.speak-meter-bar.active {
+    background: #6366f1;
+}
+
+.speak-bar-timer {
+    font-size: 10.5px;
+    font-variant-numeric: tabular-nums;
+    color: #64748b;
+    padding: 0 2px;
+}
+
+body.dark-theme .speak-bar-timer {
+    color: #94a3b8;
+}
+
+.speak-bar-icon-button {
+    width: 20px;
+    height: 20px;
+    border: none;
+    border-radius: 5px;
+    background: transparent;
+    color: #64748b;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+}
+
+.speak-bar-icon-button:hover {
+    background: rgba(148, 163, 184, 0.2);
+    color: #111827;
+}
+
+body.dark-theme .speak-bar-icon-button {
+    color: #94a3b8;
+}
+
+body.dark-theme .speak-bar-icon-button:hover {
+    color: #f8fafc;
+}
+
+.speak-bar-icon {
+    width: 13px;
+    height: 13px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 2;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+}
+
+.speak-bar-chevron {
+    display: inline-block;
+    width: 6px;
+    height: 6px;
+    border-right: 1.8px solid currentColor;
+    border-bottom: 1.8px solid currentColor;
+    transform: rotate(45deg) translateY(-1px);
+    transition: transform 0.16s ease;
+}
+
+.speak-bar.collapsed .speak-bar-chevron {
+    transform: rotate(-135deg) translateY(-1px);
+}
+
+.speak-bar-body {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+}
+
+.speak-bar-body[hidden] {
+    display: none;
+}
+
+.speak-bar-lines {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+
+.speak-bar-source {
+    font-size: 11.5px;
+    color: #64748b;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+body.dark-theme .speak-bar-source {
+    color: #94a3b8;
+}
+
+.speak-bar-translation-row {
+    display: flex;
+    align-items: baseline;
+    gap: 5px;
+}
+
+.speak-bar-translation {
+    font-size: 13px;
+    font-weight: 600;
+    color: #1e293b;
+    flex: 1;
+    min-width: 0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+body.dark-theme .speak-bar-translation {
+    color: #f8fafc;
+}
+
+.speak-bar-translation.is-partial {
+    color: #4f46e5;
+}
+
+body.dark-theme .speak-bar-translation.is-partial {
+    color: #93c5fd;
+}
+
+.speak-bar-osc-badge {
+    font-size: 10.5px;
+    font-weight: 700;
+    color: #64748b;
+    flex-shrink: 0;
+}
+
+.speak-bar-osc-badge.sent {
+    color: #10b981;
+}
+
+.speak-quick-langs {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-wrap: wrap;
+}
+
+.speak-lang-chip {
+    border: 1px solid rgba(15, 23, 42, 0.12);
+    background: rgba(255, 255, 255, 0.8);
+    color: #475569;
+    font-size: 10.5px;
+    font-weight: 700;
+    padding: 2px 7px;
+    border-radius: 6px;
+    cursor: pointer;
+    transition: all 0.14s ease;
+}
+
+body.dark-theme .speak-lang-chip {
+    border-color: rgba(255, 255, 255, 0.12);
+    background: rgba(255, 255, 255, 0.06);
+    color: #cbd5e1;
+}
+
+.speak-lang-chip.active {
+    background: #4f46e5;
+    border-color: #4f46e5;
+    color: #ffffff;
+}
+
+body.dark-theme .speak-lang-chip.active {
+    background: #6366f1;
+    border-color: #6366f1;
+    color: #ffffff;
+}
+
+/* Inline self speech bubble inside main subtitle timeline */
+.speak-timeline-entry {
+    display: flex;
+    justify-content: flex-end;
+    margin: 6px 0;
+}
+
+.speak-timeline-bubble {
+    max-width: 88%;
+    padding: 7px 10px;
+    border-radius: 11px 11px 3px 11px;
+    background: rgba(79, 70, 229, 0.1);
+    border: 1px solid rgba(79, 70, 229, 0.22);
+    text-align: left;
+}
+
+body.dark-theme .speak-timeline-bubble {
+    background: rgba(99, 102, 241, 0.16);
+    border-color: rgba(129, 140, 248, 0.28);
+}
+
+.speak-timeline-meta {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 2px;
+}
+
+.speak-timeline-tag {
+    font-size: 10px;
+    font-weight: 700;
+    color: #4f46e5;
+}
+
+body.dark-theme .speak-timeline-tag {
+    color: #a5b4fc;
+}
+
+.speak-timeline-osc {
+    font-size: 10px;
+    font-weight: 600;
+    color: #10b981;
+}
+
+.speak-timeline-source {
+    font-size: 12.5px;
+    color: #475569;
+    line-height: 1.35;
+}
+
+body.dark-theme .speak-timeline-source {
+    color: #cbd5e1;
+}
+
+.speak-timeline-translation {
+    font-size: 14px;
+    font-weight: 600;
+    color: #111827;
+    margin-top: 2px;
+    line-height: 1.35;
+}
+
+body.dark-theme .speak-timeline-translation {
+    color: #f8fafc;
+}
+
+/* Remote device read-only mode: keep only local appearance & display buttons */
+body.remote-readonly #pauseButton,
+body.remote-readonly #restartButton,
+body.remote-readonly #audioSourceButton,
+body.remote-readonly #speakButton,
+body.remote-readonly #overlayButton,
+body.remote-readonly #vrOverlayButton,
+body.remote-readonly #translationLangButton,
+body.remote-readonly #oscTranslationButton,
+body.remote-readonly #exportTranscriptButton,
+body.remote-readonly #obsCopyLinkButton,
+body.remote-readonly #announcementsButton,
+body.remote-readonly #settingsButton,
+body.remote-readonly #speakBar {
+    display: none !important;
 }
