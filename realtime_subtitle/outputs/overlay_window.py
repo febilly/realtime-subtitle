@@ -1229,15 +1229,27 @@ class SubtitleModel:
 
     def realign_translations(self, updates) -> bool:
         """Replace translation tokens for one or more sentence_ids without
-        moving source tokens or separators (matches SubtitleSession)."""
+        moving source tokens or separators (matches SubtitleSession).
+
+        Only sentence_ids already present in ``final_tokens`` are touched, so
+        unrelated windows (e.g. speak-only overlays) or cleared/reconnected
+        models silently ignore foreign or stale realign frames.
+        """
         if not isinstance(updates, list) or not updates:
+            return False
+        known_sids = {
+            str(tk.get("llm_sentence_id") or "").strip()
+            for tk in self.final_tokens
+            if isinstance(tk, dict) and not tk.get("is_separator") and tk.get("llm_sentence_id")
+        }
+        if not known_sids:
             return False
         by_sid: dict[str, list[dict]] = {}
         for item in updates:
             if not isinstance(item, dict):
                 continue
             sid = str(item.get("sentence_id") or "").strip()
-            if not sid:
+            if not sid or sid not in known_sids:
                 continue
             raw_tokens = item.get("translation_tokens")
             tokens = [

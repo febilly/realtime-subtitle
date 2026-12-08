@@ -95,3 +95,26 @@ def test_realign_translations_moves_translation_without_disturbing_sources():
         ("That much.", ""),
         ("Instead, use this time to practice.", "相反，利用这段时间来练习。"),
     ]
+
+
+def test_realign_translations_ignores_unknown_sentence_ids_and_local_only_models():
+    model = SubtitleModel()
+    model.apply_update({
+        "local_segments": [{
+            "id": "spk-1",
+            "order": 1,
+            "revision": 1,
+            "source": "My own speech.",
+            "translation": "我自己的发言。",
+            "source_language": "en",
+            "target_language": "zh",
+            "is_final": True,
+        }],
+    })
+    assert model.realign_translations([
+        {
+            "sentence_id": "g-99",
+            "translation_tokens": [translation("不该混进来的听译。", "g-99", pair_by_id=True)],
+        },
+    ]) is False
+    assert rows(model) == [("My own speech.", "我自己的发言。")]

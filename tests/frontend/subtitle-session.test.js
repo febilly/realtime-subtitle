@@ -238,6 +238,22 @@ describe('SubtitleSession refine and retract state', () => {
             { orig: 'Longer sentence here.', trans: '这里是较长的译文。' },
         ]);
     });
+
+    it('ignores subtitle_realign updates for unknown sentence ids', () => {
+        const session = create();
+        expect(session.realignTranslations([
+            {
+                sentence_id: 'stale-1',
+                translation_tokens: [token('过期的译文。', {
+                    translation_status: 'translation',
+                    language: 'zh',
+                    llm_sentence_id: 'stale-1',
+                    pair_by_id: true,
+                })],
+            },
+        ])).toEqual({ changed: false, invalidateRenderCache: false });
+        expect(session.buildRenderTokens()).toEqual([]);
+    });
 });
 
 describe('SubtitleSession mode boundaries and clearing', () => {

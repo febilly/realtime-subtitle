@@ -157,13 +157,23 @@
             if (!Array.isArray(updates) || updates.length === 0) {
                 return { changed: false, invalidateRenderCache: false };
             }
+            const knownSentenceIds = new Set();
+            for (const token of allFinalTokens) {
+                if (token && !token.is_separator && token.llm_sentence_id) {
+                    const sid = String(token.llm_sentence_id).trim();
+                    if (sid) knownSentenceIds.add(sid);
+                }
+            }
+            if (knownSentenceIds.size === 0) {
+                return { changed: false, invalidateRenderCache: false };
+            }
             const bySentenceId = new Map();
             for (const item of updates) {
                 if (!item || typeof item !== 'object') continue;
                 const id = item.sentence_id === null || item.sentence_id === undefined
                     ? ''
                     : String(item.sentence_id).trim();
-                if (!id) continue;
+                if (!id || !knownSentenceIds.has(id)) continue;
                 const tokens = Array.isArray(item.translation_tokens)
                     ? item.translation_tokens.filter((token) => token && token.text && token.text !== '<end>')
                     : [];
