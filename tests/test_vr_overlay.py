@@ -220,7 +220,10 @@ def test_offscreen_frame_draws_every_visible_button(window):
     window._laser_inside = True
     window._update_button_visibility()
     image = window._grab_frame()
-    assert image.width() == round(window.width() * image.devicePixelRatio())
+    dpr = image.devicePixelRatio()
+    assert image.width() == round((window.width() + 2 * vo.VR_OUTER_HIT_MARGIN) * dpr)
+    assert image.height() == round((window.height() + 2 * vo.VR_OUTER_HIT_MARGIN) * dpr)
+    assert image.pixelColor(0, 0).alpha() == 0   # transparent outer grab margin
     # every button the laser can hit is actually rendered (none hidden by graphics effects)
     for button in window._all_buttons:
         assert button.graphicsEffect() is None
@@ -1104,11 +1107,188 @@ def test_roll_snap_highlights_top_and_bottom_edges_in_theme_blue(window):
     base = window._grab_frame()
     img = window._compose_highlight(base, (0.0, 1.0))
     dpr = img.devicePixelRatio()
-    mid_x = round(window.width() / 2 * dpr)
-    mid_y = round(window.height() / 2 * dpr)
-    top = img.pixelColor(mid_x, 1)
+    pad = vo.VR_OUTER_HIT_MARGIN
+    inset = vo.SNAP_HIGHLIGHT_WIDTH / 2
+    mid_x = round((pad + window.width() / 2) * dpr)
+    mid_y = round((pad + window.height() / 2) * dpr)
+    top = img.pixelColor(mid_x, round((pad + inset) * dpr))
     assert (top.red(), top.green(), top.blue()) == vo.SNAP_HIGHLIGHT_COLOR
-    assert img.pixelColor(1, mid_y) == base.pixelColor(1, mid_y)   # sides untouched
+    left_px = round((pad + inset) * dpr)
+    assert img.pixelColor(left_px, mid_y) == base.pixelColor(left_px, mid_y)   # sides untouched
+
+
+def test_resize_hover_and_drag_highlight_active_edges_and_corners(grabbable):
+    window, fake = grabbable
+    w, h = window.width(), window.height()
+    pad = vo.VR_OUTER_HIT_MARGIN
+    inset = vo.SNAP_HIGHLIGHT_WIDTH / 2
+    r = vo.ow.BG_RADIUS
+    rc = r - inset
+
+    # Interior hover: no resize highlight
+    window._on_laser_move(QPoint(w // 2, h // 2))
+    assert window._edge_highlight() == (0.0, 0.0, 0.0, 0.0)
+
+    # Hovering the right edge lights only the right edge in theme blue
+    window._on_laser_move(QPoint(w - 5, h // 2))
+    assert window._edge_highlight() == (0.0, 0.0, 1.0, 0.0)
+    img = window._last_frame
+    dpr = img.devicePixelRatio()
+    right_px = img.pixelColor(round((pad + w - inset) * dpr), round((pad + h / 2) * dpr))
+    left_px = img.pixelColor(round((pad + inset) * dpr), round((pad + h / 2) * dpr))
+    assert (right_px.red(), right_px.green(), right_px.blue()) == vo.SNAP_HIGHLIGHT_COLOR
+    assert (left_px.red(), left_px.green(), left_px.blue()) != vo.SNAP_HIGHLIGHT_COLOR
+
+    # Hovering a button inside the bottom-right margin does NOT light resize edges
+    bx, by = button_center(window, window.btn_close)
+    window._on_laser_move(QPoint(round(bx), round(by)))
+    assert window._hover_button is window.btn_close
+    assert window._edge_highlight() == (0.0, 0.0, 0.0, 0.0)
+
+    # Pressing trigger on a button does not light resize edges even if cursor drifts to an edge
+    window._on_laser_down(QPoint(round(bx), round(by)), device=3)
+    window._on_laser_move(QPoint(w + 10, h + 10))
+    assert window._edge_highlight() == (0.0, 0.0, 0.0, 0.0)
+    window._on_laser_up(QPoint(w + 10, h + 10))
+    # Released outside the button on the bottom-right outer corner: right + bottom + corner arc light up
+    assert window._edge_highlight() == (0.0, 0.0, 1.0, 1.0)
+    corner_img = window._last_frame
+    arc_x = round((pad + w - r + rc * math.cos(math.radians(45))) * dpr)
+    arc_y = round((pad + h - r + rc * math.sin(math.radians(45))) * dpr)
+    arc_px = corner_img.pixelColor(arc_x, arc_y)
+    assert (arc_px.red(), arc_px.green(), arc_px.blue()) == vo.SNAP_HIGHLIGHT_COLOR
+
+    # Pressing trigger starts resize and keeps the dragged edges lit even as stale cursor events arrive
+    window._on_laser_down(QPoint(w + 10, h + 10), device=3)
+    assert window._grab["kind"] == "resize"
+    assert window._edge_highlight() == (0.0, 0.0, 1.0, 1.0)
+    window._on_laser_move(QPoint(w // 2, h // 2))
+    assert window._edge_highlight() == (0.0, 0.0, 1.0, 1.0)
+
+    # Releasing trigger over interior clears the highlight; leaving panel also clears it
+    window._on_laser_up(QPoint(w // 2, h // 2))
+    assert window._grab is None
+    assert window._edge_highlight() == (0.0, 0.0, 0.0, 0.0)
+
+    window._on_laser_move(QPoint(-10, h // 2))
+    assert window._edge_highlight() == (1.0, 0.0, 0.0, 0.0)
+    fake.events.append(("leave", 0.0, 0.0, 3))
+    window._tick()
+    assert window._edge_highlight() == (0.0, 0.0, 0.0, 0.0)
+
+    # Grip grab on an edge moves instead of resizing and does not light resize edges
+    window._on_laser_move(QPoint(-10, h // 2))
+    assert window._edge_highlight() == (1.0, 0.0, 0.0, 0.0)
+    window._on_laser_grip_down(QPoint(-10, h // 2), device=3)
+    assert window._grab["kind"] == "move"
+    assert window._resize_highlight_edges() == (False, False, False, False)
+
+
+def test_outer_hit_margin_extends_resize_and_grip_outside_visible_rect(grabbable):
+    window, fake = grabbable
+    w0, h0 = window.width(), window.height()
+    outer_left = QPoint(-12, h0 // 2)
+    world = window._world_pose(fake.poses)
+    lx, ly = vo.canvas_to_local(outer_left.x(), outer_left.y(), (w0, h0), window.meters_per_px)
+    hit = vo._point(vo.mat_mul(world, vo.translation(lx, ly, 0.0)))
+    fake.poses[3] = vo.translation(hit[0], hit[1], hit[2] + 0.8)
+
+    # Trigger in outer margin starts left-edge resize with no initial jump and grows leftward
+    window._on_laser_move(outer_left)
+    assert window._edge_highlight() == (1.0, 0.0, 0.0, 0.0)
+    window._on_laser_down(outer_left, device=3)
+    assert window._grab["kind"] == "resize"
+    assert window._grab["edges"] == (True, False, False, False)
+    window._tick()
+    assert window.width() == w0
+
+    fake.poses[3] = vo.translation(hit[0] - 0.1, hit[1], hit[2] + 0.8)
+    window._tick()
+    assert window.width() - w0 == pytest.approx(0.1 / window.meters_per_px, abs=3)
+    window._on_laser_up(outer_left)
+
+    # Grip in outer margin also grabs the panel to move
+    window._on_laser_grip_down(QPoint(window.width() + 12, -12), device=3)
+    assert window._grab["kind"] == "move" and window._grab["via"] == "grip"
+
+
+def test_backend_outer_hit_margin_preserves_visible_width_and_maps_all_paths(monkeypatch):
+    if vo.openvr is None:
+        pytest.skip("openvr not installed")
+    from PySide6.QtGui import QImage
+
+    backend = vo.VrBackend()
+    backend.system, backend.overlay, backend.handle = MagicMock(), MagicMock(), 3
+    backend.system.pollNextEvent.return_value = False
+
+    w, h, m, mpp = 860, 240, vo.VR_OUTER_HIT_MARGIN, 0.001
+    ow, oh = w + 2 * m, h + 2 * m
+    backend.set_size((w, h), mpp, margin=m)
+    backend.overlay.setOverlayWidthInMeters.assert_called_with(3, pytest.approx(ow * mpp))
+    assert scale_calls(backend.overlay)[-1] == (ow, oh)
+
+    queued = []
+
+    def fake_poll_overlay(_handle, ev):
+        if not queued:
+            return (False, ev)
+        et, x, y, button, device = queued.pop(0)
+        ev.eventType = et
+        ev.trackedDeviceIndex = device
+        ev.data.mouse.x = x
+        ev.data.mouse.y = y
+        ev.data.mouse.button = button
+        return (True, ev)
+
+    backend.overlay.pollNextOverlayEvent.side_effect = fake_poll_overlay
+
+    # D3D11 path: outer top-left (0, oh) -> (-m, -m); visible top-left (m, h+m) -> (0, 0);
+    # outer bottom-right (ow, 0) -> (w+m, h+m)
+    monkeypatch.setattr(backend._d3d11_uploader, "submit", lambda *a, **kw: True)
+    assert backend.set_frame(QImage(ow * 2, oh * 2, QImage.Format_RGBA8888_Premultiplied))
+    queued.extend([
+        (vo.openvr.VREvent_MouseMove, 0.0, float(oh), 0, 3),
+        (vo.openvr.VREvent_MouseMove, float(m), float(h + m), 0, 3),
+        (vo.openvr.VREvent_MouseMove, float(ow), 0.0, 0, 3),
+    ])
+    assert backend.poll() == [
+        ("move", pytest.approx(-m), pytest.approx(-m), 3),
+        ("move", pytest.approx(0.0), pytest.approx(0.0), 3),
+        ("move", pytest.approx(w + m), pytest.approx(h + m), 3),
+    ]
+
+    # OpenGL path: maps padded texture bounds back to visible canvas coords [-m, w+m] x [-m, h+m]
+    monkeypatch.setattr(backend._d3d11_uploader, "submit", lambda *a, **kw: False)
+    monkeypatch.setattr(backend._uploader, "submit", lambda *a: True)
+    assert backend.set_frame(QImage(ow * 2, oh * 2, QImage.Format_RGBA8888_Premultiplied))
+    x0, y0, _, _, _ = vo.gl_upload_layout(ow * 2, oh * 2)
+    queued.extend([
+        (vo.openvr.VREvent_MouseMove, float(x0 + 1), float(y0 + 1), 0, 3),
+        (vo.openvr.VREvent_MouseMove, float(x0 + 1 + m * 2), float(y0 + 1 + m * 2), 0, 3),
+        (vo.openvr.VREvent_MouseMove, float(x0 + 1 + ow * 2), float(y0 + 1 + oh * 2), 0, 3),
+    ])
+    assert backend.poll() == [
+        ("move", pytest.approx(-m), pytest.approx(-m), 3),
+        ("move", pytest.approx(0.0), pytest.approx(0.0), 3),
+        ("move", pytest.approx(w + m), pytest.approx(h + m), 3),
+    ]
+
+    # SetOverlayRaw fallback: restores padded mouse scale and maps outer/visible corners
+    monkeypatch.setattr(backend._uploader, "submit", lambda *a: False)
+    raw = QImage(2, 2, QImage.Format_RGBA8888_Premultiplied)
+    raw.fill(0)
+    assert backend.set_frame(raw)
+    assert scale_calls(backend.overlay)[-1] == (ow, oh)
+    queued.extend([
+        (vo.openvr.VREvent_MouseMove, 0.0, 0.0, 0, 3),
+        (vo.openvr.VREvent_MouseMove, float(m), float(m), 0, 3),
+        (vo.openvr.VREvent_MouseMove, float(ow), float(oh), 0, 3),
+    ])
+    assert backend.poll() == [
+        ("move", pytest.approx(-m), pytest.approx(-m), 3),
+        ("move", pytest.approx(0.0), pytest.approx(0.0), 3),
+        ("move", pytest.approx(w + m), pytest.approx(h + m), 3),
+    ]
 
 
 def test_world_mode_places_overlay_once_headset_pose_becomes_available(window):
