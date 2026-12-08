@@ -1180,6 +1180,11 @@
         } catch (_) {}
     }
 
+    window.SettingsApp = {
+        selectSection,
+        loadAll,
+    };
+
     document.addEventListener('DOMContentLoaded', () => {
         applyThemeFromStorage();
         applyStaticI18n();

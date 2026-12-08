@@ -901,6 +901,11 @@ class WebServer:
             "settings_window_available": bool(
                 self._is_loopback_request(request) and callable(getattr(self, "open_settings_callback", None))
             ),
+            "settings_popup_mode": (
+                str(getattr(self, "settings_popup_mode", "subprocess"))
+                if self._is_loopback_request(request)
+                else "none"
+            ),
             "window_on_top": bool(getattr(self, "window_on_top_state", True)),
             "speak": self.speak_session.get_full_state() if getattr(self, "speak_session", None) is not None else None,
         }

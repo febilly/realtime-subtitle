@@ -1182,6 +1182,7 @@ def main():
         web_server=web_server,
         repo_root=os.path.dirname(os.path.abspath(__file__)),
     )
+    web_server.settings_popup_mode = "webview_popup" if (os.name == "nt" and AUTO_OPEN_WEBVIEW) else "subprocess"
     web_server.overlay_manager = OverlayManager(f"http://127.0.0.1:{actual_port}", web_server=web_server, channel="listen")
     if VrOverlayManager.available():
         web_server.vr_overlay_manager = VrOverlayManager(
@@ -1323,6 +1324,88 @@ def main():
 
         def process_window_commands(window_instance):
             last_applied = initial_on_top
+            browser_pid_box = [0]
+
+            def _set_webview_popups_on_top(value: bool) -> None:
+                """Sync TOPMOST on native WebView2 Chrome_WidgetWin_1 popup windows asynchronously."""
+                if os.name != "nt" or not browser_pid_box[0]:
+                    return
+                try:
+                    import ctypes
+                    import ctypes.wintypes
+
+                    user32 = ctypes.windll.user32
+                    EnumProc = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.wintypes.HWND, ctypes.wintypes.LPARAM)
+                    HWND_TOPMOST = -1
+                    HWND_NOTOPMOST = -2
+                    flags = 0x0001 | 0x0002 | 0x0010 | 0x4000  # NOSIZE|NOMOVE|NOACTIVATE|ASYNCWINDOWPOS
+                    insert_after = HWND_TOPMOST if bool(value) else HWND_NOTOPMOST
+                    target_pid = browser_pid_box[0]
+
+                    def _cb(hwnd, _lp):
+                        if not user32.IsWindowVisible(hwnd):
+                            return True
+                        p = ctypes.wintypes.DWORD()
+                        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(p))
+                        if p.value == target_pid:
+                            cls = ctypes.create_unicode_buffer(64)
+                            user32.GetClassNameW(hwnd, cls, 64)
+                            if cls.value == "Chrome_WidgetWin_1":
+                                user32.SetWindowPos(hwnd, insert_after, 0, 0, 0, 0, flags)
+                        return True
+
+                    user32.EnumWindows(EnumProc(_cb), 0)
+                except Exception:
+                    pass
+
+            def _install_edge_settings_popup_hook() -> None:
+                """Allow local /settings popups to open natively via WebView2 C++ engine (~50ms open, <1ms close)."""
+                if os.name != "nt":
+                    return
+                try:
+                    from webview.platforms import winforms
+                    from System import Action
+
+                    form = winforms.BrowserView.instances.get(window_instance.uid)
+                    ec = getattr(form, "browser", None) if form is not None else None
+                    wv = getattr(ec, "webview", None) if ec is not None else None
+                    core = getattr(wv, "CoreWebView2", None) if wv is not None else None
+                    if core is None:
+                        web_server.settings_popup_mode = "subprocess"
+                        return
+
+                    browser_pid_box[0] = int(core.BrowserProcessId)
+                    settings_prefix = f"{server_url.rstrip('/')}/settings"
+
+                    def _bind():
+                        try:
+                            core.NewWindowRequested -= ec.on_new_window_request
+                        except Exception:
+                            pass
+
+                        def _on_new_win(sender, ev_args):
+                            uri = str(ev_args.Uri or "")
+                            if uri.startswith(settings_prefix):
+                                ev_args.Handled = False
+                                if last_applied:
+                                    threading.Timer(0.15, lambda: _set_webview_popups_on_top(True)).start()
+                                    threading.Timer(0.45, lambda: _set_webview_popups_on_top(True)).start()
+                                return
+                            ec.on_new_window_request(sender, ev_args)
+
+                        core.NewWindowRequested += _on_new_win
+                        ec._realtime_subtitle_new_win_handler = _on_new_win
+
+                    form.Invoke(Action(_bind))
+                    web_server.settings_popup_mode = "webview_popup"
+                except Exception:
+                    web_server.settings_popup_mode = "subprocess"
+
+            if os.name == "nt":
+                if window_instance.events.before_load.wait(timeout=10):
+                    _install_edge_settings_popup_hook()
+                else:
+                    web_server.settings_popup_mode = "subprocess"
 
             while True:
                 cmd = window_commands.get()
@@ -1348,6 +1431,7 @@ def main():
 
                     if applied:
                         last_applied = requested
+                        _set_webview_popups_on_top(requested)
                         sw_mgr = getattr(web_server, "settings_window_manager", None)
                         if sw_mgr is not None:
                             sw_mgr.set_on_top(requested)

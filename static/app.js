@@ -63,6 +63,50 @@ function applyRemoteReadonlyMode(remote) {
 }
 if (isRemoteClient) applyRemoteReadonlyMode(true);
 
+let settingsPopupRef = null;
+let settingsPopupMode = 'subprocess';
+
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('beforeunload', () => {
+        try {
+            if (settingsPopupRef && !settingsPopupRef.closed) settingsPopupRef.close();
+        } catch (_) {}
+    });
+}
+
+function openSettingsPopupSync(section = 'listen') {
+    if (typeof window === 'undefined' || typeof window.open !== 'function') return false;
+    try {
+        if (settingsPopupRef && !settingsPopupRef.closed) {
+            try {
+                if (settingsPopupRef.SettingsApp && typeof settingsPopupRef.SettingsApp.selectSection === 'function') {
+                    settingsPopupRef.SettingsApp.selectSection(section);
+                }
+            } catch (_) {}
+            try { settingsPopupRef.focus(); } catch (_) {}
+            return true;
+        }
+    } catch (_) {
+        settingsPopupRef = null;
+    }
+    const w = 860;
+    const h = 620;
+    const availW = (window.screen && window.screen.availWidth) || 1280;
+    const availH = (window.screen && window.screen.availHeight) || 800;
+    const availL = (window.screen && window.screen.availLeft) || 0;
+    const availT = (window.screen && window.screen.availTop) || 0;
+    const left = Math.max(availL, Math.round(availL + (availW - w) / 2));
+    const top = Math.max(availT, Math.round(availT + (availH - h) / 2));
+    const features = `popup=yes,width=${w},height=${h},left=${left},top=${top},resizable=yes,scrollbars=yes`;
+    const popup = window.open(`/settings#${encodeURIComponent(section)}`, 'realtime-subtitle-settings', features);
+    if (popup) {
+        settingsPopupRef = popup;
+        try { popup.focus(); } catch (_) {}
+        return true;
+    }
+    return false;
+}
+
 async function openDedicatedSettingsWindow(section = 'listen', fallbackOptions = undefined) {
     if (lockManualControls || isRemoteClient) return;
     if (fallbackOptions && fallbackOptions.forced) {
@@ -70,6 +114,9 @@ async function openDedicatedSettingsWindow(section = 'listen', fallbackOptions =
         return;
     }
     const isJsdom = typeof navigator !== 'undefined' && /jsdom/i.test(navigator.userAgent || '');
+    if (!isJsdom && settingsPopupMode === 'webview_popup') {
+        if (openSettingsPopupSync(section)) return;
+    }
     if (!isJsdom && typeof fetch === 'function') {
         try {
             const resp = await fetch('/open-settings', {
@@ -81,15 +128,7 @@ async function openDedicatedSettingsWindow(section = 'listen', fallbackOptions =
                 const data = await resp.json();
                 if (data && data.opened) return;
                 if (data && data.status === 'ok' && data.url && typeof window.open === 'function') {
-                    const popup = window.open(
-                        data.url,
-                        'realtime-subtitle-settings',
-                        'width=860,height=620,resizable=yes,scrollbars=yes',
-                    );
-                    if (popup) {
-                        try { popup.focus(); } catch (_) {}
-                        return;
-                    }
+                    if (openSettingsPopupSync(section)) return;
                 }
             }
         } catch (_) {
@@ -1705,6 +1744,9 @@ const uiConfigController = UiConfigController.create({
             }
             if (typeof data.settings_window_available === 'boolean') {
                 settingsWindowAvailable = data.settings_window_available;
+            }
+            if (typeof data.settings_popup_mode === 'string' && data.settings_popup_mode) {
+                settingsPopupMode = data.settings_popup_mode;
             }
             if (typeof data.listen_enabled === 'boolean') {
                 listenEnabled = data.listen_enabled;

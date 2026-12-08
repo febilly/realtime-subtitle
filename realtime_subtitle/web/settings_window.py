@@ -213,9 +213,23 @@ def main(argv: list[str] | None = None) -> int:
         text_select=True,
     )
 
+    def _on_closing():
+        if os.name == "nt":
+            try:
+                import ctypes
+
+                hwnd = ctypes.windll.user32.FindWindowW(None, WINDOW_TITLE)
+                if hwnd:
+                    ctypes.windll.user32.ShowWindow(hwnd, 0)  # SW_HIDE — instant <1ms
+            except Exception:
+                pass
+        threading.Timer(0.03, lambda: os._exit(0)).start()
+        return False
+
     def _on_closed():
         os._exit(0)
 
+    win.events.closing += _on_closing
     win.events.closed += _on_closed
 
     start_kwargs: dict = {
