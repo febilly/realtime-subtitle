@@ -60,6 +60,7 @@ def _install_gemini_session_import_mocks(monkeypatch):
     config.TARGET_LANG_2 = "zh"
     config.TRANSLATION_TARGET_LANG = "zh"
     config.describe_target_language = lambda lang: lang
+    config.LOCAL_SETTINGS_FILE = "__nonexistent_test_settings__.json"
     monkeypatch_module(monkeypatch, "realtime_subtitle.core.config", config)
 
     gemini_client = ModuleType("realtime_subtitle.sessions.gemini_client")
@@ -752,6 +753,18 @@ def _gemini_emitted_lines(updates):
     current = None
     ended_with_separator_seen = False
     for update in updates:
+        if update.get("type") == "subtitle_realign":
+            for item in update.get("updates", []):
+                sentence_id = item.get("sentence_id")
+                target = next(
+                    (line for line in reversed(lines) if sentence_id and line["_id"] == sentence_id),
+                    None,
+                )
+                if target is not None:
+                    target["translation"] = "".join(
+                        str(tok.get("text") or "") for tok in item.get("translation_tokens", [])
+                    )
+            continue
         for token in update.get("final_tokens", []):
             if token.get("is_separator"):
                 ended_with_separator_seen = True
@@ -827,18 +840,90 @@ def test_gemini_next_source_sentence_opens_its_own_line_at_once(gemini_segmentat
     ]
 
 
-def test_gemini_translation_running_ahead_stays_in_the_line_it_started(gemini_segmentation_session):
-    """Translated text is never held back: when it runs ahead of the source
-    it stays in the open line, and nothing shown later moves."""
+def test_gemini_translation_running_ahead_displays_at_once_and_realigns_on_source(gemini_segmentation_session):
+    """Translated text is never held back: when it runs ahead of the source it
+    displays at once on the open line, then realigns once the rest of the
+    source sentences arrive so later rows do not stay blank or drift."""
     session, updates, feed = gemini_segmentation_session
     feed("That was")
     feed(translation="那是2021年。世界不同了。仍在变化")
     assert _gemini_emitted_text(updates, "translation") == "那是2021年。世界不同了。仍在变化"
     feed(" 2021. The world is different. Still changing")
+    assert any(u.get("type") == "subtitle_realign" for u in updates)
     assert _gemini_emitted_lines(updates) == [
-        {"original": "That was 2021.", "translation": "那是2021年。世界不同了。仍在变化"},
-        {"original": " The world is different.", "translation": ""},
-        {"original": " Still changing", "translation": ""},
+        {"original": "That was 2021.", "translation": "那是2021年。"},
+        {"original": " The world is different.", "translation": "世界不同了。"},
+        {"original": " Still changing", "translation": "仍在变化"},
+    ]
+
+
+def test_gemini_realigns_when_short_skipped_row_initially_caught_next_translation(
+    gemini_segmentation_session, gemini_clock,
+):
+    """A short source fragment folded into the previous translation may catch
+    the first chunk of the next sentence's translation before that next
+    sentence grows. Once the next sentence and its translation stream together,
+    GeminiSession realigns via subtitle_realign so drift stops immediately."""
+    session, updates, feed = gemini_segmentation_session
+    feed(
+        "If you only memorize words, it does not truly improve your speaking ability.",
+        "如果你只背单词，这并不能真正提高你的口语水平。",
+    )
+    gemini_clock["now"] += 0.5
+    feed(" That much.")
+    gemini_clock["now"] += 0.4
+    # First short translation chunk arrives before the next source sentence starts:
+    # it displays immediately on row 2 instead of being held back.
+    feed(translation="相反，")
+    assert _gemini_emitted_lines(updates)[1] == {"original": " That much.", "translation": "相反，"}
+
+    gemini_clock["now"] += 0.3
+    feed(" Instead, it is better to spend time", "最好把时间花在")
+    gemini_clock["now"] += 1.0
+    feed(" practicing listening and real conversation.", "练习听力和真实对话上。")
+    gemini_clock["now"] += 0.8
+    feed(" That works much better.", "这样效果好得多。")
+
+    assert any(u.get("type") == "subtitle_realign" for u in updates)
+    lines = _gemini_emitted_lines(updates)
+    assert lines[:4] == [
+        {
+            "original": "If you only memorize words, it does not truly improve your speaking ability.",
+            "translation": "如果你只背单词，这并不能真正提高你的口语水平。",
+        },
+        {"original": " That much.", "translation": ""},
+        {
+            "original": " Instead, it is better to spend time practicing listening and real conversation.",
+            "translation": "相反，最好把时间花在练习听力和真实对话上。",
+        },
+        {"original": " That works much better.", "translation": "这样效果好得多。"},
+    ]
+
+
+def test_gemini_short_polite_phrases_do_not_swallow_next_translation_and_drift(
+    gemini_segmentation_session, gemini_clock,
+):
+    """Short CJK translations of longer kana/English polite phrases (e.g.
+    'Thank you.' -> '谢谢。') must not trigger false 1-to-2 merges that shift
+    all subsequent rows off by one."""
+    session, updates, feed = gemini_segmentation_session
+    feed("こんにちは、今日はテストです。", "你好，今天是测试。", language="ja")
+    gemini_clock["now"] += 0.5
+    feed("Thank you.", language="en")
+    feed(" Thank you.", "谢谢。", language="en")
+    feed(translation="谢谢。")
+    gemini_clock["now"] += 0.5
+    feed(" So nice of you.", "你太好了。", language="en")
+    gemini_clock["now"] += 0.5
+    feed(" No, I do not know.", "不，我不知道。", language="en")
+
+    lines = _gemini_emitted_lines(updates)
+    assert lines[:5] == [
+        {"original": "こんにちは、今日はテストです。", "translation": "你好，今天是测试。"},
+        {"original": "Thank you.", "translation": "谢谢。"},
+        {"original": " Thank you.", "translation": "谢谢。"},
+        {"original": " So nice of you.", "translation": "你太好了。"},
+        {"original": " No, I do not know.", "translation": "不，我不知道。"},
     ]
 
 
@@ -1423,5 +1508,56 @@ def test_gemini_hybrid_finalize_keeps_draft_when_refine_no_change(monkeypatch):
     refined = [u for u in updates if u.get("type") == "refine_result"]
     assert refined[-1]["no_change"] is True
     # Draft sent once; no update because the LLM left it unchanged.
+    assert module.osc_manager.add_message_and_send.call_count == 1
+    assert module.osc_manager.update_message_and_send.call_count == 0
+
+
+def test_gemini_hybrid_finalize_falls_back_to_translate_when_draft_mismatched(monkeypatch):
+    _install_gemini_session_import_mocks(monkeypatch)
+    import realtime_subtitle.sessions.gemini_session as module
+
+    updates = []
+
+    async def broadcast(data):
+        updates.append(data)
+
+    monkeypatch.setattr(module.asyncio, "run_coroutine_threadsafe", _run_immediately_factory())
+    monkeypatch.setattr(module, "is_llm_refine_available", lambda: True)
+
+    session = module.GeminiSession(MagicMock(), broadcast)
+    session.translation = "one_way"
+    session.translation_target_lang = "zh"
+    session.loop = object()
+    session.set_translation_mode("hybrid")
+    session.set_osc_translation_enabled(True)
+
+    calls = []
+
+    async def fake_refine(source, translation, context_items):
+        calls.append(("refine", source, translation))
+        return {"status": "ok", "no_change": True}
+
+    async def fake_translate(source, context_items):
+        calls.append(("translate", source))
+        return {"status": "ok", "translation": "没那么多。"}
+
+    session._perform_refine = fake_refine
+    session._perform_translate = fake_translate
+
+    original_tokens = [{"text": "That much.", "translation_status": "original",
+                        "language": "en", "is_final": True, "speaker": "1"}]
+    mismatched_translation = [{
+        "text": "相反，最好利用这段时间来提高你的听力技能，或者也许有更多的机会去真正说英语。",
+        "translation_status": "translation",
+        "language": "zh", "is_final": True, "speaker": "1",
+    }]
+
+    asyncio.run(session._finalize_sentence_async("1", original_tokens, mismatched_translation, "sid-m"))
+
+    assert calls == [("translate", "That much.")]
+    refined = [u for u in updates if u.get("type") == "refine_result"]
+    assert refined[-1]["no_change"] is False
+    assert refined[-1]["refined_translation"] == "没那么多。"
+    # Mismatched draft was not pushed to OSC; only the clean LLM translation was published.
     assert module.osc_manager.add_message_and_send.call_count == 1
     assert module.osc_manager.update_message_and_send.call_count == 0

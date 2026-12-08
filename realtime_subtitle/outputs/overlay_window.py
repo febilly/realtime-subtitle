@@ -1227,6 +1227,60 @@ class SubtitleModel:
         self.final_tokens = kept
         return True
 
+    def realign_translations(self, updates) -> bool:
+        """Replace translation tokens for one or more sentence_ids without
+        moving source tokens or separators (matches SubtitleSession).
+
+        Only sentence_ids already present in ``final_tokens`` are touched, so
+        unrelated windows (e.g. speak-only overlays) or cleared/reconnected
+        models silently ignore foreign or stale realign frames.
+        """
+        if not isinstance(updates, list) or not updates:
+            return False
+        known_sids = {
+            str(tk.get("llm_sentence_id") or "").strip()
+            for tk in self.final_tokens
+            if isinstance(tk, dict) and not tk.get("is_separator") and tk.get("llm_sentence_id")
+        }
+        if not known_sids:
+            return False
+        by_sid: dict[str, list[dict]] = {}
+        for item in updates:
+            if not isinstance(item, dict):
+                continue
+            sid = str(item.get("sentence_id") or "").strip()
+            if not sid or sid not in known_sids:
+                continue
+            raw_tokens = item.get("translation_tokens")
+            tokens = [
+                tk for tk in (raw_tokens if isinstance(raw_tokens, list) else [])
+                if isinstance(tk, dict) and tk.get("text") and tk.get("text") != "<end>"
+            ]
+            by_sid[sid] = tokens
+        if not by_sid:
+            return False
+
+        self.final_tokens = [
+            tk for tk in self.final_tokens
+            if not (
+                isinstance(tk, dict)
+                and not tk.get("is_separator")
+                and (tk.get("translation_status") or "original") == "translation"
+                and str(tk.get("llm_sentence_id") or "") in by_sid
+            )
+        ]
+
+        for sid, tokens in by_sid.items():
+            for raw_tok in tokens:
+                tok = dict(raw_tok)
+                tok["is_final"] = True
+                tok["translation_status"] = "translation"
+                tok["llm_sentence_id"] = sid
+                tok["pair_by_id"] = True
+                tok["_overlay_position"] = self._ordinary_position
+                self.final_tokens.append(tok)
+        return True
+
     @staticmethod
     def _normalise_local_segment(value):
         if not isinstance(value, dict):
@@ -2506,6 +2560,10 @@ class OverlayWindow(QWidget):
                 self._render()
         elif mtype == "refine_result":
             self._apply_refine_result(data)
+        elif mtype == "subtitle_realign":
+            if self.model.realign_translations(data.get("updates")):
+                self._last_html = None
+                self._render()
         elif mtype == "subtitle_retract":
             sid = str(data.get("sentence_id") or "").strip()
             if sid:
