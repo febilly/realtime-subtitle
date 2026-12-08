@@ -14,7 +14,7 @@ QSettings("RealtimeSubtitle", "VROverlay")，与桌面悬浮窗互不影响。
 交互：SteamVR 把手柄射线在悬浮层上的落点当作鼠标事件发给我们（只有打开 SteamVR
 菜单/仪表盘时射线才会出现）。射线指向悬浮层时显示按钮条；扳机按住背景、或按住握持键
 （任何位置，不会点到按钮）即「抓住」悬浮层，它会随手柄在 VR 空间中移动/旋转（俯仰
-接近正对头显、翻滚接近水平时轻微吸附），抓着时推拉摇杆调远近；扳机按住边缘拖动调整大小。
+接近正对头显、翻滚接近水平时轻微吸附），抓着时摇杆前后推拉调远近、左右推缩放大小；扳机按住边缘拖动调整大小。
 菜单打开时 SteamVR 不给任何程序读手柄（实测），这些都只能靠菜单激光转发来的鼠标/滚动
 事件：扳机=左键，握持键=中键（Touch 系手柄的默认菜单绑定），摇杆=平滑滚动。
 桌面版的「鼠标穿透」在 VR 里没有意义，已去掉，换成整体缩放按钮。
@@ -92,15 +92,18 @@ BODY_YAW_SMOOTHING_SECONDS = 0.03      # 角速度的平滑时间常数（让加
 # 拖动时俯仰接近正对头显、翻滚接近水平时的吸附角度。
 SNAP_DEGREES = 5.0
 
-# 抓住时用摇杆前后推拉调整距离：推到底时距离每秒变化 e^GRAB_PUSH_MAX_RATE 倍（按比例
-# 变化，远近手感一致），出了死区按平方曲线加速。
-GRAB_PUSH_MAX_RATE = 1.2
+# 抓住时用摇杆调整距离与大小：
+#   前后推拉：瞬时速度 v(dist) = rate * sqrt(dist)（越远越快，但不与距离成正比，贴近手柄时也
+#     不会太慢；1m 处速度为 GRAB_PUSH_MAX_RATE m/s），超出死区即全速。
+#   左右推拉：缩放每像素物理尺寸（每秒变化 e^GRAB_SCALE_MAX_RATE 倍），超出死区即全速。
+GRAB_PUSH_MAX_RATE = 2.8
+GRAB_SCALE_MAX_RATE = 1.0
 # 菜单打开时摇杆只能以滚动事件（ScrollSmooth）拿到，单位未知：按观测到的最大滚动速度
 # 归一化成「推到底=1」，并记住这个峰值（存在设置里）。摇杆漂移由 SteamVR 自己的滚动死区
 # 挡掉，这里再留一个小死区。
 SCROLL_DEADZONE = 0.15
 SCROLL_MIN_PEAK = 1e-3
-SCROLL_SMOOTHING_SECONDS = 0.08
+SCROLL_SMOOTHING_SECONDS = 0.025
 GRAB_MIN_DISTANCE = 0.2   # 悬浮层中心到手柄的距离范围（米）
 GRAB_MAX_DISTANCE = 8.0
 
@@ -229,13 +232,30 @@ def snap_to_viewer_axes(m, viewer_position, degrees=SNAP_DEGREES):
     return rotation_ypr(yaw, pitch, roll, (m[0][3], m[1][3], m[2][3])), snap_pitch, snap_roll
 
 
-def scroll_push_rate(value, peak):
-    """滚动速度 → 距离的对数变化率：按峰值归一化，小死区，平方曲线。"""
+def scroll_push_rate(value, peak, max_rate=GRAB_PUSH_MAX_RATE):
+    """滚动速度 → 推拉/缩放速率：按峰值归一化，超出死区即全速。"""
     n = value / max(peak, SCROLL_MIN_PEAK)
-    excess = (abs(n) - SCROLL_DEADZONE) / (1.0 - SCROLL_DEADZONE)
-    if excess <= 0:
+    if abs(n) <= SCROLL_DEADZONE:
         return 0.0
-    return math.copysign(GRAB_PUSH_MAX_RATE * min(1.0, excess) ** 2, value)
+    return math.copysign(max_rate, value)
+
+
+def scroll_grab_rates(scroll_x, scroll_y, peak):
+    """摇杆水平/垂直滚动速度 → (缩放速率, 推拉速率)；取主导轴，避免斜推同时触发两项。
+
+    SteamVR 菜单平滑滚动里，摇杆向右推 xdelta 为负、向左推为正，这里取反使右推放大、左推缩小。
+    """
+    if abs(scroll_x) > abs(scroll_y):
+        return scroll_push_rate(-scroll_x, peak, GRAB_SCALE_MAX_RATE), 0.0
+    return 0.0, scroll_push_rate(scroll_y, peak, GRAB_PUSH_MAX_RATE)
+
+
+def scale_meters_per_px(meters_per_px, rate, dt):
+    """按对数速率缩放每像素物理尺寸并限位，保证帧率无关与放大/缩小对称。"""
+    if rate == 0 or dt <= 0:
+        return meters_per_px
+    scaled = meters_per_px * math.exp(rate * dt)
+    return min(max(scaled, MIN_METERS_PER_PX), MAX_METERS_PER_PX)
 
 
 def _point(m):
@@ -274,13 +294,18 @@ def ray_hit_in_plane(plane, origin, direction):
 
 
 def push_relative(relative, rate, dt):
-    """沿「手柄→悬浮层中心」连线推远/拉近抓取中的悬浮层（relative 为手柄系下的姿态）。"""
+    """沿「手柄→悬浮层中心」连线推远/拉近抓取中的悬浮层（relative 为手柄系下的姿态）。
+
+    按 d(dist)/dt = rate * sqrt(dist) 精确积分：sqrt(new_dist) = sqrt(dist) + 0.5 * rate * dt，
+    帧率无关、推拉对称，并保证结果严格为正。
+    """
     t = [relative[i][3] for i in range(3)]
     dist = math.sqrt(sum(v * v for v in t))
-    if rate == 0 or dist < 1e-6:
+    if rate == 0 or dt <= 0 or dist < 1e-6:
         return relative
-    new_dist = dist * math.exp(rate * dt)
-    # 只在推拉方向上限位：本来就在范围外时不会被一下拽回来
+    root = math.sqrt(dist) + 0.5 * rate * dt
+    new_dist = root * root if root > 0.0 else 0.0
+    # 只在推拉方向上限位：本来就在范围外时不会被一下拽回来，同时保证距离始终为正
     if rate > 0:
         new_dist = min(new_dist, max(dist, GRAB_MAX_DISTANCE))
     else:
@@ -886,8 +911,8 @@ class VrOverlayWindow(ow.OverlayWindow):
         self._hover_button = None
         self._pressed_button = None
         self._grab = None
-        self._scroll_accum = 0.0       # 本帧收到的滚动量（菜单里推摇杆）
-        self._scroll_stats = [0, 0.0]  # 本次抓取的滚动事件数、总量（写日志用于校准）
+        self._scroll_accum = [0.0, 0.0]     # 本帧收到的滚动量 [x, y]（菜单里推摇杆）
+        self._scroll_stats = [0, 0.0, 0.0]  # 本次抓取的滚动事件数、x/y 总量（写日志用于校准）
         self._snap_axes = (False, False)   # 抓取中 (俯仰, 翻滚) 是否吸附上
         self._snap_release = None          # 松手时刻，用于高亮的保持与淡出
         self._dirty = True
@@ -1248,9 +1273,11 @@ class VrOverlayWindow(ow.OverlayWindow):
                 self._end_laser_interaction()
                 continue
             if kind == "scroll":
-                self._scroll_accum += y   # 菜单里推/拉摇杆（y 为 ydelta）
+                self._scroll_accum[0] += x   # 左右推摇杆（xdelta）：缩放大小
+                self._scroll_accum[1] += y   # 前后推摇杆（ydelta）：推远/拉近
                 self._scroll_stats[0] += 1
-                self._scroll_stats[1] += y
+                self._scroll_stats[1] += x
+                self._scroll_stats[2] += y
                 continue
             # 鼠标坐标与画布同向（实测：左上原点、y 向下），不需要翻转
             pos = QPoint(round(x), round(y))
@@ -1272,7 +1299,7 @@ class VrOverlayWindow(ow.OverlayWindow):
             self._continue_resize()
         elif self.attach_mode == ATTACH_BODY:
             self._apply_placement()
-        self._scroll_accum = 0.0
+        self._scroll_accum = [0.0, 0.0]
 
     def _update_button_visibility(self):
         """父类用桌面光标位置决定按钮显隐；VR 里改由射线是否落在悬浮层上决定。"""
@@ -1393,10 +1420,10 @@ class VrOverlayWindow(ow.OverlayWindow):
         if grab["kind"] == "move" and any(self._snap_axes):
             self._snap_release = time.monotonic()  # 高亮保持一会儿再淡出
         if self._scroll_stats[0]:
-            log.info("scroll during grab: %d events, total ydelta %.3f, peak rate %.3f/s",
-                     self._scroll_stats[0], self._scroll_stats[1], self.scroll_peak)
+            log.info("scroll during grab: %d events, total delta (%.3f, %.3f), peak rate %.3f/s",
+                     self._scroll_stats[0], self._scroll_stats[1], self._scroll_stats[2], self.scroll_peak)
             self.settings.setValue("scroll_peak", self.scroll_peak)
-        self._scroll_stats = [0, 0.0]
+        self._scroll_stats = [0, 0.0, 0.0]
         self._save_geometry()
 
     # 抓取：悬浮层与手柄刚性相连，随手柄在空间中移动/旋转
@@ -1441,15 +1468,20 @@ class VrOverlayWindow(ow.OverlayWindow):
         grab = self._grab
         now = time.monotonic()
         dt, grab["time"] = min(now - grab["time"], 0.1), now
-        # 推/拉摇杆：沿手柄→悬浮层的连线调整距离。菜单里摇杆只能从滚动事件拿到，
-        # 先平滑再按峰值归一化
-        raw = self._scroll_accum / dt if dt > 0 else 0.0
+        # 推/拉摇杆：前后调距离，左右调大小。菜单里摇杆只能从滚动事件拿到，
+        # 先平滑再按峰值归一化，取主导轴避免斜推同时触发两项。
+        raw_x = self._scroll_accum[0] / dt if dt > 0 else 0.0
+        raw_y = self._scroll_accum[1] / dt if dt > 0 else 0.0
         k = 1.0 - math.exp(-dt / SCROLL_SMOOTHING_SECONDS) if dt > 0 else 0.0
-        grab["scroll"] = grab.get("scroll", 0.0) + (raw - grab.get("scroll", 0.0)) * k
-        self.scroll_peak = max(self.scroll_peak, abs(grab["scroll"]))
-        rate = scroll_push_rate(grab["scroll"], self.scroll_peak)
-        if rate:
-            grab["relative"] = push_relative(grab["relative"], rate, dt)
+        sx = grab.get("scroll_x", 0.0) + (raw_x - grab.get("scroll_x", 0.0)) * k
+        sy = grab.get("scroll_y", 0.0) + (raw_y - grab.get("scroll_y", 0.0)) * k
+        grab["scroll_x"], grab["scroll_y"] = sx, sy
+        self.scroll_peak = max(self.scroll_peak, abs(sx), abs(sy))
+        scale_rate, push_rate = scroll_grab_rates(sx, sy, self.scroll_peak)
+        if push_rate:
+            grab["relative"] = push_relative(grab["relative"], push_rate, dt)
+        if scale_rate:
+            self.meters_per_px = scale_meters_per_px(self.meters_per_px, scale_rate, dt)
 
         poses = self.vr.device_poses()
         controller = poses.get(grab["device"])

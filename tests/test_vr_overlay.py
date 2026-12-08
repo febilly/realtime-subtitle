@@ -595,13 +595,38 @@ async def test_vr_overlay_unavailable_without_manager(web_server_module):
 # ------------------------------------------------- grip grab / push / snap --
 def test_push_relative_moves_along_the_controller_ray_and_clamps():
     rel = vo.mat_mul(vo.translation(0.0, 0.0, -1.0), vo.rotation_ypr(0.3, 0.0, 0.0))
-    farther = vo.push_relative(rel, math.log(2), 1.0)
-    assert [farther[i][3] for i in range(3)] == pytest.approx([0.0, 0.0, -2.0])
+    farther = vo.push_relative(rel, 2.0, 1.0)
+    assert [farther[i][3] for i in range(3)] == pytest.approx([0.0, 0.0, -4.0])
     assert [row[:3] for row in farther] == [row[:3] for row in rel]   # orientation kept
     nearest = vo.push_relative(rel, -50.0, 1.0)
     assert -nearest[2][3] == pytest.approx(vo.GRAB_MIN_DISTANCE)
     farthest = vo.push_relative(rel, 50.0, 1.0)
     assert -farthest[2][3] == pytest.approx(vo.GRAB_MAX_DISTANCE)
+    # Already closer than GRAB_MIN_DISTANCE: pulling hard still stays strictly positive
+    very_close = vo.translation(0.0, 0.0, -0.1)
+    pulled = vo.push_relative(very_close, -50.0, 1.0)
+    assert -pulled[2][3] == pytest.approx(0.1)
+
+
+def test_push_relative_is_sublinear_in_distance_and_frame_rate_independent():
+    dt = 0.01
+    rate = 2.0
+    deltas = []
+    for d in (0.25, 1.0, 4.0):
+        out = vo.push_relative(vo.translation(0.0, 0.0, -d), rate, dt)
+        deltas.append(-out[2][3] - d)
+    assert 0 < deltas[0] < deltas[1] < deltas[2]       # farther is faster
+    # Speed scales as sqrt(dist): 4m vs 0.25m is ~4x faster, not 16x
+    assert deltas[2] / deltas[0] == pytest.approx(4.0, rel=0.05)
+
+    start = vo.translation(0.0, 0.0, -1.0)
+    stepped = start
+    for _ in range(10):
+        stepped = vo.push_relative(stepped, rate, 0.05)
+    direct = vo.push_relative(start, rate, 0.5)
+    assert stepped[2][3] == pytest.approx(direct[2][3])
+    returned = vo.push_relative(direct, -rate, 0.5)
+    assert returned[2][3] == pytest.approx(start[2][3])
 
 
 def test_snap_to_viewer_axes_reports_which_axis_snapped():
@@ -754,9 +779,57 @@ def test_scroll_events_push_the_grabbed_panel(grabbable, monkeypatch, press, rel
 
 def test_scroll_push_rate_normalises_by_the_peak():
     assert vo.scroll_push_rate(0.0, 10.0) == 0.0
-    assert vo.scroll_push_rate(1.0, 10.0) == 0.0             # inside the small dead zone
+    assert vo.scroll_push_rate(1.5, 10.0) == 0.0             # on/inside the dead zone
+    assert vo.scroll_push_rate(2.0, 10.0) == pytest.approx(vo.GRAB_PUSH_MAX_RATE)
+    assert vo.scroll_push_rate(-2.0, 10.0) == pytest.approx(-vo.GRAB_PUSH_MAX_RATE)
     assert vo.scroll_push_rate(10.0, 10.0) == pytest.approx(vo.GRAB_PUSH_MAX_RATE)
     assert vo.scroll_push_rate(-10.0, 10.0) == pytest.approx(-vo.GRAB_PUSH_MAX_RATE)
+
+
+def test_scroll_grab_rates_picks_dominant_axis():
+    assert vo.scroll_grab_rates(1.0, 1.0, 10.0) == (0.0, 0.0)
+    # Mostly vertical (diagonal): pushes only, does not accidentally scale
+    assert vo.scroll_grab_rates(3.0, 8.0, 10.0) == pytest.approx((0.0, vo.GRAB_PUSH_MAX_RATE))
+    # Mostly horizontal (diagonal): SteamVR reports xdelta < 0 when pushing right (enlarge)
+    assert vo.scroll_grab_rates(-8.0, 3.0, 10.0) == pytest.approx((vo.GRAB_SCALE_MAX_RATE, 0.0))
+    assert vo.scroll_grab_rates(8.0, 3.0, 10.0) == pytest.approx((-vo.GRAB_SCALE_MAX_RATE, 0.0))
+
+
+def test_scale_meters_per_px_clamps_and_is_symmetric():
+    base = vo.DEFAULT_METERS_PER_PX
+    bigger = vo.scale_meters_per_px(base, math.log(2), 1.0)
+    assert bigger == pytest.approx(base * 2.0)
+    assert vo.scale_meters_per_px(bigger, -math.log(2), 1.0) == pytest.approx(base)
+    assert vo.scale_meters_per_px(base, 50.0, 1.0) == pytest.approx(vo.MAX_METERS_PER_PX)
+    assert vo.scale_meters_per_px(base, -50.0, 1.0) == pytest.approx(vo.MIN_METERS_PER_PX)
+
+
+@pytest.mark.parametrize("press, release", [("down", "up"), ("grip_down", "grip_up")])
+def test_horizontal_scroll_scales_the_grabbed_panel(grabbable, monkeypatch, press, release):
+    window, fake = grabbable
+    clock = [1000.0]
+    monkeypatch.setattr(vo.time, "monotonic", lambda: clock[0])
+    fake.events.append((press, 200.0, 100.0, 3))
+    window._tick()
+    assert window._grab["kind"] == "move"
+    start_scale = window.meters_per_px
+    start_dist = distance(window)
+    for _ in range(30):                           # stick pushed right in the menu (xdelta < 0)
+        fake.events.append(("scroll", -0.4, 0.0, 3))
+        clock[0] += 0.011
+        window._tick()
+    assert window.meters_per_px > start_scale * 1.1
+    assert distance(window) == pytest.approx(start_dist)
+    largest = window.meters_per_px
+    for _ in range(30):                           # stick pushed left (xdelta > 0)
+        fake.events.append(("scroll", 0.4, 0.0, 3))
+        clock[0] += 0.011
+        window._tick()
+    assert window.meters_per_px < largest
+    fake.events.append((release, 200.0, 100.0, 3))
+    window._tick()
+    assert window._grab is None
+    assert float(window.settings.value("meters_per_px")) == pytest.approx(window.meters_per_px)
 
 
 def test_snap_highlight_holds_after_release_then_fades(grabbable, monkeypatch):
