@@ -2,7 +2,6 @@
 Gemini会话模块 - 管理与Gemini Live Translation服务的WebSocket会话
 """
 import asyncio
-import math
 import re
 import time
 from typing import Optional
@@ -19,6 +18,7 @@ from realtime_subtitle.core.config import (
 from realtime_subtitle.audio.audio_router import AudioSendRouter
 from realtime_subtitle.sessions.stream_session_runtime import StreamState as _StreamState
 import realtime_subtitle.sessions.gemini_client as gemini_client
+import realtime_subtitle.text.gemini_alignment as gemini_alignment
 import realtime_subtitle.text.sentence_segmentation as sentence_segmentation
 from realtime_subtitle.outputs.osc_manager import osc_manager
 from realtime_subtitle.outputs.osc_draft import OscDraftPublisher
@@ -27,31 +27,10 @@ from realtime_subtitle.sessions.realtime_session_base import RealtimeSessionBase
 # Half-width ASCII punctuation -> full-width, applied only when wedged between
 # two CJK (Han) characters (see fix_fullwidth_punctuation_between_cjk).
 HALFWIDTH_TO_FULLWIDTH_PUNCT = {",": "，", ".": "。", "?": "？", "!": "！"}
-# Absorbing the other side's next queued sentence(s) into a closing pair must
-# bring its translation/source length at least 1.5x closer to the recent ratio.
-_GEMINI_RESYNC_GAIN = math.log(1.5)
-_GEMINI_RATIO_DECAY = 0.8
-# A row is skipped as already translated with the previous one when counting
-# its source in brings the previous pair at least this much closer to the
-# recent ratio.
-_GEMINI_ABSORB_GAIN = math.log(1.5)
-# ... or at least this much closer when the incoming translated sentence is
-# complete and fits the next row's source _GEMINI_FIT_GAIN better than this
-# row's (it is the next row's translation).
-_GEMINI_ABSORB_WEAK_GAIN = math.log(1.1)
-_GEMINI_FIT_GAIN = math.log(2.0)
 # A translation that reached a sentence end after its source ended takes this
 # long without new translated text to count as complete (only finalization,
 # i.e. LLM refine and OSC, waits for it; the display never does).
 _GEMINI_TRANSLATION_SETTLE_SECONDS = 1.5
-# When the next source sentence has already started, translated text after a
-# finished-looking translation still continues it only if that translation is
-# at most 1/_GEMINI_SPLIT_RATIO of the length the recent ratio predicts and its
-# source has at least _GEMINI_SPLIT_MIN_SOURCE letters (short sentences make
-# the ratio too noisy; the same floor guards _gemini_row_absorbed). Gemini
-# often translates one source sentence as two.
-_GEMINI_SPLIT_RATIO = 2.0
-_GEMINI_SPLIT_MIN_SOURCE = 8
 # A sentence whose source ended without any translation stops waiting for one
 # this long after a later source sentence has started (Gemini sometimes leaves
 # a short sentence untranslated or folds it into its neighbour's translation).
@@ -189,13 +168,15 @@ class GeminiSession(RealtimeSessionBase):
         # Sentences ("rows") not finalized yet, oldest first (see
         # _new_gemini_row).
         self._gemini_rows: list[dict] = []
+        # Active translation sentence units paired against _gemini_rows via
+        # windowed monotonic DP (see realtime_subtitle.text.gemini_alignment).
+        self._gemini_translation_units: list[dict] = []
+        # Monotonic arrival batch counter used for temporal/causality alignment.
+        self._gemini_event_seq: int = 0
         # Whether the display line currently open has source text, i.e. the
         # next source sentence needs a line break first.
         self._gemini_line_has_source = False
-        # The row that received translated text last (kept after it is
-        # finalized; see _gemini_row_absorbed).
-        self._gemini_last_translated_row: dict | None = None
-        # Decayed (source, translation) alnum-char totals of recent pairs.
+        # Kept for backwards compatibility with older callers/tests.
         self._gemini_ratio_history: tuple[float, float] = (0.0, 0.0)
         self._last_input_language = ""
         self._last_char_original = None
@@ -208,8 +189,9 @@ class GeminiSession(RealtimeSessionBase):
         for queue in self._gemini_token_queues.values():
             queue.clear()
         self._gemini_rows = []
+        self._gemini_translation_units = []
+        self._gemini_event_seq = 0
         self._gemini_line_has_source = False
-        self._gemini_last_translated_row = None
 
     def _reset_run_state(self) -> None:
         self._last_input_language = ""
@@ -254,15 +236,20 @@ class GeminiSession(RealtimeSessionBase):
     # --- Sentence pairing ------------------------------------------------
     #
     # Gemini streams the source transcript and its translation as two
-    # independent text streams, and the translation trails the source (Gemini
-    # 4 Live Translate by up to ~2.5 s per sentence). Every source sentence
-    # opens its own display line as soon as it starts. Each token is stamped
-    # with the id of the sentence ("row") it belongs to when it arrives, so a
-    # translation that is still streaming keeps filling its own line while the
-    # next source sentence already shows below it: the frontends place
-    # translated text by that id, not by position. Nothing is held back and no
-    # shown text moves; a translated sentence assigned to the wrong row is the
-    # accepted cost.
+    # independent text streams, and the translation can trail the source by up
+    # to ~2.5 s per sentence. Every source sentence opens its own display line
+    # as soon as it starts, and every translated token is emitted immediately
+    # with its current row's llm_sentence_id (pair_by_id=True) so nothing is
+    # ever held back.
+    #
+    # Across the active unfinalized window, a monotonic DP aligner
+    # (realtime_subtitle.text.gemini_alignment) continuously checks whether
+    # length, arrival timing, and cross-lingual anchors show a clearly better
+    # pairing (with hysteresis to keep translations stable during normal
+    # speech). When an earlier guess turns out wrong—e.g. Gemini skipped a
+    # short sentence or merged/split a sentence—the affected recent rows are
+    # corrected via a ``subtitle_realign`` frame so misalignment never
+    # cascades across later lines.
 
     def _new_gemini_row(self) -> dict:
         self._llm_sentence_counter += 1
@@ -272,17 +259,12 @@ class GeminiSession(RealtimeSessionBase):
             "translation": [],
             "source_closed": False,
             "translation_closed": False,
-            # The translation reached a sentence end. Whether the next
-            # translated text still belongs here is decided when it arrives
-            # (see _gemini_translation_continues).
-            "translation_ended": False,
-            "translation_ended_at": None,
+            "expects_translation": True,
+            "start_seq": None,
+            "end_seq": None,
+            "start_at": None,
+            "end_at": None,
             "source_closed_at": None,
-            # Source weight of later rows whose translation turned out to be
-            # in this row (see _gemini_row_absorbed).
-            "covered_source": 0,
-            # _gemini_ratio() just before this row's own lengths entered it.
-            "ratio_before": None,
         }
         self._gemini_rows.append(row)
         return row
@@ -300,48 +282,55 @@ class GeminiSession(RealtimeSessionBase):
                 return row
         return self._new_gemini_row()
 
-    def _gemini_open_translation_row(self) -> dict | None:
+    def _gemini_row_by_id(self, row_id: str | None) -> dict | None:
+        if not row_id:
+            return None
         for row in self._gemini_rows:
-            if not row["translation_closed"]:
+            if row["id"] == row_id:
                 return row
         return None
 
-    def _gemini_translation_row(self, incoming: str = "") -> dict:
-        """Row the next translated text (``incoming``) belongs to: the oldest
-        row whose translation is not complete (sentences pair up in order)."""
-        while True:
-            row = self._gemini_open_translation_row()
-            if row is None:
-                # The translation runs ahead of the source: its row exists
-                # before the source sentence that will fill it.
-                return self._new_gemini_row()
-            if not row["translation"] and self._gemini_row_absorbed(row, incoming):
-                row["translation_closed"] = True
-                continue
-            if row["translation_ended"] and not self._gemini_translation_continues(row):
-                row["translation_closed"] = True
-                continue
-            row["translation_ended"] = False
-            row["translation_ended_at"] = None
-            return row
+    def _gemini_row_index_by_id(self, row_id: str | None) -> int | None:
+        if not row_id:
+            return None
+        for index, row in enumerate(self._gemini_rows):
+            if row["id"] == row_id:
+                return index
+        return None
 
-    def _gemini_translation_continues(self, row: dict) -> bool:
-        """Whether new translated text continues ``row``, whose translation
-        already reached a sentence end."""
-        if not row["source_closed"]:
-            # The source is still speaking: more translation will follow.
-            return True
-        index = self._gemini_rows.index(row)
-        if not any(later["source"] for later in self._gemini_rows[index + 1:]):
-            # The translation trails its source, so text that arrives before
-            # the next source sentence has started cannot be its translation.
-            return True
-        ratio = self._gemini_ratio()
-        source = self._gemini_row_weight(row, "source")
-        translation = self._gemini_row_weight(row, "translation")
-        if not ratio or source < _GEMINI_SPLIT_MIN_SOURCE or translation <= 0:
-            return False
-        return ratio * source >= _GEMINI_SPLIT_RATIO * translation
+    def _gemini_units_for_row(self, row_id: str) -> list[dict]:
+        return [u for u in self._gemini_translation_units if u["owner_id"] == row_id]
+
+    def _gemini_open_translation_unit(self) -> dict:
+        if self._gemini_translation_units and not self._gemini_translation_units[-1]["closed"]:
+            return self._gemini_translation_units[-1]
+        unit = {
+            "tokens": [],
+            "closed": False,
+            "start_seq": None,
+            "end_seq": None,
+            "start_at": None,
+            "end_at": None,
+            "owner_id": None,
+        }
+        self._gemini_translation_units.append(unit)
+        return unit
+
+    def _gemini_assign_new_unit(self, unit: dict) -> dict:
+        """Choose the initial row for a newly started translation unit while
+        keeping earlier units stable."""
+        current_owners = [self._gemini_row_index_by_id(u["owner_id"]) for u in self._gemini_translation_units]
+        best_index = gemini_alignment.choose_initial_owner(
+            self._gemini_rows, self._gemini_translation_units, current_owners,
+        )
+        if best_index is None:
+            # Translation ran ahead of source (or all existing rows are closed
+            # to translation): open a row that the next source sentence fills.
+            row = self._new_gemini_row()
+        else:
+            row = self._gemini_rows[best_index]
+        unit["owner_id"] = row["id"]
+        return row
 
     def _gemini_expects_translation(self, source_tokens: list[dict]) -> bool:
         if (self.translation or "none") == "none":
@@ -350,70 +339,6 @@ class GeminiSession(RealtimeSessionBase):
         if getattr(config, "GEMINI_ECHO_TARGET_LANGUAGE", False):
             return True
         return self._expects_translation_stream(source_tokens)
-
-    @staticmethod
-    def _gemini_text_weight(text: str) -> int:
-        return sum(1 for char in text if char.isalnum())
-
-    def _gemini_row_weight(self, row: dict, side: str) -> int:
-        return self._gemini_text_weight(self._join_token_texts(row[side]))
-
-    def _gemini_ratio(self) -> float | None:
-        """Translation/source length ratio of recent completed pairs."""
-        source, translation = self._gemini_ratio_history
-        if source <= 0 or translation <= 0:
-            return None
-        return translation / source
-
-    def _gemini_row_absorbed(self, row: dict, incoming: str = "") -> bool:
-        """Whether the translation of ``row`` already came with the previous
-        translated row.
-
-        One translated sentence often covers two source sentences. Then the
-        previous row's translation is far longer than the recent ratio
-        predicts for its source, and counting this row's source in brings it
-        clearly back in line. Checked when the next translated text arrives,
-        once this row's source is complete; skipping the row keeps every
-        later sentence paired with its own translation.
-        """
-        previous = self._gemini_last_translated_row
-        if previous is None or not row["source_closed"]:
-            return False
-        # The ratio from before the previous row was finalized: its own
-        # (possibly over-long) pair must not move the yardstick.
-        ratio = previous["ratio_before"] if previous["ratio_before"] is not None else self._gemini_ratio()
-        translation = self._gemini_row_weight(previous, "translation")
-        source = self._gemini_row_weight(previous, "source") + previous["covered_source"]
-        extra = self._gemini_row_weight(row, "source")
-        if not ratio or translation <= 0 or source < _GEMINI_SPLIT_MIN_SOURCE or extra <= 0:
-            return False
-
-        def deviation(src: float) -> float:
-            return abs(math.log(translation / (ratio * src)))
-
-        gain = deviation(source) - deviation(source + extra)
-        if gain < _GEMINI_ABSORB_GAIN and not (
-            gain >= _GEMINI_ABSORB_WEAK_GAIN and self._gemini_incoming_fits_next_row(row, incoming, ratio)
-        ):
-            return False
-        previous["covered_source"] += extra
-        return True
-
-    def _gemini_incoming_fits_next_row(self, row: dict, incoming: str, ratio: float) -> bool:
-        """Whether a complete translated sentence that would start ``row``
-        fits the next row's source far better than this row's."""
-        if not incoming.strip() or not self._is_sentence_ending_punctuation(incoming.rstrip()):
-            return False
-        index = self._gemini_rows.index(row)
-        following = next((later for later in self._gemini_rows[index + 1:] if later["source_closed"]), None)
-        weight = self._gemini_text_weight(incoming)
-        if following is None or weight <= 0:
-            return False
-
-        def deviation(candidate: dict) -> float:
-            return abs(math.log(weight / (ratio * max(1, self._gemini_row_weight(candidate, "source")))))
-
-        return deviation(row) - deviation(following) >= _GEMINI_FIT_GAIN
 
     def _end_gemini_sentence(self, status: str, outgoing: list[dict]) -> None:
         """One side reached the end of a sentence."""
@@ -426,22 +351,26 @@ class GeminiSession(RealtimeSessionBase):
                 return
             row["source_closed"] = True
             row["source_closed_at"] = now
+            row["end_at"] = now
             # The line break comes with the source sentence end; the
             # translation keeps filling this line by its id.
             outgoing.append(self._make_separator_token("punctuation"))
             self._gemini_line_has_source = False
-            if not self._gemini_expects_translation(row["source"]):
+            expects = self._gemini_expects_translation(row["source"])
+            row["expects_translation"] = expects
+            if not expects:
                 row["translation_closed"] = True
             return
         buffer["translation_tokens"] = []
-        row = self._gemini_open_translation_row()
-        if row is None or not row["translation"]:
-            return
-        row["translation_ended"] = True
-        row["translation_ended_at"] = now
+        if self._gemini_translation_units and self._gemini_translation_units[-1]["tokens"]:
+            self._gemini_translation_units[-1]["closed"] = True
+            self._gemini_translation_units[-1]["end_at"] = now
 
-    def _route_gemini_token(self, status: str, token: dict, outgoing: list[dict]) -> None:
+    def _route_gemini_token(
+        self, status: str, token: dict, outgoing: list[dict], *, ending: bool = False,
+    ) -> None:
         buffer = self._gemini_buffer()
+        now = time.monotonic()
         if status == "original":
             row = self._gemini_source_row()
             if not row["source"]:
@@ -450,13 +379,33 @@ class GeminiSession(RealtimeSessionBase):
                     # (it was closed by a timeout or a turn end).
                     outgoing.append(self._make_separator_token("punctuation"))
                 self._gemini_line_has_source = True
+            if row["start_seq"] is None:
+                row["start_seq"] = self._gemini_event_seq
+            row["end_seq"] = self._gemini_event_seq
+            if row["start_at"] is None:
+                row["start_at"] = now
+            row["end_at"] = now
             row["source"].append(token)
             buffer["original_tokens"].append(token)
         else:
-            row = self._gemini_translation_row(str(token.get("text") or ""))
-            row["translation"].append(token)
+            unit = self._gemini_open_translation_unit()
+            if unit["start_seq"] is None:
+                unit["start_seq"] = self._gemini_event_seq
+            unit["end_seq"] = self._gemini_event_seq
+            if unit["start_at"] is None:
+                unit["start_at"] = now
+            unit["end_at"] = now
+            if ending:
+                unit["closed"] = True
+            unit["tokens"].append(token)
             buffer["translation_tokens"].append(token)
-            self._gemini_last_translated_row = row
+            if unit["owner_id"] is None:
+                row = self._gemini_assign_new_unit(unit)
+            else:
+                row = self._gemini_row_by_id(unit["owner_id"])
+                if row is None:
+                    row = self._gemini_assign_new_unit(unit)
+            row["translation"].append(token)
         token["llm_sentence_id"] = row["id"]
         outgoing.append(token)
 
@@ -513,9 +462,96 @@ class GeminiSession(RealtimeSessionBase):
                 is_internal_token=self._is_internal_token, source_as_output=True,
             )
             queue.pop(0)
-            self._route_gemini_token(status, token, outgoing)
+            self._route_gemini_token(status, token, outgoing, ending=ending)
             if ending:
                 self._end_gemini_sentence(status, outgoing)
+
+    def _realign_gemini_rows(
+        self,
+        prev_emitted_by_row: dict[str, list[dict]],
+        outgoing: list[dict],
+    ) -> list[dict]:
+        """Re-evaluate the active alignment window via monotonic DP and emit
+        realignment updates only when a clearly better mapping exists."""
+        if not self._gemini_rows or not self._gemini_translation_units:
+            return []
+        current_owners = [self._gemini_row_index_by_id(u["owner_id"]) for u in self._gemini_translation_units]
+        if any(owner is None for owner in current_owners):
+            return []
+
+        _, best_assign = gemini_alignment.solve_alignment_dp(
+            self._gemini_rows,
+            self._gemini_translation_units,
+            current_owners,
+            stickiness=gemini_alignment.STICKINESS_BONUS,
+        )
+        if not best_assign:
+            return []
+
+        new_owners = [best_assign[idx] for idx in range(len(self._gemini_translation_units))]
+        if new_owners == current_owners:
+            return []
+
+        cur_cost = gemini_alignment.eval_assignment_cost(
+            self._gemini_rows, self._gemini_translation_units, current_owners,
+        )
+        new_cost = gemini_alignment.eval_assignment_cost(
+            self._gemini_rows, self._gemini_translation_units, new_owners,
+        )
+        if cur_cost - new_cost < gemini_alignment.REALIGN_HYSTERESIS:
+            return []
+
+        for unit_index, row_index in enumerate(new_owners):
+            self._gemini_translation_units[unit_index]["owner_id"] = self._gemini_rows[row_index]["id"]
+
+        for row in self._gemini_rows:
+            rebuilt: list[dict] = []
+            for unit in self._gemini_units_for_row(row["id"]):
+                for tok in unit["tokens"]:
+                    tok["llm_sentence_id"] = row["id"]
+                    rebuilt.append(tok)
+            row["translation"] = rebuilt
+
+        already_emitted_ids = {
+            id(tok) for tokens in prev_emitted_by_row.values() for tok in tokens
+        }
+        realign_row_ids: set[str] = set()
+        for row in self._gemini_rows:
+            row_id = row["id"]
+            prev_tokens = prev_emitted_by_row.get(row_id, [])
+            cur_tokens = row["translation"]
+            prev_is_prefix = (
+                len(cur_tokens) >= len(prev_tokens)
+                and all(cur_tokens[i] is prev_tokens[i] for i in range(len(prev_tokens)))
+            )
+            received_old_token = any(
+                id(tok) in already_emitted_ids
+                for tok in cur_tokens[len(prev_tokens):]
+            )
+            if not prev_is_prefix or received_old_token:
+                realign_row_ids.add(row_id)
+
+        if not realign_row_ids:
+            return []
+
+        # Tokens belonging to realigned rows are delivered authoritatively via
+        # subtitle_realign, so drop them from the incremental update frame.
+        outgoing[:] = [
+            tok for tok in outgoing
+            if not (
+                tok.get("translation_status") == "translation"
+                and tok.get("llm_sentence_id") in realign_row_ids
+            )
+        ]
+
+        return [
+            {
+                "sentence_id": row["id"],
+                "translation_tokens": list(row["translation"]),
+            }
+            for row in self._gemini_rows
+            if row["id"] in realign_row_ids
+        ]
 
     def _close_due_gemini_rows(self, now: float) -> None:
         for row in self._gemini_rows:
@@ -532,9 +568,12 @@ class GeminiSession(RealtimeSessionBase):
     def _gemini_settle_deadline(self, row: dict) -> float | None:
         """When a finished-looking translation counts as complete although
         no next translated text decided it (see _GEMINI_TRANSLATION_SETTLE_SECONDS)."""
-        if row["translation_closed"] or not row["translation_ended"] or not row["source_closed"]:
+        if row["translation_closed"] or not row["source_closed"]:
             return None
-        return max(row["translation_ended_at"], row["source_closed_at"]) + _GEMINI_TRANSLATION_SETTLE_SECONDS
+        units = self._gemini_units_for_row(row["id"])
+        if not units or not units[-1]["closed"] or units[-1]["end_at"] is None:
+            return None
+        return max(units[-1]["end_at"], row["source_closed_at"]) + _GEMINI_TRANSLATION_SETTLE_SECONDS
 
     def _gemini_untranslated_deadline(self, row: dict) -> float | None:
         """When a row whose source ended without any translation stops
@@ -558,20 +597,88 @@ class GeminiSession(RealtimeSessionBase):
             return None
         return max(0.001, min(deadlines) - time.monotonic())
 
-    def _finalize_complete_gemini_rows(self) -> None:
-        while self._gemini_rows and self._gemini_rows[0]["source_closed"] and self._gemini_rows[0]["translation_closed"]:
-            row = self._gemini_rows.pop(0)
-            self._finalize_gemini_row(row)
+    def _can_finalize_front_gemini_row(self) -> bool:
         if not self._gemini_rows:
+            return False
+        r0 = self._gemini_rows[0]
+        if not r0["source_closed"]:
+            return False
+        if r0["translation_closed"] or not r0["expects_translation"]:
+            return True
+        if len(self._gemini_rows) > gemini_alignment.MAX_ALIGNMENT_WINDOW:
+            return True
+
+        u0 = self._gemini_units_for_row(r0["id"])
+        later_translated = [
+            idx for idx in range(1, len(self._gemini_rows))
+            if self._gemini_units_for_row(self._gemini_rows[idx]["id"])
+        ]
+        later_closed_translated = [
+            idx for idx in later_translated
+            if self._gemini_units_for_row(self._gemini_rows[idx]["id"])[-1]["closed"]
+        ]
+        if not u0:
+            return len(later_closed_translated) >= 2
+        if not u0[-1]["closed"]:
+            return False
+        if len(later_closed_translated) >= 2:
+            return True
+        # Fast-path finalize when r0 is a clean 1-to-1 match and the very next
+        # row already has translation tokens (keeps latency low on clean speech
+        # and single-batch multi-sentence responses).
+        if (
+            len(u0) == 1
+            and 1 in later_translated
+            and r0["end_seq"] is not None
+            and u0[0]["start_seq"] is not None
+            and u0[0]["start_seq"] <= r0["end_seq"] + 2
+            and gemini_alignment.pair_cost([r0], u0) <= 0.5
+        ):
+            return True
+        return False
+
+    def _finalize_complete_gemini_rows(self) -> None:
+        while self._can_finalize_front_gemini_row():
+            row = self._gemini_rows.pop(0)
+            owned_units = [u for u in self._gemini_translation_units if u["owner_id"] == row["id"]]
+            self._gemini_translation_units = [
+                u for u in self._gemini_translation_units if u["owner_id"] != row["id"]
+            ]
+            row["translation"] = [tok for unit in owned_units for tok in unit["tokens"]]
+            pair_score = (
+                gemini_alignment.pair_cost([row], owned_units)
+                if row["source"] and owned_units
+                else None
+            )
+            self._finalize_gemini_row(row, pair_score=pair_score)
+            # If the finalized row carried a translation and immediately
+            # following closed row(s) are empty while a later row already has
+            # translation, those empty rows were absorbed/skipped: lock them as
+            # translation_closed so they cannot steal later translations once
+            # their preceding row leaves the window.
+            if owned_units and any(self._gemini_units_for_row(r["id"]) for r in self._gemini_rows):
+                for following in self._gemini_rows:
+                    if following["source_closed"] and not self._gemini_units_for_row(following["id"]):
+                        following["translation_closed"] = True
+                    else:
+                        break
+        if not self._gemini_rows:
+            self._gemini_translation_units = []
             self._reset_osc_live_state(self._GEMINI_SPEAKER)
 
-    def _drain_gemini_sentence_tokens(self, *, hard_end: bool) -> list[dict]:
-        """Route queued tokens; finalize rows whose both sides are done."""
+    def _drain_gemini_sentence_tokens(self, *, hard_end: bool) -> tuple[list[dict], list[dict]]:
+        """Route queued tokens, realign recent rows if needed, and finalize
+        confirmed rows. Returns ``(outgoing_tokens, realign_updates)``."""
         outgoing: list[dict] = []
+        prev_emitted_by_row = {row["id"]: list(row["translation"]) for row in self._gemini_rows}
+        if self._gemini_token_queues["original"] or self._gemini_token_queues["translation"]:
+            self._gemini_event_seq += 1
+
         # Source first: the translation of a batch follows its source.
         self._consume_gemini_side("original", outgoing)
         self._consume_gemini_side("translation", outgoing)
         self._close_due_gemini_rows(time.monotonic())
+        realign_updates = self._realign_gemini_rows(prev_emitted_by_row, outgoing)
 
         if hard_end:
             # A turn boundary closes everything, punctuated or not. No open
@@ -580,6 +687,8 @@ class GeminiSession(RealtimeSessionBase):
                 if row["source"] or row["translation"]:
                     row["source_closed"] = True
                     row["translation_closed"] = True
+            for unit in self._gemini_translation_units:
+                unit["closed"] = True
             self._gemini_rows = [row for row in self._gemini_rows if row["source"] or row["translation"]]
             if self._gemini_line_has_source:
                 outgoing.append(self._make_separator_token("punctuation"))
@@ -588,7 +697,7 @@ class GeminiSession(RealtimeSessionBase):
             self._pending_boundaries.clear_speaker(self._GEMINI_SPEAKER)
 
         self._finalize_complete_gemini_rows()
-        return outgoing
+        return outgoing, realign_updates
 
     def _adjust_receive_timeout(self, receive_timeout: float | None) -> float | None:
         deadline = self._gemini_seconds_until_deadline()
@@ -601,44 +710,76 @@ class GeminiSession(RealtimeSessionBase):
     def _on_receive_timeout(self) -> None:
         if self._gemini_seconds_until_deadline() is None or not self.loop:
             return
-        self._emit_gemini_tokens(self._drain_gemini_sentence_tokens(hard_end=False), self.loop)
+        emitted_tokens, realign_updates = self._drain_gemini_sentence_tokens(hard_end=False)
+        self._emit_gemini_tokens(emitted_tokens, self.loop, realign_updates=realign_updates)
 
-    def _emit_gemini_tokens(self, emitted_tokens: list[dict], loop, non_final_tokens=None) -> bool:
-        outgoing_final_tokens = [self._minify_token(t, is_final=True) for t in emitted_tokens]
-        for token in outgoing_final_tokens:
-            if token.get("llm_sentence_id"):
-                # The backend assigned this id on purpose: place the token in
-                # the row with that id even after that row looks complete.
-                token["pair_by_id"] = True
+    def _minify_gemini_token(self, token: dict) -> dict:
+        minified = self._minify_token(token, is_final=True)
+        if minified.get("llm_sentence_id"):
+            # The backend assigned this id on purpose: place the token in
+            # the row with that id even after that row looks complete.
+            minified["pair_by_id"] = True
+        return minified
+
+    def _emit_gemini_tokens(
+        self,
+        emitted_tokens: list[dict],
+        loop,
+        non_final_tokens=None,
+        realign_updates: list[dict] | None = None,
+    ) -> bool:
+        outgoing_final_tokens = [self._minify_gemini_token(t) for t in emitted_tokens]
         if emitted_tokens and not self.is_paused:
             self.logger.write_to_log([t for t in emitted_tokens if not t.get("is_separator")])
         # 暂停时也显示，只是不记录
-        return self._broadcast_token_update(loop, outgoing_final_tokens, [], non_final_tokens or [])
+        sent_update = self._broadcast_token_update(loop, outgoing_final_tokens, [], non_final_tokens or [])
+        if realign_updates:
+            payload_updates = [
+                {
+                    "sentence_id": item["sentence_id"],
+                    "translation_tokens": [
+                        self._minify_gemini_token(tok) for tok in item.get("translation_tokens") or []
+                    ],
+                }
+                for item in realign_updates
+            ]
+            asyncio.run_coroutine_threadsafe(
+                self.broadcast_callback({
+                    "type": "subtitle_realign",
+                    "updates": payload_updates,
+                }),
+                loop,
+            )
+            return True
+        return sent_update
 
-    def _finalize_gemini_row(self, row: dict) -> bool:
+    def _finalize_gemini_row(self, row: dict, *, pair_score: float | None = None) -> bool:
         """LLM refine, OSC and transcript for one finished row."""
         original_tokens = row["source"]
         translation_tokens = row["translation"]
-        source = self._gemini_row_weight(row, "source") + row["covered_source"]
-        translation = self._gemini_row_weight(row, "translation")
-        row["ratio_before"] = self._gemini_ratio()
-        if source > 0 and translation > 0:
-            history = self._gemini_ratio_history
-            self._gemini_ratio_history = (
-                history[0] * _GEMINI_RATIO_DECAY + source,
-                history[1] * _GEMINI_RATIO_DECAY + translation,
-            )
         if not original_tokens or not self.loop:
             return False
         asyncio.run_coroutine_threadsafe(
             self._finalize_sentence_async(
-                self._GEMINI_SPEAKER, original_tokens, translation_tokens, row["id"],
+                self._GEMINI_SPEAKER,
+                original_tokens,
+                translation_tokens,
+                row["id"],
+                pair_score=pair_score,
             ),
             self.loop,
         )
         return True
 
-    async def _finalize_sentence_async(self, speaker: str, original_tokens: list, translation_tokens: list, sentence_id: str | None = None):
+    async def _finalize_sentence_async(
+        self,
+        speaker: str,
+        original_tokens: list,
+        translation_tokens: list,
+        sentence_id: str | None = None,
+        *,
+        pair_score: float | None = None,
+    ):
         """异步执行 LLM 改进与 OSC 发送"""
         source = self._join_token_texts(original_tokens)
         translation = self._join_token_texts(translation_tokens)
@@ -655,6 +796,11 @@ class GeminiSession(RealtimeSessionBase):
         start_ms, end_ms = self._extract_wall_timing_ms(original_tokens)
         source_lang = self._infer_source_language(original_tokens) or ""
         llm_active = is_llm_refine_available() and mode != "off" and bool(translation)
+        draft_mismatched = (
+            llm_active
+            and mode == "refine"
+            and gemini_alignment.is_draft_mismatched(source, translation, pair_score=pair_score)
+        )
         initial_translation = "" if (llm_active and mode == "translate") else translation
         self._record_transcript_sentence(
             sentence_id,
@@ -677,11 +823,13 @@ class GeminiSession(RealtimeSessionBase):
 
         # 混合: push the fast built-in draft to the chatbox immediately (before the
         # LLM), so viewers never wait on refine latency; a high/critical refine
-        # replaces that same line afterwards. 准确 publishes once, after the LLM.
+        # replaces that same line afterwards. Skip the chatbox draft when the
+        # pair looks clearly mismatched so the chatbox waits for the clean LLM
+        # translation instead. 准确 publishes once, after the LLM.
         osc_pub = OscDraftPublisher(
             osc_manager,
             enabled=self.get_osc_translation_enabled(),
-            wants_draft=(mode != "translate"),
+            wants_draft=(mode != "translate" and not draft_mismatched),
         )
         osc_pub.send_draft(self._select_osc_text(display_translation, source, original_tokens))
 
@@ -690,7 +838,7 @@ class GeminiSession(RealtimeSessionBase):
 
         if llm_active:
             try:
-                if mode == "refine":
+                if mode == "refine" and not draft_mismatched:
                     refine_kwargs = self._target_lang_kwargs(self._perform_refine, utterance_target_lang)
 
                     result = await self._perform_refine(
@@ -699,7 +847,7 @@ class GeminiSession(RealtimeSessionBase):
                     if result.get("status") == "ok" and not result.get("no_change"):
                         refined_translation = result.get("refined_translation") or translation
                         no_change = False
-                elif mode == "translate":
+                elif mode == "translate" or draft_mismatched:
                     translate_kwargs = self._target_lang_kwargs(self._perform_translate, utterance_target_lang)
 
                     result = await self._perform_translate(
@@ -709,9 +857,10 @@ class GeminiSession(RealtimeSessionBase):
                         translated = (result.get("translation") or "").strip()
                         if translated:
                             refined_translation = translated
-                        else:
+                            no_change = False
+                        elif mode == "translate":
                             refined_translation = translation
-                        no_change = False
+                            no_change = False
             except Exception as error:
                 if mode == "translate":
                     refined_translation = translation
@@ -968,11 +1117,11 @@ class GeminiSession(RealtimeSessionBase):
             status = "translation" if token.get("translation_status") == "translation" else "original"
             self._gemini_token_queues[status].append(token)
 
-        emitted_tokens = self._drain_gemini_sentence_tokens(hard_end=hard_end)
+        emitted_tokens, realign_updates = self._drain_gemini_sentence_tokens(hard_end=hard_end)
         self._maybe_send_live_osc_translation(non_final_tokens)
 
         # 如果有新的数据，发送给前端
-        if self._emit_gemini_tokens(emitted_tokens, loop, non_final_tokens):
+        if self._emit_gemini_tokens(emitted_tokens, loop, non_final_tokens, realign_updates=realign_updates):
             # 更新已发送的计数
             sent_count = len(all_final_tokens)
             self.last_sent_count = sent_count

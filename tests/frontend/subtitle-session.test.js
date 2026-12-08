@@ -194,6 +194,50 @@ describe('SubtitleSession refine and retract state', () => {
         session.applyRefineResult({ source: 'same', sentence_id: 's1', no_change: true });
         expect(session.getConfirmed('s1')).toBe(true);
     });
+
+    it('realigns translation tokens across rows without changing source render keys', () => {
+        const session = create();
+        session.applyUpdateFrame({
+            final_tokens: [
+                token('Short.', { llm_sentence_id: 'g-1', pair_by_id: true }),
+                { is_separator: true, is_final: true, separator_type: 'punctuation' },
+                token('Longer sentence here.', { llm_sentence_id: 'g-2', pair_by_id: true }),
+                { is_separator: true, is_final: true, separator_type: 'punctuation' },
+                token('这里是较长的译文。', {
+                    translation_status: 'translation',
+                    language: 'zh',
+                    llm_sentence_id: 'g-1',
+                    pair_by_id: true,
+                }),
+            ],
+        });
+        const before = RenderModel.buildSentences(session.buildRenderTokens());
+        const keysBefore = before.map((s, i) => RenderModel.getSentenceRenderKey(s, i));
+
+        expect(session.realignTranslations([
+            { sentence_id: 'g-1', translation_tokens: [] },
+            {
+                sentence_id: 'g-2',
+                translation_tokens: [token('这里是较长的译文。', {
+                    translation_status: 'translation',
+                    language: 'zh',
+                    llm_sentence_id: 'g-2',
+                    pair_by_id: true,
+                })],
+            },
+        ])).toEqual({ changed: true, invalidateRenderCache: false });
+
+        const after = RenderModel.buildSentences(session.buildRenderTokens());
+        const keysAfter = after.map((s, i) => RenderModel.getSentenceRenderKey(s, i));
+        expect(keysAfter).toEqual(keysBefore);
+        expect(after.map((s) => ({
+            orig: s.originalTokens.map((t) => t.text).join(''),
+            trans: s.translationTokens.map((t) => t.text).join(''),
+        }))).toEqual([
+            { orig: 'Short.', trans: '' },
+            { orig: 'Longer sentence here.', trans: '这里是较长的译文。' },
+        ]);
+    });
 });
 
 describe('SubtitleSession mode boundaries and clearing', () => {

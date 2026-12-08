@@ -153,6 +153,55 @@
             return { changed: true, removed: true, invalidateRenderCache: true };
         }
 
+        function realignTranslations(updates = []) {
+            if (!Array.isArray(updates) || updates.length === 0) {
+                return { changed: false, invalidateRenderCache: false };
+            }
+            const bySentenceId = new Map();
+            for (const item of updates) {
+                if (!item || typeof item !== 'object') continue;
+                const id = item.sentence_id === null || item.sentence_id === undefined
+                    ? ''
+                    : String(item.sentence_id).trim();
+                if (!id) continue;
+                const tokens = Array.isArray(item.translation_tokens)
+                    ? item.translation_tokens.filter((token) => token && token.text && token.text !== '<end>')
+                    : [];
+                bySentenceId.set(id, tokens);
+            }
+            if (bySentenceId.size === 0) {
+                return { changed: false, invalidateRenderCache: false };
+            }
+
+            // Replace only translation tokens for the affected sentence_ids so
+            // original tokens, separators, and DOM renderKeys stay untouched.
+            allFinalTokens = allFinalTokens.filter((token) => !(
+                token
+                && !token.is_separator
+                && token.translation_status === 'translation'
+                && token.llm_sentence_id
+                && bySentenceId.has(String(token.llm_sentence_id))
+            ));
+
+            const position = nextDisplayPosition();
+            for (const [id, tokens] of bySentenceId.entries()) {
+                for (const rawToken of tokens) {
+                    const token = {
+                        ...rawToken,
+                        is_final: true,
+                        translation_status: 'translation',
+                        llm_sentence_id: id,
+                        pair_by_id: true,
+                    };
+                    insertFinalToken(token);
+                    rememberOrdinaryDisplayPosition(token, position);
+                }
+            }
+            lastMergedIndex = 0;
+            mergeFinalTokens();
+            return { changed: true, invalidateRenderCache: false };
+        }
+
         function finalizeCurrentNonFinalTokens() {
             const pendingTokens = currentNonFinalTokens
                 .filter((token) => token && token.text && token.text !== '<end>');
@@ -537,6 +586,7 @@
             isSpecPending: refineState.isSpecPending,
             markSpecPending,
             noteHybridBoundary,
+            realignTranslations,
             retract,
             revealPendingForRestart,
         };

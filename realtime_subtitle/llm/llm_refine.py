@@ -32,6 +32,7 @@ _TRANSLATE_SYSTEM_PROMPT = (
 _REFINE_SYSTEM_PROMPT = (
     "You check a draft real-time subtitle translation against its source text. Fix only "
     "clear meaning errors (mistranslation, omission, addition, wrong names/numbers, garbled text). "
+    "If the draft translates a different sentence, translate the source. "
     "Never restyle valid phrasing for fluency. Tolerate fragments. If no fix is needed, output only "
     f"{NO_CHANGE_MARKER}. Otherwise output only the minimal corrected translation, with no explanations."
 )
