@@ -799,11 +799,13 @@ def gl_mouse_map(w, h, canvas_size):
     return (x0 + 1, y0 + 1, w / max(1, cw), h / max(1, ch))
 
 
-def mouse_to_canvas(x, y, mouse_map):
-    if mouse_map is None:
-        return x, y  # mouse scale 就是画布尺寸
-    ox, oy, sx, sy = mouse_map
-    return (x - ox) / sx, (y - oy) / sy
+def mouse_to_canvas(x, y, mouse_map, flip_y=False, canvas_height=0.0):
+    if mouse_map is not None:
+        ox, oy, sx, sy = mouse_map
+        x, y = (x - ox) / sx, (y - oy) / sy
+    if flip_y:
+        y = canvas_height - y
+    return x, y
 
 
 class GlTextureUploader:
@@ -933,6 +935,7 @@ class VrBackend:
         self._raw_logged = False
         self._canvas_size = (VR_DEFAULT_W, VR_DEFAULT_H)
         self._mouse_map = None     # GL 路径下光标坐标的换算参数，见 gl_mouse_map
+        self._mouse_flip_y = False  # D3D11 路径下 VREvent_Mouse_t 以左下为原点，需翻转 y
         self._mouse_scale = None   # 上次设置的 (handle, mouse scale)
         self._event = openvr.VREvent_t() if openvr is not None else None
         self._poses = ((openvr.TrackedDevicePose_t * openvr.k_unMaxTrackedDeviceCount)()
@@ -988,6 +991,7 @@ class VrBackend:
         self.overlay = None
         self.handle = None
         self._mouse_map = None
+        self._mouse_flip_y = False
         self._mouse_scale = None
 
     def set_visible(self, visible: bool):
@@ -1062,12 +1066,16 @@ class VrBackend:
         if not self.connected:
             return False
         if self._d3d11_uploader.submit(self.overlay, self.handle, image, adapter_luid=self._adapter_luid):
+            # TextureType_DirectX 的 VREvent_Mouse_t 以左下为原点（GL 空间，y 向上），
+            # 与画布（左上原点、y 向下）相反；而 GL 路径因 SteamVR 内部翻转 V 轴反而同向。
+            self._mouse_flip_y = True
             try:
                 self._reset_full_texture_mapping()
             except Exception:
                 pass
             return True
         if self._uploader.submit(self.overlay, self.handle, image):
+            self._mouse_flip_y = False
             try:
                 self._set_mouse_scale(GL_TEXTURE_W, GL_TEXTURE_H)
                 self._mouse_map = gl_mouse_map(image.width(), image.height(), self._canvas_size)
@@ -1075,6 +1083,7 @@ class VrBackend:
                 pass
             return True
         try:
+            self._mouse_flip_y = False
             self._reset_full_texture_mapping()
             if not self._raw_logged:
                 log.info("Using SetOverlayRaw fallback for VR overlay frames")
@@ -1149,7 +1158,10 @@ class VrBackend:
                 et = ev.eventType
                 mouse = ev.data.mouse
                 device = ev.trackedDeviceIndex
-                x, y = mouse_to_canvas(mouse.x, mouse.y, self._mouse_map)
+                x, y = mouse_to_canvas(
+                    mouse.x, mouse.y, self._mouse_map,
+                    flip_y=self._mouse_flip_y, canvas_height=self._canvas_size[1],
+                )
                 if et == openvr.VREvent_MouseMove:
                     out.append(("move", x, y, device))
                 elif et == openvr.VREvent_MouseButtonDown and mouse.button == openvr.VRMouseButton_Left:
@@ -1574,7 +1586,7 @@ class VrOverlayWindow(ow.OverlayWindow):
                 self._scroll_stats[0] += 1
                 self._scroll_stats[1] += y
                 continue
-            # 鼠标坐标与画布同向（实测：左上原点、y 向下），不需要翻转
+            # VrBackend.poll() 已统一换算成画布坐标（左上原点、y 向下）
             pos = QPoint(round(x), round(y))
             if kind == "move":
                 self._on_laser_move(pos)

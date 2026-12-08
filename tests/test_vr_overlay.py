@@ -317,6 +317,9 @@ def test_gl_mouse_coordinates_map_back_to_the_canvas():
         tx, ty = x0 + 1 + cx * 2, y0 + 1 + cy * 2
         assert vo.mouse_to_canvas(tx, ty, mouse_map) == pytest.approx((cx, cy))
     assert vo.mouse_to_canvas(12.0, 34.0, None) == (12.0, 34.0)
+    assert vo.mouse_to_canvas(12.0, 34.0, None, flip_y=True, canvas_height=140.0) == pytest.approx((12.0, 106.0))
+    assert vo.mouse_to_canvas(0.0, 140.0, None, flip_y=True, canvas_height=140.0) == pytest.approx((0.0, 0.0))
+    assert vo.mouse_to_canvas(861.0, 0.0, None, flip_y=True, canvas_height=140.0) == pytest.approx((861.0, 140.0))
 
 
 def scale_calls(overlay):
@@ -443,10 +446,86 @@ def test_d3d11_frames_keep_canvas_mouse_scale_and_reset_gl_bounds(monkeypatch):
     image = QImage(1722, 280, QImage.Format_RGBA8888_Premultiplied)
     assert backend.set_frame(image)
     assert backend._mouse_map is None
+    assert backend._mouse_flip_y is True
     assert backend._uploader.used is False
     assert scale_calls(backend.overlay)[-1] == (861, 140)
     (_, full), _ = backend.overlay.setOverlayTextureBounds.call_args
     assert (full.uMin, full.vMin, full.uMax, full.vMax) == (0.0, 0.0, 1.0, 1.0)
+
+
+def test_d3d11_poll_flips_mouse_y_and_resets_on_fallback(monkeypatch):
+    if vo.openvr is None:
+        pytest.skip("openvr not installed")
+    from PySide6.QtGui import QImage
+
+    backend = vo.VrBackend()
+    backend.system, backend.overlay, backend.handle = MagicMock(), MagicMock(), 3
+    backend.system.pollNextEvent.return_value = False
+    backend.set_size((860, 240), 0.001)
+
+    queued = []
+
+    def fake_poll_overlay(_handle, ev):
+        if not queued:
+            return (False, ev)
+        et, x, y, button, device = queued.pop(0)
+        ev.eventType = et
+        ev.trackedDeviceIndex = device
+        ev.data.mouse.x = x
+        ev.data.mouse.y = y
+        ev.data.mouse.button = button
+        return (True, ev)
+
+    backend.overlay.pollNextOverlayEvent.side_effect = fake_poll_overlay
+
+    # D3D11 path: SteamVR reports GL-space mouse.y (0 = bottom, H = top); poll flips to top-left canvas.
+    monkeypatch.setattr(backend._d3d11_uploader, "submit", lambda *a, **kw: True)
+    image = QImage(1720, 480, QImage.Format_RGBA8888_Premultiplied)
+    assert backend.set_frame(image)
+    queued.extend([
+        (vo.openvr.VREvent_MouseMove, 100.0, 220.0, 0, 3),
+        (vo.openvr.VREvent_MouseButtonDown, 100.0, 240.0, vo.openvr.VRMouseButton_Left, 3),
+        (vo.openvr.VREvent_MouseButtonUp, 100.0, 0.0, vo.openvr.VRMouseButton_Left, 3),
+        (vo.openvr.VREvent_MouseButtonDown, 430.0, 60.0, vo.openvr.VRMouseButton_Middle, 4),
+    ])
+    assert backend.poll() == [
+        ("move", pytest.approx(100.0), pytest.approx(20.0), 3),
+        ("down", pytest.approx(100.0), pytest.approx(0.0), 3),
+        ("up", pytest.approx(100.0), pytest.approx(240.0), 3),
+        ("grip_down", pytest.approx(430.0), pytest.approx(180.0), 4),
+    ]
+
+    # Resizing in D3D11 mode updates both mouse scale and the Y flip height.
+    backend.set_size((900, 300), 0.001)
+    assert scale_calls(backend.overlay)[-1] == (900, 300)
+    queued.append((vo.openvr.VREvent_MouseMove, 50.0, 270.0, 0, 3))
+    assert backend.poll() == [("move", pytest.approx(50.0), pytest.approx(30.0), 3)]
+
+    # Falling back to OpenGL disables D3D11 Y flip and uses gl_mouse_map instead.
+    monkeypatch.setattr(backend._d3d11_uploader, "submit", lambda *a, **kw: False)
+    monkeypatch.setattr(backend._uploader, "submit", lambda *a: True)
+    assert backend.set_frame(QImage(1800, 600, QImage.Format_RGBA8888_Premultiplied))
+    assert backend._mouse_flip_y is False
+    x0, y0, _, _, _ = vo.gl_upload_layout(1800, 600)
+    queued.append((vo.openvr.VREvent_MouseMove, x0 + 1 + 50.0 * 2, y0 + 1 + 30.0 * 2, 0, 3))
+    assert backend.poll() == [("move", pytest.approx(50.0), pytest.approx(30.0), 3)]
+
+    # Falling back to SetOverlayRaw also keeps Y unflipped.
+    monkeypatch.setattr(backend._uploader, "submit", lambda *a: False)
+    raw_img = QImage(2, 2, QImage.Format_RGBA8888_Premultiplied)
+    raw_img.fill(0)
+    assert backend.set_frame(raw_img)
+    assert backend._mouse_flip_y is False
+    queued.append((vo.openvr.VREvent_MouseMove, 50.0, 30.0, 0, 3))
+    assert backend.poll() == [("move", pytest.approx(50.0), pytest.approx(30.0), 3)]
+
+    # Re-entering D3D11 and disconnecting resets the flag.
+    monkeypatch.setattr(backend._d3d11_uploader, "submit", lambda *a, **kw: True)
+    assert backend.set_frame(image)
+    assert backend._mouse_flip_y is True
+    monkeypatch.setattr(vo.openvr, "shutdown", lambda: None)
+    backend.disconnect()
+    assert backend._mouse_flip_y is False
 
 
 def test_gl_frames_use_a_texture_sized_mouse_scale(monkeypatch):
