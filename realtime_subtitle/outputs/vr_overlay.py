@@ -40,8 +40,8 @@ import logging
 import tempfile
 import threading
 
-from PySide6.QtCore import Qt, QTimer, QPoint, QPointF, QEvent, QLocale
-from PySide6.QtGui import QColor, QImage, QPainter, QPen, QRegion
+from PySide6.QtCore import Qt, QTimer, QPoint, QPointF, QRectF, QEvent, QLocale
+from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QPen, QRegion
 from PySide6.QtWidgets import QApplication, QWidget
 
 import realtime_subtitle.outputs.overlay_window as ow
@@ -63,6 +63,9 @@ VR_MAX_W, VR_MAX_H = 1600, 900
 VR_DEFAULT_W, VR_DEFAULT_H = 860, 240
 # 射线比鼠标抖得多，边缘缩放热区比桌面版（8px）宽很多。
 VR_RESIZE_MARGIN = 22
+# 四边向外延伸的透明可抓取边距（逻辑像素）：提交给 SteamVR 的纹理四周多留这圈透明区，
+# 射线落到可见圆角矩形外一点也能触发缩放/抓取，同时可见区域的物理尺寸与中心不变。
+VR_OUTER_HIT_MARGIN = 24
 
 # 每个画布像素对应的物理尺寸（米）；整体缩放按钮就是调它。
 DEFAULT_METERS_PER_PX = 0.0011
@@ -110,6 +113,7 @@ GRAB_MAX_DISTANCE = 8.0
 
 # 抓住时吸附上的轴，把对应的边高亮（翻滚→上下边，俯仰→左右边）；
 # 松手后保持一会儿，让用户确认松手时的手抖没把它带歪，然后淡出。
+# 射线悬停在可缩放边缘以及拖动调整尺寸的过程中，也用同一高亮色描亮对应的边。
 SNAP_HIGHLIGHT_COLOR = (59, 130, 246)   # #3b82f6，与主界面主题色一致
 SNAP_HIGHLIGHT_WIDTH = 4.0
 SNAP_HIGHLIGHT_HOLD = 0.5
@@ -795,8 +799,8 @@ _GL_UNSIGNED_BYTE = 0x1401
 # vrclient 日志只有一次 "Created shared texture"）：画布变大后新画面会被裁掉。所以 GL 纹理
 # 固定按最大画布尺寸分配，每帧只把画面传到正中间一块，再用 texture bounds 只显示这一块
 # （bounds 参与悬浮层宽高比计算）。区域上下对称，v 轴不论按哪个方向算都选中同一块。
-GL_TEXTURE_W = int(VR_MAX_W * SUPERSAMPLE) + 4
-GL_TEXTURE_H = int(VR_MAX_H * SUPERSAMPLE) + 4
+GL_TEXTURE_W = int((VR_MAX_W + 2 * VR_OUTER_HIT_MARGIN) * SUPERSAMPLE) + 4
+GL_TEXTURE_H = int((VR_MAX_H + 2 * VR_OUTER_HIT_MARGIN) * SUPERSAMPLE) + 4
 
 
 def gl_upload_layout(w, h, tex_w=GL_TEXTURE_W, tex_h=GL_TEXTURE_H):
@@ -824,12 +828,15 @@ def gl_mouse_map(w, h, canvas_size):
     return (x0 + 1, y0 + 1, w / max(1, cw), h / max(1, ch))
 
 
-def mouse_to_canvas(x, y, mouse_map, flip_y=False, canvas_height=0.0):
+def mouse_to_canvas(x, y, mouse_map, flip_y=False, canvas_height=0.0, margin=0.0):
     if mouse_map is not None:
         ox, oy, sx, sy = mouse_map
         x, y = (x - ox) / sx, (y - oy) / sy
     if flip_y:
         y = canvas_height - y
+    if margin:
+        x -= margin
+        y -= margin
     return x, y
 
 
@@ -959,6 +966,8 @@ class VrBackend:
         self._adapter_luid = 0
         self._raw_logged = False
         self._canvas_size = (VR_DEFAULT_W, VR_DEFAULT_H)
+        self._hit_margin = 0
+        self._overlay_size = (VR_DEFAULT_W, VR_DEFAULT_H)
         self._mouse_map = None     # GL 路径下光标坐标的换算参数，见 gl_mouse_map
         self._mouse_flip_y = False  # D3D11 路径下 VREvent_Mouse_t 以左下为原点，需翻转 y
         self._mouse_scale = None   # 上次设置的 (handle, mouse scale)
@@ -1015,6 +1024,8 @@ class VrBackend:
         self.system = None
         self.overlay = None
         self.handle = None
+        self._hit_margin = 0
+        self._overlay_size = self._canvas_size
         self._mouse_map = None
         self._mouse_flip_y = False
         self._mouse_scale = None
@@ -1030,15 +1041,19 @@ class VrBackend:
         except Exception:
             pass
 
-    def set_size(self, size, meters_per_px):
+    def set_size(self, size, meters_per_px, margin=0):
         if not self.connected:
             return
         try:
             w, h = size
+            m = max(0, int(margin))
+            ow, oh = w + 2 * m, h + 2 * m
             self._canvas_size = (w, h)
-            self.overlay.setOverlayWidthInMeters(self.handle, w * meters_per_px)
+            self._hit_margin = m
+            self._overlay_size = (ow, oh)
+            self.overlay.setOverlayWidthInMeters(self.handle, ow * meters_per_px)
             if self._mouse_map is None:
-                self._set_mouse_scale(w, h)
+                self._set_mouse_scale(ow, oh)
         except Exception:
             pass
 
@@ -1085,7 +1100,7 @@ class VrBackend:
             self._uploader.used = False
         if self._mouse_map is not None:
             self._mouse_map = None
-            self._set_mouse_scale(*self._canvas_size)
+            self._set_mouse_scale(*self._overlay_size)
 
     def set_frame(self, image: QImage) -> bool:
         if not self.connected:
@@ -1103,7 +1118,7 @@ class VrBackend:
             self._mouse_flip_y = False
             try:
                 self._set_mouse_scale(GL_TEXTURE_W, GL_TEXTURE_H)
-                self._mouse_map = gl_mouse_map(image.width(), image.height(), self._canvas_size)
+                self._mouse_map = gl_mouse_map(image.width(), image.height(), self._overlay_size)
             except Exception:
                 pass
             return True
@@ -1185,7 +1200,8 @@ class VrBackend:
                 device = ev.trackedDeviceIndex
                 x, y = mouse_to_canvas(
                     mouse.x, mouse.y, self._mouse_map,
-                    flip_y=self._mouse_flip_y, canvas_height=self._canvas_size[1],
+                    flip_y=self._mouse_flip_y, canvas_height=self._overlay_size[1],
+                    margin=self._hit_margin,
                 )
                 if et == openvr.VREvent_MouseMove:
                     out.append(("move", x, y, device))
@@ -1243,6 +1259,7 @@ class VrOverlayWindow(ow.OverlayWindow):
         self._reported_connected = False  # 服务端在打开时已默认「未连接」
         self._laser_inside = False
         self._hover_button = None
+        self._hover_resize_edges = (False, False, False, False)
         self._pressed_button = None
         self._grab = None
         self._scroll_accum = [0.0, 0.0]     # 本帧收到的滚动量 [x, y]（菜单里推摇杆）
@@ -1365,14 +1382,18 @@ class VrOverlayWindow(ow.OverlayWindow):
         self._dirty = True
 
     def _grab_frame(self) -> QImage:
-        scale = supersample_scale(self.width(), self.height())
+        pad = VR_OUTER_HIT_MARGIN
+        total_w = self.width() + 2 * pad
+        total_h = self.height() + 2 * pad
+        scale = supersample_scale(total_w, total_h)
         self.text.set_render_scale(scale)
-        img = QImage(round(self.width() * scale), round(self.height() * scale),
+        img = QImage(round(total_w * scale), round(total_h * scale),
                      QImage.Format_RGBA8888_Premultiplied)
         img.setDevicePixelRatio(scale)
         img.fill(Qt.transparent)
         # 只画控件自身与子控件；不铺窗口底色（背景由 paintEvent 按透明度自绘）。
-        self.render(img, QPoint(0, 0), QRegion(), QWidget.RenderFlag.DrawChildren)
+        # 四周留出 VR_OUTER_HIT_MARGIN 透明区，让射线在可见矩形外一点也能抓取/缩放。
+        self.render(img, QPoint(pad, pad), QRegion(), QWidget.RenderFlag.DrawChildren)
         return img
 
     def _snap_highlight(self):
@@ -1394,34 +1415,95 @@ class VrOverlayWindow(ow.OverlayWindow):
             return (0.0, 0.0)
         return (alpha if snap_pitch else 0.0, alpha if snap_roll else 0.0)
 
+    def _resize_highlight_edges(self):
+        """(左, 上, 右, 下) 调整尺寸高亮：拖动缩放中或悬停在按下即可缩放的位置时亮起。"""
+        if self._grab is not None:
+            if self._grab["kind"] == "resize":
+                return self._grab["edges"]
+            return (False, False, False, False)
+        if self._laser_inside and self._pressed_button is None:
+            return self._hover_resize_edges
+        return (False, False, False, False)
+
+    def _edge_highlight(self):
+        """合并吸附高亮与缩放高亮，返回 (左, 上, 右, 下) 四条边的不透明度 0..1。"""
+        sides_alpha, ends_alpha = self._snap_highlight()
+        rl, rt, rr, rb = self._resize_highlight_edges()
+        return (
+            1.0 if rl else sides_alpha,
+            1.0 if rt else ends_alpha,
+            1.0 if rr else sides_alpha,
+            1.0 if rb else ends_alpha,
+        )
+
     def _compose_highlight(self, base: QImage, highlight) -> QImage:
-        sides_alpha, ends_alpha = highlight
-        if sides_alpha <= 0 and ends_alpha <= 0:
+        if len(highlight) == 2:
+            sides_alpha, ends_alpha = highlight
+            edges = (sides_alpha, ends_alpha, sides_alpha, ends_alpha)
+        else:
+            edges = tuple(highlight)
+        if max(edges) <= 0:
             return base
         img = base.copy()
+        pad = VR_OUTER_HIT_MARGIN
         w, h = self.width(), self.height()
+        x0, y0 = pad, pad
+        x1, y1 = pad + w, pad + h
         inset = SNAP_HIGHLIGHT_WIDTH / 2
         r = ow.BG_RADIUS
+        rc = r - inset
+        d = 2 * rc
+        # 四条边顺时针顺序：左、上、右、下；相邻边同时亮起时用对应圆角弧平滑连通。
+        edge_starts = (
+            (x0 + inset, y1 - r),
+            (x0 + r, y0 + inset),
+            (x1 - inset, y0 + r),
+            (x1 - r, y1 - inset),
+        )
+        edge_ends = (
+            (x0 + inset, y0 + r),
+            (x1 - r, y0 + inset),
+            (x1 - inset, y1 - r),
+            (x0 + r, y1 - inset),
+        )
+        corner_arcs = (
+            (QRectF(x0 + inset, y0 + inset, d, d), 180.0),
+            (QRectF(x1 - inset - d, y0 + inset, d, d), 90.0),
+            (QRectF(x1 - inset - d, y1 - inset - d, d, d), 0.0),
+            (QRectF(x0 + inset, y1 - inset - d, d, d), 270.0),
+        )
         painter = QPainter(img)
         painter.setRenderHint(QPainter.Antialiasing)
-        for alpha, lines in (
-            # 翻滚吸附：上下两条边（水平了）
-            (ends_alpha, ((r, inset, w - r, inset), (r, h - inset, w - r, h - inset))),
-            # 俯仰吸附：左右两条边（正对头显了）
-            (sides_alpha, ((inset, r, inset, h - r), (w - inset, r, w - inset, h - r))),
-        ):
-            if alpha <= 0:
-                continue
+        for alpha in sorted({a for a in edges if a > 0}):
+            active = [a == alpha for a in edges]
+            path = QPainterPath()
+            if all(active):
+                path.addRoundedRect(
+                    QRectF(x0 + inset, y0 + inset, w - 2 * inset, h - 2 * inset), rc, rc)
+            else:
+                for start in range(4):
+                    if not active[start] or active[(start - 1) % 4]:
+                        continue
+                    idx = start
+                    path.moveTo(*edge_starts[idx])
+                    while True:
+                        path.lineTo(*edge_ends[idx])
+                        nxt = (idx + 1) % 4
+                        if not active[nxt]:
+                            break
+                        rect, start_angle = corner_arcs[idx]
+                        path.arcTo(rect, start_angle, -90.0)
+                        idx = nxt
             pen = QPen(QColor(*SNAP_HIGHLIGHT_COLOR, round(255 * alpha)), SNAP_HIGHLIGHT_WIDTH)
             pen.setCapStyle(Qt.RoundCap)
+            pen.setJoinStyle(Qt.RoundJoin)
             painter.setPen(pen)
-            for x1, y1, x2, y2 in lines:
-                painter.drawLine(QPointF(x1, y1), QPointF(x2, y2))
+            painter.drawPath(path)
         painter.end()
         return img
 
     def _push_frame(self):
-        highlight = self._snap_highlight()  # 隐藏时也推进，淡出结束后才会退回低帧率
+        highlight = self._edge_highlight()  # 隐藏时也推进，淡出结束后才会退回低帧率
         if self._vr_visible and self.vr.connected:
             changed = self._dirty or self._base_frame is None
             if changed:
@@ -1532,7 +1614,7 @@ class VrOverlayWindow(ow.OverlayWindow):
         size = (self.width(), self.height())
         if self._placed_size != (size, self.meters_per_px):
             self._placed_size = (size, self.meters_per_px)
-            self.vr.set_size(size, self.meters_per_px)
+            self.vr.set_size(size, self.meters_per_px, VR_OUTER_HIT_MARGIN)
         if self.pose is None:
             # 固定在世界但还没有位置：等头显姿态有效后放到正前方
             hmd = self._hmd_pose(poses)
@@ -1605,6 +1687,8 @@ class VrOverlayWindow(ow.OverlayWindow):
             if kind == "leave":
                 # 射线离开悬浮层后收不到按键松开事件，抓取/缩放就此结束，避免「粘」在手上
                 self._end_laser_interaction()
+                if self._vr_visible and self.vr.connected:
+                    self._push_frame()
                 continue
             if kind == "scroll":
                 self._scroll_accum[0] += x   # 左右推摇杆（xdelta）：缩放大小
@@ -1624,7 +1708,7 @@ class VrOverlayWindow(ow.OverlayWindow):
             elif kind == "grip_down":
                 self._on_laser_grip_down(pos, device)
             elif kind == "grip_up":
-                self._on_laser_grip_up()
+                self._on_laser_grip_up(pos)
         if not (self._vr_visible and self.vr.connected):
             return
         if self._grab is not None and self._grab["kind"] == "move":
@@ -1679,22 +1763,41 @@ class VrOverlayWindow(ow.OverlayWindow):
         return (pos.x() <= m, pos.y() <= m,
                 pos.x() >= self.width() - m, pos.y() >= self.height() - m)
 
-    def _on_laser_move(self, pos):
+    def _ensure_laser_inside(self):
         if not self._laser_inside:
             log.info("laser entered the panel")
             self._laser_inside = True
             self._update_button_visibility()
+
+    def _set_hover_resize_edges(self, edges):
+        if edges == self._hover_resize_edges:
+            return
+        self._hover_resize_edges = edges
+        if self._vr_visible and self.vr.connected:
+            self._push_frame()
+
+    def _update_hover(self, pos):
+        button = self._button_at(pos)
+        self._set_hover_button(button)
+        self._set_hover_resize_edges(
+            (False, False, False, False) if button is not None else self._edges_at_vr(pos)
+        )
+
+    def _on_laser_move(self, pos):
+        self._ensure_laser_inside()
         if self._grab is not None:
             return  # 抓取/缩放都按手柄姿态逐帧计算，不用光标坐标
         if self._pressed_button is None:
-            self._set_hover_button(self._button_at(pos))
+            self._update_hover(pos)
 
     def _on_laser_down(self, pos, device):
-        self._on_laser_move(pos)
+        self._ensure_laser_inside()
         if self._grab is not None:
             return  # 已经在抓（例如握持键抓着时又按了扳机）
         button = self._button_at(pos)
         if button is not None:
+            self._set_hover_button(button)
+            self._set_hover_resize_edges((False, False, False, False))
             if button.isEnabled():
                 self._pressed_button = button
                 button.setDown(True)
@@ -1705,6 +1808,7 @@ class VrOverlayWindow(ow.OverlayWindow):
         if any(edges):
             self._start_resize(pos, edges, device)
         else:
+            self._set_hover_resize_edges((False, False, False, False))
             self._start_grab(pos, device)
 
     def _on_laser_up(self, pos):
@@ -1714,26 +1818,34 @@ class VrOverlayWindow(ow.OverlayWindow):
             pressed.setDown(False)
             if self._button_at(pos) is pressed and pressed.isEnabled():
                 pressed.click()
-            self._set_hover_button(self._button_at(pos))
             self._dirty = True
+        ended_resize = self._grab is not None and self._grab.get("kind") == "resize"
         if self._grab is not None and self._grab.get("via") == "trigger":
             self._end_grab()
+        if self._laser_inside and self._grab is None and self._pressed_button is None:
+            self._update_hover(pos)
+        if ended_resize and self._vr_visible and self.vr.connected:
+            self._push_frame()
 
     def _on_laser_grip_down(self, pos, device):
         """握持键（菜单里是中键）：在悬浮层任何位置按下都是抓取，不点按钮、不缩放。"""
-        self._on_laser_move(pos)
+        self._ensure_laser_inside()
         if self._grab is not None:
             return
         if self._pressed_button is not None:
             self._pressed_button.setDown(False)
             self._pressed_button = None
         self._set_hover_button(None)
+        self._set_hover_resize_edges((False, False, False, False))
         log.info("grip grab (menu middle-click) from device %s", device)
         self._start_grab(pos, device, via="grip")
 
-    def _on_laser_grip_up(self):
+    def _on_laser_grip_up(self, pos=None):
         if self._grab is not None and self._grab.get("via") == "grip":
             self._end_grab()
+        if (pos is not None and self._laser_inside
+                and self._grab is None and self._pressed_button is None):
+            self._update_hover(pos)
 
     def _end_laser_interaction(self):
         if self._pressed_button is not None:
@@ -1742,6 +1854,7 @@ class VrOverlayWindow(ow.OverlayWindow):
         if self._grab is not None:
             self._end_grab()
         self._set_hover_button(None)
+        self._hover_resize_edges = (False, False, False, False)
         if self._laser_inside:
             log.info("laser left the panel")
             self._laser_inside = False
@@ -1864,6 +1977,11 @@ class VrOverlayWindow(ow.OverlayWindow):
             "start_size": size,
             "start_local": canvas_to_local(pos.x(), pos.y(), size, self.meters_per_px),
         }
+        self._hover_resize_edges = (False, False, False, False)
+        self._snap_axes = (False, False)
+        self._snap_release = None
+        if self._vr_visible and self.vr.connected:
+            self._push_frame()
 
     def _continue_resize(self):
         grab = self._grab
