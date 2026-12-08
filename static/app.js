@@ -114,6 +114,12 @@ async function openDedicatedSettingsWindow(section = 'listen', fallbackOptions =
         return;
     }
     const isJsdom = typeof navigator !== 'undefined' && /jsdom/i.test(navigator.userAgent || '');
+    if (!isJsdom && settingsPopupMode === 'webview_direct' && window.chrome && window.chrome.webview && typeof window.chrome.webview.postMessage === 'function') {
+        try {
+            window.chrome.webview.postMessage(`open_settings:${section || 'listen'}`);
+            return;
+        } catch (_) {}
+    }
     if (!isJsdom && settingsPopupMode === 'webview_popup') {
         if (openSettingsPopupSync(section)) return;
     }

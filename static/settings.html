@@ -118,7 +118,6 @@
                         </div>
                         <div class="inline-control">
                             <input class="text-input" id="listenApiKeyInput" type="password" autocomplete="off" spellcheck="false" placeholder="Leave blank to use env key">
-                            <button class="btn btn-primary btn-sm" type="button" id="listenApplyProviderBtn">Apply</button>
                         </div>
                     </div>
 
@@ -382,9 +381,6 @@
                             <div class="field-label" id="speakHotwordsLabel">Hotwords / glossary</div>
                             <div class="field-hint" id="speakHotwordsHint">One term per line (optional weight: term:5).</div>
                             <textarea class="textarea-input" id="speakHotwordsInput" rows="4" placeholder="VRChat:5&#10;Yakutan:5"></textarea>
-                            <div class="field-actions-right">
-                                <button class="btn btn-secondary btn-sm" type="button" id="speakSaveHotwordsBtn">Save</button>
-                            </div>
                         </div>
                     </div>
                 </details>
@@ -559,6 +555,31 @@
                 </div>
             </section>
         </main>
+    </div>
+
+    <!-- Bottom bar shown only when there are unsaved changes -->
+    <div class="unsaved-bar" id="unsavedBar" role="region" aria-live="polite" hidden>
+        <div class="unsaved-bar-info">
+            <span class="unsaved-bar-dot" aria-hidden="true"></span>
+            <span class="unsaved-bar-text" id="unsavedBarText">You have unsaved changes</span>
+        </div>
+        <div class="unsaved-bar-actions">
+            <button class="btn btn-secondary" type="button" id="unsavedDiscardBtn">Discard changes</button>
+            <button class="btn btn-primary" type="button" id="unsavedConfirmBtn">Confirm</button>
+        </div>
+    </div>
+
+    <!-- Modal shown when attempting to close the window with unsaved changes -->
+    <div class="modal-backdrop" id="unsavedCloseModal" hidden>
+        <div class="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="unsavedCloseTitle">
+            <h2 class="modal-title" id="unsavedCloseTitle">Unsaved changes</h2>
+            <p class="modal-body" id="unsavedCloseDesc">Some settings have been changed. Do you want to save them?</p>
+            <div class="modal-actions">
+                <button class="btn btn-secondary" type="button" id="unsavedCloseBackBtn">Back</button>
+                <button class="btn btn-danger" type="button" id="unsavedCloseDiscardBtn">Discard</button>
+                <button class="btn btn-primary" type="button" id="unsavedCloseSaveBtn">Save</button>
+            </div>
+        </div>
     </div>
 
     <!-- Modal for missing local ASR/MT models when selecting Local -->

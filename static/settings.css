@@ -817,3 +817,67 @@ body.dark-theme .modal-dialog {
     justify-content: flex-end;
     gap: 8px;
 }
+
+/* ── Unsaved changes bottom bar ── */
+.unsaved-bar {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 1500;
+    height: 56px;
+    padding: 0 22px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    background: rgba(255, 255, 255, 0.98);
+    border-top: 1px solid var(--border);
+    box-shadow: 0 -8px 28px rgba(15, 23, 42, 0.12);
+}
+
+.unsaved-bar[hidden] {
+    display: none !important;
+}
+
+body.dark-theme .unsaved-bar {
+    background: #1a1b28;
+    border-top-color: rgba(255, 255, 255, 0.12);
+    box-shadow: 0 -10px 30px rgba(0, 0, 0, 0.42);
+}
+
+.unsaved-bar-info {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    min-width: 0;
+}
+
+.unsaved-bar-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: #f59e0b;
+    flex-shrink: 0;
+}
+
+.unsaved-bar-text {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text);
+}
+
+.unsaved-bar-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+}
+
+body.has-unsaved-bar .settings-shell {
+    height: calc(100vh - 56px);
+}
+
+body.has-unsaved-bar .settings-toast {
+    bottom: 72px;
+}

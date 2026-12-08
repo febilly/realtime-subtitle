@@ -18,7 +18,17 @@
         microphones: { available: true, default: null, devices: [] },
         speak: null,
         packs: { vrchat: true, learning: false, obs: false, transcript: false },
+        oscEnabled: false,
+        overlayOpen: false,
+        overlayAvailable: false,
+        vrOverlayOpen: false,
+        vrOverlayAvailable: false,
+        vrAttachMode: 'body',
     };
+
+    let baseline = null;
+    let draft = null;
+    let saving = false;
 
     const langCatalog = typeof LanguageCatalog !== 'undefined' ? LanguageCatalog.create() : null;
     const speakLangList = langCatalog
@@ -33,7 +43,7 @@
             t,
             catalog: langCatalog,
             getState: () => ({
-                currentTranslationTargetLang: state.uiConfig?.translation_target_lang || 'zh',
+                currentTranslationTargetLang: draft?.listen?.target_lang || state.uiConfig?.translation_target_lang || 'zh',
                 defaultTranslationTargetLang: 'zh',
                 backendTargetLang1: 'en',
                 backendTargetLang2: 'ja',
@@ -42,12 +52,32 @@
         })
         : null;
 
+    function deepClone(obj) {
+        return JSON.parse(JSON.stringify(obj));
+    }
+
+    function postHostMessage(msg) {
+        try {
+            if (window.chrome && window.chrome.webview && typeof window.chrome.webview.postMessage === 'function') {
+                window.chrome.webview.postMessage(String(msg));
+                return true;
+            }
+        } catch (_) {}
+        return false;
+    }
+
+    function closeWindowNow() {
+        postHostMessage('dirty:0');
+        if (postHostMessage('close_now')) return;
+        try { window.close(); } catch (_) {}
+    }
+
     let toastTimer = null;
     function showToast(message, isError = false) {
         const el = $('settingsPageToast');
         if (!el || !message) return;
         el.textContent = message;
-        el.classList.toggle('is-error', !!isError);
+        el.classList.toggle('error', !!isError);
         el.hidden = false;
         if (toastTimer) clearTimeout(toastTimer);
         toastTimer = setTimeout(() => { el.hidden = true; }, isError ? 4500 : 2200);
@@ -62,10 +92,11 @@
         return data;
     }
 
-    function applyThemeFromStorage() {
-        const theme = localStorage.getItem('theme') || 'dark';
-        document.body.classList.toggle('dark-theme', theme === 'dark');
-        setSegActive('outputThemeSeg', theme);
+    function applyThemeVisual(theme) {
+        const dark = (theme || 'dark') === 'dark';
+        document.body.classList.toggle('dark-theme', dark);
+        setSegActive('outputThemeSeg', theme || 'dark');
+        postHostMessage(dark ? 'theme:dark' : 'theme:light');
     }
 
     function setSegActive(segId, value) {
@@ -118,17 +149,442 @@
         const list = customLanguages || speakLangList;
         const opts = [];
         if (emptyOption) opts.push(emptyOption);
-        list.forEach((l) => opts.push({ value: l.code, label: l.native && l.en && l.native !== l.en ? `${l.native} · ${l.en}` : (l.native || l.code) }));
+        list.forEach((l) => opts.push({ value: l.code, label: l.en && l.native && l.native !== l.en ? `${l.en} - ${l.native}` : (l.en || l.native || l.code) }));
         populateSelect(sel, opts, currentValue);
         sel.addEventListener('change', (e) => onChange(e.target.value));
         host.appendChild(sel);
         return sel;
     }
 
+    // ── Baseline / Draft / Dirty tracking ────────────────────────────
+
+    function normalizeWindowRef(winObj) {
+        if (!winObj || typeof winObj !== 'object') return null;
+        return {
+            hwnd: winObj.hwnd ?? null,
+            created: winObj.created ?? null,
+            executable: winObj.executable || '',
+            title: winObj.title || '',
+        };
+    }
+
+    function buildSnapshotFromState() {
+        const cfg = state.uiConfig || {};
+        const audio = state.audioSource?.settings || {};
+        const provider = cfg.provider || 'soniox';
+        const modelInfo = (cfg.provider_models || {})[provider];
+        const modelOptions = modelInfo && Array.isArray(modelInfo.options) ? modelInfo.options : [];
+        const currentModel = modelOptions.length > 0 ? (modelInfo.current || modelOptions[0].id) : '';
+        const sp = state.speak?.config || {};
+
+        return {
+            listen: {
+                enabled: cfg.listen_enabled !== false,
+                desktop_mode: audio.desktop_mode === 'window' ? 'window' : 'output',
+                output_device_id: audio.output_device_id || '',
+                window: normalizeWindowRef(audio.window),
+                provider,
+                model: currentModel,
+                api_key: '',
+                target_lang: cfg.translation_target_lang || 'zh',
+                translation_mode: cfg.translation_ui_mode || 'hybrid',
+                speaker_labels: !cfg.hide_speaker_labels,
+                flow_dir: localStorage.getItem('subtitleFlowDirection') === 'down' ? 'down' : 'up',
+                osc_enabled: !!state.oscEnabled,
+                segment_mode: cfg.segment_mode || 'punctuation',
+                interrupt_repair: !!cfg.interrupt_repair_enabled,
+                sleep_on_silence: !!cfg.sleep_on_silence_enabled,
+                auto_restart: localStorage.getItem('autoRestartEnabled') !== 'false',
+            },
+            speak: {
+                enabled: !!sp.enabled,
+                microphone_device_id: sp.microphone_device_id || '',
+                asr_provider: sp.asr_provider || 'qwen',
+                mode: sp.mode || 'translate',
+                source_language: sp.source_language || 'auto',
+                target_language: sp.target_language || 'ja',
+                fallback_language: sp.fallback_language || '',
+                secondary_target_language: sp.secondary_target_language || '',
+                smart_target_primary: !!sp.smart_target_primary,
+                smart_target_secondary: !!sp.smart_target_secondary,
+                show_original_in_chatbox: !!sp.show_original_in_chatbox,
+                send_partial_to_chatbox: sp.send_partial_to_chatbox !== false,
+                follow_vrchat_mute: sp.follow_vrchat_mute !== false,
+                vad_enabled: sp.vad_enabled !== false,
+                vad_threshold: Number(sp.vad_threshold ?? 0.5),
+                vad_silence_duration: Number(sp.vad_silence_duration ?? 0.8),
+                tail_protection_ms: Number(sp.tail_protection_ms ?? 200),
+                formality: sp.formality || 'medium',
+                use_international_endpoint: !!sp.use_international_endpoint,
+                hotwords: sp.hotwords || '',
+            },
+            shared: {
+                sensitive_filter: !!cfg.osc_sensitive_filter_enabled,
+                sensitive_notice_disabled: !!cfg.osc_sensitive_filter_notice_disabled,
+            },
+            output: {
+                theme: localStorage.getItem('theme') || 'dark',
+                always_on_top: !!cfg.window_on_top,
+                cjk_font: localStorage.getItem('useBundledCjkFont') === 'true',
+                listen_overlay: !!state.overlayOpen,
+                vr_overlay: !!state.vrOverlayOpen,
+                vr_attach_mode: state.vrAttachMode || 'body',
+                transcript_auto_save: !!(cfg.transcript_settings && cfg.transcript_settings.auto_save),
+                transcript_format: (cfg.transcript_settings && cfg.transcript_settings.format) || 'srt',
+            },
+            account: {
+                mode: cfg.mode || 'direct',
+            },
+            packs: {
+                vrchat: !!state.packs.vrchat,
+                learning: !!state.packs.learning,
+                obs: !!state.packs.obs,
+                transcript: !!state.packs.transcript,
+            },
+        };
+    }
+
+    function isDirty() {
+        if (!baseline || !draft) return false;
+        return JSON.stringify(draft) !== JSON.stringify(baseline);
+    }
+
+    function syncDirtyState() {
+        const dirty = isDirty();
+        const bar = $('unsavedBar');
+        if (bar) bar.hidden = !dirty;
+        document.body.classList.toggle('has-unsaved-bar', dirty);
+        postHostMessage(dirty ? 'dirty:1' : 'dirty:0');
+    }
+
+    function discardChanges() {
+        if (!baseline) return;
+        draft = deepClone(baseline);
+        renderAllSections();
+        syncDirtyState();
+    }
+
+    function setSavingUi(isSaving) {
+        saving = !!isSaving;
+        ['unsavedDiscardBtn', 'unsavedConfirmBtn', 'unsavedCloseBackBtn', 'unsavedCloseDiscardBtn', 'unsavedCloseSaveBtn'].forEach((id) => {
+            const btn = $(id);
+            if (btn) btn.disabled = saving;
+        });
+    }
+
+    async function saveAllChanges({ closeOnSuccess = true } = {}) {
+        if (!baseline || !draft || saving) return false;
+        if (!isDirty()) {
+            if (closeOnSuccess) closeWindowNow();
+            return true;
+        }
+        setSavingUi(true);
+        const errors = [];
+        const b = baseline;
+        const d = draft;
+
+        const runStep = async (fn) => {
+            try {
+                await fn();
+            } catch (err) {
+                errors.push(err?.message || String(err));
+            }
+        };
+
+        // 1. Feature packs
+        if (JSON.stringify(d.packs) !== JSON.stringify(b.packs)) {
+            await runStep(async () => {
+                const res = await apiJson('/feature-packs', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ packs: d.packs }),
+                });
+                state.packs = res.packs || { ...d.packs };
+                try {
+                    const raw = JSON.parse(localStorage.getItem('featurePacks.v1') || '{}');
+                    raw.version = 1;
+                    raw.confirmed = true;
+                    raw.enabled = state.packs;
+                    localStorage.setItem('featurePacks.v1', JSON.stringify(raw));
+                } catch (_) {}
+            });
+        }
+
+        // 2. Listen master switch
+        if (d.listen.enabled !== b.listen.enabled) {
+            await runStep(async () => {
+                const res = await apiJson('/listen/enabled', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ enabled: d.listen.enabled }),
+                });
+                localStorage.setItem('listenEnabled', res.enabled ? 'true' : 'false');
+            });
+        }
+
+        // 3. Listen audio source
+        const sourceChanged = (
+            d.listen.desktop_mode !== b.listen.desktop_mode
+            || d.listen.output_device_id !== b.listen.output_device_id
+            || JSON.stringify(d.listen.window) !== JSON.stringify(b.listen.window)
+        );
+        if (sourceChanged) {
+            if (d.listen.desktop_mode === 'window' && !d.listen.window) {
+                errors.push(t('audio_window_required'));
+            } else {
+                await runStep(async () => {
+                    const nextSettings = {
+                        ...(state.audioSource?.settings || {}),
+                        desktop_enabled: true,
+                        microphone_enabled: false,
+                        desktop_mode: d.listen.desktop_mode,
+                        output_device_id: d.listen.output_device_id,
+                        window: d.listen.window,
+                    };
+                    await apiJson('/audio-source', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ settings: nextSettings }),
+                    });
+                });
+            }
+        }
+
+        // 4. Listen provider / model / api key / account connection mode
+        const setupChanged = (
+            d.listen.provider !== b.listen.provider
+            || d.listen.model !== b.listen.model
+            || d.listen.api_key.trim() !== b.listen.api_key.trim()
+            || d.account.mode !== b.account.mode
+        );
+        if (setupChanged) {
+            await runStep(async () => {
+                const apiKey = d.listen.api_key.trim();
+                await apiJson('/setup', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        provider: d.listen.provider,
+                        api_key: apiKey || null,
+                        use_env: !apiKey,
+                        model: d.listen.model || undefined,
+                        mode: d.account.mode,
+                    }),
+                });
+                d.listen.api_key = '';
+            });
+        }
+
+        // 5. Listen target language & translation/display options
+        if (d.listen.target_lang !== b.listen.target_lang) {
+            await runStep(() => apiJson('/translation-lang', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ target_lang: d.listen.target_lang }),
+            }));
+        }
+        if (d.listen.translation_mode !== b.listen.translation_mode) {
+            await runStep(async () => {
+                await apiJson('/translation-mode', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ mode: d.listen.translation_mode }),
+                });
+                localStorage.setItem('translationUiMode', d.listen.translation_mode);
+            });
+        }
+        if (d.listen.speaker_labels !== b.listen.speaker_labels) {
+            await runStep(() => apiJson('/speaker-labels', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ hide: !d.listen.speaker_labels }),
+            }));
+        }
+        if (d.listen.flow_dir !== b.listen.flow_dir) {
+            localStorage.setItem('subtitleFlowDirection', d.listen.flow_dir);
+        }
+        if (d.listen.osc_enabled !== b.listen.osc_enabled) {
+            await runStep(() => apiJson('/osc-translation', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ enabled: d.listen.osc_enabled }),
+            }));
+        }
+        if (d.listen.segment_mode !== b.listen.segment_mode) {
+            await runStep(async () => {
+                await apiJson('/segment-mode', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ mode: d.listen.segment_mode }),
+                });
+                localStorage.setItem('segmentMode', d.listen.segment_mode);
+            });
+        }
+        if (d.listen.interrupt_repair !== b.listen.interrupt_repair) {
+            await runStep(async () => {
+                await apiJson('/interrupt-repair', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ enabled: d.listen.interrupt_repair }),
+                });
+                localStorage.setItem('interruptRepairEnabled', String(d.listen.interrupt_repair));
+            });
+        }
+        if (d.listen.sleep_on_silence !== b.listen.sleep_on_silence) {
+            await runStep(async () => {
+                await apiJson('/sleep-on-silence', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ enabled: d.listen.sleep_on_silence }),
+                });
+                localStorage.setItem('sleepOnSilenceEnabled', String(d.listen.sleep_on_silence));
+            });
+        }
+        if (d.listen.auto_restart !== b.listen.auto_restart) {
+            localStorage.setItem('autoRestartEnabled', String(d.listen.auto_restart));
+        }
+
+        // 6. Speak config (batched into one POST /speak/config with changed keys)
+        const speakPatch = {};
+        Object.keys(d.speak).forEach((key) => {
+            if (d.speak[key] !== b.speak[key]) {
+                speakPatch[key] = d.speak[key];
+            }
+        });
+        if (Object.keys(speakPatch).length > 0) {
+            await runStep(async () => {
+                const res = await apiJson('/speak/config', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(speakPatch),
+                });
+                state.speak = res;
+                try {
+                    localStorage.setItem('speakSettings.v1', JSON.stringify(res.config || {}));
+                } catch (_) {}
+            });
+        }
+
+        // 7. Shared OSC sensitive filter
+        if (d.shared.sensitive_filter !== b.shared.sensitive_filter) {
+            await runStep(async () => {
+                await apiJson('/osc-sensitive-filter', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ enabled: d.shared.sensitive_filter }),
+                });
+                localStorage.setItem('oscSensitiveFilterEnabled', String(d.shared.sensitive_filter));
+            });
+        }
+        if (d.shared.sensitive_notice_disabled !== b.shared.sensitive_notice_disabled) {
+            await runStep(async () => {
+                await apiJson('/osc-sensitive-filter-notice', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ disabled: d.shared.sensitive_notice_disabled }),
+                });
+                localStorage.setItem('oscSensitiveFilterNoticeDisabled', String(d.shared.sensitive_notice_disabled));
+            });
+        }
+
+        // 8. Output settings
+        if (d.output.theme !== b.output.theme) {
+            localStorage.setItem('theme', d.output.theme);
+            applyThemeVisual(d.output.theme);
+        }
+        if (d.output.always_on_top !== b.output.always_on_top) {
+            localStorage.setItem('windowAlwaysOnTop', String(d.output.always_on_top));
+            await runStep(() => apiJson('/window-on-top', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ on_top: d.output.always_on_top }),
+            }));
+        }
+        if (d.output.cjk_font !== b.output.cjk_font) {
+            localStorage.setItem('useBundledCjkFont', String(d.output.cjk_font));
+            await runStep(() => apiJson('/subtitle-font', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ use_bundled_cjk_fonts: d.output.cjk_font }),
+            }));
+        }
+        if (d.output.listen_overlay !== b.output.listen_overlay) {
+            await runStep(() => apiJson('/overlay', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ action: d.output.listen_overlay ? 'open' : 'close' }),
+            }));
+        }
+        if (d.output.vr_overlay !== b.output.vr_overlay) {
+            await runStep(() => apiJson('/vr-overlay', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ action: d.output.vr_overlay ? 'open' : 'close' }),
+            }));
+        }
+        if (d.output.vr_attach_mode !== b.output.vr_attach_mode) {
+            await runStep(() => apiJson('/vr-overlay', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ action: 'config', attach_mode: d.output.vr_attach_mode }),
+            }));
+        }
+        if (d.output.transcript_auto_save !== b.output.transcript_auto_save || d.output.transcript_format !== b.output.transcript_format) {
+            await runStep(() => apiJson('/transcript/settings', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    auto_save: d.output.transcript_auto_save,
+                    format: d.output.transcript_format,
+                }),
+            }));
+        }
+
+        setSavingUi(false);
+
+        if (errors.length > 0) {
+            showToast(errors[0], true);
+            return false;
+        }
+
+        baseline = deepClone(d);
+        draft = deepClone(d);
+        syncDirtyState();
+
+        if (closeOnSuccess) {
+            closeWindowNow();
+        } else {
+            showToast(t('settings_saved'));
+        }
+        return true;
+    }
+
+    // ── Unsaved close confirmation modal ─────────────────────────────
+
+    function openUnsavedCloseModal() {
+        const modal = $('unsavedCloseModal');
+        if (!modal) return;
+        modal.hidden = false;
+    }
+
+    function closeUnsavedCloseModal() {
+        const modal = $('unsavedCloseModal');
+        if (!modal) return;
+        modal.hidden = true;
+    }
+
+    function requestClose() {
+        if (!isDirty()) {
+            closeWindowNow();
+            return;
+        }
+        openUnsavedCloseModal();
+    }
+
     // ── Section Navigation ───────────────────────────────────────────
 
     function selectSection(section) {
-        const vrchatOn = !!state.packs.vrchat;
+        const vrchatOn = draft ? !!draft.packs.vrchat : !!state.packs.vrchat;
         const valid = vrchatOn ? ['listen', 'speak', 'output', 'account', 'about'] : ['listen', 'output', 'account', 'about'];
         const target = valid.includes(section) ? section : 'listen';
         if (languageUi) languageUi.closeSelectMenu();
@@ -164,7 +620,6 @@
             listenProviderLocalBtn: 'provider_local',
             listenModelSelectLabel: 'provider_model',
             listenApiKeyLabel: 'api_key',
-            listenApplyProviderBtn: 'apply',
             listenTargetLangLabel: 'target_language',
             listenTranslationModeLabel: 'translation_mode_setting',
             optModeFast: 'translation_mode_fast',
@@ -223,7 +678,6 @@
             speakIntlLabel: 'settings_speak_intl',
             speakHotwordsLabel: 'settings_speak_hotwords',
             speakHotwordsHint: 'settings_speak_hotwords_hint',
-            speakSaveHotwordsBtn: 'save',
 
             outputPageTitle: 'settings_nav_output',
             outputMainWindowCardTitle: 'settings_card_main_window',
@@ -268,6 +722,15 @@
             localMissingTitle: 'speak_local_missing_title',
             localMissingCancelBtn: 'cancel',
             localMissingDownloadBtn: 'local_dialog_download',
+
+            unsavedBarText: 'settings_unsaved_banner',
+            unsavedDiscardBtn: 'settings_discard_changes',
+            unsavedConfirmBtn: 'settings_confirm_btn',
+            unsavedCloseTitle: 'settings_close_unsaved_title',
+            unsavedCloseDesc: 'settings_unsaved_confirm',
+            unsavedCloseBackBtn: 'settings_close_unsaved_back',
+            unsavedCloseDiscardBtn: 'settings_close_unsaved_discard',
+            unsavedCloseSaveBtn: 'save',
         };
         Object.entries(map).forEach(([id, key]) => {
             const el = $(id);
@@ -313,7 +776,7 @@
             dlBtn.disabled = true;
             $('localMissingProgress').hidden = false;
             $('localMissingProgressFill').style.width = '5%';
-            $('localMissingProgressText').textContent = t('local_downloading');
+            $('localMissingProgressText').textContent = t('local_model_downloading');
             try {
                 await apiJson('/local-inference/download', {
                     method: 'POST',
@@ -332,7 +795,7 @@
                         } else if (prog.status === 'error' || prog.error) {
                             stopDownloadPoll();
                             dlBtn.disabled = false;
-                            showToast(prog.error || t('local_download_failed'), true);
+                            showToast(prog.error || t('local_dialog_failed', { error: '' }), true);
                         }
                     } catch (_) {}
                 }, 800);
@@ -343,11 +806,11 @@
         };
     }
 
-    // ── Renderers ────────────────────────────────────────────────────
+    // ── Renderers (always render from `draft`) ───────────────────────
 
     function renderListenSourcePicker() {
-        const settings = state.audioSource?.settings || { desktop_mode: 'output', output_device_id: '', window: null };
-        const mode = settings.desktop_mode === 'window' ? 'window' : 'output';
+        if (!draft) return;
+        const mode = draft.listen.desktop_mode;
         setSegActive('listenSourceModeSeg', mode);
         if (mode === 'output') {
             const entries = [
@@ -359,7 +822,7 @@
                 },
                 ...(state.outputs.devices || []).map((d) => ({ value: d.id, label: d.name })),
             ];
-            populateSelect($('listenSourceSelect'), entries, settings.output_device_id || '');
+            populateSelect($('listenSourceSelect'), entries, draft.listen.output_device_id || '');
         } else {
             const wins = state.windows.windows || [];
             const entries = [
@@ -369,23 +832,24 @@
                     return { value: String(idx), label: `[${exe}] ${w.title}` };
                 }),
             ];
-            const idx = wins.findIndex((w) => w.hwnd === settings.window?.hwnd && w.created === settings.window?.created);
+            const idx = wins.findIndex((w) => w.hwnd === draft.listen.window?.hwnd && w.created === draft.listen.window?.created);
             populateSelect($('listenSourceSelect'), entries, idx >= 0 ? String(idx) : '');
         }
     }
 
     function renderListenSection() {
+        if (!draft) return;
         const cfg = state.uiConfig || {};
-        const listenOn = cfg.listen_enabled !== false;
-        $('listenEnabledToggle').checked = listenOn;
-        $('navListenDot').className = `nav-status-dot ${listenOn && !cfg.recognition_paused ? 'on' : ''}`;
+        const dl = draft.listen;
+        $('listenEnabledToggle').checked = !!dl.enabled;
+        $('navListenDot').className = `nav-status-dot ${dl.enabled && !cfg.recognition_paused ? 'on' : ''}`;
 
-        const provider = cfg.provider || 'soniox';
+        const provider = dl.provider || 'soniox';
         setSegActive('listenProviderSeg', provider);
         const providerDescEl = $('listenProviderDesc');
         if (providerDescEl) providerDescEl.textContent = '';
 
-        const isRelay = cfg.mode === 'relay';
+        const isRelay = draft.account.mode === 'relay';
         $('listenApiKeyRow').hidden = isRelay || provider === 'local';
         $('listenLocalStatusBanner').hidden = provider !== 'local';
         if (provider === 'local') {
@@ -404,65 +868,63 @@
                 keySource === 'env' ? 'api_key_placeholder_env_configured' : 'api_key_placeholder_env_missing',
                 { provider: provName },
             );
+            if (document.activeElement !== apiKeyInput) {
+                apiKeyInput.value = dl.api_key || '';
+            }
         }
 
         const modelInfo = (cfg.provider_models || {})[provider];
         const modelOptions = modelInfo && Array.isArray(modelInfo.options) ? modelInfo.options : [];
         $('listenModelRow').hidden = modelOptions.length === 0;
         if (modelOptions.length > 0) {
+            const selectedModel = modelOptions.some((m) => m.id === dl.model)
+                ? dl.model
+                : (modelInfo.current || modelOptions[0].id);
             populateSelect(
                 $('listenModelSelect'),
                 modelOptions.map((m) => ({ value: m.id, label: m.label || m.id })),
-                modelInfo.current || modelOptions[0].id,
+                selectedModel,
             );
         }
 
         if (langCatalog && Array.isArray(cfg.languages) && cfg.languages.length) {
             langCatalog.setCodes(cfg.languages);
         }
-        mountStarredLangPicker('listenTargetLangHost', cfg.translation_target_lang || 'zh', {
+        mountStarredLangPicker('listenTargetLangHost', dl.target_lang || 'zh', {
             fallback: 'zh',
-            onChange: async (lang) => {
-                try {
-                    await apiJson('/translation-lang', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ target_lang: lang }),
-                    });
-                    if (state.uiConfig) state.uiConfig.translation_target_lang = lang;
-                    showToast(t('settings_saved'));
-                } catch (err) { showToast(err.message, true); }
+            onChange: (lang) => {
+                draft.listen.target_lang = lang;
+                syncDirtyState();
             },
         });
 
-        $('listenTranslationModeSelect').value = cfg.translation_ui_mode || 'hybrid';
-        $('listenSpeakerLabelsToggle').checked = !cfg.hide_speaker_labels;
-        const flow = localStorage.getItem('subtitleFlowDirection') === 'down' ? 'down' : 'up';
-        setSegActive('listenFlowDirSeg', flow);
+        $('listenTranslationModeSelect').value = dl.translation_mode || 'hybrid';
+        $('listenSpeakerLabelsToggle').checked = !!dl.speaker_labels;
+        setSegActive('listenFlowDirSeg', dl.flow_dir || 'up');
 
         $('listenSegmentModeRow').hidden = !cfg.capabilities?.segment_mode;
-        if (cfg.segment_mode) $('listenSegmentModeSelect').value = cfg.segment_mode;
+        $('listenSegmentModeSelect').value = dl.segment_mode || 'punctuation';
         $('listenInterruptRepairRow').hidden = !cfg.interrupt_repair_supported;
-        $('listenInterruptRepairToggle').checked = !!cfg.interrupt_repair_enabled;
-        $('listenSleepSilenceToggle').checked = !!cfg.sleep_on_silence_enabled;
-        $('listenAutoRestartToggle').checked = localStorage.getItem('autoRestartEnabled') !== 'false';
-        $('listenOscRow').hidden = !state.packs.vrchat;
+        $('listenInterruptRepairToggle').checked = !!dl.interrupt_repair;
+        $('listenSleepSilenceToggle').checked = !!dl.sleep_on_silence;
+        $('listenAutoRestartToggle').checked = !!dl.auto_restart;
+        $('listenOscToggle').checked = !!dl.osc_enabled;
+        $('listenOscRow').hidden = !draft.packs.vrchat;
 
         renderListenSourcePicker();
     }
 
     function renderSpeakSection() {
-        const vrchatOn = !!state.packs.vrchat;
+        if (!draft) return;
+        const vrchatOn = !!draft.packs.vrchat;
         $('navSpeak').hidden = !vrchatOn;
         if (!vrchatOn && $('pageSpeak').classList.contains('active')) {
             selectSection('listen');
         }
 
-        const sp = state.speak;
-        if (!sp || !sp.config) return;
-        const c = sp.config;
-        const st = sp.status || {};
-        const env = sp.env || {};
+        const c = draft.speak;
+        const st = state.speak?.status || {};
+        const env = state.speak?.env || {};
 
         $('speakEnabledToggle').checked = !!c.enabled;
         let dotClass = '';
@@ -485,7 +947,6 @@
         setSegActive('speakAsrProviderSeg', c.asr_provider || 'qwen');
         $('speakIntlRow').hidden = c.asr_provider !== 'qwen';
 
-        // Compact env / local readiness pills (reusing existing LLM_*, no DEEPSEEK_API_KEY)
         const pillHost = $('speakEnvStatusRow');
         pillHost.replaceChildren();
         const addPill = (label, ok) => {
@@ -515,24 +976,24 @@
             customLanguages: speakLangList,
             fallback: 'auto',
             emptyOption: { value: 'auto', label: t('speak_lang_auto') },
-            onChange: (val) => { void patchSpeak({ source_language: val }); },
+            onChange: (val) => { draft.speak.source_language = val; syncDirtyState(); },
         });
         mountStarredLangPicker('speakTargetLangHost', c.target_language || 'ja', {
             customLanguages: speakLangList,
             fallback: 'ja',
-            onChange: (val) => { void patchSpeak({ target_language: val }); },
+            onChange: (val) => { draft.speak.target_language = val; syncDirtyState(); },
         });
         mountStarredLangPicker('speakFallbackLangHost', c.fallback_language || '', {
             customLanguages: speakLangList,
             fallback: '',
             emptyOption: { value: '', label: t('speak_fallback_none') },
-            onChange: (val) => { void patchSpeak({ fallback_language: val }); },
+            onChange: (val) => { draft.speak.fallback_language = val; syncDirtyState(); },
         });
         mountStarredLangPicker('speakSecondaryLangHost', c.secondary_target_language || '', {
             customLanguages: speakLangList,
             fallback: '',
             emptyOption: { value: '', label: t('speak_lang_none') },
-            onChange: (val) => { void patchSpeak({ secondary_target_language: val }); },
+            onChange: (val) => { draft.speak.secondary_target_language = val; syncDirtyState(); },
         });
 
         $('speakSmartPrimaryToggle').checked = !!c.smart_target_primary;
@@ -540,6 +1001,9 @@
         $('speakShowOriginalToggle').checked = !!c.show_original_in_chatbox;
         $('speakSendPartialToggle').checked = !!c.send_partial_to_chatbox;
         $('speakFollowMuteToggle').checked = !!c.follow_vrchat_mute;
+        $('sharedSensitiveFilterToggle').checked = !!draft.shared.sensitive_filter;
+        $('sharedSensitiveNoticeToggle').checked = !!draft.shared.sensitive_notice_disabled;
+
         $('speakVadEnabledToggle').checked = !!c.vad_enabled;
         $('speakVadThresholdRange').value = String(c.vad_threshold ?? 0.5);
         $('speakVadThresholdOut').textContent = Number(c.vad_threshold ?? 0.5).toFixed(2);
@@ -555,31 +1019,38 @@
     }
 
     function renderOutputSection() {
+        if (!draft) return;
         const cfg = state.uiConfig || {};
+        const out = draft.output;
         $('outputThemeChromaBtn').hidden = !cfg.enable_chroma_theme;
-        applyThemeFromStorage();
-        $('outputAlwaysOnTopToggle').checked = !!cfg.window_on_top;
-        $('outputCjkFontToggle').checked = localStorage.getItem('useBundledCjkFont') === 'true';
+        applyThemeVisual(out.theme);
+        $('outputAlwaysOnTopToggle').checked = !!out.always_on_top;
+        $('outputCjkFontToggle').checked = !!out.cjk_font;
         $('outputCjkFontToggle').disabled = !cfg.custom_font_available;
 
-        const vrchatOn = !!state.packs.vrchat;
+        $('outputListenOverlayToggle').checked = !!out.listen_overlay;
+        $('outputListenOverlayToggle').disabled = !state.overlayAvailable;
+        $('outputListenVrToggle').checked = !!out.vr_overlay;
+        $('outputListenVrToggle').disabled = !state.vrOverlayAvailable;
+        $('outputVrAttachSelect').value = out.vr_attach_mode || 'body';
+
+        const vrchatOn = !!draft.packs.vrchat;
         $('outputVrRow').hidden = !vrchatOn;
         $('outputVrAttachRow').hidden = !vrchatOn;
-        $('outputObsCard').hidden = !state.packs.obs;
+        $('outputObsCard').hidden = !draft.packs.obs;
         $('outputObsUrlValue').textContent = cfg.obs_url || '';
-        $('outputTranscriptCard').hidden = !state.packs.transcript;
-        if (cfg.transcript_settings) {
-            $('outputTranscriptAutoSaveToggle').checked = !!cfg.transcript_settings.auto_save;
-            $('outputTranscriptFormatSelect').value = cfg.transcript_settings.format || 'srt';
-        }
+        $('outputTranscriptCard').hidden = !draft.packs.transcript;
+        $('outputTranscriptAutoSaveToggle').checked = !!out.transcript_auto_save;
+        $('outputTranscriptFormatSelect').value = out.transcript_format || 'srt';
     }
 
     function renderAccountSection() {
+        if (!draft) return;
         const cfg = state.uiConfig || {};
         const relayAvail = !!cfg.relay_available;
         $('accountModeCard').hidden = !relayAvail;
-        setSegActive('accountModeSeg', cfg.mode || 'direct');
-        $('accountModeHint').textContent = cfg.mode === 'relay' ? t('conn_mode_relay_desc') : t('conn_mode_direct_desc');
+        setSegActive('accountModeSeg', draft.account.mode || 'direct');
+        $('accountModeHint').textContent = draft.account.mode === 'relay' ? t('conn_mode_relay_desc') : t('conn_mode_direct_desc');
 
         const env = state.speak?.env || {};
         const listenEnv = cfg.env_key_present || {};
@@ -606,6 +1077,7 @@
     }
 
     function renderAboutSection() {
+        if (!draft) return;
         const cfg = state.uiConfig || {};
         $('aboutVersionValue').textContent = cfg.client_version || '—';
 
@@ -632,39 +1104,30 @@
             const toggle = document.createElement('input');
             toggle.type = 'checkbox';
             toggle.className = 'switch-input';
-            toggle.checked = !!state.packs[p.id];
-            toggle.addEventListener('change', async () => {
-                const next = { ...state.packs, [p.id]: toggle.checked };
-                try {
-                    const res = await apiJson('/feature-packs', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ packs: next }),
-                    });
-                    state.packs = res.packs || next;
-                    try {
-                        const raw = JSON.parse(localStorage.getItem('featurePacks.v1') || '{}');
-                        raw.version = 1;
-                        raw.confirmed = true;
-                        raw.enabled = state.packs;
-                        localStorage.setItem('featurePacks.v1', JSON.stringify(raw));
-                    } catch (_) {}
-                    renderListenSection();
-                    renderSpeakSection();
-                    renderOutputSection();
-                } catch (err) {
-                    toggle.checked = !toggle.checked;
-                    showToast(err.message, true);
-                }
+            toggle.checked = !!draft.packs[p.id];
+            toggle.addEventListener('change', () => {
+                draft.packs[p.id] = toggle.checked;
+                renderListenSection();
+                renderSpeakSection();
+                renderOutputSection();
+                syncDirtyState();
             });
             row.append(info, toggle);
             host.appendChild(row);
         });
     }
 
+    function renderAllSections() {
+        renderListenSection();
+        renderSpeakSection();
+        renderOutputSection();
+        renderAccountSection();
+        renderAboutSection();
+    }
+
     // ── Data loading ─────────────────────────────────────────────────
 
-    async function loadAll() {
+    async function loadAll({ preserveDraftIfDirty = false } = {}) {
         const results = await Promise.allSettled([
             apiJson('/ui-config', { cache: 'no-store' }),
             apiJson('/audio-source', { cache: 'no-store' }),
@@ -685,64 +1148,28 @@
         if (results[4].status === 'fulfilled') state.microphones = results[4].value;
         if (results[5].status === 'fulfilled') state.speak = results[5].value;
         if (results[6].status === 'fulfilled') state.packs = results[6].value.packs || {};
-        if (results[7].status === 'fulfilled') $('listenOscToggle').checked = !!results[7].value.enabled;
+        if (results[7].status === 'fulfilled') state.oscEnabled = !!results[7].value.enabled;
         if (results[8].status === 'fulfilled') {
-            $('outputListenOverlayToggle').checked = !!results[8].value.open;
-            $('outputListenOverlayToggle').disabled = !results[8].value.available;
+            state.overlayOpen = !!results[8].value.open;
+            state.overlayAvailable = !!results[8].value.available;
         }
         if (results[9].status === 'fulfilled') {
-            $('outputListenVrToggle').checked = !!results[9].value.open;
-            $('outputListenVrToggle').disabled = !results[9].value.available;
-            if (results[9].value.attach_mode) $('outputVrAttachSelect').value = results[9].value.attach_mode;
+            state.vrOverlayOpen = !!results[9].value.open;
+            state.vrOverlayAvailable = !!results[9].value.available;
+            if (results[9].value.attach_mode) state.vrAttachMode = results[9].value.attach_mode;
         }
 
-        if (state.uiConfig) {
-            $('sharedSensitiveFilterToggle').checked = !!state.uiConfig.osc_sensitive_filter_enabled;
-            $('sharedSensitiveNoticeToggle').checked = !!state.uiConfig.osc_sensitive_filter_notice_disabled;
+        const wasDirty = isDirty();
+        baseline = buildSnapshotFromState();
+        if (!draft || !(preserveDraftIfDirty && wasDirty)) {
+            draft = deepClone(baseline);
         }
 
-        renderListenSection();
-        renderSpeakSection();
-        renderOutputSection();
-        renderAccountSection();
-        renderAboutSection();
+        renderAllSections();
+        syncDirtyState();
     }
 
-    async function patchSpeak(patch) {
-        try {
-            const res = await apiJson('/speak/config', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(patch),
-            });
-            state.speak = res;
-            try {
-                localStorage.setItem('speakSettings.v1', JSON.stringify(res.config || {}));
-            } catch (_) {}
-            renderSpeakSection();
-            renderAccountSection();
-        } catch (err) {
-            showToast(err.message, true);
-            renderSpeakSection();
-        }
-    }
-
-    async function pushListenSource(nextSettings) {
-        try {
-            const res = await apiJson('/audio-source', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ settings: nextSettings }),
-            });
-            state.audioSource = res;
-            renderListenSourcePicker();
-            showToast(t('settings_saved'));
-        } catch (err) {
-            showToast(err.message, true);
-        }
-    }
-
-    // ── Event wiring ─────────────────────────────────────────────────
+    // ── Event wiring (draft-only mutations; save happens on Confirm) ─
 
     function bindEvents() {
         document.querySelectorAll('.nav-item').forEach((btn) => {
@@ -755,40 +1182,69 @@
             }
         }, true);
 
-        // Listen
-        $('listenEnabledToggle').addEventListener('change', async (e) => {
-            try {
-                const res = await apiJson('/listen/enabled', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ enabled: e.target.checked }),
-                });
-                if (state.uiConfig) state.uiConfig.listen_enabled = !!res.enabled;
-                localStorage.setItem('listenEnabled', res.enabled ? 'true' : 'false');
-                renderListenSection();
-            } catch (err) {
-                e.target.checked = !e.target.checked;
-                showToast(err.message, true);
+        document.addEventListener('keydown', (ev) => {
+            if (ev.key !== 'Escape') return;
+            const localModal = $('localMissingModal');
+            if (localModal && !localModal.hidden) return;
+            const closeModal = $('unsavedCloseModal');
+            if (closeModal && !closeModal.hidden) {
+                closeUnsavedCloseModal();
+                return;
             }
+            if (document.querySelector('.custom-select-menu:not([hidden])')) {
+                if (languageUi) languageUi.closeSelectMenu();
+                return;
+            }
+            requestClose();
+        });
+
+        // Bottom unsaved bar
+        $('unsavedDiscardBtn').addEventListener('click', () => {
+            discardChanges();
+        });
+        $('unsavedConfirmBtn').addEventListener('click', () => {
+            void saveAllChanges({ closeOnSuccess: true });
+        });
+
+        // Unsaved close modal (Return / Discard / Save)
+        $('unsavedCloseBackBtn').addEventListener('click', () => {
+            closeUnsavedCloseModal();
+        });
+        $('unsavedCloseDiscardBtn').addEventListener('click', () => {
+            closeUnsavedCloseModal();
+            discardChanges();
+            closeWindowNow();
+        });
+        $('unsavedCloseSaveBtn').addEventListener('click', async () => {
+            const ok = await saveAllChanges({ closeOnSuccess: true });
+            if (!ok) closeUnsavedCloseModal();
+        });
+
+        // Listen (all drafted)
+        $('listenEnabledToggle').addEventListener('change', (e) => {
+            if (!draft) return;
+            draft.listen.enabled = e.target.checked;
+            renderListenSection();
+            syncDirtyState();
         });
 
         bindSeg('listenSourceModeSeg', (mode) => {
-            const current = { ...(state.audioSource?.settings || {}), desktop_enabled: true, microphone_enabled: false, desktop_mode: mode };
-            if (state.audioSource) state.audioSource.settings = current;
+            if (!draft) return;
+            draft.listen.desktop_mode = mode;
             renderListenSourcePicker();
-            if (mode === 'output') void pushListenSource(current);
+            syncDirtyState();
         });
 
         $('listenSourceSelect').addEventListener('change', (e) => {
-            const current = { ...(state.audioSource?.settings || {}), desktop_enabled: true, microphone_enabled: false };
-            if (current.desktop_mode === 'window') {
+            if (!draft) return;
+            if (draft.listen.desktop_mode === 'window') {
                 const idx = Number(e.target.value);
-                current.window = Number.isInteger(idx) && e.target.value !== '' ? (state.windows.windows || [])[idx] : null;
-                if (!current.window) return;
+                const winObj = Number.isInteger(idx) && e.target.value !== '' ? (state.windows.windows || [])[idx] : null;
+                draft.listen.window = normalizeWindowRef(winObj);
             } else {
-                current.output_device_id = e.target.value;
+                draft.listen.output_device_id = e.target.value;
             }
-            void pushListenSource(current);
+            syncDirtyState();
         });
 
         $('listenRefreshSourcesBtn').addEventListener('click', async () => {
@@ -801,127 +1257,88 @@
             renderListenSourcePicker();
         });
 
-        bindSeg('listenProviderSeg', async (provider) => {
-            if (state.uiConfig) state.uiConfig.provider = provider;
+        bindSeg('listenProviderSeg', (provider) => {
+            if (!draft) return;
+            draft.listen.provider = provider;
+            const modelInfo = (state.uiConfig?.provider_models || {})[provider];
+            const opts = modelInfo && Array.isArray(modelInfo.options) ? modelInfo.options : [];
+            draft.listen.model = opts.length > 0 ? (modelInfo.current || opts[0].id) : '';
             renderListenSection();
-            if (provider === 'local' || state.uiConfig?.mode === 'relay') {
-                try {
-                    await apiJson('/setup', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ provider, mode: state.uiConfig?.mode || 'direct' }),
-                    });
-                    await loadAll();
-                    showToast(t('settings_saved'));
-                } catch (err) {
-                    showToast(err.message, true);
-                }
-            }
+            syncDirtyState();
         });
 
-        $('listenApplyProviderBtn').addEventListener('click', async () => {
-            const provider = document.querySelector('#listenProviderSeg .seg-btn.active')?.dataset.val || 'soniox';
-            const apiKey = $('listenApiKeyInput').value.trim();
-            const model = $('listenModelRow').hidden ? undefined : $('listenModelSelect').value;
-            try {
-                await apiJson('/setup', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({
-                        provider,
-                        api_key: apiKey || null,
-                        use_env: !apiKey,
-                        model,
-                        mode: state.uiConfig?.mode || 'direct',
-                    }),
-                });
-                $('listenApiKeyInput').value = '';
-                await loadAll();
-                showToast(t('settings_saved'));
-            } catch (err) {
-                showToast(err.message, true);
-            }
+        $('listenModelSelect').addEventListener('change', (e) => {
+            if (!draft) return;
+            draft.listen.model = e.target.value;
+            syncDirtyState();
         });
 
-        $('listenTranslationModeSelect').addEventListener('change', async (e) => {
-            try {
-                await apiJson('/translation-mode', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ mode: e.target.value }),
-                });
-                localStorage.setItem('translationUiMode', e.target.value);
-                showToast(t('settings_saved'));
-            } catch (err) { showToast(err.message, true); }
+        $('listenApiKeyInput').addEventListener('input', (e) => {
+            if (!draft) return;
+            draft.listen.api_key = e.target.value;
+            syncDirtyState();
         });
 
-        $('listenSpeakerLabelsToggle').addEventListener('change', async (e) => {
-            try {
-                await apiJson('/speaker-labels', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ hide: !e.target.checked }),
-                });
-            } catch (err) { showToast(err.message, true); }
+        $('listenTranslationModeSelect').addEventListener('change', (e) => {
+            if (!draft) return;
+            draft.listen.translation_mode = e.target.value;
+            syncDirtyState();
+        });
+
+        $('listenSpeakerLabelsToggle').addEventListener('change', (e) => {
+            if (!draft) return;
+            draft.listen.speaker_labels = e.target.checked;
+            syncDirtyState();
         });
 
         bindSeg('listenFlowDirSeg', (dir) => {
-            localStorage.setItem('subtitleFlowDirection', dir);
+            if (!draft) return;
+            draft.listen.flow_dir = dir;
+            syncDirtyState();
         });
 
-        $('listenOscToggle').addEventListener('change', async (e) => {
-            try {
-                await apiJson('/osc-translation', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ enabled: e.target.checked }),
-                });
-            } catch (err) {
-                e.target.checked = !e.target.checked;
-                showToast(err.message, true);
-            }
+        $('listenOscToggle').addEventListener('change', (e) => {
+            if (!draft) return;
+            draft.listen.osc_enabled = e.target.checked;
+            syncDirtyState();
         });
 
-        $('listenSegmentModeSelect').addEventListener('change', async (e) => {
-            try {
-                await apiJson('/segment-mode', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ mode: e.target.value }),
-                });
-                localStorage.setItem('segmentMode', e.target.value);
-            } catch (err) { showToast(err.message, true); }
+        $('listenSegmentModeSelect').addEventListener('change', (e) => {
+            if (!draft) return;
+            draft.listen.segment_mode = e.target.value;
+            syncDirtyState();
         });
 
-        $('listenInterruptRepairToggle').addEventListener('change', async (e) => {
-            try {
-                await apiJson('/interrupt-repair', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ enabled: e.target.checked }),
-                });
-                localStorage.setItem('interruptRepairEnabled', String(e.target.checked));
-            } catch (err) { showToast(err.message, true); }
+        $('listenInterruptRepairToggle').addEventListener('change', (e) => {
+            if (!draft) return;
+            draft.listen.interrupt_repair = e.target.checked;
+            syncDirtyState();
         });
 
-        $('listenSleepSilenceToggle').addEventListener('change', async (e) => {
-            try {
-                await apiJson('/sleep-on-silence', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ enabled: e.target.checked }),
-                });
-                localStorage.setItem('sleepOnSilenceEnabled', String(e.target.checked));
-            } catch (err) { showToast(err.message, true); }
+        $('listenSleepSilenceToggle').addEventListener('change', (e) => {
+            if (!draft) return;
+            draft.listen.sleep_on_silence = e.target.checked;
+            syncDirtyState();
         });
 
         $('listenAutoRestartToggle').addEventListener('change', (e) => {
-            localStorage.setItem('autoRestartEnabled', String(e.target.checked));
+            if (!draft) return;
+            draft.listen.auto_restart = e.target.checked;
+            syncDirtyState();
         });
 
-        // Speak
-        $('speakEnabledToggle').addEventListener('change', (e) => { void patchSpeak({ enabled: e.target.checked }); });
-        $('speakMicSelect').addEventListener('change', (e) => { void patchSpeak({ microphone_device_id: e.target.value }); });
+        // Speak (all drafted)
+        $('speakEnabledToggle').addEventListener('change', (e) => {
+            if (!draft) return;
+            draft.speak.enabled = e.target.checked;
+            renderSpeakSection();
+            syncDirtyState();
+        });
+        $('speakMicSelect').addEventListener('change', (e) => {
+            if (!draft) return;
+            draft.speak.microphone_device_id = e.target.value;
+            syncDirtyState();
+        });
         $('speakRefreshMicsBtn').addEventListener('click', async () => {
             try {
                 state.microphones = await apiJson('/microphones', { cache: 'no-store' });
@@ -931,11 +1348,15 @@
 
         // Model switch: Local checks both ASR + MT models and prompts download if missing; Cancel reverts to Qwen
         bindSeg('speakAsrProviderSeg', async (val) => {
+            if (!draft) return;
             if (val === 'local') {
                 let env = state.speak?.env || {};
                 try {
                     const fresh = await apiJson('/speak/config', { cache: 'no-store' });
-                    if (fresh && fresh.env) env = fresh.env;
+                    if (fresh && fresh.env) {
+                        env = fresh.env;
+                        if (state.speak) state.speak.env = fresh.env;
+                    }
                 } catch (_) {}
                 const missing = [];
                 if (!env.local_asr_ready) missing.push('Qwen3-ASR');
@@ -943,125 +1364,141 @@
                 if (missing.length > 0) {
                     openLocalMissingModal(
                         missing,
-                        async () => {
-                            await patchSpeak({ asr_provider: 'local' });
-                            await loadAll();
+                        () => {
+                            draft.speak.asr_provider = 'local';
+                            renderSpeakSection();
+                            syncDirtyState();
                         },
                         () => {
-                            setSegActive('speakAsrProviderSeg', 'qwen');
+                            draft.speak.asr_provider = 'qwen';
+                            renderSpeakSection();
+                            syncDirtyState();
                         },
                     );
                     return;
                 }
             }
-            void patchSpeak({ asr_provider: val });
+            draft.speak.asr_provider = val;
+            renderSpeakSection();
+            syncDirtyState();
         });
 
-        bindSeg('speakModeSeg', (val) => { void patchSpeak({ mode: val }); });
-        $('speakSmartPrimaryToggle').addEventListener('change', (e) => { void patchSpeak({ smart_target_primary: e.target.checked }); });
-        $('speakSmartSecondaryToggle').addEventListener('change', (e) => { void patchSpeak({ smart_target_secondary: e.target.checked }); });
-        $('speakShowOriginalToggle').addEventListener('change', (e) => { void patchSpeak({ show_original_in_chatbox: e.target.checked }); });
-        $('speakSendPartialToggle').addEventListener('change', (e) => { void patchSpeak({ send_partial_to_chatbox: e.target.checked }); });
-        $('speakFollowMuteToggle').addEventListener('change', (e) => { void patchSpeak({ follow_vrchat_mute: e.target.checked }); });
-        $('speakVadEnabledToggle').addEventListener('change', (e) => { void patchSpeak({ vad_enabled: e.target.checked }); });
-
+        bindSeg('speakModeSeg', (val) => {
+            if (!draft) return;
+            draft.speak.mode = val;
+            renderSpeakSection();
+            syncDirtyState();
+        });
+        $('speakSmartPrimaryToggle').addEventListener('change', (e) => {
+            if (!draft) return;
+            draft.speak.smart_target_primary = e.target.checked;
+            syncDirtyState();
+        });
+        $('speakSmartSecondaryToggle').addEventListener('change', (e) => {
+            if (!draft) return;
+            draft.speak.smart_target_secondary = e.target.checked;
+            syncDirtyState();
+        });
+        $('speakShowOriginalToggle').addEventListener('change', (e) => {
+            if (!draft) return;
+            draft.speak.show_original_in_chatbox = e.target.checked;
+            syncDirtyState();
+        });
+        $('speakSendPartialToggle').addEventListener('change', (e) => {
+            if (!draft) return;
+            draft.speak.send_partial_to_chatbox = e.target.checked;
+            syncDirtyState();
+        });
+        $('speakFollowMuteToggle').addEventListener('change', (e) => {
+            if (!draft) return;
+            draft.speak.follow_vrchat_mute = e.target.checked;
+            syncDirtyState();
+        });
+        $('speakVadEnabledToggle').addEventListener('change', (e) => {
+            if (!draft) return;
+            draft.speak.vad_enabled = e.target.checked;
+            syncDirtyState();
+        });
         $('speakVadThresholdRange').addEventListener('input', (e) => {
-            $('speakVadThresholdOut').textContent = Number(e.target.value).toFixed(2);
-        });
-        $('speakVadThresholdRange').addEventListener('change', (e) => {
-            void patchSpeak({ vad_threshold: Number(e.target.value) });
+            if (!draft) return;
+            const v = Number(e.target.value);
+            $('speakVadThresholdOut').textContent = v.toFixed(2);
+            draft.speak.vad_threshold = v;
+            syncDirtyState();
         });
         $('speakVadSilenceRange').addEventListener('input', (e) => {
-            $('speakVadSilenceOut').textContent = `${Number(e.target.value).toFixed(1)} s`;
-        });
-        $('speakVadSilenceRange').addEventListener('change', (e) => {
-            void patchSpeak({ vad_silence_duration: Number(e.target.value) });
+            if (!draft) return;
+            const v = Number(e.target.value);
+            $('speakVadSilenceOut').textContent = `${v.toFixed(1)} s`;
+            draft.speak.vad_silence_duration = v;
+            syncDirtyState();
         });
         $('speakTailProtectionRange').addEventListener('input', (e) => {
-            $('speakTailProtectionOut').textContent = `${Number(e.target.value)} ms`;
+            if (!draft) return;
+            const v = Number(e.target.value);
+            $('speakTailProtectionOut').textContent = `${v} ms`;
+            draft.speak.tail_protection_ms = v;
+            syncDirtyState();
         });
-        $('speakTailProtectionRange').addEventListener('change', (e) => {
-            void patchSpeak({ tail_protection_ms: Number(e.target.value) });
+        bindSeg('speakFormalitySeg', (val) => {
+            if (!draft) return;
+            draft.speak.formality = val;
+            syncDirtyState();
         });
-        bindSeg('speakFormalitySeg', (val) => { void patchSpeak({ formality: val }); });
-        $('speakIntlToggle').addEventListener('change', (e) => { void patchSpeak({ use_international_endpoint: e.target.checked }); });
-        $('speakSaveHotwordsBtn').addEventListener('click', async () => {
-            await patchSpeak({ hotwords: $('speakHotwordsInput').value });
-            showToast(t('settings_saved'));
+        $('speakIntlToggle').addEventListener('change', (e) => {
+            if (!draft) return;
+            draft.speak.use_international_endpoint = e.target.checked;
+            syncDirtyState();
+        });
+        $('speakHotwordsInput').addEventListener('input', (e) => {
+            if (!draft) return;
+            draft.speak.hotwords = e.target.value;
+            syncDirtyState();
         });
 
         // Shared OSC sensitive filter
-        $('sharedSensitiveFilterToggle').addEventListener('change', async (e) => {
-            try {
-                await apiJson('/osc-sensitive-filter', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ enabled: e.target.checked }),
-                });
-                localStorage.setItem('oscSensitiveFilterEnabled', String(e.target.checked));
-            } catch (err) { showToast(err.message, true); }
+        $('sharedSensitiveFilterToggle').addEventListener('change', (e) => {
+            if (!draft) return;
+            draft.shared.sensitive_filter = e.target.checked;
+            syncDirtyState();
         });
-        $('sharedSensitiveNoticeToggle').addEventListener('change', async (e) => {
-            try {
-                await apiJson('/osc-sensitive-filter-notice', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ disabled: e.target.checked }),
-                });
-                localStorage.setItem('oscSensitiveFilterNoticeDisabled', String(e.target.checked));
-            } catch (err) { showToast(err.message, true); }
+        $('sharedSensitiveNoticeToggle').addEventListener('change', (e) => {
+            if (!draft) return;
+            draft.shared.sensitive_notice_disabled = e.target.checked;
+            syncDirtyState();
         });
 
-        // Output
+        // Output (all drafted; theme previews locally in Settings without writing localStorage until Confirm)
         bindSeg('outputThemeSeg', (theme) => {
-            localStorage.setItem('theme', theme);
-            applyThemeFromStorage();
+            if (!draft) return;
+            draft.output.theme = theme;
+            applyThemeVisual(theme);
+            syncDirtyState();
         });
-        $('outputAlwaysOnTopToggle').addEventListener('change', async (e) => {
-            localStorage.setItem('windowAlwaysOnTop', String(e.target.checked));
-            try {
-                await apiJson('/window-on-top', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ on_top: e.target.checked }),
-                });
-            } catch (err) { showToast(err.message, true); }
+        $('outputAlwaysOnTopToggle').addEventListener('change', (e) => {
+            if (!draft) return;
+            draft.output.always_on_top = e.target.checked;
+            syncDirtyState();
         });
-        $('outputCjkFontToggle').addEventListener('change', async (e) => {
-            localStorage.setItem('useBundledCjkFont', String(e.target.checked));
-            try {
-                await apiJson('/subtitle-font', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ use_bundled_cjk_fonts: e.target.checked }),
-                });
-            } catch (err) { showToast(err.message, true); }
+        $('outputCjkFontToggle').addEventListener('change', (e) => {
+            if (!draft) return;
+            draft.output.cjk_font = e.target.checked;
+            syncDirtyState();
         });
-
-        $('outputListenOverlayToggle').addEventListener('change', async (e) => {
-            try {
-                await apiJson('/overlay', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ action: e.target.checked ? 'open' : 'close' }),
-                });
-            } catch (err) { e.target.checked = !e.target.checked; showToast(err.message, true); }
+        $('outputListenOverlayToggle').addEventListener('change', (e) => {
+            if (!draft) return;
+            draft.output.listen_overlay = e.target.checked;
+            syncDirtyState();
         });
-        $('outputListenVrToggle').addEventListener('change', async (e) => {
-            try {
-                await apiJson('/vr-overlay', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ action: e.target.checked ? 'open' : 'close' }),
-                });
-            } catch (err) { e.target.checked = !e.target.checked; showToast(err.message, true); }
+        $('outputListenVrToggle').addEventListener('change', (e) => {
+            if (!draft) return;
+            draft.output.vr_overlay = e.target.checked;
+            syncDirtyState();
         });
-        $('outputVrAttachSelect').addEventListener('change', async (e) => {
-            await fetch('/vr-overlay', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ action: 'config', attach_mode: e.target.value }),
-            }).catch(() => {});
+        $('outputVrAttachSelect').addEventListener('change', (e) => {
+            if (!draft) return;
+            draft.output.vr_attach_mode = e.target.value;
+            syncDirtyState();
         });
         $('outputVrResetBtn').addEventListener('click', async () => {
             await fetch('/vr-overlay', {
@@ -1089,39 +1526,27 @@
             } catch (_) {}
         });
 
-        $('outputTranscriptAutoSaveToggle').addEventListener('change', async (e) => {
-            try {
-                await apiJson('/transcript/settings', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ auto_save: e.target.checked }),
-                });
-            } catch (err) { showToast(err.message, true); }
+        $('outputTranscriptAutoSaveToggle').addEventListener('change', (e) => {
+            if (!draft) return;
+            draft.output.transcript_auto_save = e.target.checked;
+            syncDirtyState();
         });
-        $('outputTranscriptFormatSelect').addEventListener('change', async (e) => {
-            try {
-                await apiJson('/transcript/settings', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ format: e.target.value }),
-                });
-            } catch (err) { showToast(err.message, true); }
+        $('outputTranscriptFormatSelect').addEventListener('change', (e) => {
+            if (!draft) return;
+            draft.output.transcript_format = e.target.value;
+            syncDirtyState();
         });
 
-        // Account mode
-        bindSeg('accountModeSeg', async (mode) => {
-            try {
-                await apiJson('/setup', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ provider: state.uiConfig?.provider || 'soniox', mode }),
-                });
-                await loadAll();
-                showToast(t('settings_saved'));
-            } catch (err) { showToast(err.message, true); }
+        // Account mode (drafted)
+        bindSeg('accountModeSeg', (mode) => {
+            if (!draft) return;
+            draft.account.mode = mode;
+            renderListenSection();
+            renderAccountSection();
+            syncDirtyState();
         });
 
-        // About reset
+        // About reset (immediate danger action)
         $('aboutResetBtn').addEventListener('click', async () => {
             if (!window.confirm(t('reset_all_confirm'))) return;
             try {
@@ -1131,13 +1556,29 @@
             try {
                 await fetch('/shutdown', { method: 'POST' });
             } catch (_) {}
-            window.close();
+            closeWindowNow();
         });
 
-        // Live cross-window sync
+        // Browser-tab fallback when not hosted in our WinForms WebView2 window
+        window.addEventListener('beforeunload', (ev) => {
+            if (window.chrome && window.chrome.webview) return;
+            if (isDirty()) {
+                ev.preventDefault();
+                ev.returnValue = '';
+            }
+        });
+
         window.addEventListener('storage', (ev) => {
-            if (ev.key === 'theme') applyThemeFromStorage();
-            if (ev.key === 'speakSettings.v1' || ev.key === 'listenEnabled') void loadAll();
+            if (!ev.key) return;
+            if (ev.key === 'theme' && !isDirty()) {
+                const nextTheme = localStorage.getItem('theme') || 'dark';
+                if (baseline) baseline.output.theme = nextTheme;
+                if (draft) draft.output.theme = nextTheme;
+                applyThemeVisual(nextTheme);
+            }
+            if ((ev.key === 'speakSettings.v1' || ev.key === 'listenEnabled') && !isDirty()) {
+                void loadAll({ preserveDraftIfDirty: true });
+            }
         });
         window.addEventListener('hashchange', () => {
             const hash = window.location.hash.replace(/^#/, '');
@@ -1152,27 +1593,46 @@
             ws.onmessage = (ev) => {
                 try {
                     const frame = JSON.parse(ev.data);
+                    if (frame.type === 'settings_navigate' && frame.section) {
+                        selectSection(frame.section);
+                        return;
+                    }
+                    // Never clobber unsaved user edits from background WS updates
+                    if (isDirty()) return;
                     if (frame.type === 'speak_config' && state.speak) {
                         state.speak.config = { ...state.speak.config, ...frame.config };
+                        baseline = buildSnapshotFromState();
+                        draft = deepClone(baseline);
                         renderSpeakSection();
                     } else if (frame.type === 'speak_status' && state.speak) {
                         state.speak.status = { ...state.speak.status, ...frame };
                         if (typeof frame.enabled === 'boolean') state.speak.config.enabled = frame.enabled;
+                        baseline = buildSnapshotFromState();
+                        draft = deepClone(baseline);
                         renderSpeakSection();
                     } else if (frame.type === 'listen_enabled' && state.uiConfig) {
                         state.uiConfig.listen_enabled = !!frame.enabled;
+                        baseline = buildSnapshotFromState();
+                        draft = deepClone(baseline);
                         renderListenSection();
                     } else if (frame.type === 'recognition_paused' && state.uiConfig) {
                         state.uiConfig.recognition_paused = !!frame.paused;
                         renderListenSection();
                     } else if (frame.type === 'overlay_visibility') {
-                        $('outputListenOverlayToggle').checked = !!frame.visible;
+                        state.overlayOpen = !!frame.visible;
+                        baseline = buildSnapshotFromState();
+                        draft = deepClone(baseline);
+                        renderOutputSection();
                     } else if (frame.type === 'vr_overlay_visibility') {
-                        $('outputListenVrToggle').checked = !!frame.visible;
-                    } else if (frame.type === 'window_on_top') {
-                        $('outputAlwaysOnTopToggle').checked = !!frame.on_top;
-                    } else if (frame.type === 'settings_navigate' && frame.section) {
-                        selectSection(frame.section);
+                        state.vrOverlayOpen = !!frame.visible;
+                        baseline = buildSnapshotFromState();
+                        draft = deepClone(baseline);
+                        renderOutputSection();
+                    } else if (frame.type === 'window_on_top' && state.uiConfig) {
+                        state.uiConfig.window_on_top = !!frame.on_top;
+                        baseline = buildSnapshotFromState();
+                        draft = deepClone(baseline);
+                        renderOutputSection();
                     }
                 } catch (_) {}
             };
@@ -1183,10 +1643,12 @@
     window.SettingsApp = {
         selectSection,
         loadAll,
+        isDirty,
+        requestClose,
     };
 
     document.addEventListener('DOMContentLoaded', () => {
-        applyThemeFromStorage();
+        applyThemeVisual(localStorage.getItem('theme') || 'dark');
         applyStaticI18n();
         bindEvents();
         const initialHash = window.location.hash.replace(/^#/, '');

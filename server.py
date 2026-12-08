@@ -1006,9 +1006,15 @@ def main():
             return False
 
     def open_settings_window(section: str = "listen") -> bool:
-        """请求打开或聚焦独立设置大窗口（独立子进程，避免阻塞主窗口 GUI 线程）。"""
+        """请求打开或聚焦独立设置大窗口。"""
         if not AUTO_OPEN_WEBVIEW:
             return False
+        if os.name == "nt" and getattr(web_server, "settings_popup_mode", "") == "webview_direct":
+            try:
+                window_commands.put_nowait(("open_settings_direct", str(section or "listen")))
+                return True
+            except Exception:
+                pass
         mgr = getattr(web_server, "settings_window_manager", None)
         if mgr is None:
             return False
@@ -1182,7 +1188,7 @@ def main():
         web_server=web_server,
         repo_root=os.path.dirname(os.path.abspath(__file__)),
     )
-    web_server.settings_popup_mode = "webview_popup" if (os.name == "nt" and AUTO_OPEN_WEBVIEW) else "subprocess"
+    web_server.settings_popup_mode = "webview_direct" if (os.name == "nt" and AUTO_OPEN_WEBVIEW) else "subprocess"
     web_server.overlay_manager = OverlayManager(f"http://127.0.0.1:{actual_port}", web_server=web_server, channel="listen")
     if VrOverlayManager.available():
         web_server.vr_overlay_manager = VrOverlayManager(
@@ -1324,86 +1330,236 @@ def main():
 
         def process_window_commands(window_instance):
             last_applied = initial_on_top
-            browser_pid_box = [0]
+            direct_settings = {
+                "form": None,
+                "wv": None,
+                "dirty": False,
+                "force_close": False,
+                "host_form": None,
+                "env": None,
+            }
 
-            def _set_webview_popups_on_top(value: bool) -> None:
-                """Sync TOPMOST on native WebView2 Chrome_WidgetWin_1 popup windows asynchronously."""
-                if os.name != "nt" or not browser_pid_box[0]:
+            def _apply_dwm_dark_titlebar(hwnd: int, is_dark: bool) -> None:
+                if os.name != "nt" or not hwnd:
                     return
                 try:
                     import ctypes
-                    import ctypes.wintypes
 
-                    user32 = ctypes.windll.user32
-                    EnumProc = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.wintypes.HWND, ctypes.wintypes.LPARAM)
-                    HWND_TOPMOST = -1
-                    HWND_NOTOPMOST = -2
-                    flags = 0x0001 | 0x0002 | 0x0010 | 0x4000  # NOSIZE|NOMOVE|NOACTIVATE|ASYNCWINDOWPOS
-                    insert_after = HWND_TOPMOST if bool(value) else HWND_NOTOPMOST
-                    target_pid = browser_pid_box[0]
-
-                    def _cb(hwnd, _lp):
-                        if not user32.IsWindowVisible(hwnd):
-                            return True
-                        p = ctypes.wintypes.DWORD()
-                        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(p))
-                        if p.value == target_pid:
-                            cls = ctypes.create_unicode_buffer(64)
-                            user32.GetClassNameW(hwnd, cls, 64)
-                            if cls.value == "Chrome_WidgetWin_1":
-                                user32.SetWindowPos(hwnd, insert_after, 0, 0, 0, 0, flags)
-                        return True
-
-                    user32.EnumWindows(EnumProc(_cb), 0)
+                    val = ctypes.c_int(1 if is_dark else 0)
+                    dwm = ctypes.windll.dwmapi
+                    # DWMWA_USE_IMMERSIVE_DARK_MODE = 20 (Win10 2004+/Win11), fallback 19
+                    if dwm.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(val), ctypes.sizeof(val)) != 0:
+                        dwm.DwmSetWindowAttribute(hwnd, 19, ctypes.byref(val), ctypes.sizeof(val))
                 except Exception:
                     pass
 
-            def _install_edge_settings_popup_hook() -> None:
-                """Allow local /settings popups to open natively via WebView2 C++ engine (~50ms open, <1ms close)."""
+            def _open_direct_settings_on_sta(section: str) -> None:
+                """Open or focus a lightweight WinForms + shared-Env WebView2 Settings window (~4ms show, <1ms close)."""
+                sec = str(section or "listen").strip().lower() or "listen"
+                host_form = direct_settings["host_form"]
+                env = direct_settings["env"]
+                if host_form is None or env is None:
+                    return
+
+                existing = direct_settings["form"]
+                existing_wv = direct_settings["wv"]
+                if existing is not None and not existing.IsDisposed:
+                    try:
+                        if existing.WindowState.ToString() == "Minimized":
+                            import System.Windows.Forms as WinForms
+
+                            existing.WindowState = WinForms.FormWindowState.Normal
+                        existing.Show()
+                        existing.Activate()
+                        if existing_wv is not None and existing_wv.CoreWebView2 is not None:
+                            existing_wv.CoreWebView2.ExecuteScriptAsync(
+                                f"window.SettingsApp && window.SettingsApp.selectSection({sec!r});"
+                            )
+                        return
+                    except Exception:
+                        direct_settings["form"] = None
+                        direct_settings["wv"] = None
+
+                import json as _json
+                import webbrowser
+                import System.Windows.Forms as WinForms
+                from System.Drawing import Color, Size
+                from Microsoft.Web.WebView2.WinForms import WebView2
+
+                scale = float(getattr(host_form, "_scale", 1.0) or 1.0)
+                is_dark = True
+                try:
+                    saved_theme = str(_local_store.load().get("theme", "")).strip().lower()
+                    if saved_theme == "light":
+                        is_dark = False
+                except Exception:
+                    pass
+
+                bg_color = Color.FromArgb(255, 18, 19, 28) if is_dark else Color.FromArgb(255, 248, 250, 252)
+
+                cf = WinForms.Form()
+                cf.Text = "Realtime Subtitle - Settings"
+                cf.StartPosition = WinForms.FormStartPosition.CenterScreen
+                cf.Size = Size(int(860 * scale), int(620 * scale))
+                cf.MinimumSize = Size(int(680 * scale), int(480 * scale))
+                cf.BackColor = bg_color
+                cf.TopMost = bool(last_applied)
+                try:
+                    if getattr(host_form, "Icon", None) is not None:
+                        cf.Icon = host_form.Icon
+                except Exception:
+                    pass
+
+                try:
+                    _apply_dwm_dark_titlebar(int(cf.Handle.ToInt64()), is_dark)
+                except Exception:
+                    pass
+
+                cwv = WebView2()
+                cwv.Dock = WinForms.DockStyle.Fill
+                cf.Controls.Add(cwv)
+
+                direct_settings["form"] = cf
+                direct_settings["wv"] = cwv
+                direct_settings["dirty"] = False
+                direct_settings["force_close"] = False
+                initialized = [False]
+
+                def _on_ready(_sender, ev_args):
+                    if initialized[0]:
+                        return
+                    initialized[0] = True
+                    if not ev_args.IsSuccess or cwv.CoreWebView2 is None:
+                        return
+                    core2 = cwv.CoreWebView2
+                    try:
+                        cwv.DefaultBackgroundColor = bg_color
+                        st = core2.Settings
+                        st.AreBrowserAcceleratorKeysEnabled = bool(debug)
+                        st.AreDefaultContextMenusEnabled = bool(debug)
+                        st.AreDevToolsEnabled = bool(debug)
+                        st.IsStatusBarEnabled = False
+                        st.IsSwipeNavigationEnabled = False
+                        st.IsWebMessageEnabled = True
+                    except Exception:
+                        pass
+
+                    def _on_child_msg(_ms, ma):
+                        try:
+                            msg = str(ma.TryGetWebMessageAsString() or "")
+                        except Exception:
+                            return
+                        if msg == "dirty:1":
+                            direct_settings["dirty"] = True
+                        elif msg == "dirty:0":
+                            direct_settings["dirty"] = False
+                        elif msg.startswith("theme:"):
+                            dark_now = msg == "theme:dark"
+                            try:
+                                _apply_dwm_dark_titlebar(int(cf.Handle.ToInt64()), dark_now)
+                            except Exception:
+                                pass
+                        elif msg == "close_now":
+                            direct_settings["dirty"] = False
+                            direct_settings["force_close"] = True
+                            try:
+                                cf.Hide()
+                                cf.Close()
+                            except Exception:
+                                pass
+
+                    def _on_child_new_win(_ns, na):
+                        na.Handled = True
+                        uri = str(na.Uri or "")
+                        if uri.startswith(("http://", "https://")):
+                            threading.Thread(target=webbrowser.open, args=(uri,), daemon=True).start()
+
+                    core2.WebMessageReceived += _on_child_msg
+                    core2.NewWindowRequested += _on_child_new_win
+                    cf._on_child_msg = _on_child_msg
+                    cf._on_child_new_win = _on_child_new_win
+                    core2.Navigate(f"{server_url.rstrip('/')}/settings#{sec}")
+
+                def _on_closing(_sender, ev_args):
+                    if direct_settings["dirty"] and not direct_settings["force_close"]:
+                        ev_args.Cancel = True
+                        if cwv.CoreWebView2 is not None:
+                            cwv.CoreWebView2.ExecuteScriptAsync(
+                                "window.SettingsApp && window.SettingsApp.requestClose && window.SettingsApp.requestClose();"
+                            )
+                        return
+                    try:
+                        cf.Hide()
+                    except Exception:
+                        pass
+
+                def _on_closed(_sender, _ev_args):
+                    if direct_settings["form"] is cf:
+                        direct_settings["form"] = None
+                        direct_settings["wv"] = None
+                        direct_settings["dirty"] = False
+                        direct_settings["force_close"] = False
+
+                cwv.CoreWebView2InitializationCompleted += _on_ready
+                cf.FormClosing += _on_closing
+                cf.FormClosed += _on_closed
+                cf._on_ready = _on_ready
+                cf._on_closing = _on_closing
+                cf._on_closed = _on_closed
+
+                cf.Show()
+                cf.Activate()
+                cwv.EnsureCoreWebView2Async(env)
+
+            def _install_direct_settings_bridge() -> None:
                 if os.name != "nt":
                     return
                 try:
                     from webview.platforms import winforms
                     from System import Action
 
-                    form = winforms.BrowserView.instances.get(window_instance.uid)
-                    ec = getattr(form, "browser", None) if form is not None else None
+                    host_form = winforms.BrowserView.instances.get(window_instance.uid)
+                    ec = getattr(host_form, "browser", None) if host_form is not None else None
                     wv = getattr(ec, "webview", None) if ec is not None else None
-                    core = getattr(wv, "CoreWebView2", None) if wv is not None else None
-                    if core is None:
+                    if host_form is None or wv is None:
                         web_server.settings_popup_mode = "subprocess"
                         return
 
-                    browser_pid_box[0] = int(core.BrowserProcessId)
-                    settings_prefix = f"{server_url.rstrip('/')}/settings"
-
                     def _bind():
-                        try:
-                            core.NewWindowRequested -= ec.on_new_window_request
-                        except Exception:
-                            pass
+                        core = getattr(wv, "CoreWebView2", None)
+                        if core is None:
+                            web_server.settings_popup_mode = "subprocess"
+                            return
+                        direct_settings["host_form"] = host_form
+                        direct_settings["env"] = core.Environment
 
-                        def _on_new_win(sender, ev_args):
-                            uri = str(ev_args.Uri or "")
-                            if uri.startswith(settings_prefix):
-                                ev_args.Handled = False
-                                if last_applied:
-                                    threading.Timer(0.15, lambda: _set_webview_popups_on_top(True)).start()
-                                    threading.Timer(0.45, lambda: _set_webview_popups_on_top(True)).start()
+                        def _on_main_msg(_ms, ma):
+                            try:
+                                msg = str(ma.TryGetWebMessageAsString() or "")
+                            except Exception:
                                 return
-                            ec.on_new_window_request(sender, ev_args)
+                            if msg.startswith("open_settings:"):
+                                sec = msg.split(":", 1)[1].strip() or "listen"
+                                _open_direct_settings_on_sta(sec)
+                            elif msg == "close_settings_force":
+                                cf = direct_settings["form"]
+                                if cf is not None and not cf.IsDisposed:
+                                    direct_settings["dirty"] = False
+                                    direct_settings["force_close"] = True
+                                    cf.Hide()
+                                    cf.Close()
 
-                        core.NewWindowRequested += _on_new_win
-                        ec._realtime_subtitle_new_win_handler = _on_new_win
+                        core.WebMessageReceived += _on_main_msg
+                        ec._realtime_subtitle_settings_msg = _on_main_msg
+                        web_server.settings_popup_mode = "webview_direct"
 
-                    form.Invoke(Action(_bind))
-                    web_server.settings_popup_mode = "webview_popup"
+                    host_form.Invoke(Action(_bind))
                 except Exception:
                     web_server.settings_popup_mode = "subprocess"
 
             if os.name == "nt":
                 if window_instance.events.before_load.wait(timeout=10):
-                    _install_edge_settings_popup_hook()
+                    _install_direct_settings_bridge()
                 else:
                     web_server.settings_popup_mode = "subprocess"
 
@@ -1412,6 +1568,17 @@ def main():
                 if cmd is None:
                     return
                 kind, payload = cmd
+                if kind == "open_settings_direct":
+                    host_form = direct_settings["host_form"]
+                    if host_form is not None and not host_form.IsDisposed:
+                        try:
+                            from System import Action
+
+                            sec = str(payload or "listen")
+                            host_form.BeginInvoke(Action(lambda s=sec: _open_direct_settings_on_sta(s)))
+                        except Exception:
+                            pass
+                    continue
                 if kind == "on_top":
                     requested = bool(payload)
                     if requested == last_applied:
@@ -1431,7 +1598,14 @@ def main():
 
                     if applied:
                         last_applied = requested
-                        _set_webview_popups_on_top(requested)
+                        cf = direct_settings["form"]
+                        if cf is not None and not cf.IsDisposed:
+                            try:
+                                from System import Action
+
+                                cf.BeginInvoke(Action(lambda v=requested, f=cf: setattr(f, "TopMost", v)))
+                            except Exception:
+                                pass
                         sw_mgr = getattr(web_server, "settings_window_manager", None)
                         if sw_mgr is not None:
                             sw_mgr.set_on_top(requested)
