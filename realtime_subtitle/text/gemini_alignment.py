@@ -29,7 +29,7 @@ from typing import Sequence
 
 REALIGN_HYSTERESIS = 1.2
 STICKINESS_BONUS = 0.15
-MAX_ALIGNMENT_WINDOW = 8
+MAX_ALIGNMENT_WINDOW = 12
 
 _INF = 1e18
 _NUMBER_RE = re.compile(r"\d+(?:[.,]\d+)?")
@@ -127,7 +127,15 @@ def _combine_features(items: Sequence[dict]):
 
 
 def row_accepts_translation(row: dict) -> bool:
-    return bool(row.get("expects_translation", True)) and not bool(row.get("translation_closed", False))
+    if not bool(row.get("expects_translation", True)):
+        return False
+    if bool(row.get("untranslated_closed", False)):
+        return False
+    # Backwards compatibility for callers/tests that only set translation_closed
+    # on untranslated rows (rows with already-assigned units must stay valid).
+    if bool(row.get("translation_closed", False)) and not row.get("translation"):
+        return False
+    return True
 
 
 def skip_source_cost(row: dict) -> float:
@@ -143,6 +151,35 @@ def skip_source_cost(row: dict) -> float:
     return 0.55 + 1.15 * math.log1p(weight)
 
 
+def _length_deviation_cost(
+    ws: float,
+    wu: float,
+    s_closed: bool,
+    u_closed: bool,
+    ratio: float = 1.0,
+) -> float:
+    expected = ratio * ws
+    diff = math.log((wu + 2.5) / (expected + 2.5))
+    if s_closed and u_closed:
+        return 1.8 * (abs(diff) ** 1.5)
+    if s_closed and not u_closed:
+        # While streaming, being shorter than expected is normal; already
+        # exceeding a closed short source is strong evidence of misalignment.
+        return 1.8 * (diff ** 1.5) if diff > 0 else 0.0
+    if not s_closed and u_closed:
+        return 0.9 * (diff ** 1.5) if diff > 0 else 0.0
+    return 0.0
+
+
+def length_cost(s_rows: Sequence[dict], u_units: Sequence[dict], ratio: float = 1.0) -> float:
+    """Script-normalized length deviation cost for pairing ``s_rows`` with ``u_units``."""
+    ws = sum(_ensure_cached_features(r)[0] for r in s_rows)
+    wu = sum(_ensure_cached_features(u)[0] for u in u_units)
+    s_closed = bool(s_rows[-1].get("source_closed", False))
+    u_closed = bool(u_units[-1].get("closed", False))
+    return _length_deviation_cost(ws, wu, s_closed, u_closed, ratio=ratio)
+
+
 def pair_cost(s_rows: Sequence[dict], u_units: Sequence[dict], ratio: float = 1.0) -> float:
     """Cost of pairing source block ``s_rows`` with translation block ``u_units``."""
     ws, s_nums, s_lat, s_han, s_cjk, s_p = _combine_features(s_rows)
@@ -151,21 +188,11 @@ def pair_cost(s_rows: Sequence[dict], u_units: Sequence[dict], ratio: float = 1.
     u_closed = bool(u_units[-1].get("closed", False))
 
     # 1. Script-normalized length deviation (smoothed for short phrases).
-    expected = ratio * ws
-    diff = math.log((wu + 2.5) / (expected + 2.5))
-    len_c = 0.0
-    if s_closed and u_closed:
-        len_c = 1.6 * (abs(diff) ** 1.3)
-    elif s_closed and not u_closed:
-        # While streaming, being shorter than expected is normal; already
-        # exceeding a closed short source is strong evidence of misalignment.
-        if diff > 0:
-            len_c = 1.6 * (diff ** 1.3)
-    elif not s_closed and u_closed:
-        if diff > 0:
-            len_c = 0.8 * (diff ** 1.3)
+    len_c = _length_deviation_cost(ws, wu, s_closed, u_closed, ratio=ratio)
 
     # 2. Arrival-sequence causality & streaming lag.
+    # Gemini 4 routinely lags 1-5 chunks behind continuous speech; keep a
+    # generous free band so normal lag never distorts 1-to-1 sentence pairing.
     s_start = s_rows[0].get("start_seq")
     s_end = s_rows[-1].get("end_seq")
     u_start = u_units[0].get("start_seq")
@@ -178,17 +205,20 @@ def pair_cost(s_rows: Sequence[dict], u_units: Sequence[dict], ratio: float = 1.
         elif u_start < s_start - 1:
             time_c += 0.8 * (s_start - u_start - 1)
 
-        ideal_lag = 1.5
-        start_err = max(0.0, abs(u_start - (s_start + ideal_lag)) - 2.5)
-        time_c += 0.25 * start_err
-        if s_closed and (u_closed or u_end > s_end + 4):
-            end_err = max(0.0, abs(u_end - (s_end + ideal_lag)) - 2.5)
-            time_c += 0.25 * end_err
+        start_lag = u_start - s_start
+        if start_lag > 5:
+            time_c += 0.25 * (start_lag - 5)
+        if s_closed and (u_closed or u_end > s_end + 5):
+            end_lag = u_end - s_end
+            if end_lag > 5:
+                time_c += 0.25 * (end_lag - 5)
+            elif end_lag < -1:
+                time_c += 0.20 * (-1 - end_lag)
 
     # 2b. Wall-clock lag expectation (seconds). Gemini typically lags source by
-    # ~0.3-2.5 s; a free band avoids false positives on normal jitter or paused
-    # test clocks, while translations starting/continuing far past a closed
-    # source sentence accumulate a clear penalty.
+    # ~0.3-3.5 s; a generous free band avoids false positives on normal jitter
+    # or paused test clocks, while translations starting/continuing far past a
+    # closed source sentence accumulate a clear penalty.
     s_start_at = s_rows[0].get("start_at")
     s_end_at = s_rows[-1].get("end_at")
     u_start_at = u_units[0].get("start_at")
@@ -202,9 +232,9 @@ def pair_cost(s_rows: Sequence[dict], u_units: Sequence[dict], ratio: float = 1.
         dt_start = u_start_at - s_start_at
         if dt_start < -0.8:
             time_c += 0.6 * (-dt_start - 0.8)
-        if s_closed and u_start_at > s_end_at + 2.5:
-            time_c += 0.65 * (u_start_at - (s_end_at + 2.5))
-        if s_closed and (u_closed or u_end_at > s_end_at + 3.0):
+        if s_closed and u_start_at > s_end_at + 3.5:
+            time_c += 0.50 * (u_start_at - (s_end_at + 3.5))
+        if s_closed and (u_closed or u_end_at > s_end_at + 3.5):
             dt_end = u_end_at - s_end_at
             if dt_end > 3.5:
                 time_c += 0.45 * (dt_end - 3.5)
@@ -261,14 +291,61 @@ def is_draft_mismatched(
 
 def _is_valid_source_merge(s_slice: Sequence[dict], u_slice: Sequence[dict]) -> bool:
     """A multi-source merge (ds > 1, displayed on s_slice[0]) is only valid
-    when s_slice[0] genuinely helps explain u_slice rather than u_slice
-    belonging solely to s_slice[1:] (in which case s_slice[0] should be
-    skipped instead of stealing s_slice[1]'s translation)."""
+    when:
+    1. All merged source rows are closed.
+    2. s_slice[0] genuinely helps explain u_slice rather than u_slice belonging
+       solely to s_slice[1:] (in which case s_slice[0] should be skipped).
+    3. Adding s_slice[-1] genuinely reduces length mismatch over s_slice[:-1]
+       alone (so normal translation lag on s_slice[0] never falsely steals an
+       adjacent untranslated sentence s_slice[1]).
+    """
     if len(s_slice) <= 1:
         return True
     if not all(r.get("source_closed") for r in s_slice):
         return False
-    return pair_cost(s_slice, u_slice) + 0.4 < pair_cost(s_slice[1:], u_slice)
+    if not (pair_cost(s_slice, u_slice) + 0.4 < pair_cost(s_slice[1:], u_slice)):
+        return False
+    return length_cost(s_slice, u_slice) + 0.25 < length_cost(s_slice[:-1], u_slice)
+
+
+def _is_valid_translation_split(
+    rows: Sequence[dict],
+    row_index: int,
+    u_slice: Sequence[dict],
+) -> bool:
+    """Whether multiple sentence-ended translation units (du > 1) may attach to
+    one source row ``rows[row_index]``.
+
+    Sentence-ending punctuation in the translation is a strong alignment cue:
+    once a next source row exists, a second translated sentence only stays on
+    ``rows[row_index]`` if that row is still open, the extra unit arrived before
+    the next source row even started, or ``rows[row_index]`` is clearly
+    under-translated by ``u_slice[:-1]`` alone.
+    """
+    if len(u_slice) <= 1:
+        return True
+    row = rows[row_index]
+    if not row.get("source_closed"):
+        return True
+    next_row = next(
+        (r for r in rows[row_index + 1:] if row_accepts_translation(r)),
+        None,
+    )
+    if next_row is None:
+        return True
+    u_end = u_slice[-1].get("end_seq")
+    next_start = next_row.get("start_seq")
+    if u_end is not None and next_start is not None and u_end < next_start:
+        return True
+    ws, _ = _ensure_cached_features(row)
+    if ws < 10.0:
+        return False
+    prev_wu = sum(_ensure_cached_features(u)[0] for u in u_slice[:-1])
+    if u_slice[-1].get("closed"):
+        return prev_wu < 0.75 * ws and (
+            length_cost([row], u_slice) + 0.25 < length_cost([row], u_slice[:-1])
+        )
+    return prev_wu < 0.65 * ws
 
 
 def solve_alignment_dp(
@@ -315,6 +392,8 @@ def solve_alignment_dp(
                         continue
                     u_slice = units[j : j + du]
                     if ds > 1 and not _is_valid_source_merge(s_slice, u_slice):
+                        continue
+                    if du > 1 and not _is_valid_translation_split(rows, i, u_slice):
                         continue
                     sticky = 0.0
                     for uj in range(j, j + du):
@@ -431,11 +510,24 @@ def choose_initial_owner(
     if len(units) >= 2 and current_owners[-2] is not None:
         prev_idx = int(current_owners[-2])
 
+    later_accepting = [
+        idx for idx in range(prev_idx + 1, len(rows))
+        if row_accepts_translation(rows[idx])
+    ]
+
     best_row = None
     best_cost = _INF
     for cand in range(prev_idx, len(rows)):
         if not row_accepts_translation(rows[cand]):
             continue
+        if cand == prev_idx and later_accepting:
+            cand_units = [
+                units[uj]
+                for uj, owner in enumerate(current_owners[:-1])
+                if owner == cand
+            ] + [units[-1]]
+            if len(cand_units) > 1 and not _is_valid_translation_split(rows, cand, cand_units):
+                continue
         trial = list(current_owners)
         trial[-1] = cand
         cost = eval_assignment_cost(rows, units, trial)

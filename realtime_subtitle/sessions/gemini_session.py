@@ -32,9 +32,13 @@ HALFWIDTH_TO_FULLWIDTH_PUNCT = {",": "，", ".": "。", "?": "？", "!": "！"}
 # i.e. LLM refine and OSC, waits for it; the display never does).
 _GEMINI_TRANSLATION_SETTLE_SECONDS = 1.5
 # A sentence whose source ended without any translation stops waiting for one
-# this long after a later source sentence has started (Gemini sometimes leaves
-# a short sentence untranslated or folds it into its neighbour's translation).
+# this long after a later source sentence has started (short fragments / rows
+# with later translations already arriving). Longer sentences with no later
+# translation yet wait longer so temporary Gemini translation lag never drops
+# waiting rows.
 _GEMINI_UNTRANSLATED_SECONDS = 4.0
+_GEMINI_UNTRANSLATED_LONG_SECONDS = 12.0
+_GEMINI_SHORT_UNTRANSLATED_WEIGHT = 4.0
 
 _CJK_JA_CHAR_CLASS = (
     r"㐀-䶿一-鿿豈-﫿" # CJK Ideographs (Han characters)
@@ -259,6 +263,12 @@ class GeminiSession(RealtimeSessionBase):
             "translation": [],
             "source_closed": False,
             "translation_closed": False,
+            # ``settled`` marks a row whose assigned translation has rested for
+            # _GEMINI_TRANSLATION_SETTLE_SECONDS and is ready to finalize;
+            # ``untranslated_closed`` marks a row that must not receive
+            # translations (same-language, timed-out untranslated, or absorbed).
+            "settled": False,
+            "untranslated_closed": False,
             "expects_translation": True,
             "start_seq": None,
             "end_seq": None,
@@ -360,6 +370,7 @@ class GeminiSession(RealtimeSessionBase):
             row["expects_translation"] = expects
             if not expects:
                 row["translation_closed"] = True
+                row["untranslated_closed"] = True
             return
         buffer["translation_tokens"] = []
         if self._gemini_translation_units and self._gemini_translation_units[-1]["tokens"]:
@@ -406,6 +417,9 @@ class GeminiSession(RealtimeSessionBase):
                 if row is None:
                     row = self._gemini_assign_new_unit(unit)
             row["translation"].append(token)
+            if row["settled"]:
+                row["settled"] = False
+                row["translation_closed"] = False
         token["llm_sentence_id"] = row["id"]
         outgoing.append(token)
 
@@ -510,6 +524,9 @@ class GeminiSession(RealtimeSessionBase):
                 for tok in unit["tokens"]:
                     tok["llm_sentence_id"] = row["id"]
                     rebuilt.append(tok)
+            if rebuilt != row["translation"]:
+                row["settled"] = False
+                row["translation_closed"] = bool(row["untranslated_closed"])
             row["translation"] = rebuilt
 
         already_emitted_ids = {
@@ -557,18 +574,20 @@ class GeminiSession(RealtimeSessionBase):
         for row in self._gemini_rows:
             settled = self._gemini_settle_deadline(row)
             if settled is not None and now >= settled:
+                row["settled"] = True
                 row["translation_closed"] = True
                 continue
             deadline = self._gemini_untranslated_deadline(row)
             if deadline is not None and now >= deadline:
                 # Gemini left this sentence untranslated (or merged it into a
                 # neighbour's translation): stop routing translation to it.
+                row["untranslated_closed"] = True
                 row["translation_closed"] = True
 
     def _gemini_settle_deadline(self, row: dict) -> float | None:
         """When a finished-looking translation counts as complete although
         no next translated text decided it (see _GEMINI_TRANSLATION_SETTLE_SECONDS)."""
-        if row["translation_closed"] or not row["source_closed"]:
+        if row["settled"] or row["untranslated_closed"] or not row["source_closed"]:
             return None
         units = self._gemini_units_for_row(row["id"])
         if not units or not units[-1]["closed"] or units[-1]["end_at"] is None:
@@ -579,12 +598,22 @@ class GeminiSession(RealtimeSessionBase):
         """When a row whose source ended without any translation stops
         waiting for one. Only once a later source sentence exists: until
         then, any translation that arrives is this row's."""
-        if not row["source_closed"] or row["translation"] or row["translation_closed"]:
+        if not row["source_closed"] or row["translation"] or row["untranslated_closed"]:
             return None
         index = self._gemini_rows.index(row)
-        if not any(later["source"] for later in self._gemini_rows[index + 1:]):
+        later_rows = self._gemini_rows[index + 1:]
+        if not any(later["source"] for later in later_rows):
             return None
-        return row["source_closed_at"] + _GEMINI_UNTRANSLATED_SECONDS
+        has_later_translation = any(
+            self._gemini_units_for_row(later["id"]) for later in later_rows
+        )
+        weight = gemini_alignment.semantic_weight(self._join_token_texts(row["source"]))
+        timeout = (
+            _GEMINI_UNTRANSLATED_SECONDS
+            if (has_later_translation or weight <= _GEMINI_SHORT_UNTRANSLATED_WEIGHT)
+            else _GEMINI_UNTRANSLATED_LONG_SECONDS
+        )
+        return row["source_closed_at"] + timeout
 
     def _gemini_seconds_until_deadline(self) -> float | None:
         """Time until a row timeout is due, so a quiet stream still closes it."""
@@ -603,7 +632,7 @@ class GeminiSession(RealtimeSessionBase):
         r0 = self._gemini_rows[0]
         if not r0["source_closed"]:
             return False
-        if r0["translation_closed"] or not r0["expects_translation"]:
+        if r0["settled"] or r0["untranslated_closed"] or not r0["expects_translation"]:
             return True
         if len(self._gemini_rows) > gemini_alignment.MAX_ALIGNMENT_WINDOW:
             return True
@@ -654,11 +683,12 @@ class GeminiSession(RealtimeSessionBase):
             # If the finalized row carried a translation and immediately
             # following closed row(s) are empty while a later row already has
             # translation, those empty rows were absorbed/skipped: lock them as
-            # translation_closed so they cannot steal later translations once
+            # untranslated_closed so they cannot steal later translations once
             # their preceding row leaves the window.
             if owned_units and any(self._gemini_units_for_row(r["id"]) for r in self._gemini_rows):
                 for following in self._gemini_rows:
                     if following["source_closed"] and not self._gemini_units_for_row(following["id"]):
+                        following["untranslated_closed"] = True
                         following["translation_closed"] = True
                     else:
                         break
@@ -677,8 +707,10 @@ class GeminiSession(RealtimeSessionBase):
         # Source first: the translation of a batch follows its source.
         self._consume_gemini_side("original", outgoing)
         self._consume_gemini_side("translation", outgoing)
-        self._close_due_gemini_rows(time.monotonic())
+        # Realign BEFORE marking settle timeouts so a settled row never has its
+        # own translation treated as invalid and evicted onto the next row.
         realign_updates = self._realign_gemini_rows(prev_emitted_by_row, outgoing)
+        self._close_due_gemini_rows(time.monotonic())
 
         if hard_end:
             # A turn boundary closes everything, punctuated or not. No open
@@ -686,6 +718,7 @@ class GeminiSession(RealtimeSessionBase):
             for row in self._gemini_rows:
                 if row["source"] or row["translation"]:
                     row["source_closed"] = True
+                    row["settled"] = True
                     row["translation_closed"] = True
             for unit in self._gemini_translation_units:
                 unit["closed"] = True

@@ -1561,3 +1561,190 @@ def test_gemini_hybrid_finalize_falls_back_to_translate_when_draft_mismatched(mo
     # Mismatched draft was not pushed to OSC; only the clean LLM translation was published.
     assert module.osc_manager.add_message_and_send.call_count == 1
     assert module.osc_manager.update_message_and_send.call_count == 0
+
+
+def test_gemini_settle_timeout_does_not_evict_translation_onto_later_rows(monkeypatch):
+    """Regression: settling a row after 1.5s must not mark it ineligible for
+    its own translation in DP and snowball-evict its translation onto later rows."""
+    _install_gemini_session_import_mocks(monkeypatch)
+    import realtime_subtitle.sessions.gemini_session as module
+
+    updates = []
+
+    async def broadcast(data):
+        updates.append(data)
+
+    monkeypatch.setattr(module.asyncio, "run_coroutine_threadsafe", _run_immediately_factory())
+    monkeypatch.setattr(module, "is_llm_refine_available", lambda: False)
+
+    clock = {"now": 100.0}
+    monkeypatch.setattr(module.time, "monotonic", lambda: clock["now"])
+
+    session = module.GeminiSession(MagicMock(), broadcast)
+    session.translation = "one_way"
+    session.translation_target_lang = "zh"
+    session.loop = object()
+
+    def send(original=None, translation=None, dt=0.4):
+        clock["now"] += dt
+        content = {}
+        if original is not None:
+            content["inputTranscription"] = {"text": original, "languageCode": "en"}
+        if translation is not None:
+            content["outputTranscription"] = {"text": translation}
+        session._process_stream_response({"serverContent": content}, [], 0, object())
+
+    # Row 0 finishes source + translation; row 1 starts.
+    send("The first sentence finished clearly.", "第一句话已经清楚地说完了。", dt=0.4)
+    send(" Now the second sentence is arriving", dt=0.4)
+    # 1.6s passes so row 0 reaches its 1.5s settle timeout while row 1 is still open.
+    send(" and keeps talking for a while.", dt=1.6)
+    session._on_receive_timeout()
+    send(" Third sentence starts here.", "现在第二句话正在陆续到达并且说了一会儿。", dt=0.4)
+    send(" Fourth open fragment", "第三句话从这里开始。", dt=0.4)
+
+    realigns = [u for u in updates if u.get("type") == "subtitle_realign"]
+    assert realigns == []
+    lines = _gemini_emitted_lines(updates)
+    non_empty = [
+        {"original": l["original"].strip(), "translation": l["translation"].strip()}
+        for l in lines if l["original"].strip() or l["translation"].strip()
+    ]
+    assert non_empty == [
+        {"original": "The first sentence finished clearly.", "translation": "第一句话已经清楚地说完了。"},
+        {"original": "Now the second sentence is arriving and keeps talking for a while.",
+         "translation": "现在第二句话正在陆续到达并且说了一会儿。"},
+        {"original": "Third sentence starts here.", "translation": "第三句话从这里开始。"},
+        {"original": "Fourth open fragment", "translation": ""},
+    ]
+
+
+def test_gemini_lagging_english_stream_with_pauses_stays_one_to_one(monkeypatch):
+    """Regression for continuous English->Chinese speech with 2-4s translation
+    lag and periodic settle timeouts: punctuated translated sentences must stay
+    paired 1-to-1 instead of piling onto the final open source row."""
+    _install_gemini_session_import_mocks(monkeypatch)
+    import realtime_subtitle.sessions.gemini_session as module
+
+    updates = []
+
+    async def broadcast(data):
+        updates.append(data)
+
+    monkeypatch.setattr(module.asyncio, "run_coroutine_threadsafe", _run_immediately_factory())
+    monkeypatch.setattr(module, "is_llm_refine_available", lambda: False)
+
+    clock = {"now": 200.0}
+    monkeypatch.setattr(module.time, "monotonic", lambda: clock["now"])
+
+    session = module.GeminiSession(MagicMock(), broadcast)
+    session.translation = "one_way"
+    session.translation_target_lang = "zh"
+    session.loop = object()
+
+    pairs = [
+        ("When the signal changes right before the corner, drivers hesitate about what to do.",
+         "当信号灯在拐角前变化时，司机们会犹豫该怎么做。"),
+        ("And the group was totally split.", "而且大家的意见完全分歧。"),
+        ("About half chose to brake and half chose to go.", "大约一半人选择刹车，一半人选择通过。"),
+        ("Surprisingly, almost everyone who sped up came from the same region.",
+         "令人惊讶的是，几乎所有加速的人都来自同一个地区。"),
+        ("Even one person can react differently each time.", "即使是同一个人，每次的反应也可能不同。"),
+        ("That reminds me of when the rule was first introduced.", "这让我想起这项规则刚推出的时候。"),
+    ]
+
+    # Interleave source ~2 sentences ahead of translation with realistic 0.5-1.6s steps.
+    events = [
+        ("src", pairs[0][0], 0.5),
+        ("src", " " + pairs[1][0], 0.5),
+        ("trn", pairs[0][1][:14], 0.5),
+        ("src", " " + pairs[2][0], 0.5),
+        ("trn", pairs[0][1][14:], 0.5),
+        ("src", " " + pairs[3][0], 1.6),  # triggers 1.5s settle check on row 0
+        ("trn", pairs[1][1], 0.4),
+        ("src", " " + pairs[4][0], 0.6),
+        ("trn", pairs[2][1], 1.6),        # triggers 1.5s settle check on row 1
+        ("src", " " + pairs[5][0], 0.5),
+        ("trn", pairs[3][1], 0.5),
+        ("src", " I bet people originally thought", 0.5),
+        ("trn", pairs[4][1], 0.5),
+        ("trn", pairs[5][1], 0.5),
+    ]
+    for kind, text, dt in events:
+        clock["now"] += dt
+        if kind == "src":
+            content = {"inputTranscription": {"text": text, "languageCode": "en"}}
+        else:
+            content = {"outputTranscription": {"text": text}}
+        session._process_stream_response({"serverContent": content}, [], 0, object())
+        session._on_receive_timeout()
+
+    assert [u for u in updates if u.get("type") == "subtitle_realign"] == []
+    lines = _gemini_emitted_lines(updates)
+    non_empty = [
+        {"original": l["original"].strip(), "translation": l["translation"].strip()}
+        for l in lines if l["original"].strip() or l["translation"].strip()
+    ]
+    expected = [{"original": src, "translation": trn} for src, trn in pairs] + [
+        {"original": "I bet people originally thought", "translation": ""}
+    ]
+    assert non_empty == expected
+
+
+def test_gemini_untranslated_timeout_distinguishes_short_filler_from_lagging_sentence(monkeypatch):
+    """Short untranslated fillers close at 4s, while a full lagging sentence
+    with no later translation yet waits up to 12s before giving up."""
+    _install_gemini_session_import_mocks(monkeypatch)
+    import realtime_subtitle.sessions.gemini_session as module
+
+    updates = []
+
+    async def broadcast(data):
+        updates.append(data)
+
+    monkeypatch.setattr(module.asyncio, "run_coroutine_threadsafe", _run_immediately_factory())
+    monkeypatch.setattr(module, "is_llm_refine_available", lambda: False)
+
+    clock = {"now": 500.0}
+    monkeypatch.setattr(module.time, "monotonic", lambda: clock["now"])
+
+    session = module.GeminiSession(MagicMock(), broadcast)
+    session.translation = "one_way"
+    session.translation_target_lang = "zh"
+    session.loop = object()
+
+    # Case 1: Full sentence lagging 5s with no later translation yet must still receive its translation.
+    session._process_stream_response(
+        {"serverContent": {"inputTranscription": {"text": "This full sentence takes five seconds to translate.", "languageCode": "en"}}},
+        [], 0, object(),
+    )
+    clock["now"] += 0.5
+    session._process_stream_response(
+        {"serverContent": {"inputTranscription": {"text": " And the next sentence starts.", "languageCode": "en"}}},
+        [], 0, object(),
+    )
+    clock["now"] += 5.0
+    session._on_receive_timeout()
+    assert session._gemini_rows[0]["untranslated_closed"] is False
+    session._process_stream_response(
+        {"serverContent": {"outputTranscription": {"text": "这句完整的话花了五秒才翻译出来。"}}},
+        [], 0, object(),
+    )
+    assert session._gemini_rows[0]["translation"]
+
+    # Case 2: Short filler ("Uh.") closes untranslated after 4s once a later source exists.
+    session._clear_segmentation_state()
+    clock["now"] = 600.0
+    session._process_stream_response(
+        {"serverContent": {"inputTranscription": {"text": "Uh.", "languageCode": "en"}}},
+        [], 0, object(),
+    )
+    clock["now"] += 0.5
+    session._process_stream_response(
+        {"serverContent": {"inputTranscription": {"text": " Next real sentence.", "languageCode": "en"}}},
+        [], 0, object(),
+    )
+    clock["now"] += 4.5
+    session._on_receive_timeout()
+    assert len(session._gemini_rows) == 1
+    assert "".join(t["text"] for t in session._gemini_rows[0]["source"]).strip() == "Next real sentence."

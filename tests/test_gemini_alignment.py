@@ -132,3 +132,72 @@ def test_is_draft_mismatched_flags_severe_length_or_score_mismatch():
     assert not align.is_draft_mismatched("Hello world.", "你好世界。")
     assert not align.is_draft_mismatched("Thank you.", "谢谢。")
     assert align.is_draft_mismatched("Same length A.", "长度差不多。", pair_score=2.5)
+
+
+def test_row_accepts_translation_distinguishes_settled_from_untranslated():
+    settled_row = {
+        **_row("First sentence.", closed=True),
+        "translation": [{"text": "第一句。"}],
+        "settled": True,
+        "translation_closed": True,
+        "untranslated_closed": False,
+    }
+    untranslated_row = {
+        **_row("Uh.", closed=True),
+        "translation": [],
+        "settled": False,
+        "translation_closed": True,
+        "untranslated_closed": True,
+    }
+    assert align.row_accepts_translation(settled_row) is True
+    assert align.row_accepts_translation(untranslated_row) is False
+
+
+def test_dp_rejects_lag_driven_source_merge_when_first_row_already_fits():
+    """Normal translation lag on row 0 must not cause row 0 to absorb row 1
+    into a 2-to-1 block when unit 0 already matches row 0 in length."""
+    rows = [
+        _row(
+            "When the signal changes right before the intersection, drivers often hesitate about what to do next.",
+            closed=True, start_seq=1, end_seq=6, start_at=10.0, end_at=12.0,
+        ),
+        _row(
+            "And the group was split.",
+            closed=True, start_seq=7, end_seq=8, start_at=12.4, end_at=13.0,
+        ),
+        _row(
+            "Half chose to brake and half sped up.",
+            closed=True, start_seq=9, end_seq=11, start_at=13.4, end_at=14.4,
+        ),
+    ]
+    units = [
+        _unit(
+            "当信号灯在路口前突然变化时，司机们往往会犹豫下一步该怎么做。",
+            closed=True, start_seq=5, end_seq=13, start_at=11.5, end_at=14.8,
+        ),
+        _unit(
+            "而且大家意见完全分歧。",
+            closed=True, start_seq=14, end_seq=15, start_at=15.1, end_at=15.5,
+        ),
+    ]
+    assert align._is_valid_source_merge(rows[:2], units[:1]) is False
+    _, best = align.solve_alignment_dp(rows, units, [0, 1])
+    assert [best[0], best[1]] == [0, 1]
+
+
+def test_translation_period_advances_second_unit_to_next_source_row():
+    """Once row 0 is closed and already matched by a punctuated translation,
+    a second translated sentence must advance to waiting row 1 instead of
+    piling onto row 0."""
+    rows = [
+        _row("The plan was completely split.", closed=True, start_seq=1, end_seq=2, start_at=10.0, end_at=11.0),
+        _row("Half voted yes and half voted no.", closed=True, start_seq=3, end_seq=4, start_at=11.3, end_at=12.3),
+    ]
+    units = [
+        _unit("这个计划完全产生了分歧。", closed=True, start_seq=2, end_seq=4, start_at=10.8, end_at=11.8),
+        _unit("一半人投赞成，一半人投反对。", closed=True, start_seq=5, end_seq=6, start_at=12.1, end_at=13.0),
+    ]
+    assert align._is_valid_translation_split(rows, 0, units) is False
+    assert align.choose_initial_owner(rows, units, [0, None]) == 1
+    _, best = align.solve_alignment_dp(rows, units, [0, 0])
+    assert [best[0], best[1]] == [0, 1]
