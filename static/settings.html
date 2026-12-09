@@ -59,148 +59,163 @@
             <!-- ===================== 1. LISTEN (翻译他人声音) ===================== -->
             <section class="settings-page active" data-page="listen" id="pageListen">
                 <header class="page-header">
-                    <div>
+                    <div class="page-title-group">
+                        <span class="page-title-badge"><svg aria-hidden="true"><use href="icons/lucide-sprite.svg#volume-2"></use></svg></span>
                         <h1 id="listenPageTitle">Translate others</h1>
                     </div>
-                    <label class="header-toggle">
+                    <label class="master-switch-pill" for="listenEnabledToggle">
                         <span id="listenMasterLabel">Enabled</span>
                         <input type="checkbox" class="switch-input" id="listenEnabledToggle">
                     </label>
                 </header>
 
+                <!-- Compact Audio Source Strip -->
                 <div class="card">
-                    <div class="card-title" id="listenSourceCardTitle">Audio source</div>
-                    <div class="field-row">
-                        <div class="field-info">
-                            <div class="field-label" id="listenSourceModeLabel">Capture mode</div>
-                        </div>
+                    <div class="card-header-bar">
+                        <div class="card-title" id="listenSourceCardTitle">Audio source</div>
                         <div class="seg-group" id="listenSourceModeSeg">
                             <button class="seg-btn active" type="button" data-val="output" id="listenModeOutputBtn">System output</button>
                             <button class="seg-btn" type="button" data-val="window" id="listenModeWindowBtn">Specific window</button>
                         </div>
                     </div>
-                    <div class="field-row">
-                        <div class="field-info">
-                            <div class="field-label" id="listenDeviceSelectLabel">Device / Window</div>
-                        </div>
-                        <div class="inline-control">
-                            <select class="select-input" id="listenSourceSelect"></select>
-                            <button class="btn btn-secondary btn-sm" type="button" id="listenRefreshSourcesBtn">Refresh</button>
-                        </div>
+                    <div class="source-strip">
+                        <select class="select-input select-input-flex" id="listenSourceSelect" aria-label="Device or window"></select>
+                        <button class="btn btn-secondary btn-sm" type="button" id="listenRefreshSourcesBtn">Refresh</button>
                     </div>
                 </div>
 
+                <!-- 3-Column Visual Engine Selector -->
                 <div class="card">
-                    <div class="card-title" id="listenModelCardTitle">Recognition &amp; translation</div>
-                    <div class="field-row">
-                        <div class="field-info">
-                            <div class="field-label" id="listenProviderLabel">Recognition model</div>
-                            <div class="field-hint" id="listenProviderDesc"></div>
-                        </div>
-                        <div class="seg-group" id="listenProviderSeg">
-                            <button class="seg-btn" type="button" data-val="soniox">Soniox</button>
-                            <button class="seg-btn" type="button" data-val="gemini">Gemini</button>
-                            <button class="seg-btn" type="button" data-val="local" id="listenProviderLocalBtn">Local</button>
-                        </div>
+                    <div class="card-title" id="listenEngineCardTitle">Recognition engine</div>
+                    <div class="choice-grid choice-grid-3" id="listenProviderSeg">
+                        <button class="choice-card seg-btn" type="button" data-val="soniox">
+                            <div class="choice-card-top">
+                                <span class="choice-card-title">Soniox</span>
+                                <span class="choice-check" aria-hidden="true"></span>
+                            </div>
+                            <div class="choice-card-desc" id="listenSonioxDesc">Fast multilingual ASR &amp; two-way translation</div>
+                        </button>
+                        <button class="choice-card seg-btn" type="button" data-val="gemini">
+                            <div class="choice-card-top">
+                                <span class="choice-card-title">Gemini</span>
+                                <span class="choice-check" aria-hidden="true"></span>
+                            </div>
+                            <div class="choice-card-desc" id="listenGeminiDesc">Context-aware recognition &amp; translation</div>
+                        </button>
+                        <button class="choice-card seg-btn" type="button" data-val="local" id="listenProviderLocalBtn">
+                            <div class="choice-card-top">
+                                <span class="choice-card-title" id="listenProviderLocalTitle">Local</span>
+                                <span class="choice-check" aria-hidden="true"></span>
+                            </div>
+                            <div class="choice-card-desc" id="listenLocalDesc">Offline local GPU models, zero API cost</div>
+                        </button>
                     </div>
 
-                    <div class="field-row" id="listenModelRow" hidden>
-                        <div class="field-info">
-                            <div class="field-label" id="listenModelSelectLabel">Model version</div>
+                    <div class="compact-2col engine-subfields" id="listenCloudSubfields">
+                        <div class="compact-field" id="listenModelRow" hidden>
+                            <label class="compact-label" id="listenModelSelectLabel" for="listenModelSelect">Model version</label>
+                            <select class="select-input" id="listenModelSelect"></select>
                         </div>
-                        <select class="select-input" id="listenModelSelect"></select>
-                    </div>
-
-                    <div class="field-row" id="listenApiKeyRow">
-                        <div class="field-info">
-                            <div class="field-label" id="listenApiKeyLabel">API Key</div>
-                            <div class="field-hint" id="listenApiKeyHint"></div>
-                        </div>
-                        <div class="inline-control">
-                            <input class="text-input" id="listenApiKeyInput" type="password" autocomplete="off" spellcheck="false" placeholder="Leave blank to use env key">
+                        <div class="compact-field" id="listenApiKeyRow">
+                            <div class="compact-label-row">
+                                <label class="compact-label" id="listenApiKeyLabel" for="listenApiKeyInput">API Key</label>
+                                <span class="compact-subhint" id="listenApiKeyHint"></span>
+                            </div>
+                            <input class="text-input text-input-full" id="listenApiKeyInput" type="password" autocomplete="off" spellcheck="false" placeholder="Leave blank to use env key">
                         </div>
                     </div>
 
                     <div class="info-banner" id="listenLocalStatusBanner" hidden>
                         <span id="listenLocalStatusText"></span>
                     </div>
+                </div>
 
-                    <div class="field-row">
-                        <div class="field-info">
-                            <div class="field-label" id="listenTargetLangLabel">Target language</div>
+                <!-- Languages & Translation (2-column compact grid) -->
+                <div class="card">
+                    <div class="card-title" id="listenLangCardTitle">Languages &amp; translation</div>
+                    <div class="compact-2col">
+                        <div class="compact-field">
+                            <span class="compact-label" id="listenTargetLangLabel">Target language</span>
+                            <div class="lang-picker-host lang-picker-full" id="listenTargetLangHost"></div>
                         </div>
-                        <div class="lang-picker-host" id="listenTargetLangHost"></div>
-                    </div>
-
-                    <div class="field-row">
-                        <div class="field-info">
-                            <div class="field-label" id="listenTranslationModeLabel">Translation mode</div>
+                        <div class="compact-field">
+                            <label class="compact-label" id="listenTranslationModeLabel" for="listenTranslationModeSelect">Translation mode</label>
+                            <select class="select-input" id="listenTranslationModeSelect">
+                                <option value="fast" id="optModeFast">Fast</option>
+                                <option value="hybrid" id="optModeHybrid">Hybrid</option>
+                                <option value="accurate" id="optModeAccurate">Accurate</option>
+                                <option value="off" id="optModeOff">Off</option>
+                            </select>
                         </div>
-                        <select class="select-input" id="listenTranslationModeSelect">
-                            <option value="fast" id="optModeFast">Fast</option>
-                            <option value="hybrid" id="optModeHybrid">Hybrid</option>
-                            <option value="accurate" id="optModeAccurate">Accurate</option>
-                            <option value="off" id="optModeOff">Off</option>
-                        </select>
                     </div>
                 </div>
 
+                <!-- Display & Chatbox: Visual Flow Cards + 2-Col Toggle Tiles -->
                 <div class="card">
                     <div class="card-title" id="listenDisplayCardTitle">Display &amp; chatbox</div>
-                    <label class="field-row toggle-row">
-                        <div class="field-info">
-                            <div class="field-label" id="listenSpeakerLabelsLabel">Speaker labels</div>
-                        </div>
-                        <input type="checkbox" class="switch-input" id="listenSpeakerLabelsToggle">
-                    </label>
-                    <div class="field-row">
-                        <div class="field-info">
-                            <div class="field-label" id="listenFlowDirLabel">Subtitle flow direction</div>
-                        </div>
-                        <div class="seg-group" id="listenFlowDirSeg">
-                            <button class="seg-btn" type="button" data-val="up" id="listenFlowUpBtn">Upward</button>
-                            <button class="seg-btn" type="button" data-val="down" id="listenFlowDownBtn">Downward</button>
+                    <div class="compact-field">
+                        <span class="compact-label" id="listenFlowDirLabel">Subtitle flow</span>
+                        <div class="direction-grid" id="listenFlowDirSeg">
+                            <button class="direction-card seg-btn active" type="button" data-val="up">
+                                <span class="direction-glyph" aria-hidden="true">↑</span>
+                                <span class="direction-text" id="listenFlowUpBtn">Upward (newest at bottom)</span>
+                            </button>
+                            <button class="direction-card seg-btn" type="button" data-val="down">
+                                <span class="direction-glyph" aria-hidden="true">↓</span>
+                                <span class="direction-text" id="listenFlowDownBtn">Downward (newest at top)</span>
+                            </button>
                         </div>
                     </div>
-                    <label class="field-row toggle-row" id="listenOscRow">
-                        <div class="field-info">
-                            <div class="field-label" id="listenOscLabel">Also send to VRChat chatbox</div>
-                        </div>
-                        <input type="checkbox" class="switch-input" id="listenOscToggle">
-                    </label>
+
+                    <div class="tile-grid">
+                        <label class="toggle-tile" for="listenSpeakerLabelsToggle">
+                            <span class="tile-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg></span>
+                            <span class="tile-text">
+                                <span class="tile-label" id="listenSpeakerLabelsLabel">Speaker labels</span>
+                            </span>
+                            <input type="checkbox" class="switch-input" id="listenSpeakerLabelsToggle">
+                        </label>
+                        <label class="toggle-tile" id="listenOscRow" for="listenOscToggle">
+                            <span class="tile-icon"><svg aria-hidden="true"><use href="icons/lucide-sprite.svg#send-horizontal"></use></svg></span>
+                            <span class="tile-text">
+                                <span class="tile-label" id="listenOscLabel">Also send to VRChat chatbox</span>
+                            </span>
+                            <input type="checkbox" class="switch-input" id="listenOscToggle">
+                        </label>
+                    </div>
                 </div>
 
                 <details class="more-details" id="listenMoreDetails">
                     <summary class="more-summary" id="listenMoreSummary">More settings</summary>
                     <div class="card more-card">
-                        <div class="field-row" id="listenSegmentModeRow">
-                            <div class="field-info">
-                                <div class="field-label" id="listenSegmentModeLabel">Segmentation mode</div>
-                            </div>
+                        <div class="compact-field" id="listenSegmentModeRow">
+                            <label class="compact-label" id="listenSegmentModeLabel" for="listenSegmentModeSelect">Sentence segmentation</label>
                             <select class="select-input" id="listenSegmentModeSelect">
-                                <option value="punctuation" id="optSegPunct">Punctuation</option>
-                                <option value="endpoint" id="optSegEndpoint">Endpoint</option>
-                                <option value="translation" id="optSegTrans">Translation</option>
+                                <option value="punctuation" id="optSegPunct">By punctuation</option>
+                                <option value="endpoint" id="optSegEndpoint">By pause</option>
+                                <option value="translation" id="optSegTrans">By translation</option>
                             </select>
                         </div>
-                        <label class="field-row toggle-row" id="listenInterruptRepairRow">
-                            <div class="field-info">
-                                <div class="field-label" id="listenInterruptRepairLabel">Rejoin interrupted sentences</div>
-                            </div>
-                            <input type="checkbox" class="switch-input" id="listenInterruptRepairToggle">
-                        </label>
-                        <label class="field-row toggle-row">
-                            <div class="field-info">
-                                <div class="field-label" id="listenSleepSilenceLabel">Sleep when no speech</div>
-                            </div>
-                            <input type="checkbox" class="switch-input" id="listenSleepSilenceToggle">
-                        </label>
-                        <label class="field-row toggle-row">
-                            <div class="field-info">
-                                <div class="field-label" id="listenAutoRestartLabel">Auto restart on disconnect</div>
-                            </div>
-                            <input type="checkbox" class="switch-input" id="listenAutoRestartToggle">
-                        </label>
+                        <div class="tile-grid">
+                            <label class="toggle-tile" id="listenInterruptRepairRow" for="listenInterruptRepairToggle">
+                                <span class="tile-text">
+                                    <span class="tile-label" id="listenInterruptRepairLabel">Short-pause repair</span>
+                                </span>
+                                <input type="checkbox" class="switch-input" id="listenInterruptRepairToggle">
+                            </label>
+                            <label class="toggle-tile" for="listenSleepSilenceToggle">
+                                <span class="tile-text">
+                                    <span class="tile-label" id="listenSleepSilenceLabel">Sleep on silence</span>
+                                </span>
+                                <input type="checkbox" class="switch-input" id="listenSleepSilenceToggle">
+                            </label>
+                            <label class="toggle-tile" for="listenAutoRestartToggle">
+                                <span class="tile-text">
+                                    <span class="tile-label" id="listenAutoRestartLabel">Auto-restart on disconnect</span>
+                                </span>
+                                <input type="checkbox" class="switch-input" id="listenAutoRestartToggle">
+                            </label>
+                        </div>
                     </div>
                 </details>
             </section>
@@ -208,179 +223,176 @@
             <!-- ===================== 2. SPEAK (翻译自己声音) ===================== -->
             <section class="settings-page" data-page="speak" id="pageSpeak">
                 <header class="page-header">
-                    <div>
+                    <div class="page-title-group">
+                        <span class="page-title-badge page-title-badge--speak"><svg aria-hidden="true"><use href="icons/lucide-sprite.svg#mic"></use></svg></span>
                         <h1 id="speakPageTitle">Translate my voice</h1>
                     </div>
-                    <label class="header-toggle">
+                    <label class="master-switch-pill" for="speakEnabledToggle">
                         <span id="speakMasterLabel">Enabled</span>
                         <input type="checkbox" class="switch-input" id="speakEnabledToggle">
                     </label>
                 </header>
 
+                <!-- Compact Microphone Strip -->
                 <div class="card">
-                    <div class="card-title" id="speakInputCardTitle">Audio source</div>
-                    <div class="field-row">
-                        <div class="field-info">
-                            <div class="field-label" id="speakMicSelectLabel">Microphone device</div>
-                        </div>
-                        <div class="inline-control">
-                            <select class="select-input" id="speakMicSelect"></select>
-                            <button class="btn btn-secondary btn-sm" type="button" id="speakRefreshMicsBtn">Refresh</button>
-                        </div>
+                    <div class="card-title" id="speakInputCardTitle">Microphone</div>
+                    <div class="source-strip">
+                        <select class="select-input select-input-flex" id="speakMicSelect" aria-label="Microphone device"></select>
+                        <button class="btn btn-secondary btn-sm" type="button" id="speakRefreshMicsBtn">Refresh</button>
                     </div>
                 </div>
 
+                <!-- 2-Column Visual Engine Selector with inline readiness chips -->
                 <div class="card">
-                    <div class="card-title" id="speakModelLangCardTitle">Model &amp; languages</div>
-                    <div class="field-row">
-                        <div class="field-info">
-                            <div class="field-label" id="speakAsrProviderLabel">Model</div>
-                        </div>
-                        <div class="seg-group" id="speakAsrProviderSeg">
-                            <button class="seg-btn active" type="button" data-val="qwen" id="speakAsrQwenBtn">Qwen</button>
-                            <button class="seg-btn" type="button" data-val="local" id="speakAsrLocalBtn">Local</button>
-                        </div>
+                    <div class="card-title" id="speakEngineCardTitle">Recognition engine</div>
+                    <div class="choice-grid choice-grid-2" id="speakAsrProviderSeg">
+                        <button class="choice-card seg-btn active" type="button" data-val="qwen" id="speakAsrQwenBtn">
+                            <div class="choice-card-top">
+                                <span class="choice-card-title" id="speakAsrQwenTitle">Qwen</span>
+                                <span class="choice-check" aria-hidden="true"></span>
+                            </div>
+                            <div class="choice-card-desc" id="speakQwenDesc">Cloud streaming ASR + LLM translation</div>
+                            <div class="choice-card-pills" id="speakQwenPills"></div>
+                        </button>
+                        <button class="choice-card seg-btn" type="button" data-val="local" id="speakAsrLocalBtn">
+                            <div class="choice-card-top">
+                                <span class="choice-card-title" id="speakAsrLocalTitle">Local</span>
+                                <span class="choice-check" aria-hidden="true"></span>
+                            </div>
+                            <div class="choice-card-desc" id="speakLocalDesc">Offline Qwen3-ASR + Hy-MT on your GPU</div>
+                            <div class="choice-card-pills" id="speakLocalPills"></div>
+                        </button>
                     </div>
-                    <div class="env-pill-row" id="speakEnvStatusRow"></div>
+                </div>
 
-                    <div class="field-row">
-                        <div class="field-info">
-                            <div class="field-label" id="speakModeLabel">Mode</div>
-                        </div>
+                <!-- Visual Translation Flow Card (Smart Target fused directly into language pickers) -->
+                <div class="card">
+                    <div class="card-header-bar">
+                        <div class="card-title" id="speakModelLangCardTitle">Languages &amp; translation</div>
                         <div class="seg-group" id="speakModeSeg">
                             <button class="seg-btn active" type="button" data-val="translate" id="speakModeTranslateBtn">Translate</button>
                             <button class="seg-btn" type="button" data-val="asr_only" id="speakModeAsrOnlyBtn">Recognize only</button>
                         </div>
                     </div>
-                    <div class="field-row">
-                        <div class="field-info">
-                            <div class="field-label" id="speakSourceLangLabel">Spoken language</div>
+
+                    <div class="lang-flow-row">
+                        <div class="compact-field">
+                            <span class="compact-label" id="speakSourceLangLabel">Spoken language</span>
+                            <div class="lang-picker-host lang-picker-full" id="speakSourceLangHost"></div>
                         </div>
-                        <div class="lang-picker-host" id="speakSourceLangHost"></div>
+                        <div class="lang-flow-arrow speak-translate-only" aria-hidden="true">→</div>
+                        <div class="compact-field speak-translate-only">
+                            <span class="compact-label" id="speakTargetLangLabel">Target language</span>
+                            <div class="lang-picker-host lang-picker-full" id="speakTargetLangHost"></div>
+                            <div class="smart-inline-note" id="speakSmartPrimaryNote" hidden></div>
+                        </div>
                     </div>
-                    <div class="field-row speak-translate-only">
-                        <div class="field-info">
-                            <div class="field-label" id="speakTargetLangLabel">Target language</div>
+
+                    <div class="compact-2col speak-translate-only lang-secondary-row">
+                        <div class="compact-field">
+                            <span class="compact-label" id="speakFallbackLangLabel">When already speaking target language</span>
+                            <div class="lang-picker-host lang-picker-full" id="speakFallbackLangHost"></div>
                         </div>
-                        <div class="lang-picker-host" id="speakTargetLangHost"></div>
+                        <div class="compact-field">
+                            <span class="compact-label" id="speakSecondaryLangLabel">Second output language</span>
+                            <div class="lang-picker-host lang-picker-full" id="speakSecondaryLangHost"></div>
+                            <div class="smart-inline-note" id="speakSmartSecondaryNote" hidden></div>
+                        </div>
                     </div>
-                    <div class="field-row speak-translate-only">
-                        <div class="field-info">
-                            <div class="field-label" id="speakFallbackLangLabel">When already speaking target language</div>
-                        </div>
-                        <div class="lang-picker-host" id="speakFallbackLangHost"></div>
-                    </div>
-                    <div class="field-row speak-translate-only">
-                        <div class="field-info">
-                            <div class="field-label" id="speakSecondaryLangLabel">Second output language</div>
-                        </div>
-                        <div class="lang-picker-host" id="speakSecondaryLangHost"></div>
-                    </div>
-                    <label class="field-row toggle-row speak-translate-only">
-                        <div class="field-info">
-                            <div class="field-label" id="speakSmartPrimaryLabel">Smart target language</div>
-                        </div>
-                        <input type="checkbox" class="switch-input" id="speakSmartPrimaryToggle">
-                    </label>
-                    <label class="field-row toggle-row speak-translate-only">
-                        <div class="field-info">
-                            <div class="field-label" id="speakSmartSecondaryLabel">Smart second language</div>
-                        </div>
-                        <input type="checkbox" class="switch-input" id="speakSmartSecondaryToggle">
-                    </label>
                 </div>
 
+                <!-- VRChat Chatbox: Compact 2x2 Toggle Tiles (no send_partial toggle!) -->
                 <div class="card">
-                    <div class="card-title" id="speakChatboxCardTitle">VRChat chatbox</div>
-                    <label class="field-row toggle-row">
-                        <div class="field-info">
-                            <div class="field-label" id="speakShowOriginalLabel">Also send original text</div>
-                        </div>
-                        <input type="checkbox" class="switch-input" id="speakShowOriginalToggle">
-                    </label>
-                    <label class="field-row toggle-row">
-                        <div class="field-info">
-                            <div class="field-label" id="speakSendPartialLabel">Send while speaking</div>
-                            <div class="field-hint" id="speakSendPartialHint">When off, sends only after a sentence finishes.</div>
-                        </div>
-                        <input type="checkbox" class="switch-input" id="speakSendPartialToggle">
-                    </label>
-                    <label class="field-row toggle-row">
-                        <div class="field-info">
-                            <div class="field-label" id="speakFollowMuteLabel">Pause when muted in VRChat</div>
-                        </div>
-                        <input type="checkbox" class="switch-input" id="speakFollowMuteToggle">
-                    </label>
-                    <label class="field-row toggle-row">
-                        <div class="field-info">
-                            <div class="field-label" id="sharedSensitiveFilterLabel">Filter sensitive words</div>
-                        </div>
-                        <input type="checkbox" class="switch-input" id="sharedSensitiveFilterToggle">
-                    </label>
-                    <label class="field-row toggle-row">
-                        <div class="field-info">
-                            <div class="field-label" id="sharedSensitiveNoticeLabel">Do not show sensitive-word filter notice</div>
-                        </div>
-                        <input type="checkbox" class="switch-input" id="sharedSensitiveNoticeToggle">
-                    </label>
+                    <div class="card-title" id="speakChatboxCardTitle">VRChat Chatbox</div>
+                    <div class="tile-grid">
+                        <label class="toggle-tile speak-translate-only" for="speakShowOriginalToggle">
+                            <span class="tile-icon"><svg aria-hidden="true"><use href="icons/lucide-sprite.svg#subtitles"></use></svg></span>
+                            <span class="tile-text">
+                                <span class="tile-label" id="speakShowOriginalLabel">Also send original text</span>
+                            </span>
+                            <input type="checkbox" class="switch-input" id="speakShowOriginalToggle">
+                        </label>
+                        <label class="toggle-tile" for="speakFollowMuteToggle">
+                            <span class="tile-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><line x1="2" x2="22" y1="2" y2="22"/><path d="M18.89 13.23A7.12 7.12 0 0 0 19 12v-2"/><path d="M5 10v2a7 7 0 0 0 12 5"/><path d="M15 9.34V5a3 3 0 0 0-5.68-1.33"/><path d="M9 9v3a3 3 0 0 0 5.12 2.12"/><line x1="12" x2="12" y1="19" y2="22"/></svg></span>
+                            <span class="tile-text">
+                                <span class="tile-label" id="speakFollowMuteLabel">Pause when muted in VRChat</span>
+                            </span>
+                            <input type="checkbox" class="switch-input" id="speakFollowMuteToggle">
+                        </label>
+                        <label class="toggle-tile" for="sharedSensitiveFilterToggle">
+                            <span class="tile-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/></svg></span>
+                            <span class="tile-text">
+                                <span class="tile-label" id="sharedSensitiveFilterLabel">OSC sensitive word filter</span>
+                            </span>
+                            <input type="checkbox" class="switch-input" id="sharedSensitiveFilterToggle">
+                        </label>
+                        <label class="toggle-tile" for="sharedSensitiveNoticeToggle">
+                            <span class="tile-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8.7 3A6 6 0 0 1 18 8a21.3 21.3 0 0 0 .6 5"/><path d="M17 17H3s3-2 3-9a4.67 4.67 0 0 1 .3-1.7"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/><line x1="2" x2="22" y1="2" y2="22"/></svg></span>
+                            <span class="tile-text">
+                                <span class="tile-label" id="sharedSensitiveNoticeLabel">Mute filter warning</span>
+                            </span>
+                            <input type="checkbox" class="switch-input" id="sharedSensitiveNoticeToggle">
+                        </label>
+                    </div>
                 </div>
 
                 <details class="more-details" id="speakMoreDetails">
                     <summary class="more-summary" id="speakMoreSummary">More settings</summary>
                     <div class="card more-card">
-                        <div class="field-row">
-                            <div class="field-info">
-                                <div class="field-label" id="speakVadSilenceLabel">Pause before a sentence ends</div>
+                        <div class="slider-grid">
+                            <div class="slider-card">
+                                <div class="slider-card-top">
+                                    <span class="compact-label" id="speakVadSilenceLabel">Pause before finalizing</span>
+                                    <output class="slider-pill" id="speakVadSilenceOut">0.8 s</output>
+                                </div>
+                                <input type="range" id="speakVadSilenceRange" min="0.3" max="3.0" step="0.1" value="0.8">
                             </div>
-                            <div class="range-inline">
-                                <input type="range" id="speakVadSilenceRange" min="0.2" max="6.0" step="0.1" value="0.8">
-                                <output id="speakVadSilenceOut">0.8 s</output>
-                            </div>
-                        </div>
-                        <label class="field-row toggle-row">
-                            <div class="field-info">
-                                <div class="field-label" id="speakVadEnabledLabel">Voice activity detection (VAD)</div>
-                            </div>
-                            <input type="checkbox" class="switch-input" id="speakVadEnabledToggle">
-                        </label>
-                        <div class="field-row">
-                            <div class="field-info">
-                                <div class="field-label" id="speakVadThresholdLabel">VAD sensitivity</div>
-                            </div>
-                            <div class="range-inline">
+                            <div class="slider-card">
+                                <div class="slider-card-top">
+                                    <span class="compact-label" id="speakVadThresholdLabel">VAD sensitivity</span>
+                                    <output class="slider-pill" id="speakVadThresholdOut">0.50</output>
+                                </div>
                                 <input type="range" id="speakVadThresholdRange" min="0.1" max="0.95" step="0.05" value="0.5">
-                                <output id="speakVadThresholdOut">0.50</output>
+                            </div>
+                            <div class="slider-card">
+                                <div class="slider-card-top">
+                                    <span class="compact-label" id="speakTailProtectionLabel">Tail protection</span>
+                                    <output class="slider-pill" id="speakTailProtectionOut">200 ms</output>
+                                </div>
+                                <input type="range" id="speakTailProtectionRange" min="0" max="600" step="50" value="200">
                             </div>
                         </div>
-                        <div class="field-row">
-                            <div class="field-info">
-                                <div class="field-label" id="speakTailProtectionLabel">Tail protection</div>
-                            </div>
-                            <div class="range-inline">
-                                <input type="range" id="speakTailProtectionRange" min="0" max="1000" step="50" value="200">
-                                <output id="speakTailProtectionOut">200 ms</output>
-                            </div>
-                        </div>
-                        <div class="field-row speak-translate-only">
-                            <div class="field-info">
-                                <div class="field-label" id="speakFormalityLabel">Speaking tone / formality</div>
-                            </div>
-                            <div class="seg-group" id="speakFormalitySeg">
+
+                        <div class="compact-field speak-translate-only">
+                            <span class="compact-label" id="speakFormalityLabel">Translation tone</span>
+                            <div class="seg-group seg-group-full" id="speakFormalitySeg">
                                 <button class="seg-btn" type="button" data-val="low" id="speakFormalityLowBtn">Casual</button>
                                 <button class="seg-btn active" type="button" data-val="medium" id="speakFormalityMediumBtn">Polite</button>
                                 <button class="seg-btn" type="button" data-val="high" id="speakFormalityHighBtn">Formal</button>
                             </div>
                         </div>
-                        <label class="field-row toggle-row" id="speakIntlRow">
-                            <div class="field-info">
-                                <div class="field-label" id="speakIntlLabel">Use DashScope international endpoint</div>
+
+                        <div class="tile-grid">
+                            <label class="toggle-tile" for="speakVadEnabledToggle">
+                                <span class="tile-text">
+                                    <span class="tile-label" id="speakVadEnabledLabel">Voice activity detection (VAD)</span>
+                                </span>
+                                <input type="checkbox" class="switch-input" id="speakVadEnabledToggle">
+                            </label>
+                            <label class="toggle-tile" id="speakIntlRow" for="speakIntlToggle">
+                                <span class="tile-text">
+                                    <span class="tile-label" id="speakIntlLabel">Use international DashScope endpoint</span>
+                                </span>
+                                <input type="checkbox" class="switch-input" id="speakIntlToggle">
+                            </label>
+                        </div>
+
+                        <div class="compact-field">
+                            <div class="compact-label-row">
+                                <label class="compact-label" id="speakHotwordsLabel" for="speakHotwordsInput">Hotwords / glossary</label>
+                                <span class="compact-subhint" id="speakHotwordsHint">One term per line (optional weight: term:5).</span>
                             </div>
-                            <input type="checkbox" class="switch-input" id="speakIntlToggle">
-                        </label>
-                        <div class="field-col">
-                            <div class="field-label" id="speakHotwordsLabel">Hotwords / glossary</div>
-                            <div class="field-hint" id="speakHotwordsHint">One term per line (optional weight: term:5).</div>
-                            <textarea class="textarea-input" id="speakHotwordsInput" rows="4" placeholder="VRChat:5&#10;Yakutan:5"></textarea>
+                            <textarea class="textarea-input" id="speakHotwordsInput" rows="3" placeholder="VRChat:5&#10;Yakutan:5"></textarea>
                         </div>
                     </div>
                 </details>
@@ -389,93 +401,115 @@
             <!-- ===================== 3. OUTPUT (输出) ===================== -->
             <section class="settings-page" data-page="output" id="pageOutput">
                 <header class="page-header">
-                    <div>
+                    <div class="page-title-group">
+                        <span class="page-title-badge"><svg aria-hidden="true"><use href="icons/lucide-sprite.svg#subtitles"></use></svg></span>
                         <h1 id="outputPageTitle">Output</h1>
                     </div>
                 </header>
 
+                <!-- Visual Theme Preview Cards + Window Toggle Tiles -->
                 <div class="card">
-                    <div class="card-title" id="outputMainWindowCardTitle">Main window</div>
-                    <div class="field-row">
-                        <div class="field-info">
-                            <div class="field-label" id="outputThemeLabel">Theme</div>
-                        </div>
-                        <div class="seg-group" id="outputThemeSeg">
-                            <button class="seg-btn" type="button" data-val="light" id="outputThemeLightBtn">Light</button>
-                            <button class="seg-btn active" type="button" data-val="dark" id="outputThemeDarkBtn">Dark</button>
-                            <button class="seg-btn" type="button" data-val="chroma" id="outputThemeChromaBtn" hidden>Chroma</button>
-                        </div>
+                    <div class="card-title" id="outputMainWindowCardTitle">Appearance &amp; window</div>
+                    <div class="theme-preview-grid" id="outputThemeSeg">
+                        <button class="theme-card seg-btn" type="button" data-val="light" id="outputThemeLightBtn">
+                            <div class="theme-swatch theme-swatch--light" aria-hidden="true">
+                                <span class="swatch-line swatch-line-w1"></span>
+                                <span class="swatch-line swatch-line-w2"></span>
+                            </div>
+                            <span class="theme-card-label" id="outputThemeLightLabel">Light</span>
+                        </button>
+                        <button class="theme-card seg-btn active" type="button" data-val="dark" id="outputThemeDarkBtn">
+                            <div class="theme-swatch theme-swatch--dark" aria-hidden="true">
+                                <span class="swatch-line swatch-line-w1"></span>
+                                <span class="swatch-line swatch-line-w2"></span>
+                            </div>
+                            <span class="theme-card-label" id="outputThemeDarkLabel">Dark</span>
+                        </button>
+                        <button class="theme-card seg-btn" type="button" data-val="chroma" id="outputThemeChromaBtn" hidden>
+                            <div class="theme-swatch theme-swatch--chroma" aria-hidden="true">
+                                <span class="swatch-line swatch-line-w1"></span>
+                                <span class="swatch-line swatch-line-w2"></span>
+                            </div>
+                            <span class="theme-card-label" id="outputThemeChromaLabel">Chroma</span>
+                        </button>
                     </div>
-                    <label class="field-row toggle-row">
-                        <div class="field-info">
-                            <div class="field-label" id="outputAlwaysOnTopLabel">Always on top</div>
-                        </div>
-                        <input type="checkbox" class="switch-input" id="outputAlwaysOnTopToggle">
-                    </label>
-                    <label class="field-row toggle-row">
-                        <div class="field-info">
-                            <div class="field-label" id="outputCjkFontLabel">Use bundled CJK font</div>
-                        </div>
-                        <input type="checkbox" class="switch-input" id="outputCjkFontToggle">
-                    </label>
+
+                    <div class="tile-grid">
+                        <label class="toggle-tile" for="outputAlwaysOnTopToggle">
+                            <span class="tile-text">
+                                <span class="tile-label" id="outputAlwaysOnTopLabel">Always on top</span>
+                            </span>
+                            <input type="checkbox" class="switch-input" id="outputAlwaysOnTopToggle">
+                        </label>
+                        <label class="toggle-tile" for="outputCjkFontToggle">
+                            <span class="tile-text">
+                                <span class="tile-label" id="outputCjkFontLabel">Use bundled CJK font</span>
+                            </span>
+                            <input type="checkbox" class="switch-input" id="outputCjkFontToggle">
+                        </label>
+                    </div>
                 </div>
 
+                <!-- 2-Column Visual Overlay Cards -->
                 <div class="card">
                     <div class="card-title" id="outputOverlayCardTitle">Subtitle overlays</div>
-                    <label class="field-row toggle-row">
-                        <div class="field-info">
-                            <div class="field-label" id="outputListenOverlayLabel">Desktop subtitle overlay</div>
+                    <div class="overlay-cards-grid">
+                        <div class="overlay-card" id="outputDesktopOverlayCard">
+                            <div class="overlay-card-top">
+                                <span class="tile-icon"><svg aria-hidden="true"><use href="icons/lucide-sprite.svg#subtitles"></use></svg></span>
+                                <div class="overlay-card-head">
+                                    <div class="overlay-card-title" id="outputListenOverlayLabel">Desktop subtitle overlay</div>
+                                    <div class="overlay-card-desc" id="outputListenOverlayDesc">Transparent floating subtitle bar on desktop</div>
+                                </div>
+                                <input type="checkbox" class="switch-input" id="outputListenOverlayToggle">
+                            </div>
                         </div>
-                        <input type="checkbox" class="switch-input" id="outputListenOverlayToggle">
-                    </label>
-                    <label class="field-row toggle-row" id="outputVrRow">
-                        <div class="field-info">
-                            <div class="field-label" id="outputListenVrLabel">SteamVR subtitle overlay</div>
-                        </div>
-                        <input type="checkbox" class="switch-input" id="outputListenVrToggle">
-                    </label>
-                    <div class="field-row" id="outputVrAttachRow">
-                        <div class="field-info">
-                            <div class="field-label" id="outputVrAttachLabel">VR position mode</div>
-                        </div>
-                        <div class="inline-control">
-                            <select class="select-input" id="outputVrAttachSelect">
-                                <option value="body" id="optVrBody">Body</option>
-                                <option value="head" id="optVrHead">Head</option>
-                                <option value="world" id="optVrWorld">World</option>
-                            </select>
-                            <button class="btn btn-secondary btn-sm" type="button" id="outputVrResetBtn">Reset position</button>
+
+                        <div class="overlay-card" id="outputVrRow">
+                            <div class="overlay-card-top">
+                                <span class="tile-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="6" width="20" height="12" rx="3"/><path d="M8.5 18l1.6-2.8a2 2 0 0 1 3.8 0L15.5 18"/><circle cx="8" cy="11.5" r="1.5"/><circle cx="16" cy="11.5" r="1.5"/></svg></span>
+                                <div class="overlay-card-head">
+                                    <div class="overlay-card-title" id="outputListenVrLabel">SteamVR subtitle overlay</div>
+                                    <div class="overlay-card-desc" id="outputListenVrDesc">In-headset subtitle overlay inside SteamVR</div>
+                                </div>
+                                <input type="checkbox" class="switch-input" id="outputListenVrToggle">
+                            </div>
+                            <div class="overlay-card-sub" id="outputVrAttachRow">
+                                <select class="select-input select-input-flex" id="outputVrAttachSelect" aria-label="VR position mode">
+                                    <option value="body" id="optVrBody">Body</option>
+                                    <option value="head" id="optVrHead">Head</option>
+                                    <option value="world" id="optVrWorld">World</option>
+                                </select>
+                                <button class="btn btn-secondary btn-sm" type="button" id="outputVrResetBtn">Reset position</button>
+                            </div>
                         </div>
                     </div>
                 </div>
 
                 <div class="card" id="outputObsCard" hidden>
                     <div class="card-title" id="outputObsCardTitle">OBS subtitles</div>
-                    <div class="field-row">
-                        <div class="field-info">
-                            <div class="field-label" id="outputObsUrlLabel">Browser source URL</div>
-                            <div class="field-hint mono-text" id="outputObsUrlValue"></div>
-                        </div>
+                    <div class="source-strip">
+                        <div class="mono-box" id="outputObsUrlValue"></div>
                         <button class="btn btn-secondary btn-sm" type="button" id="outputCopyObsUrlBtn">Copy link</button>
                     </div>
                 </div>
 
                 <div class="card" id="outputTranscriptCard" hidden>
                     <div class="card-title" id="outputTranscriptCardTitle">Transcripts</div>
-                    <label class="field-row toggle-row">
-                        <div class="field-info">
-                            <div class="field-label" id="outputTranscriptAutoSaveLabel">Auto-save transcripts</div>
+                    <div class="compact-2col">
+                        <label class="toggle-tile" for="outputTranscriptAutoSaveToggle">
+                            <span class="tile-text">
+                                <span class="tile-label" id="outputTranscriptAutoSaveLabel">Auto-save transcripts</span>
+                            </span>
+                            <input type="checkbox" class="switch-input" id="outputTranscriptAutoSaveToggle">
+                        </label>
+                        <div class="compact-field">
+                            <label class="compact-label" id="outputTranscriptFormatLabel" for="outputTranscriptFormatSelect">Format</label>
+                            <select class="select-input" id="outputTranscriptFormatSelect">
+                                <option value="srt">SRT</option>
+                                <option value="txt">TXT</option>
+                            </select>
                         </div>
-                        <input type="checkbox" class="switch-input" id="outputTranscriptAutoSaveToggle">
-                    </label>
-                    <div class="field-row">
-                        <div class="field-info">
-                            <div class="field-label" id="outputTranscriptFormatLabel">Format</div>
-                        </div>
-                        <select class="select-input" id="outputTranscriptFormatSelect">
-                            <option value="srt">SRT</option>
-                            <option value="txt">TXT</option>
-                        </select>
                     </div>
                 </div>
             </section>
@@ -483,23 +517,32 @@
             <!-- ===================== 4. ACCOUNT (账户) ===================== -->
             <section class="settings-page" data-page="account" id="pageAccount">
                 <header class="page-header">
-                    <div>
-                        <h1 id="accountPageTitle">Account</h1>
-                        <p class="page-desc" id="accountPageDesc">Manage hosted connection mode and own-key environment configuration.</p>
+                    <div class="page-title-group">
+                        <span class="page-title-badge"><svg aria-hidden="true"><use href="icons/lucide-sprite.svg#bot"></use></svg></span>
+                        <div>
+                            <h1 id="accountPageTitle">Account</h1>
+                            <p class="page-desc" id="accountPageDesc">Manage hosted connection mode and own-key environment configuration.</p>
+                        </div>
                     </div>
                 </header>
 
                 <div class="card" id="accountModeCard">
                     <div class="card-title" id="accountConnCardTitle">Connection mode</div>
-                    <div class="field-row">
-                        <div class="field-info">
-                            <div class="field-label" id="accountModeLabel">Mode</div>
-                            <div class="field-hint" id="accountModeHint"></div>
-                        </div>
-                        <div class="seg-group" id="accountModeSeg">
-                            <button class="seg-btn" type="button" data-val="relay" id="accountModeRelayBtn">Hosted</button>
-                            <button class="seg-btn active" type="button" data-val="direct" id="accountModeDirectBtn">Own key</button>
-                        </div>
+                    <div class="choice-grid choice-grid-2" id="accountModeSeg">
+                        <button class="choice-card seg-btn" type="button" data-val="relay" id="accountModeRelayBtn">
+                            <div class="choice-card-top">
+                                <span class="choice-card-title" id="accountModeRelayTitle">Hosted</span>
+                                <span class="choice-check" aria-hidden="true"></span>
+                            </div>
+                            <div class="choice-card-desc" id="accountModeRelayDesc">Use the hosted relay service with your account</div>
+                        </button>
+                        <button class="choice-card seg-btn active" type="button" data-val="direct" id="accountModeDirectBtn">
+                            <div class="choice-card-top">
+                                <span class="choice-card-title" id="accountModeDirectTitle">Own key</span>
+                                <span class="choice-check" aria-hidden="true"></span>
+                            </div>
+                            <div class="choice-card-desc" id="accountModeDirectDesc">Connect directly with your own API keys</div>
+                        </button>
                     </div>
                 </div>
 
@@ -517,35 +560,36 @@
             <!-- ===================== 5. ABOUT (关于) ===================== -->
             <section class="settings-page" data-page="about" id="pageAbout">
                 <header class="page-header">
-                    <div>
-                        <h1 id="aboutPageTitle">About</h1>
-                        <p class="page-desc" id="aboutPageDesc">Feature packs, client version, and reset options.</p>
+                    <div class="page-title-group">
+                        <span class="page-title-badge"><svg aria-hidden="true"><use href="icons/lucide-sprite.svg#settings"></use></svg></span>
+                        <div>
+                            <h1 id="aboutPageTitle">About</h1>
+                            <p class="page-desc" id="aboutPageDesc">Feature packs, client version, and reset options.</p>
+                        </div>
                     </div>
                 </header>
 
                 <div class="card">
                     <div class="card-title" id="aboutPacksCardTitle">Feature packs</div>
-                    <div id="aboutPacksList"></div>
+                    <div class="tile-grid" id="aboutPacksList"></div>
                 </div>
 
                 <div class="card">
                     <div class="card-title" id="aboutInfoCardTitle">Application</div>
-                    <div class="field-row">
-                        <div class="field-info">
-                            <div class="field-label" id="aboutVersionLabel">Version</div>
+                    <div class="info-kv-grid">
+                        <div class="info-kv-box">
+                            <span class="compact-label" id="aboutVersionLabel">Version</span>
+                            <span class="version-badge" id="aboutVersionValue">—</span>
                         </div>
-                        <span class="version-badge" id="aboutVersionValue">—</span>
-                    </div>
-                    <div class="field-row">
-                        <div class="field-info">
-                            <div class="field-label">GitHub</div>
+                        <div class="info-kv-box">
+                            <span class="compact-label">GitHub</span>
+                            <a class="link-anchor" href="https://github.com/febilly/realtime-subtitle" target="_blank" rel="noopener noreferrer">febilly/realtime-subtitle ↗</a>
                         </div>
-                        <a class="link-anchor" href="https://github.com/febilly/realtime-subtitle" target="_blank" rel="noopener noreferrer">febilly/realtime-subtitle ↗</a>
                     </div>
                 </div>
 
                 <div class="card danger-card">
-                    <div class="field-row">
+                    <div class="danger-strip">
                         <div class="field-info">
                             <div class="field-label" id="aboutResetLabel">Reset all settings</div>
                             <div class="field-hint" id="aboutResetHint">Clear saved preferences and exit the application.</div>

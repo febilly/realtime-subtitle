@@ -10,6 +10,8 @@
         'th', 'vi', 'id', 'ar', 'tr', 'nl', 'pl', 'uk',
     ];
 
+    const SMART_VALUE = '__smart__';
+
     const state = {
         uiConfig: null,
         audioSource: null,
@@ -131,7 +133,20 @@
         selectEl.value = selectedValue != null ? String(selectedValue) : '';
     }
 
-    function mountStarredLangPicker(hostId, currentValue, { customLanguages = null, fallback = 'zh', emptyOption = null, onChange }) {
+    function formatSpeakLangName(code) {
+        const match = speakLangList.find((l) => String(l.code).toLowerCase() === String(code || '').toLowerCase());
+        if (!match) return String(code || '');
+        if (match.en && match.native && match.en !== match.native) return `${match.en} - ${match.native}`;
+        return match.en || match.native || match.code;
+    }
+
+    function mountStarredLangPicker(hostId, currentValue, {
+        customLanguages = null,
+        fallback = 'zh',
+        emptyOption = null,
+        specialOptions = null,
+        onChange,
+    }) {
         const host = $(hostId);
         if (!host) return null;
         host.replaceChildren();
@@ -139,6 +154,7 @@
             const picker = languageUi.buildPicker(currentValue, fallback, {
                 customLanguages,
                 emptyOption,
+                specialOptions,
             });
             picker.addEventListener('change', () => onChange(picker.value));
             host.appendChild(picker);
@@ -148,7 +164,11 @@
         sel.className = 'select-input';
         const list = customLanguages || speakLangList;
         const opts = [];
-        if (emptyOption) opts.push(emptyOption);
+        if (Array.isArray(specialOptions)) {
+            specialOptions.forEach((opt) => opts.push({ value: opt.value, label: opt.label }));
+        } else if (emptyOption) {
+            opts.push(emptyOption);
+        }
         list.forEach((l) => opts.push({ value: l.code, label: l.en && l.native && l.native !== l.en ? `${l.en} - ${l.native}` : (l.en || l.native || l.code) }));
         populateSelect(sel, opts, currentValue);
         sel.addEventListener('change', (e) => onChange(e.target.value));
@@ -208,7 +228,6 @@
                 smart_target_primary: !!sp.smart_target_primary,
                 smart_target_secondary: !!sp.smart_target_secondary,
                 show_original_in_chatbox: !!sp.show_original_in_chatbox,
-                send_partial_to_chatbox: sp.send_partial_to_chatbox !== false,
                 follow_vrchat_mute: sp.follow_vrchat_mute !== false,
                 vad_enabled: sp.vad_enabled !== false,
                 vad_threshold: Number(sp.vad_threshold ?? 0.5),
@@ -350,7 +369,7 @@
             }
         }
 
-        // 4. Listen provider / model / api key / account connection mode
+        // 4. Listen provider / model / api key / account mode
         const setupChanged = (
             d.listen.provider !== b.listen.provider
             || d.listen.model !== b.listen.model
@@ -375,7 +394,7 @@
             });
         }
 
-        // 5. Listen target language & translation/display options
+        // 5. Listen target language & display options
         if (d.listen.target_lang !== b.listen.target_lang) {
             await runStep(() => apiJson('/translation-lang', {
                 method: 'POST',
@@ -563,14 +582,12 @@
 
     function openUnsavedCloseModal() {
         const modal = $('unsavedCloseModal');
-        if (!modal) return;
-        modal.hidden = false;
+        if (modal) modal.hidden = false;
     }
 
     function closeUnsavedCloseModal() {
         const modal = $('unsavedCloseModal');
-        if (!modal) return;
-        modal.hidden = true;
+        if (modal) modal.hidden = true;
     }
 
     function requestClose() {
@@ -610,16 +627,17 @@
             listenPageTitle: 'settings_nav_listen',
             listenMasterLabel: 'settings_enabled',
             listenSourceCardTitle: 'settings_card_audio_source',
-            listenSourceModeLabel: 'settings_capture_mode',
             listenModeOutputBtn: 'audio_output_mode',
             listenModeWindowBtn: 'audio_window_mode',
-            listenDeviceSelectLabel: 'settings_device_or_window',
             listenRefreshSourcesBtn: 'audio_refresh_sources',
-            listenModelCardTitle: 'settings_card_models',
-            listenProviderLabel: 'provider',
-            listenProviderLocalBtn: 'provider_local',
+            listenEngineCardTitle: 'settings_card_recognition_engine',
+            listenProviderLocalTitle: 'provider_local',
+            listenSonioxDesc: 'listen_engine_soniox_desc',
+            listenGeminiDesc: 'listen_engine_gemini_desc',
+            listenLocalDesc: 'listen_engine_local_desc',
             listenModelSelectLabel: 'provider_model',
             listenApiKeyLabel: 'api_key',
+            listenLangCardTitle: 'settings_card_translation_flow',
             listenTargetLangLabel: 'target_language',
             listenTranslationModeLabel: 'translation_mode_setting',
             optModeFast: 'translation_mode_fast',
@@ -643,26 +661,22 @@
 
             speakPageTitle: 'settings_nav_speak',
             speakMasterLabel: 'settings_enabled',
-            speakInputCardTitle: 'settings_card_audio_source',
-            speakMicSelectLabel: 'speak_mic_device_label',
+            speakInputCardTitle: 'speak_mic_device_label',
             speakRefreshMicsBtn: 'audio_refresh_sources',
-            speakModelLangCardTitle: 'settings_card_models',
-            speakAsrProviderLabel: 'speak_model_label',
-            speakAsrQwenBtn: 'speak_asr_qwen',
-            speakAsrLocalBtn: 'provider_local',
-            speakModeLabel: 'settings_speak_mode_label',
+            speakEngineCardTitle: 'settings_card_recognition_engine',
+            speakAsrQwenTitle: 'speak_asr_qwen',
+            speakAsrLocalTitle: 'provider_local',
+            speakQwenDesc: 'speak_engine_qwen_desc',
+            speakLocalDesc: 'speak_engine_local_desc',
+            speakModelLangCardTitle: 'settings_card_translation_flow',
             speakModeTranslateBtn: 'speak_mode_translate',
             speakModeAsrOnlyBtn: 'speak_mode_asr_only',
             speakSourceLangLabel: 'settings_speak_source_lang',
             speakTargetLangLabel: 'speak_target_lang_label',
             speakFallbackLangLabel: 'speak_fallback_lang_label',
             speakSecondaryLangLabel: 'speak_secondary_lang_label',
-            speakSmartPrimaryLabel: 'speak_smart_target_label',
-            speakSmartSecondaryLabel: 'speak_smart_secondary',
             speakChatboxCardTitle: 'settings_card_chatbox',
             speakShowOriginalLabel: 'settings_speak_show_original',
-            speakSendPartialLabel: 'settings_speak_send_partial',
-            speakSendPartialHint: 'settings_speak_send_partial_hint',
             speakFollowMuteLabel: 'settings_speak_follow_mute',
             sharedSensitiveFilterLabel: 'osc_sensitive_filter_setting',
             sharedSensitiveNoticeLabel: 'osc_sensitive_filter_notice_setting',
@@ -680,17 +694,17 @@
             speakHotwordsHint: 'settings_speak_hotwords_hint',
 
             outputPageTitle: 'settings_nav_output',
-            outputMainWindowCardTitle: 'settings_card_main_window',
-            outputThemeLabel: 'settings_theme_label',
-            outputThemeLightBtn: 'settings_theme_light',
-            outputThemeDarkBtn: 'settings_theme_dark',
-            outputThemeChromaBtn: 'settings_theme_chroma',
+            outputMainWindowCardTitle: 'settings_card_appearance',
+            outputThemeLightLabel: 'settings_theme_light',
+            outputThemeDarkLabel: 'settings_theme_dark',
+            outputThemeChromaLabel: 'settings_theme_chroma',
             outputAlwaysOnTopLabel: 'settings_always_on_top',
             outputCjkFontLabel: 'bundled_cjk_font',
             outputOverlayCardTitle: 'settings_card_overlays',
             outputListenOverlayLabel: 'settings_overlay_desktop',
+            outputListenOverlayDesc: 'settings_overlay_desktop_desc',
             outputListenVrLabel: 'settings_overlay_vr',
-            outputVrAttachLabel: 'vr_attach_mode_setting',
+            outputListenVrDesc: 'settings_overlay_vr_desc',
             optVrBody: 'vr_attach_body',
             optVrHead: 'vr_attach_head',
             optVrWorld: 'vr_attach_world',
@@ -704,9 +718,10 @@
             accountPageTitle: 'settings_nav_account',
             accountPageDesc: 'settings_account_desc',
             accountConnCardTitle: 'conn_mode',
-            accountModeLabel: 'conn_mode',
-            accountModeRelayBtn: 'conn_mode_relay',
-            accountModeDirectBtn: 'conn_mode_direct',
+            accountModeRelayTitle: 'conn_mode_relay',
+            accountModeRelayDesc: 'conn_mode_relay_desc',
+            accountModeDirectTitle: 'conn_mode_direct',
+            accountModeDirectDesc: 'conn_mode_direct_desc',
             accountMoreSummary: 'settings_byok_env_summary',
             accountEnvHint: 'settings_byok_env_hint',
 
@@ -846,11 +861,10 @@
 
         const provider = dl.provider || 'soniox';
         setSegActive('listenProviderSeg', provider);
-        const providerDescEl = $('listenProviderDesc');
-        if (providerDescEl) providerDescEl.textContent = '';
 
         const isRelay = draft.account.mode === 'relay';
-        $('listenApiKeyRow').hidden = isRelay || provider === 'local';
+        const showApiKey = !isRelay && provider !== 'local';
+        $('listenApiKeyRow').hidden = !showApiKey;
         $('listenLocalStatusBanner').hidden = provider !== 'local';
         if (provider === 'local') {
             const env = state.speak?.env || {};
@@ -875,8 +889,10 @@
 
         const modelInfo = (cfg.provider_models || {})[provider];
         const modelOptions = modelInfo && Array.isArray(modelInfo.options) ? modelInfo.options : [];
-        $('listenModelRow').hidden = modelOptions.length === 0;
-        if (modelOptions.length > 0) {
+        const showModel = modelOptions.length > 0;
+        $('listenModelRow').hidden = !showModel;
+        $('listenCloudSubfields').hidden = !showModel && !showApiKey;
+        if (showModel) {
             const selectedModel = modelOptions.some((m) => m.id === dl.model)
                 ? dl.model
                 : (modelInfo.current || modelOptions[0].id);
@@ -947,23 +963,27 @@
         setSegActive('speakAsrProviderSeg', c.asr_provider || 'qwen');
         $('speakIntlRow').hidden = c.asr_provider !== 'qwen';
 
-        const pillHost = $('speakEnvStatusRow');
-        pillHost.replaceChildren();
-        const addPill = (label, ok) => {
+        const makePill = (label, ok) => {
             const el = document.createElement('span');
             el.className = `env-pill ${ok ? 'ok' : 'missing'}`;
             el.textContent = `${ok ? '✓' : '!'} ${label}`;
-            pillHost.appendChild(el);
+            return el;
         };
-        if (c.asr_provider === 'qwen') {
-            addPill('DASHSCOPE_API_KEY', !!env.dashscope_env_present);
+
+        const qwenPills = $('speakQwenPills');
+        if (qwenPills) {
+            qwenPills.replaceChildren();
+            qwenPills.appendChild(makePill('DASHSCOPE_API_KEY', !!env.dashscope_env_present));
             if (c.mode !== 'asr_only') {
-                addPill(env.llm_model ? `LLM (${env.llm_model})` : 'LLM_API_KEY / LLM_BASE_URL', !!env.llm_env_present);
+                qwenPills.appendChild(makePill(env.llm_model ? `LLM (${env.llm_model})` : 'LLM_API_KEY', !!env.llm_env_present));
             }
-        } else {
-            addPill('Qwen3-ASR', !!env.local_asr_ready);
+        }
+        const localPills = $('speakLocalPills');
+        if (localPills) {
+            localPills.replaceChildren();
+            localPills.appendChild(makePill('Qwen3-ASR', !!env.local_asr_ready));
             if (c.mode !== 'asr_only') {
-                addPill('Hy-MT', !!env.local_mt_ready);
+                localPills.appendChild(makePill('Hy-MT', !!env.local_mt_ready));
             }
         }
 
@@ -972,34 +992,84 @@
             el.hidden = c.mode === 'asr_only';
         });
 
+        // Spoken language
         mountStarredLangPicker('speakSourceLangHost', c.source_language || 'auto', {
             customLanguages: speakLangList,
             fallback: 'auto',
-            emptyOption: { value: 'auto', label: t('speak_lang_auto') },
+            specialOptions: [{ value: 'auto', label: t('speak_lang_auto') }],
             onChange: (val) => { draft.speak.source_language = val; syncDirtyState(); },
         });
-        mountStarredLangPicker('speakTargetLangHost', c.target_language || 'ja', {
+
+        // Target language with fused Smart mode option
+        const primaryVal = c.smart_target_primary ? SMART_VALUE : (c.target_language || 'ja');
+        mountStarredLangPicker('speakTargetLangHost', primaryVal, {
             customLanguages: speakLangList,
             fallback: 'ja',
-            onChange: (val) => { draft.speak.target_language = val; syncDirtyState(); },
+            specialOptions: [{
+                value: SMART_VALUE,
+                label: `✨ ${t('speak_lang_smart_primary')}`,
+                desc: t('speak_lang_smart_primary_desc'),
+            }],
+            onChange: (val) => {
+                if (val === SMART_VALUE) {
+                    draft.speak.smart_target_primary = true;
+                } else {
+                    draft.speak.smart_target_primary = false;
+                    draft.speak.target_language = val;
+                }
+                renderSpeakSection();
+                syncDirtyState();
+            },
         });
+        const primaryNote = $('speakSmartPrimaryNote');
+        if (primaryNote) {
+            primaryNote.hidden = !c.smart_target_primary;
+            if (c.smart_target_primary) {
+                primaryNote.textContent = t('speak_lang_smart_hint', { lang: formatSpeakLangName(c.target_language || 'ja') });
+            }
+        }
+
+        // Fallback language
         mountStarredLangPicker('speakFallbackLangHost', c.fallback_language || '', {
             customLanguages: speakLangList,
             fallback: '',
-            emptyOption: { value: '', label: t('speak_fallback_none') },
+            specialOptions: [{ value: '', label: t('speak_fallback_none') }],
             onChange: (val) => { draft.speak.fallback_language = val; syncDirtyState(); },
         });
-        mountStarredLangPicker('speakSecondaryLangHost', c.secondary_target_language || '', {
+
+        // Secondary output language with fused Smart mode option
+        const secondaryVal = c.smart_target_secondary ? SMART_VALUE : (c.secondary_target_language || '');
+        mountStarredLangPicker('speakSecondaryLangHost', secondaryVal, {
             customLanguages: speakLangList,
             fallback: '',
-            emptyOption: { value: '', label: t('speak_lang_none') },
-            onChange: (val) => { draft.speak.secondary_target_language = val; syncDirtyState(); },
+            specialOptions: [
+                { value: '', label: t('speak_lang_none') },
+                {
+                    value: SMART_VALUE,
+                    label: `✨ ${t('speak_lang_smart_secondary')}`,
+                    desc: t('speak_lang_smart_secondary_desc'),
+                },
+            ],
+            onChange: (val) => {
+                if (val === SMART_VALUE) {
+                    draft.speak.smart_target_secondary = true;
+                } else {
+                    draft.speak.smart_target_secondary = false;
+                    draft.speak.secondary_target_language = val;
+                }
+                renderSpeakSection();
+                syncDirtyState();
+            },
         });
+        const secondaryNote = $('speakSmartSecondaryNote');
+        if (secondaryNote) {
+            secondaryNote.hidden = !c.smart_target_secondary;
+            if (c.smart_target_secondary) {
+                secondaryNote.textContent = t('speak_lang_smart_secondary_hint');
+            }
+        }
 
-        $('speakSmartPrimaryToggle').checked = !!c.smart_target_primary;
-        $('speakSmartSecondaryToggle').checked = !!c.smart_target_secondary;
         $('speakShowOriginalToggle').checked = !!c.show_original_in_chatbox;
-        $('speakSendPartialToggle').checked = !!c.send_partial_to_chatbox;
         $('speakFollowMuteToggle').checked = !!c.follow_vrchat_mute;
         $('sharedSensitiveFilterToggle').checked = !!draft.shared.sensitive_filter;
         $('sharedSensitiveNoticeToggle').checked = !!draft.shared.sensitive_notice_disabled;
@@ -1036,7 +1106,6 @@
 
         const vrchatOn = !!draft.packs.vrchat;
         $('outputVrRow').hidden = !vrchatOn;
-        $('outputVrAttachRow').hidden = !vrchatOn;
         $('outputObsCard').hidden = !draft.packs.obs;
         $('outputObsUrlValue').textContent = cfg.obs_url || '';
         $('outputTranscriptCard').hidden = !draft.packs.transcript;
@@ -1050,7 +1119,6 @@
         const relayAvail = !!cfg.relay_available;
         $('accountModeCard').hidden = !relayAvail;
         setSegActive('accountModeSeg', draft.account.mode || 'direct');
-        $('accountModeHint').textContent = draft.account.mode === 'relay' ? t('conn_mode_relay_desc') : t('conn_mode_direct_desc');
 
         const env = state.speak?.env || {};
         const listenEnv = cfg.env_key_present || {};
@@ -1090,17 +1158,17 @@
         const host = $('aboutPacksList');
         host.replaceChildren();
         packDefs.forEach((p) => {
-            const row = document.createElement('label');
-            row.className = 'field-row toggle-row';
-            const info = document.createElement('div');
-            info.className = 'field-info';
-            const title = document.createElement('div');
-            title.className = 'field-label';
+            const tile = document.createElement('label');
+            tile.className = 'toggle-tile';
+            const textWrap = document.createElement('span');
+            textWrap.className = 'tile-text';
+            const title = document.createElement('span');
+            title.className = 'tile-label';
             title.textContent = t(p.nameKey);
-            const desc = document.createElement('div');
-            desc.className = 'field-hint';
+            const desc = document.createElement('span');
+            desc.className = 'tile-desc';
             desc.textContent = t(p.descKey);
-            info.append(title, desc);
+            textWrap.append(title, desc);
             const toggle = document.createElement('input');
             toggle.type = 'checkbox';
             toggle.className = 'switch-input';
@@ -1112,8 +1180,8 @@
                 renderOutputSection();
                 syncDirtyState();
             });
-            row.append(info, toggle);
-            host.appendChild(row);
+            tile.append(textWrap, toggle);
+            host.appendChild(tile);
         });
     }
 
@@ -1199,17 +1267,11 @@
         });
 
         // Bottom unsaved bar
-        $('unsavedDiscardBtn').addEventListener('click', () => {
-            discardChanges();
-        });
-        $('unsavedConfirmBtn').addEventListener('click', () => {
-            void saveAllChanges({ closeOnSuccess: true });
-        });
+        $('unsavedDiscardBtn').addEventListener('click', () => discardChanges());
+        $('unsavedConfirmBtn').addEventListener('click', () => { void saveAllChanges({ closeOnSuccess: true }); });
 
         // Unsaved close modal (Return / Discard / Save)
-        $('unsavedCloseBackBtn').addEventListener('click', () => {
-            closeUnsavedCloseModal();
-        });
+        $('unsavedCloseBackBtn').addEventListener('click', () => closeUnsavedCloseModal());
         $('unsavedCloseDiscardBtn').addEventListener('click', () => {
             closeUnsavedCloseModal();
             discardChanges();
@@ -1346,7 +1408,6 @@
             } catch (_) {}
         });
 
-        // Model switch: Local checks both ASR + MT models and prompts download if missing; Cancel reverts to Qwen
         bindSeg('speakAsrProviderSeg', async (val) => {
             if (!draft) return;
             if (val === 'local') {
@@ -1389,24 +1450,9 @@
             renderSpeakSection();
             syncDirtyState();
         });
-        $('speakSmartPrimaryToggle').addEventListener('change', (e) => {
-            if (!draft) return;
-            draft.speak.smart_target_primary = e.target.checked;
-            syncDirtyState();
-        });
-        $('speakSmartSecondaryToggle').addEventListener('change', (e) => {
-            if (!draft) return;
-            draft.speak.smart_target_secondary = e.target.checked;
-            syncDirtyState();
-        });
         $('speakShowOriginalToggle').addEventListener('change', (e) => {
             if (!draft) return;
             draft.speak.show_original_in_chatbox = e.target.checked;
-            syncDirtyState();
-        });
-        $('speakSendPartialToggle').addEventListener('change', (e) => {
-            if (!draft) return;
-            draft.speak.send_partial_to_chatbox = e.target.checked;
             syncDirtyState();
         });
         $('speakFollowMuteToggle').addEventListener('change', (e) => {
@@ -1468,7 +1514,7 @@
             syncDirtyState();
         });
 
-        // Output (all drafted; theme previews locally in Settings without writing localStorage until Confirm)
+        // Output (all drafted)
         bindSeg('outputThemeSeg', (theme) => {
             if (!draft) return;
             draft.output.theme = theme;
@@ -1546,7 +1592,7 @@
             syncDirtyState();
         });
 
-        // About reset (immediate danger action)
+        // About reset
         $('aboutResetBtn').addEventListener('click', async () => {
             if (!window.confirm(t('reset_all_confirm'))) return;
             try {
@@ -1559,7 +1605,6 @@
             closeWindowNow();
         });
 
-        // Browser-tab fallback when not hosted in our WinForms WebView2 window
         window.addEventListener('beforeunload', (ev) => {
             if (window.chrome && window.chrome.webview) return;
             if (isDirty()) {
@@ -1597,7 +1642,6 @@
                         selectSection(frame.section);
                         return;
                     }
-                    // Never clobber unsaved user edits from background WS updates
                     if (isDirty()) return;
                     if (frame.type === 'speak_config' && state.speak) {
                         state.speak.config = { ...state.speak.config, ...frame.config };

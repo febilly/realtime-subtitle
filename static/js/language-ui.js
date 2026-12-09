@@ -98,13 +98,24 @@
             return lang.en || lang.native || lang.code;
         }
 
+        function getPickerSpecialOptions(picker) {
+            if (!picker) return [];
+            if (Array.isArray(picker._specialOptions) && picker._specialOptions.length > 0) {
+                return picker._specialOptions;
+            }
+            if (picker._emptyOption) return [picker._emptyOption];
+            return [];
+        }
+
         function setPickerValue(picker, code) {
             if (!picker) return;
             const raw = code === null || code === undefined ? '' : String(code);
-            if (picker._emptyOption && raw === String(picker._emptyOption.value)) {
+            const specials = getPickerSpecialOptions(picker);
+            const specialMatch = specials.find((opt) => raw === String(opt.value));
+            if (specialMatch) {
                 picker.dataset.value = raw;
                 const label = picker.querySelector('.custom-select-label');
-                if (label) label.textContent = picker._emptyOption.label;
+                if (label) label.textContent = specialMatch.label;
                 return;
             }
             const list = pickerLanguages(picker);
@@ -267,25 +278,39 @@
             const menu = ensureSelectMenu();
             menu.innerHTML = '';
             const list = pickerLanguages(picker);
-            if (picker && picker._emptyOption) {
-                const emptyVal = String(picker._emptyOption.value);
-                const isSel = String(picker.value || '') === emptyVal;
-                const row = documentRef.createElement('div');
-                row.className = 'custom-select-option custom-select-option--special';
-                const btn = documentRef.createElement('button');
-                btn.type = 'button';
-                btn.className = 'custom-select-option-btn';
-                btn.classList.toggle('selected', isSel);
-                btn.setAttribute('role', 'option');
-                btn.setAttribute('aria-selected', isSel ? 'true' : 'false');
-                btn.textContent = picker._emptyOption.label;
-                btn.addEventListener('click', () => {
-                    setPickerValue(picker, emptyVal);
-                    closeSelectMenu();
-                    picker.dispatchEvent(new windowRef.Event('change'));
+            const specials = getPickerSpecialOptions(picker);
+            if (specials.length > 0) {
+                specials.forEach((spOpt) => {
+                    const spVal = String(spOpt.value);
+                    const isSel = String(picker.value || '') === spVal;
+                    const row = documentRef.createElement('div');
+                    row.className = 'custom-select-option custom-select-option--special';
+                    const btn = documentRef.createElement('button');
+                    btn.type = 'button';
+                    btn.className = 'custom-select-option-btn';
+                    btn.classList.toggle('selected', isSel);
+                    btn.setAttribute('role', 'option');
+                    btn.setAttribute('aria-selected', isSel ? 'true' : 'false');
+                    if (spOpt.desc) {
+                        const titleSpan = documentRef.createElement('span');
+                        titleSpan.className = 'custom-select-special-title';
+                        titleSpan.textContent = spOpt.label;
+                        const descSpan = documentRef.createElement('span');
+                        descSpan.className = 'custom-select-special-desc';
+                        descSpan.textContent = spOpt.desc;
+                        btn.classList.add('has-desc');
+                        btn.append(titleSpan, descSpan);
+                    } else {
+                        btn.textContent = spOpt.label;
+                    }
+                    btn.addEventListener('click', () => {
+                        setPickerValue(picker, spVal);
+                        closeSelectMenu();
+                        picker.dispatchEvent(new windowRef.Event('change'));
+                    });
+                    row.appendChild(btn);
+                    menu.appendChild(row);
                 });
-                row.appendChild(btn);
-                menu.appendChild(row);
                 const sep = documentRef.createElement('div');
                 sep.className = 'custom-select-divider';
                 menu.appendChild(sep);
@@ -344,7 +369,9 @@
             if (Array.isArray(pickerOpts.customLanguages) && pickerOpts.customLanguages.length > 0) {
                 picker._customLanguages = pickerOpts.customLanguages;
             }
-            if (pickerOpts.emptyOption) {
+            if (Array.isArray(pickerOpts.specialOptions) && pickerOpts.specialOptions.length > 0) {
+                picker._specialOptions = pickerOpts.specialOptions;
+            } else if (pickerOpts.emptyOption) {
                 picker._emptyOption = pickerOpts.emptyOption;
             }
             Object.defineProperty(picker, 'value', {

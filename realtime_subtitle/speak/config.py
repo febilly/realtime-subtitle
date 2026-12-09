@@ -306,7 +306,6 @@ class SpeakConfig:
             "smart_target_primary",
             "smart_target_secondary",
             "show_original_in_chatbox",
-            "send_partial_to_chatbox",
             "follow_vrchat_mute",
             "vad_enabled",
             "use_international_endpoint",
@@ -316,6 +315,9 @@ class SpeakConfig:
                 setattr(self, bool_field, patch[bool_field])
                 if bool_field in restart_keys and old != patch[bool_field]:
                     needs_restart = True
+        # Always stream partial results to VRChat chatbox (in translate mode,
+        # untranslated source is still withheld until translation arrives).
+        self.send_partial_to_chatbox = True
 
         if "vad_threshold" in patch:
             try:

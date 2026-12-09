@@ -2569,6 +2569,26 @@ button.custom-select-option,
 }
 
 body.dark-theme button.custom-select-option,
+.custom-select-option-btn.has-desc {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 2px;
+    padding: 7px 8px;
+}
+
+.custom-select-special-title {
+    font-weight: 600;
+    line-height: 1.25;
+}
+
+.custom-select-special-desc {
+    font-size: 11px;
+    opacity: 0.72;
+    line-height: 1.3;
+    white-space: normal;
+}
+
 body.dark-theme .custom-select-option-btn {
     color: #e5e7eb;
 }

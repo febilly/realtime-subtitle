@@ -279,7 +279,7 @@
             ui.positionPopoverAtBaseline(popover, () => {}, { verticalRatio: 0.12, minTop: 12 });
         }
 
-        function buildLangField(labelText, currentValue, { emptyLabel = null, onChange }) {
+        function buildLangField(labelText, currentValue, { emptyLabel = null, specialOptions = null, onChange }) {
             const wrap = node('div', 'speak-field');
             wrap.appendChild(node('div', 'speak-field-label', labelText));
             const langList = buildSpeakLanguageList();
@@ -291,16 +291,21 @@
                     {
                         customLanguages: langList,
                         emptyOption: emptyLabel ? { value: '', label: emptyLabel } : null,
+                        specialOptions,
                     },
                 );
                 picker.addEventListener('change', () => onChange(picker.value));
             } else {
                 const entries = [];
-                if (emptyLabel) entries.push({ value: '', label: emptyLabel });
+                if (Array.isArray(specialOptions)) {
+                    specialOptions.forEach((opt) => entries.push({ value: opt.value, label: opt.label }));
+                } else if (emptyLabel) {
+                    entries.push({ value: '', label: emptyLabel });
+                }
                 langList.forEach((lang) => {
-                    const text = lang.native && lang.en && lang.native !== lang.en
-                        ? `${lang.native} · ${lang.en}`
-                        : (lang.native || lang.en || lang.code);
+                    const text = lang.en && lang.native && lang.native !== lang.en
+                        ? `${lang.en} - ${lang.native}`
+                        : (lang.en || lang.native || lang.code);
                     entries.push({ value: lang.code, label: text });
                 });
                 picker = ui.buildCustomSelect(entries, {
@@ -385,8 +390,21 @@
             langCard.appendChild(modeSeg);
 
             if (draft.mode !== 'asr_only') {
-                const targetField = buildLangField(t('speak_target_lang_label'), draft.target_language, {
-                    onChange: (val) => { draft.target_language = val; },
+                const targetVal = draft.smart_target_primary ? '__smart__' : draft.target_language;
+                const targetField = buildLangField(t('speak_target_lang_label'), targetVal, {
+                    specialOptions: [{
+                        value: '__smart__',
+                        label: `✨ ${t('speak_lang_smart_primary')}`,
+                        desc: t('speak_lang_smart_primary_desc'),
+                    }],
+                    onChange: (val) => {
+                        if (val === '__smart__') {
+                            draft.smart_target_primary = true;
+                        } else {
+                            draft.smart_target_primary = false;
+                            draft.target_language = val;
+                        }
+                    },
                 });
                 targetField.picker.id = 'speakTargetLangPicker';
                 const fallbackField = buildLangField(t('speak_fallback_lang_label'), draft.fallback_language, {
