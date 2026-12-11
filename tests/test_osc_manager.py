@@ -431,3 +431,70 @@ async def test_vrchat_disconnect_and_stop_server_clear_mute_state():
     assert osc.is_vrchat_connected() is False
     assert osc.get_last_mute_value() is None
     assert received[-1] is False
+
+
+@pytest.mark.asyncio
+async def test_concurrent_start_server_does_not_deadlock_event_loop():
+    import asyncio
+    import threading
+
+    osc = _fresh_osc_manager()
+    entered = threading.Event()
+    release = threading.Event()
+    fake_httpd = MagicMock()
+    calls = 0
+
+    def blocking_start():
+        nonlocal calls
+        calls += 1
+        entered.set()
+        assert release.wait(timeout=2.0)
+        return fake_httpd
+
+    osc._start_oscquery_service_blocking = blocking_start
+
+    first = asyncio.create_task(osc.start_server("RealtimeSubtitle"))
+    assert await asyncio.to_thread(entered.wait, 2.0)
+
+    # A second start_server() on the same event loop must return immediately
+    # instead of deadlocking on the synchronous lock held across await.
+    second = asyncio.create_task(osc.start_server("RealtimeSubtitle"))
+    await asyncio.wait_for(second, timeout=1.0)
+
+    release.set()
+    await asyncio.wait_for(first, timeout=2.0)
+
+    assert calls == 1
+    assert osc._oscquery_httpd is fake_httpd
+    await osc.stop_server()
+    fake_httpd.shutdown.assert_called_once_with()
+    fake_httpd.server_close.assert_called_once_with()
+
+
+@pytest.mark.asyncio
+async def test_stop_server_while_start_server_in_flight_cleans_up_stale_httpd():
+    import asyncio
+    import threading
+
+    osc = _fresh_osc_manager()
+    entered = threading.Event()
+    release = threading.Event()
+    fake_httpd = MagicMock()
+
+    def blocking_start():
+        entered.set()
+        assert release.wait(timeout=2.0)
+        return fake_httpd
+
+    osc._start_oscquery_service_blocking = blocking_start
+
+    start_task = asyncio.create_task(osc.start_server("RealtimeSubtitle"))
+    assert await asyncio.to_thread(entered.wait, 2.0)
+
+    await asyncio.wait_for(osc.stop_server(), timeout=1.0)
+    release.set()
+    await asyncio.wait_for(start_task, timeout=2.0)
+
+    assert osc._oscquery_httpd is None
+    fake_httpd.shutdown.assert_called_once_with()
+    fake_httpd.server_close.assert_called_once_with()

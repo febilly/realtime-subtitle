@@ -97,6 +97,8 @@ class OSCManager:
             self._oscquery_lock = threading.Lock()
             self._oscquery_connected = False
             self._oscquery_httpd = None
+            self._oscquery_starting = False
+            self._oscquery_start_generation = 0
             self._vrchat_linked_logged = False
             self._vrchat_zc = None
             self._vrchat_browser = None
@@ -274,25 +276,62 @@ class OSCManager:
             self._emit("[OSC] OSCQuery is disabled by config; skipping startup", level="warning")
             return None
 
-        if app_name is not None:
-            normalized_name = str(app_name).strip()
-            if normalized_name:
-                self._oscquery_app_name = normalized_name
-
         with self._oscquery_lock:
-            if self._oscquery_httpd is not None:
+            if app_name is not None:
+                normalized_name = str(app_name).strip()
+                if normalized_name:
+                    self._oscquery_app_name = normalized_name
+            if self._oscquery_httpd is not None or self._oscquery_starting:
                 self._emit("[OSC] OSCQuery service is already running")
                 return None
-            try:
-                self._oscquery_httpd = await asyncio.to_thread(self._start_oscquery_service_blocking)
+            self._oscquery_starting = True
+            start_generation = self._oscquery_start_generation
+
+        try:
+            httpd = await asyncio.to_thread(self._start_oscquery_service_blocking)
+        except Exception as error:
+            with self._oscquery_lock:
+                if self._oscquery_start_generation == start_generation:
+                    self._oscquery_starting = False
+                    self._oscquery_httpd = None
+            self._emit(f"[OSCQuery] Failed to publish OSCQuery service: {error!r}", level="error")
+            return None
+        except BaseException:
+            with self._oscquery_lock:
+                if self._oscquery_start_generation == start_generation:
+                    self._oscquery_starting = False
+            raise
+
+        stale = False
+        should_stop_monitor = False
+        with self._oscquery_lock:
+            if self._oscquery_start_generation != start_generation:
+                stale = True
+                should_stop_monitor = self._oscquery_httpd is None and not self._oscquery_starting
+            else:
+                self._oscquery_httpd = httpd
+                self._oscquery_starting = False
                 self._vrchat_linked_logged = False
                 self._oscquery_connected = False
                 self._last_mute_value = None
-                self._emit(f"[OSCQuery] Service published as '{self._oscquery_app_name}'. Waiting for VRChat to connect...")
-            except Exception as error:
-                self._emit(f"[OSCQuery] Failed to publish OSCQuery service: {error!r}", level="error")
-                self._oscquery_httpd = None
+
+        if stale:
+            if should_stop_monitor:
+                await asyncio.to_thread(self._stop_vrchat_presence_monitor)
+            if httpd is not None:
+                try:
+                    await asyncio.to_thread(self._shutdown_oscquery_httpd, httpd)
+                except Exception as error:
+                    self._emit(f"[OSCQuery] Error while stopping stale service: {error}", level="warning")
             return None
+
+        self._emit(f"[OSCQuery] Service published as '{self._oscquery_app_name}'. Waiting for VRChat to connect...")
+        return None
+
+    @staticmethod
+    def _shutdown_oscquery_httpd(httpd) -> None:
+        httpd.shutdown()
+        httpd.server_close()
 
     def _start_oscquery_service_blocking(self):
         global dict_to_dispatcher, vrchat_osc_common, vrc_osc, _oscquery_import_error
@@ -320,14 +359,15 @@ class OSCManager:
                 self._pending_timer = None
             self._pending_message = None
 
-        self._stop_vrchat_presence_monitor()
+        await asyncio.to_thread(self._stop_vrchat_presence_monitor)
         with self._oscquery_lock:
+            self._oscquery_start_generation += 1
+            self._oscquery_starting = False
             httpd = self._oscquery_httpd
             self._oscquery_httpd = None
         if httpd is not None:
             try:
-                httpd.shutdown()
-                httpd.server_close()
+                await asyncio.to_thread(self._shutdown_oscquery_httpd, httpd)
                 self._emit("[OSCQuery] Service stopped")
             except Exception as error:
                 self._emit(f"[OSCQuery] Error while stopping service: {error}", level="warning")
