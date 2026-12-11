@@ -1,4 +1,5 @@
 import asyncio
+import json
 import concurrent.futures
 import sys
 from types import ModuleType
@@ -2347,6 +2348,48 @@ def test_relay_stream_marks_translation_none_when_translation_disabled(monkeypat
         (1000, "user_stop"),
         (1000, "stream_close"),
     ]
+
+
+def test_direct_stream_sends_key_in_handshake_not_start_frame(monkeypatch):
+    _install_soniox_session_import_mocks(monkeypatch)
+    import realtime_subtitle.sessions.soniox_session as module
+
+    sent_payloads = []
+
+    class FakeWs:
+        def send(self, payload):
+            sent_payloads.append(payload)
+
+        def close(self, code=None, reason=None):
+            pass
+
+    relay_connect_info = MagicMock()
+
+    def get_config(api_key, audio_format, translation, **kwargs):
+        return {"api_key": api_key, "model": "stt-rt-v6"}
+
+    monkeypatch.setattr(module, "sync_connect", MagicMock(return_value=FakeWs()))
+    monkeypatch.setattr(module, "get_config", get_config)
+    module.config.RELAY_MODE = False
+    module.config.SONIOX_WEBSOCKET_URL = "wss://stt-rt.example.invalid/transcribe-websocket"
+    module.config.relay_connect_info = relay_connect_info
+
+    session = module.SonioxSession(MagicMock(), MagicMock())
+    stream = session._open_stream_state("user-key-123", 1, "pcm_s16le", "none", "en")
+
+    # From 2027-01-15 Soniox only accepts the key at handshake time.
+    module.sync_connect.assert_called_once_with(
+        "wss://stt-rt.example.invalid/transcribe-websocket",
+        additional_headers={"Authorization": "Bearer user-key-123"},
+    )
+    relay_connect_info.assert_not_called()
+    assert len(sent_payloads) == 1
+    start_frame = json.loads(sent_payloads[0])
+    assert "api_key" not in start_frame
+    assert start_frame["model"] == "stt-rt-v6"
+    assert "user-key-123" not in sent_payloads[0]
+    # The stream still remembers its key for reconnect/rollover bookkeeping.
+    assert stream.api_key == "user-key-123"
 
 
 def test_run_session_finally_does_not_overwrite_user_stop_reason(monkeypatch):
