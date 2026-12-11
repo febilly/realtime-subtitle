@@ -31,9 +31,6 @@ describe('full-page hosted update wiring', () => {
 
             const server = JSON.parse(page.window.localStorage.getItem('subtitleServer.v1'));
             expect(server).toMatchObject({ mode: 'direct', modeChosen: true });
-            expect(page.document.querySelector('input[name="connmode"][value="direct"]').checked)
-                .toBe(true);
-            expect(page.document.getElementById('accountSection').hidden).toBe(true);
         } finally {
             page.close();
         }

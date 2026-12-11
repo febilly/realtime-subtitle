@@ -1025,7 +1025,8 @@ def main():
         )
 
     web_server.set_window_on_top_callback(set_window_on_top)
-    web_server.set_open_settings_callback(open_settings_window)
+    if AUTO_OPEN_WEBVIEW:
+        web_server.set_open_settings_callback(open_settings_window)
 
     def close_overlay() -> None:
         """退出前关闭原生字幕悬浮窗与设置子进程，避免遗留孤儿进程。"""
@@ -1337,6 +1338,7 @@ def main():
                 "force_close": False,
                 "host_form": None,
                 "env": None,
+                "section": "listen",
             }
 
             def _apply_dwm_dark_titlebar(hwnd: int, is_dark: bool) -> None:
@@ -1361,6 +1363,7 @@ def main():
                 if host_form is None or env is None:
                     return
 
+                direct_settings["section"] = sec
                 existing = direct_settings["form"]
                 existing_wv = direct_settings["wv"]
                 if existing is not None and not existing.IsDisposed:
@@ -1395,14 +1398,12 @@ def main():
                 except Exception:
                     pass
 
-                bg_color = Color.FromArgb(255, 18, 19, 28) if is_dark else Color.FromArgb(255, 248, 250, 252)
-
                 cf = WinForms.Form()
                 cf.Text = "Realtime Subtitle - Settings"
                 cf.StartPosition = WinForms.FormStartPosition.CenterScreen
                 cf.Size = Size(int(860 * scale), int(620 * scale))
                 cf.MinimumSize = Size(int(680 * scale), int(480 * scale))
-                cf.BackColor = bg_color
+                cf.BackColor = Color.Black
                 cf.TopMost = bool(last_applied)
                 try:
                     if getattr(host_form, "Icon", None) is not None:
@@ -1417,6 +1418,8 @@ def main():
 
                 cwv = WebView2()
                 cwv.Dock = WinForms.DockStyle.Fill
+                cwv.DefaultBackgroundColor = Color.Black
+                cwv.Visible = False
                 cf.Controls.Add(cwv)
 
                 direct_settings["form"] = cf
@@ -1430,10 +1433,14 @@ def main():
                         return
                     initialized[0] = True
                     if not ev_args.IsSuccess or cwv.CoreWebView2 is None:
+                        cf.Close()
+                        web_server.settings_popup_mode = "subprocess"
+                        web_server.settings_window_manager.open(
+                            section=direct_settings["section"], on_top=last_applied, debug=debug
+                        )
                         return
                     core2 = cwv.CoreWebView2
                     try:
-                        cwv.DefaultBackgroundColor = bg_color
                         st = core2.Settings
                         st.AreBrowserAcceleratorKeysEnabled = bool(debug)
                         st.AreDefaultContextMenusEnabled = bool(debug)
@@ -1478,7 +1485,18 @@ def main():
                     core2.NewWindowRequested += _on_child_new_win
                     cf._on_child_msg = _on_child_msg
                     cf._on_child_new_win = _on_child_new_win
-                    core2.Navigate(f"{server_url.rstrip('/')}/settings#{sec}")
+
+                    def _show_loaded_page(_sender, _args):
+                        core2.NavigationCompleted -= _show_loaded_page
+                        latest_section = direct_settings["section"]
+                        core2.ExecuteScriptAsync(
+                            f"window.SettingsApp?.selectSection({_json.dumps(latest_section)});"
+                        )
+                        cwv.Visible = True
+
+                    core2.NavigationCompleted += _show_loaded_page
+                    cf._show_loaded_page = _show_loaded_page
+                    core2.Navigate(f"{server_url.rstrip('/')}/settings#{direct_settings['section']}")
 
                 def _on_closing(_sender, ev_args):
                     if direct_settings["dirty"] and not direct_settings["force_close"]:

@@ -7,10 +7,16 @@
     <meta http-equiv="Pragma" content="no-cache">
     <meta http-equiv="Expires" content="0">
     <title>Settings - Realtime Subtitle</title>
+    <style>html { background: #000; color-scheme: dark; }</style>
+    <script>
+        try {
+            if (localStorage.getItem('theme') === 'light') document.documentElement.classList.add('light-theme');
+        } catch (_) {}
+    </script>
+    <link rel="stylesheet" href="styles.css">
     <link rel="stylesheet" href="settings.css">
 </head>
 <body>
-    <script>try{if((localStorage.getItem('theme')||'dark')==='dark')document.body.classList.add('dark-theme');}catch(_){}</script>
     <div class="settings-shell">
         <nav class="settings-nav" aria-label="Settings sections">
             <div class="settings-nav-brand">
@@ -123,12 +129,94 @@
                             </div>
                             <input class="text-input text-input-full" id="listenApiKeyInput" type="password" autocomplete="off" spellcheck="false" placeholder="Leave blank to use env key">
                         </div>
+                        <div class="compact-field" id="listenSonioxRegionRow" hidden>
+                            <label class="compact-label" id="listenSonioxRegionLabel" for="listenSonioxRegion">API region</label>
+                            <select class="select-input" id="listenSonioxRegion">
+                                <option value="us">US</option>
+                                <option value="eu">EU</option>
+                                <option value="jp">JP</option>
+                            </select>
+                        </div>
                     </div>
 
                     <div class="info-banner" id="listenLocalStatusBanner" hidden>
                         <span id="listenLocalStatusText"></span>
                     </div>
                 </div>
+
+                <section class="card" id="localInferenceSection" hidden>
+                    <div class="settings-section-label" id="localInferenceLabel">Local models</div>
+                    <div class="form-field">
+                        <span id="localInferenceBackendLabel">Run location</span>
+                        <div id="localInferenceBackend"></div>
+                    </div>
+                    <div id="localRemoteControls" hidden>
+                        <label class="form-field" for="localRemoteServerUrl">
+                            <span id="localRemoteServerUrlLabel">Remote server address</span>
+                            <input id="localRemoteServerUrl" type="url" inputmode="url" spellcheck="false"
+                                   value="ws://127.0.0.1:18775">
+                        </label>
+                        <label class="form-field" for="localRemoteTimeoutSeconds">
+                            <span id="localRemoteTimeoutLabel">Connection timeout (seconds)</span>
+                            <input id="localRemoteTimeoutSeconds" type="number" min="1" max="600" step="1" placeholder="10">
+                        </label>
+                        <div class="local-model-header">
+                            <span class="local-model-status" id="localRemoteStatus">Not tested</span>
+                            <button class="secondary-button" id="localRemoteProbeButton" type="button">Test connection</button>
+                        </div>
+                    </div>
+                    <div id="localNativeControls">
+                        <div class="local-model-card local-models-summary-card">
+                            <div class="local-model-summary-row">
+                                <div class="local-model-summary-text">
+                                    <span class="local-model-summary-role" id="localAsrLabel">Speech recognition</span>
+                                    <strong id="localAsrName">Qwen3-ASR 1.7B</strong>
+                                </div>
+                                <span class="local-model-status" id="localAsrStatus">Checking…</span>
+                            </div>
+                            <div class="local-model-summary-row">
+                                <div class="local-model-summary-text">
+                                    <span class="local-model-summary-role" id="localTranslationLabel">Local translation</span>
+                                    <strong id="localTranslationName">Hy-MT3 1.8B (StreamRevise)</strong>
+                                </div>
+                                <span class="local-model-status" id="localTranslationStatus">Checking…</span>
+                            </div>
+                            <button class="secondary-button local-manage-models-button" id="localManageModelsButton" type="button">Manage local models</button>
+                        </div>
+                        <div class="form-field">
+                            <span id="localAsrDeviceLabel">Qwen decoder device</span>
+                            <div id="localAsrDevice"></div>
+                        </div>
+                        <div class="form-field">
+                            <span id="localEncoderDeviceLabel">Qwen audio encoder device</span>
+                            <div id="localEncoderDevice"></div>
+                        </div>
+                        <div class="form-field">
+                            <span id="localTranslationDeviceLabel">Translation model device</span>
+                            <div id="localTranslationDevice"></div>
+                        </div>
+                    </div>
+                    <label class="form-field range-field" for="localVadSilenceDuration">
+                        <span class="range-field-header">
+                            <span id="localVadSilenceLabel">Pause before a sentence ends</span>
+                            <output id="localVadSilenceValue" for="localVadSilenceDuration">0.8 s</output>
+                        </span>
+                        <span class="range-track" style="--default-frac: 0.25">
+                            <input id="localVadSilenceDuration" type="range" min="0.4" max="2" step="0.1" value="0.8" data-default="0.8">
+                            <span class="range-default-mark" id="localVadSilenceDefaultMark" aria-hidden="true"></span>
+                        </span>
+                    </label>
+                    <label class="form-field range-field" for="localMaxUpdateInterval">
+                        <span class="range-field-header">
+                            <span id="localMaxUpdateIntervalLabel">Subtitle refresh during nonstop speech</span>
+                            <output id="localMaxUpdateIntervalValue" for="localMaxUpdateInterval">4.0 s</output>
+                        </span>
+                        <span class="range-track" style="--default-frac: 0.428571">
+                            <input id="localMaxUpdateInterval" type="range" min="1" max="8" step="0.5" value="4" data-default="4">
+                            <span class="range-default-mark" id="localMaxUpdateIntervalDefaultMark" aria-hidden="true"></span>
+                        </span>
+                    </label>
+                </section>
 
                 <!-- Languages & Translation (2-column compact grid) -->
                 <div class="card">
@@ -511,6 +599,18 @@
                             </select>
                         </div>
                     </div>
+                    <div class="compact-field">
+                        <span class="compact-label" id="outputTranscriptFolderLabel">Save folder</span>
+                        <p class="field-hint" id="outputTranscriptFolder"></p>
+                        <div class="settings-inline-actions" id="outputTranscriptFolderActions" hidden>
+                            <button class="btn btn-secondary btn-sm" id="outputTranscriptChangeFolder" type="button">Change</button>
+                            <button class="btn btn-secondary btn-sm" id="outputTranscriptOpenFolder" type="button">Open folder</button>
+                        </div>
+                    </div>
+                </div>
+                <div class="card" id="outputLearningCard" hidden>
+                    <div class="card-title" id="outputLearningTitle">Language learning</div>
+                    <div class="compact-2col" id="outputLearningLanguages"></div>
                 </div>
             </section>
 
@@ -543,6 +643,34 @@
                             </div>
                             <div class="choice-card-desc" id="accountModeDirectDesc">Connect directly with your own API keys</div>
                         </button>
+                    </div>
+                </div>
+
+                <div class="card" id="accountHostedCard" hidden>
+                    <div class="card-title" id="accountHostedTitle">Account</div>
+                    <p class="field-hint" id="accountServerHint"></p>
+                    <p class="field-hint" id="accountIdentityHint"></p>
+                    <p class="field-hint" id="accountBalanceHint"></p>
+                    <div id="accountFreePools"></div>
+                    <div id="accountSubscriptionPools"></div>
+                    <div id="accountLlmSubscriptionPools"></div>
+                    <p class="field-hint" id="purchaseCreditsHint" hidden>
+                        <a id="purchaseCreditsLink" target="_blank" rel="noopener noreferrer"></a>
+                    </p>
+                    <div class="compact-field" id="accountRedeemRow">
+                        <label class="compact-label" id="accountRedeemLabel" for="redeemInput">Redeem code</label>
+                        <div class="settings-inline-actions">
+                            <input class="text-input" id="redeemInput" type="text" autocomplete="off" spellcheck="false">
+                            <button class="btn btn-secondary btn-sm" id="redeemPasteButton" type="button">Paste</button>
+                            <button class="btn btn-secondary btn-sm" id="redeemButton" type="button">Redeem</button>
+                        </div>
+                        <p class="field-hint" id="firstRedeemBonusHint" hidden></p>
+                    </div>
+                    <div class="settings-inline-actions">
+                        <button class="btn btn-secondary btn-sm" id="copyInviteButton" type="button">Copy invite link</button>
+                        <button class="btn btn-secondary btn-sm" id="openUserWebButton" type="button">Open user web</button>
+                        <button class="btn btn-secondary btn-sm" id="reLoginButton" type="button">Re-verify</button>
+                        <button class="btn btn-secondary btn-sm" id="logoutButton" type="button">Log out</button>
                     </div>
                 </div>
 
@@ -650,6 +778,12 @@
     <script src="js/language-ui.js"></script>
     <script src="js/settings-store.js"></script>
     <script src="js/settings-policy.js"></script>
+    <script src="js/hosted.js"></script>
+    <script src="js/hosted-balance.js"></script>
+    <script src="js/hosted-account.js"></script>
+    <script src="js/settings-panel.js"></script>
+    <script src="js/local-model-dialog.js"></script>
+    <script src="js/learning-languages.js"></script>
     <script src="js/settings-page.js"></script>
 </body>
 </html>

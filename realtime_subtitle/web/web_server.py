@@ -3270,6 +3270,14 @@ class WebServer:
                 logger.warning("Failed to open native settings window: %s", error)
         return web.json_response({"status": "ok", "opened": False, "section": section, "url": f"/settings#{section}"})
 
+    async def settings_open_login_handler(self, request):
+        if LOCK_MANUAL_CONTROLS or not self._is_loopback_request(request):
+            return web.json_response({"status": "error", "message": "forbidden"}, status=403)
+        if not config.RELAY_AVAILABLE or getattr(self, "offline_mode", False):
+            return web.json_response({"status": "error", "message": "Hosted mode unavailable"}, status=409)
+        await self.broadcast_to_clients({"type": "settings_open_login"})
+        return web.json_response({"status": "ok"})
+
     async def speak_config_get_handler(self, request):
         if getattr(self, "speak_session", None) is None:
             return web.json_response({"status": "error", "message": "Speak session unavailable"}, status=503)
@@ -4472,7 +4480,7 @@ class WebServer:
 
     async def settings_page_handler(self, request):
         """Serve the dedicated desktop Settings window HTML (loopback only)."""
-        if not self._is_loopback_request(request):
+        if LOCK_MANUAL_CONTROLS or not self._is_loopback_request(request):
             raise web.HTTPFound("/")
         settings_path = get_resource_path(os.path.join('static', 'settings.html'))
         with open(settings_path, 'r', encoding='utf-8') as f:
@@ -4512,6 +4520,9 @@ class WebServer:
                 "server_official_url": config.SUBTITLE_SERVER_URL,
                 "lock_manual_controls": bool(LOCK_MANUAL_CONTROLS),
                 "is_remote_client": not self._is_loopback_request(request),
+                "settings_window_available": bool(
+                    self._is_loopback_request(request) and callable(getattr(self, "open_settings_callback", None))
+                ),
             }
             boot_script = (
                 "<script>"
@@ -4580,6 +4591,7 @@ class WebServer:
         app.router.add_get('/', self.index_handler)
         app.router.add_get('/settings', self.settings_page_handler)
         app.router.add_post('/open-settings', self.open_settings_handler)
+        app.router.add_post('/settings/open-login', self.settings_open_login_handler)
         app.router.add_get('/ws', self.websocket_handler)
         app.router.add_get('/health', self.health_handler)
         app.router.add_get('/local-store', self.local_store_get_handler)

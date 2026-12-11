@@ -81,10 +81,8 @@ it.each([
         dialogButtons[0].click();
 
         await vi.waitFor(() => {
-            expect(page.document.getElementById('settingsPanel').hidden).toBe(false);
+            expect(page.openedSettings()).toContain('listen');
         });
-        const selected = page.document.querySelector('input[name="provider"]:checked');
-        expect(selected && selected.value).toBe('soniox');
         expect(setupBodies.at(-1)).toMatchObject({
             provider: 'soniox', mode: 'direct', start_paused: true,
         });

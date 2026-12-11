@@ -4,16 +4,14 @@ function pathOf(url) {
     return new URL(String(url), 'http://localhost/').pathname;
 }
 
-function selectRadio(page, name, value) {
-    const radio = page.document.querySelector(`input[name="${name}"][value="${value}"]`);
-    radio.checked = true;
-    radio.dispatchEvent(new page.window.Event('change', { bubbles: true }));
-    return radio;
+function selectOption(page, id, value) {
+    page.document.querySelector(`#${id} [data-val="${value}"]`).click();
 }
 
 describe('full-page settings save orchestration', () => {
     it('saves a trimmed Gemini key in direct mode', async () => {
         const page = await createPageHarness({
+            page: 'settings',
             uiConfig: {
                 provider: 'soniox',
                 env_key_present: { soniox: false, gemini: false },
@@ -22,12 +20,14 @@ describe('full-page settings save orchestration', () => {
                 setup_required: false,
             },
         });
+        const close = vi.spyOn(page.window, 'close').mockImplementation(() => {});
         try {
-            page.document.getElementById('settingsButton').click();
-            selectRadio(page, 'provider', 'gemini');
-            page.document.getElementById('apiKeyInput').value = '  gemini-key  ';
+            selectOption(page, 'listenProviderSeg', 'gemini');
+            const keyInput = page.document.getElementById('listenApiKeyInput');
+            keyInput.value = '  gemini-key  ';
+            keyInput.dispatchEvent(new page.window.Event('input'));
             const beforeSave = page.fetchCalls.length;
-            page.document.getElementById('settingsSaveButton').click();
+            page.document.getElementById('unsavedConfirmBtn').click();
             await page.flush(12);
 
             const setupCall = page.fetchCalls.slice(beforeSave).find(([url]) => pathOf(url) === '/setup');
@@ -35,15 +35,15 @@ describe('full-page settings save orchestration', () => {
                 provider: 'gemini',
                 mode: 'direct',
                 api_key: 'gemini-key',
-                sleep_on_silence: true,
             });
             const provider = JSON.parse(page.window.localStorage.getItem('providerSettings.v1'));
             expect(provider).toMatchObject({
                 providerOverride: 'gemini',
                 keys: { gemini: 'gemini-key' },
             });
-            expect(page.document.getElementById('settingsPanel').hidden).toBe(true);
+            expect(close).toHaveBeenCalledOnce();
         } finally {
+            close.mockRestore();
             page.close();
         }
     });
@@ -51,6 +51,7 @@ describe('full-page settings save orchestration', () => {
     it('keeps direct settings open when neither override nor env key exists', async () => {
         const initialProvider = { providerOverride: null, keys: {} };
         const page = await createPageHarness({
+            page: 'settings',
             uiConfig: {
                 provider: 'soniox',
                 env_key_present: { soniox: false, gemini: false },
@@ -62,21 +63,21 @@ describe('full-page settings save orchestration', () => {
                 'providerSettings.v1': JSON.stringify(initialProvider),
             },
         });
+        const close = vi.spyOn(page.window, 'close').mockImplementation(() => {});
         try {
-            page.document.getElementById('settingsButton').click();
+            selectOption(page, 'listenProviderSeg', 'gemini');
             const beforeSave = page.fetchCalls.length;
-            page.document.getElementById('settingsSaveButton').click();
+            page.document.getElementById('unsavedConfirmBtn').click();
             await page.flush(12);
 
             expect(page.fetchCalls.slice(beforeSave).some(([url]) => pathOf(url) === '/setup')).toBe(false);
-            expect(page.document.getElementById('settingsPanel').hidden).toBe(false);
-            expect(page.document.getElementById('settingsError').textContent)
+            expect(close).not.toHaveBeenCalled();
+            expect(page.document.getElementById('settingsPageToast').textContent)
                 .toBe('Please enter an API key.');
             expect(JSON.parse(page.window.localStorage.getItem('providerSettings.v1')))
                 .toEqual(initialProvider);
-            expect(JSON.parse(page.window.localStorage.getItem('subtitleServer.v1')))
-                .toMatchObject({ mode: 'direct', modeChosen: true });
         } finally {
+            close.mockRestore();
             page.close();
         }
     });
@@ -93,25 +94,25 @@ describe('full-page settings save orchestration', () => {
             setup_required: false,
         };
         const page = await createPageHarness({
+            page: 'settings',
             initialUiConfig: hostedConfig,
             uiConfig: hostedConfig,
             localStorage: {
                 'subtitleServer.v1': JSON.stringify({ mode: 'direct', modeChosen: true }),
             },
         });
+        const close = vi.spyOn(page.window, 'close').mockImplementation(() => {});
         try {
-            page.document.getElementById('settingsButton').click();
-            selectRadio(page, 'connmode', 'relay');
+            selectOption(page, 'accountModeSeg', 'relay');
             const beforeSave = page.fetchCalls.length;
-            page.document.getElementById('settingsSaveButton').click();
+            page.document.getElementById('unsavedConfirmBtn').click();
             await page.flush(12);
 
             expect(page.fetchCalls.slice(beforeSave).some(([url]) => pathOf(url) === '/setup')).toBe(false);
-            expect(JSON.parse(page.window.localStorage.getItem('subtitleServer.v1')))
-                .toMatchObject({ mode: 'relay', modeChosen: true });
-            expect(page.document.getElementById('settingsPanel').hidden).toBe(true);
-            expect(page.document.getElementById('loginPanel').hidden).toBe(false);
+            expect(page.fetchCalls.slice(beforeSave).some(([url]) => pathOf(url) === '/settings/open-login')).toBe(true);
+            expect(close).toHaveBeenCalledOnce();
         } finally {
+            close.mockRestore();
             page.close();
         }
     });
@@ -126,6 +127,7 @@ describe('full-page settings save orchestration', () => {
             setup_required: false,
         };
         const page = await createPageHarness({
+            page: 'settings',
             initialUiConfig: hostedConfig,
             uiConfig: hostedConfig,
             localStorage: {
@@ -137,11 +139,11 @@ describe('full-page settings save orchestration', () => {
                 }),
             },
         });
+        const close = vi.spyOn(page.window, 'close').mockImplementation(() => {});
         try {
-            page.document.getElementById('settingsButton').click();
-            selectRadio(page, 'provider', 'gemini');
+            selectOption(page, 'listenProviderSeg', 'gemini');
             const beforeSave = page.fetchCalls.length;
-            page.document.getElementById('settingsSaveButton').click();
+            page.document.getElementById('unsavedConfirmBtn').click();
             await page.flush(12);
 
             const setupCall = page.fetchCalls.slice(beforeSave).find(([url]) => pathOf(url) === '/setup');
@@ -149,12 +151,12 @@ describe('full-page settings save orchestration', () => {
                 provider: 'gemini',
                 mode: 'relay',
                 token: 'relay-token',
-                sleep_on_silence: true,
             });
             const provider = JSON.parse(page.window.localStorage.getItem('providerSettings.v1'));
             expect(provider.providerOverride).toBe('gemini');
-            expect(page.document.getElementById('settingsPanel').hidden).toBe(true);
+            expect(close).toHaveBeenCalledOnce();
         } finally {
+            close.mockRestore();
             page.close();
         }
     });

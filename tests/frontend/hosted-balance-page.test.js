@@ -105,8 +105,7 @@ describe('full-page hosted balance wiring', () => {
             ))).toBe(true);
 
             page.document.getElementById('balanceOpenSettingsButton').click();
-            expect(page.document.getElementById('settingsPanel').hidden).toBe(false);
-            expect(page.document.getElementById('settingsOverlay').hidden).toBe(false);
+            expect(page.openedSettings()).toContain('account');
 
             await page.emitFrame({ type: 'session_connected' });
             await page.emitFrame({ type: 'llm_cost', credits: 1.25 });

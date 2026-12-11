@@ -103,7 +103,7 @@ describe('hosted notification flows', () => {
             const toast = page.document.getElementById('toast');
             expect(toast.textContent).toContain('Insufficient balance');
             expect(toast.querySelector('.toast').classList.contains('error')).toBe(false);
-            expect(page.document.getElementById('settingsOverlay').hidden).toBe(true);
+            expect(page.openedSettings()).toEqual([]);
 
             await new Promise((resolve) => setTimeout(resolve, 550));
             await page.flush(4);
@@ -164,7 +164,7 @@ describe('hosted notification flows', () => {
             const toast = page.document.getElementById('toast');
             expect(toast.textContent).toContain('speech model has insufficient quota');
             expect(toast.querySelector('.toast').classList.contains('error')).toBe(true);
-            expect(page.document.getElementById('settingsOverlay').hidden).toBe(true);
+            expect(page.openedSettings()).toEqual([]);
         } finally {
             page.close();
         }
@@ -526,7 +526,7 @@ describe('hosted notification flows', () => {
                 '_blank',
                 'noopener,noreferrer',
             );
-            expect(page.document.getElementById('settingsPanel').hidden).toBe(true);
+            expect(page.openedSettings()).toEqual([]);
         } finally {
             page.close();
         }

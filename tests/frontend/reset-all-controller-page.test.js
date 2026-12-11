@@ -1,8 +1,8 @@
 const { createPageHarness } = require('./helpers/page-harness');
 
 describe('full-page reset-all controller wiring', () => {
-    it('confirms, clears browser state, requests shutdown, and renders the browser fallback', async () => {
-        const page = await createPageHarness();
+    it('confirms, clears browser state, requests shutdown, and closes standalone settings', async () => {
+        const page = await createPageHarness({ page: 'settings' });
         const realWindowClose = page.window.close.bind(page.window);
         const closeSpy = vi.fn();
         page.window.close = closeSpy;
@@ -10,13 +10,9 @@ describe('full-page reset-all controller wiring', () => {
             page.window.localStorage.setItem('reset-test', 'local');
             page.window.sessionStorage.setItem('reset-test', 'session');
 
-            page.document.getElementById('settingsButton').click();
-            page.document.getElementById('resetAllButton').click();
-            expect(page.document.getElementById('confirmDialog').hidden).toBe(false);
-            expect(page.document.getElementById('confirmMessage').textContent)
-                .toContain('clear all settings');
-
-            page.document.getElementById('confirmOkButton').click();
+            const confirm = vi.spyOn(page.window, 'confirm').mockReturnValue(true);
+            page.document.getElementById('aboutResetBtn').click();
+            expect(confirm).toHaveBeenCalledWith(expect.stringContaining('clear all settings'));
             await page.flush(12);
 
             expect(page.window.localStorage.getItem('reset-test')).toBeNull();
@@ -26,8 +22,6 @@ describe('full-page reset-all controller wiring', () => {
                 && options.method === 'POST'
             ))).toBe(true);
             expect(closeSpy).toHaveBeenCalledOnce();
-            expect(page.document.body.textContent)
-                .toContain('Settings cleared. You can close this window.');
         } finally {
             page.window.close = realWindowClose;
             page.close();

@@ -1,36 +1,12 @@
 const { createPageHarness } = require('./helpers/page-harness');
 
 describe('full-page settings and controls smoke', () => {
-    it('opens settings, operates a picker, closes, and toggles appearance controls', async () => {
+    it('opens standalone settings and uses the main window controls', async () => {
         const page = await createPageHarness({ autoRestartEnabled: false });
         try {
-            const settingsPanel = page.document.getElementById('settingsPanel');
             page.document.getElementById('settingsButton').click();
-            await page.flush(2);
-            expect(settingsPanel.hidden).toBe(false);
-            expect(page.document.getElementById('settingsOverlay').hidden).toBe(false);
-            const oscSection = page.document.getElementById('oscSettingsSection');
-            expect(oscSection).not.toBeNull();
-            expect(oscSection.contains(
-                page.document.getElementById('oscSensitiveFilterSettingField'),
-            )).toBe(true);
-            expect(oscSection.contains(
-                page.document.getElementById('oscSensitiveFilterNoticeSettingField'),
-            )).toBe(true);
-            expect(page.document.getElementById('runtimeControlsSection').contains(
-                page.document.getElementById('oscSensitiveFilterSettingField'),
-            )).toBe(false);
-
-            const autoRestartSwitch = page.document.querySelector('#autoRestartPicker .settings-switch');
-            expect(autoRestartSwitch).not.toBeNull();
-            expect(autoRestartSwitch.getAttribute('aria-checked')).toBe('false');
-            page.document.getElementById('autoRestartSettingLabel').click();
-            expect(autoRestartSwitch.getAttribute('aria-checked')).toBe('true');
-            autoRestartSwitch.click();
-            expect(autoRestartSwitch.getAttribute('aria-checked')).toBe('false');
-
-            page.document.getElementById('settingsCancelButton').click();
-            expect(settingsPanel.hidden).toBe(true);
+            expect(page.openedSettings()).toEqual(['listen']);
+            expect(page.document.getElementById('settingsPanel')).toBeNull();
 
             const translationButton = page.document.getElementById('translationLangButton');
             translationButton.click();

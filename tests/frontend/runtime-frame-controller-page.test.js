@@ -51,7 +51,7 @@ describe('full-page runtime frame controller wiring', () => {
 
             action.click();
             await page.flush(2);
-            expect(page.document.getElementById('settingsPanel').hidden).toBe(false);
+            expect(page.openedSettings()).toContain('listen');
         } finally {
             page.close();
         }

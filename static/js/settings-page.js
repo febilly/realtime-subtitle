@@ -31,6 +31,96 @@
     let baseline = null;
     let draft = null;
     let saving = false;
+    const settingsStore = SettingsStore.create({
+        storage: localStorage,
+        getRelayServerUrl: () => state.uiConfig?.server_url || window.__INITIAL_UI_CONFIG__?.server_url || '',
+    });
+    const settingsUi = SettingsUI.create({ document, window, storage: localStorage });
+    const localModelDialog = LocalModelDialog.create({
+        document,
+        fetch,
+        t,
+        showToast,
+        showConfirm: (message) => Promise.resolve(window.confirm(message)),
+        onModelsChanged: async ({ config } = {}) => {
+            if (config?.translation_model) {
+                const settings = settingsStore.loadProviderSettings();
+                settings.localConfig = { ...settings.localConfig, translation_model: config.translation_model };
+                settingsStore.saveProviderSettings(settings);
+            }
+            await loadLocalConfig();
+        },
+    });
+    const localInference = SettingsPanel.create({
+        document,
+        fetch,
+        t,
+        buildCustomSelect: settingsUi.buildCustomSelect,
+        loadProviderSettings: () => ({ ...settingsStore.loadProviderSettings(), providerOverride: 'local' }),
+        getState: () => ({ offlineMode: !!state.uiConfig?.offline_mode }),
+        actions: {
+            openLocalModelManager: localModelDialog.openManager,
+            onLocalDraftChange: () => {
+                if (!draft) return;
+                draft.listen.local_config = localInference.getDraft().localConfig;
+                syncDirtyState();
+            },
+        },
+        elements: Object.fromEntries([
+            'localInferenceBackend', 'localNativeControls', 'localRemoteControls',
+            'localRemoteServerUrl', 'localRemoteTimeoutSeconds', 'localRemoteStatus', 'localRemoteProbeButton',
+            'localAsrName', 'localAsrStatus', 'localTranslationName', 'localTranslationStatus',
+            'localAsrDevice', 'localEncoderDevice', 'localTranslationDevice', 'localManageModelsButton',
+            'localVadSilenceDuration', 'localVadSilenceValue', 'localVadSilenceDefaultMark',
+            'localMaxUpdateInterval', 'localMaxUpdateIntervalValue', 'localMaxUpdateIntervalDefaultMark',
+        ].map((id) => [id, $(id)])),
+    });
+    const learningLanguages = LearningLanguages.create({ storage: localStorage, getUiLanguage: () => I18N.lang });
+    const hostedBalance = HostedBalance.create({
+        t,
+        getRuntimeState: () => ({
+            connectionMode: state.uiConfig?.mode,
+            hasToken: !!settingsStore.loadServerSettings().token,
+            backendLoggedIn: !!state.uiConfig?.logged_in,
+            translationProvider: state.uiConfig?.provider,
+        }),
+        onAccountSectionChanged: () => hostedAccount.updateSection(),
+        onAccountBalanceChanged: () => hostedAccount.updateBalance(),
+    });
+    const hostedAccount = HostedAccount.create({
+        t,
+        getRuntimeState: () => ({
+            backendLoggedIn: !!state.uiConfig?.logged_in,
+            relayServerUrl: state.uiConfig?.server_url,
+            creditsPurchaseUrl: state.uiConfig?.credits_purchase_url,
+        }),
+        loadServerSettings: settingsStore.loadServerSettings,
+        saveServerSettings: settingsStore.saveServerSettings,
+        balance: hostedBalance,
+        actions: {
+            showToast,
+            setBackendLoggedIn: (value) => { state.uiConfig.logged_in = value; },
+            openLogin: () => { void openHostedLogin(); },
+        },
+        elements: {
+            serverHint: $('accountServerHint'),
+            identityHint: $('accountIdentityHint'),
+            purchaseHint: $('purchaseCreditsHint'),
+            purchaseLink: $('purchaseCreditsLink'),
+            firstBonusHint: $('firstRedeemBonusHint'),
+            balanceHint: $('accountBalanceHint'),
+            freePools: $('accountFreePools'),
+            subscriptionPools: $('accountSubscriptionPools'),
+            llmSubscriptionPools: $('accountLlmSubscriptionPools'),
+            redeemButton: $('redeemButton'),
+            redeemInput: $('redeemInput'),
+            redeemPasteButton: $('redeemPasteButton'),
+            reLoginButton: $('reLoginButton'),
+            logoutButton: $('logoutButton'),
+            copyInviteButton: $('copyInviteButton'),
+            openUserWebButton: $('openUserWebButton'),
+        },
+    });
 
     const langCatalog = typeof LanguageCatalog !== 'undefined' ? LanguageCatalog.create() : null;
     const speakLangList = langCatalog
@@ -60,6 +150,11 @@
 
     function postHostMessage(msg) {
         try {
+            const api = window.pywebview?.api;
+            if (typeof api?.settings_message === 'function') {
+                void api.settings_message(msg);
+                return true;
+            }
             if (window.chrome && window.chrome.webview && typeof window.chrome.webview.postMessage === 'function') {
                 window.chrome.webview.postMessage(String(msg));
                 return true;
@@ -94,8 +189,19 @@
         return data;
     }
 
+    async function openHostedLogin() {
+        try {
+            await apiJson('/settings/open-login', { method: 'POST' });
+            discardChanges();
+            closeWindowNow();
+        } catch (error) {
+            showToast(error.message, true);
+        }
+    }
+
     function applyThemeVisual(theme) {
-        const dark = (theme || 'dark') === 'dark';
+        const dark = theme !== 'light';
+        document.documentElement.classList.toggle('light-theme', !dark);
         document.body.classList.toggle('dark-theme', dark);
         setSegActive('outputThemeSeg', theme || 'dark');
         postHostMessage(dark ? 'theme:dark' : 'theme:light');
@@ -205,7 +311,10 @@
                 window: normalizeWindowRef(audio.window),
                 provider,
                 model: currentModel,
-                api_key: '',
+                soniox_region: SettingsPolicy.normalizeSonioxRegion(cfg.soniox_region) || 'us',
+                api_key: cfg.mode === 'relay' || provider === 'local'
+                    ? '' : (settingsStore.loadProviderSettings().keys[provider] || ''),
+                local_config: baseline?.listen.local_config || null,
                 target_lang: cfg.translation_target_lang || 'zh',
                 translation_mode: cfg.translation_ui_mode || 'hybrid',
                 speaker_labels: !cfg.hide_speaker_labels,
@@ -254,6 +363,7 @@
             account: {
                 mode: cfg.mode || 'direct',
             },
+            learning: { ...learningLanguages.getEnabledMap(), ...state.learning },
             packs: {
                 vrchat: !!state.packs.vrchat,
                 learning: !!state.packs.learning,
@@ -279,12 +389,14 @@
     function discardChanges() {
         if (!baseline) return;
         draft = deepClone(baseline);
+        if (draft.listen.local_config) localInference.resetLocalDraft(draft.listen.local_config);
         renderAllSections();
         syncDirtyState();
     }
 
     function setSavingUi(isSaving) {
         saving = !!isSaving;
+        document.querySelector('.settings-shell').inert = saving;
         ['unsavedDiscardBtn', 'unsavedConfirmBtn', 'unsavedCloseBackBtn', 'unsavedCloseDiscardBtn', 'unsavedCloseSaveBtn'].forEach((id) => {
             const btn = $(id);
             if (btn) btn.disabled = saving;
@@ -301,6 +413,43 @@
         const errors = [];
         const b = baseline;
         const d = draft;
+        const setupChanged = (
+            d.listen.provider !== b.listen.provider
+            || d.listen.model !== b.listen.model
+            || (d.listen.provider === 'soniox' && d.listen.soniox_region !== b.listen.soniox_region)
+            || d.listen.api_key.trim() !== b.listen.api_key.trim()
+            || d.account.mode !== b.account.mode
+            || JSON.stringify(d.listen.local_config) !== JSON.stringify(b.listen.local_config)
+        );
+        if (setupChanged && d.account.mode === 'relay' && !settingsStore.loadServerSettings().token) {
+            setSavingUi(false);
+            await openHostedLogin();
+            return false;
+        }
+        if (d.listen.provider === 'local' && (setupChanged || d.listen.translation_mode !== b.listen.translation_mode)
+            && d.listen.local_config?.backend !== 'remote') {
+            const llmAvailable = !!state.uiConfig?.llm_refine_available;
+            const result = await localModelDialog.confirmLocalProvider({
+                llmAvailable,
+                needsTranslation: LocalModelDialog.needsMachineTranslation({
+                    uiTranslationMode: 'one_way',
+                    translationUiMode: d.listen.translation_mode,
+                    llmAvailable,
+                }),
+                modelId: d.listen.local_config?.translation_model,
+                allowRemote: !state.uiConfig?.offline_mode,
+                initialServerUrl: d.listen.local_config?.server_url,
+            });
+            if (!result.ok) {
+                setSavingUi(false);
+                return false;
+            }
+            if (result.remoteServerUrl) {
+                localInference.applyRemoteServerSelection(result);
+                d.listen.local_config = localInference.getDraft().localConfig;
+            }
+            if (result.skippedTranslation) d.listen.translation_mode = llmAvailable ? 'accurate' : 'off';
+        }
 
         const runStep = async (fn) => {
             try {
@@ -370,46 +519,88 @@
         }
 
         // 4. Listen provider / model / api key / account mode
-        const setupChanged = (
-            d.listen.provider !== b.listen.provider
-            || d.listen.model !== b.listen.model
-            || d.listen.api_key.trim() !== b.listen.api_key.trim()
-            || d.account.mode !== b.account.mode
-        );
-        if (setupChanged) {
+        if (setupChanged || JSON.stringify(d.listen.local_config) !== JSON.stringify(b.listen.local_config)) {
             await runStep(async () => {
-                const apiKey = d.listen.api_key.trim();
-                await apiJson('/setup', {
+                const provider = d.listen.provider;
+                const saved = settingsStore.loadProviderSettings();
+                const account = settingsStore.loadServerSettings();
+                const apiKey = provider === 'local' ? '' : d.listen.api_key.trim();
+                if (d.account.mode === 'direct' && provider !== 'local' && !apiKey
+                    && !state.uiConfig?.env_key_present?.[provider]) {
+                    throw new Error(t('api_key_required'));
+                }
+                const result = await apiJson('/setup', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({
-                        provider: d.listen.provider,
-                        api_key: apiKey || null,
-                        use_env: !apiKey,
-                        model: d.listen.model || undefined,
+                    body: JSON.stringify(SettingsPolicy.buildSetupBody(provider, apiKey, {
+                        region: state.uiConfig?.soniox_custom_url ? null : d.listen.soniox_region,
+                        model: d.listen.model || null,
                         mode: d.account.mode,
-                    }),
+                        token: account.token,
+                        localConfig: d.listen.local_config || saved.localConfig,
+                    })),
                 });
-                d.listen.api_key = '';
+                if (result.setup_required) throw new Error(t('setup_required_hint'));
+                if (!state.uiConfig?.offline_mode) {
+                    const models = { ...saved.models };
+                    if (d.listen.model && d.listen.model !== SettingsPolicy.latestProviderModel(state.uiConfig?.provider_models, provider)) {
+                        models[provider] = d.listen.model;
+                    } else {
+                        delete models[provider];
+                    }
+                    if (d.account.mode === 'direct' && provider !== 'local') {
+                        if (apiKey) saved.keys[provider] = apiKey;
+                        else delete saved.keys[provider];
+                    }
+                    if (provider === 'soniox') saved.sonioxRegion = d.listen.soniox_region;
+                    if (provider === 'local') saved.localConfig = d.listen.local_config || saved.localConfig;
+                    settingsStore.saveProviderSettings({ ...saved, providerOverride: provider, models });
+                    settingsStore.saveServerSettings({ ...account, mode: d.account.mode, modeChosen: true });
+                }
+                b.listen.provider = provider;
+                b.listen.model = d.listen.model;
+                b.listen.soniox_region = d.listen.soniox_region;
+                b.listen.local_config = deepClone(d.listen.local_config);
+                b.account.mode = d.account.mode;
+                d.listen.api_key = d.account.mode === 'direct' ? apiKey : '';
+                b.listen.api_key = d.listen.api_key;
+            });
+        }
+
+        if (JSON.stringify(d.learning) !== JSON.stringify(b.learning)) {
+            await runStep(async () => {
+                await apiJson('/learning-languages', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ languages: d.learning }),
+                });
+                localStorage.setItem(LearningLanguages.STORAGE_KEY, JSON.stringify(d.learning));
             });
         }
 
         // 5. Listen target language & display options
         if (d.listen.target_lang !== b.listen.target_lang) {
-            await runStep(() => apiJson('/translation-lang', {
+            await runStep(() => apiJson('/restart', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ target_lang: d.listen.target_lang }),
+                body: JSON.stringify({ target_lang: d.listen.target_lang, auto: true }),
             }));
         }
         if (d.listen.translation_mode !== b.listen.translation_mode) {
             await runStep(async () => {
-                await apiJson('/translation-mode', {
+                const result = await apiJson('/translation-mode', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ mode: d.listen.translation_mode }),
                 });
-                localStorage.setItem('translationUiMode', d.listen.translation_mode);
+                settingsStore.saveTranslationUiMode(result.mode || d.listen.translation_mode);
+                if (result.needs_restart) {
+                    await apiJson('/restart', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ auto: true }),
+                    });
+                }
             });
         }
         if (d.listen.speaker_labels !== b.listen.speaker_labels) {
@@ -549,14 +740,23 @@
             }));
         }
         if (d.output.transcript_auto_save !== b.output.transcript_auto_save || d.output.transcript_format !== b.output.transcript_format) {
-            await runStep(() => apiJson('/transcript/settings', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    auto_save: d.output.transcript_auto_save,
+            await runStep(async () => {
+                await apiJson('/transcript/settings', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        auto_save: d.output.transcript_auto_save,
+                        format: d.output.transcript_format,
+                    }),
+                });
+                let directory = '';
+                try { directory = JSON.parse(localStorage.getItem('transcriptSettings.v1'))?.directory || ''; } catch (_) {}
+                localStorage.setItem('transcriptSettings.v1', JSON.stringify({
+                    autoSave: d.output.transcript_auto_save,
                     format: d.output.transcript_format,
-                }),
-            }));
+                    directory,
+                }));
+            });
         }
 
         setSavingUi(false);
@@ -591,6 +791,7 @@
     }
 
     function requestClose() {
+        if (saving) return;
         if (!isDirty()) {
             closeWindowNow();
             return;
@@ -613,6 +814,9 @@
         document.querySelectorAll('.settings-page').forEach((page) => {
             page.classList.toggle('active', page.dataset.page === target);
         });
+        if (target === 'account' && hostedAccount.isSignedIn()) {
+            void hostedBalance.fetchBalance({ force: true });
+        }
     }
 
     function applyStaticI18n() {
@@ -637,6 +841,7 @@
             listenLocalDesc: 'listen_engine_local_desc',
             listenModelSelectLabel: 'provider_model',
             listenApiKeyLabel: 'api_key',
+            listenSonioxRegionLabel: 'soniox_region',
             listenLangCardTitle: 'settings_card_translation_flow',
             listenTargetLangLabel: 'target_language',
             listenTranslationModeLabel: 'translation_mode_setting',
@@ -714,9 +919,21 @@
             outputTranscriptCardTitle: 'transcript_settings_section',
             outputTranscriptAutoSaveLabel: 'transcript_auto_save',
             outputTranscriptFormatLabel: 'transcript_format',
+            outputTranscriptFolderLabel: 'transcript_folder',
+            outputTranscriptChangeFolder: 'transcript_change_folder',
+            outputTranscriptOpenFolder: 'transcript_open_folder',
+            outputLearningTitle: 'learning_settings_section',
 
             accountPageTitle: 'settings_nav_account',
             accountPageDesc: 'settings_account_desc',
+            accountHostedTitle: 'account',
+            accountRedeemLabel: 'account_redeem_label',
+            redeemButton: 'account_redeem',
+            redeemPasteButton: 'login_paste',
+            copyInviteButton: 'account_invite_copy',
+            openUserWebButton: 'account_open_web',
+            reLoginButton: 'account_relogin',
+            logoutButton: 'account_logout',
             accountConnCardTitle: 'conn_mode',
             accountModeRelayTitle: 'conn_mode_relay',
             accountModeRelayDesc: 'conn_mode_relay_desc',
@@ -864,8 +1081,15 @@
 
         const isRelay = draft.account.mode === 'relay';
         const showApiKey = !isRelay && provider !== 'local';
+        const showRegion = provider === 'soniox' && !cfg.soniox_custom_url;
+        $('listenProviderSeg').querySelectorAll('button').forEach((button) => {
+            button.disabled = !!cfg.offline_mode;
+        });
         $('listenApiKeyRow').hidden = !showApiKey;
+        $('listenSonioxRegionRow').hidden = !showRegion;
+        $('listenSonioxRegion').value = dl.soniox_region;
         $('listenLocalStatusBanner').hidden = provider !== 'local';
+        $('localInferenceSection').hidden = provider !== 'local';
         if (provider === 'local') {
             const env = state.speak?.env || {};
             $('listenLocalStatusText').textContent = `${t('local_asr_label')}: ${env.local_asr_ready ? '✓' : '✗'} · ${t('local_translation_label')}: ${env.local_mt_ready ? '✓' : '✗'}`;
@@ -891,7 +1115,7 @@
         const modelOptions = modelInfo && Array.isArray(modelInfo.options) ? modelInfo.options : [];
         const showModel = modelOptions.length > 0;
         $('listenModelRow').hidden = !showModel;
-        $('listenCloudSubfields').hidden = !showModel && !showApiKey;
+        $('listenCloudSubfields').hidden = !showModel && !showApiKey && !showRegion;
         if (showModel) {
             const selectedModel = modelOptions.some((m) => m.id === dl.model)
                 ? dl.model
@@ -914,7 +1138,13 @@
             },
         });
 
-        $('listenTranslationModeSelect').value = dl.translation_mode || 'hybrid';
+        const translationMode = $('listenTranslationModeSelect');
+        for (const option of translationMode.options) {
+            option.hidden = !!cfg.offline_mode && option.value !== 'off'
+                && !(option.value === 'fast' && cfg.offline_models?.translation);
+            option.disabled = option.hidden;
+        }
+        translationMode.value = dl.translation_mode || 'hybrid';
         $('listenSpeakerLabelsToggle').checked = !!dl.speaker_labels;
         setSegActive('listenFlowDirSeg', dl.flow_dir || 'up');
 
@@ -1111,14 +1341,42 @@
         $('outputTranscriptCard').hidden = !draft.packs.transcript;
         $('outputTranscriptAutoSaveToggle').checked = !!out.transcript_auto_save;
         $('outputTranscriptFormatSelect').value = out.transcript_format || 'srt';
+        $('outputTranscriptFolder').textContent = cfg.transcript_settings?.directory || '';
+        $('outputTranscriptFolderActions').hidden = !cfg.transcript_desktop_available;
+        $('outputLearningCard').hidden = !draft.packs.learning;
+        const languageList = $('outputLearningLanguages');
+        languageList.replaceChildren();
+        for (const { code, labelKey } of LearningLanguages.LANGUAGES) {
+            const label = document.createElement('label');
+            label.className = 'toggle-tile';
+            const title = document.createElement('span');
+            title.textContent = t(labelKey);
+            const input = document.createElement('input');
+            input.type = 'checkbox';
+            input.className = 'switch-input';
+            input.dataset.learningLang = code;
+            input.checked = draft.learning[code];
+            input.addEventListener('change', () => {
+                draft.learning[code] = input.checked;
+                syncDirtyState();
+            });
+            label.append(title, input);
+            languageList.append(label);
+        }
     }
 
     function renderAccountSection() {
         if (!draft) return;
         const cfg = state.uiConfig || {};
         const relayAvail = !!cfg.relay_available;
-        $('accountModeCard').hidden = !relayAvail;
+        $('accountModeCard').hidden = !relayAvail || !!cfg.offline_mode;
         setSegActive('accountModeSeg', draft.account.mode || 'direct');
+        $('accountHostedCard').hidden = !relayAvail || draft.account.mode !== 'relay' || !!cfg.offline_mode;
+        const signedIn = hostedAccount.isSignedIn();
+        for (const id of ['accountRedeemRow', 'copyInviteButton', 'openUserWebButton', 'logoutButton']) {
+            $(id).hidden = !signedIn;
+        }
+        hostedAccount.updateSection();
 
         const env = state.speak?.env || {};
         const listenEnv = cfg.env_key_present || {};
@@ -1195,6 +1453,19 @@
 
     // ── Data loading ─────────────────────────────────────────────────
 
+    async function loadLocalConfig() {
+        if (!draft || draft.listen.provider !== 'local') return;
+        const before = draft.listen.local_config;
+        if (await localInference.refreshLocalInferenceStatus() && draft?.listen.provider === 'local') {
+            const config = localInference.getDraft().localConfig;
+            if (draft.listen.local_config !== before) return;
+            if (before && JSON.stringify(before) !== JSON.stringify(baseline.listen.local_config)) return;
+            draft.listen.local_config = config;
+            baseline.listen.local_config = deepClone(config);
+            syncDirtyState();
+        }
+    }
+
     async function loadAll({ preserveDraftIfDirty = false } = {}) {
         const results = await Promise.allSettled([
             apiJson('/ui-config', { cache: 'no-store' }),
@@ -1207,6 +1478,7 @@
             apiJson('/osc-translation', { cache: 'no-store' }),
             apiJson('/overlay', { cache: 'no-store' }),
             apiJson('/vr-overlay', { cache: 'no-store' }),
+            apiJson('/learning-languages', { cache: 'no-store' }),
         ]);
 
         if (results[0].status === 'fulfilled') state.uiConfig = results[0].value;
@@ -1226,6 +1498,9 @@
             state.vrOverlayAvailable = !!results[9].value.available;
             if (results[9].value.attach_mode) state.vrAttachMode = results[9].value.attach_mode;
         }
+        if (results[10].status === 'fulfilled' && results[10].value.initialized) {
+            state.learning = results[10].value.languages;
+        }
 
         const wasDirty = isDirty();
         baseline = buildSnapshotFromState();
@@ -1235,6 +1510,7 @@
 
         renderAllSections();
         syncDirtyState();
+        if (!draft.listen.local_config) void loadLocalConfig();
     }
 
     // ── Event wiring (draft-only mutations; save happens on Confirm) ─
@@ -1320,13 +1596,15 @@
         });
 
         bindSeg('listenProviderSeg', (provider) => {
-            if (!draft) return;
+            if (!draft || draft.listen.provider === provider) return;
             draft.listen.provider = provider;
+            draft.listen.api_key = provider === 'local' ? '' : (settingsStore.loadProviderSettings().keys[provider] || '');
             const modelInfo = (state.uiConfig?.provider_models || {})[provider];
             const opts = modelInfo && Array.isArray(modelInfo.options) ? modelInfo.options : [];
             draft.listen.model = opts.length > 0 ? (modelInfo.current || opts[0].id) : '';
             renderListenSection();
             syncDirtyState();
+            if (provider === 'local' && !draft.listen.local_config) void loadLocalConfig();
         });
 
         $('listenModelSelect').addEventListener('change', (e) => {
@@ -1338,6 +1616,11 @@
         $('listenApiKeyInput').addEventListener('input', (e) => {
             if (!draft) return;
             draft.listen.api_key = e.target.value;
+            syncDirtyState();
+        });
+        $('listenSonioxRegion').addEventListener('change', (e) => {
+            if (!draft) return;
+            draft.listen.soniox_region = e.target.value;
             syncDirtyState();
         });
 
@@ -1582,11 +1865,28 @@
             draft.output.transcript_format = e.target.value;
             syncDirtyState();
         });
+        $('outputTranscriptChangeFolder').addEventListener('click', async () => {
+            try {
+                const result = await apiJson('/transcript/folder', { method: 'POST' });
+                if (!result.cancelled && result.settings) {
+                    state.uiConfig.transcript_settings = result.settings;
+                    $('outputTranscriptFolder').textContent = result.settings.directory || '';
+                }
+            } catch (error) { showToast(error.message, true); }
+        });
+        $('outputTranscriptOpenFolder').addEventListener('click', async () => {
+            try {
+                await apiJson('/transcript/open-folder', { method: 'POST' });
+            } catch (error) { showToast(error.message, true); }
+        });
 
         // Account mode (drafted)
         bindSeg('accountModeSeg', (mode) => {
             if (!draft) return;
             draft.account.mode = mode;
+            if (mode === 'direct' && baseline.account.mode === 'relay' && !draft.listen.api_key) {
+                draft.listen.api_key = settingsStore.loadProviderSettings().keys[draft.listen.provider] || '';
+            }
             renderListenSection();
             renderAccountSection();
             syncDirtyState();
@@ -1606,7 +1906,7 @@
         });
 
         window.addEventListener('beforeunload', (ev) => {
-            if (window.chrome && window.chrome.webview) return;
+            if (window.pywebview?.api?.settings_message || window.chrome?.webview) return;
             if (isDirty()) {
                 ev.preventDefault();
                 ev.returnValue = '';
@@ -1629,6 +1929,7 @@
             const hash = window.location.hash.replace(/^#/, '');
             if (hash) selectSection(hash);
         });
+        window.addEventListener('pywebviewready', syncDirtyState);
     }
 
     function connectWs() {
@@ -1692,6 +1993,9 @@
     };
 
     document.addEventListener('DOMContentLoaded', () => {
+        hostedAccount.init();
+        localInference.init();
+        localInference.applyI18n();
         applyThemeVisual(localStorage.getItem('theme') || 'dark');
         applyStaticI18n();
         bindEvents();

@@ -31,10 +31,6 @@ describe('full-page translation mode controller wiring', () => {
         try {
             expect(postPaths(page)).not.toContain('/translation-mode');
             expect(page.window.localStorage.getItem('translationUiMode')).toBe('accurate');
-
-            page.document.getElementById('settingsButton').click();
-            await page.flush(2);
-            expect(page.document.getElementById('translationModeSection').hidden).toBe(true);
         } finally {
             page.close();
         }

@@ -36,26 +36,11 @@ describe('temporary offline startup', () => {
             expect(page.document.getElementById('pauseButton').classList.contains('is-paused')).toBe(true);
             page.document.getElementById('settingsButton').click();
             await page.flush(10);
-            const radios = [...page.document.querySelectorAll('input[name="provider"]')];
-            expect(radios.every((radio) => radio.disabled)).toBe(true);
-            expect(radios.find((radio) => radio.checked).value).toBe('local');
+            expect(page.openedSettings()).toContain('listen');
             expect(page.window.localStorage.getItem('translationUiMode')).toBe('accurate');
             expect(page.window.localStorage.getItem('subtitleServer.v1')).toBe(savedServer);
             expect(page.window.localStorage.getItem('providerSettings.v1')).toBe(savedProvider);
             expect(page.document.getElementById('translationLangButton').getAttribute('aria-disabled')).toBe(String(mode === 'off'));
-            page.document.querySelector('#translationModePicker .custom-select-button').click();
-            expect(page.document.querySelectorAll('.custom-select-menu [role="option"]')).toHaveLength(mode === 'fast' ? 2 : 1);
-            if (mode === 'fast') {
-                const options = [...page.document.querySelectorAll('.custom-select-menu [role="option"]')];
-                options.at(-1).click();
-            } else {
-                page.document.querySelector('.custom-select-menu [role="option"]').click();
-            }
-            page.document.getElementById('settingsSaveButton').click();
-            await page.flush(20);
-            expect(JSON.parse(page.window.localStorage.getItem('providerSettings.v1'))).toMatchObject({ providerOverride: 'gemini', localConfig: { backend: 'remote' } });
-            expect(page.window.localStorage.getItem('subtitleServer.v1')).toBe(savedServer);
-            expect(page.window.localStorage.getItem('translationUiMode')).toBe('accurate');
             expect(page.document.getElementById('pauseButton').classList.contains('is-paused')).toBe(true);
             expect(page.fetchCalls.some(([url]) => ['/resume', '/restart'].includes(new URL(String(url), 'http://localhost').pathname))).toBe(false);
             page.document.getElementById('pauseButton').click();

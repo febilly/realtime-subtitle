@@ -50,6 +50,8 @@
                 elements.audioSourceButton,
                 elements.oscTranslationButton,
                 elements.translationLangButton,
+                elements.settingsButton,
+                elements.overlayButton,
             ]) {
                 if (control) control.style.display = locked ? 'none' : '';
             }

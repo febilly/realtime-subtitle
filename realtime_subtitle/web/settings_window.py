@@ -187,6 +187,21 @@ def _storage_dir() -> str:
     return path
 
 
+class SettingsWindowApi:
+    def __init__(self):
+        self._dirty = False
+        self._window = None
+
+    def settings_message(self, message: str) -> None:
+        if message == "dirty:1":
+            self._dirty = True
+        elif message == "dirty:0":
+            self._dirty = False
+        elif message == "close_now":
+            self._dirty = False
+            self._window.destroy()
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Realtime Subtitle Settings Window")
     parser.add_argument(RUN_FLAG, action="store_true", help=argparse.SUPPRESS)
@@ -198,22 +213,39 @@ def main(argv: list[str] | None = None) -> int:
     args, _ = parser.parse_known_args(argv if argv is not None else sys.argv[1:])
 
     _start_parent_watchdog(args.parent_pid)
+    if os.name == "nt":
+        # WebView2 reads this when creating the controller, before pywebview
+        # can apply the control's background. This only affects our child.
+        os.environ["WEBVIEW2_DEFAULT_BACKGROUND_COLOR"] = "FF000000"
 
     import webview
 
     target_url = f"{args.url.rstrip('/')}/settings#{args.section or 'listen'}"
+    api = SettingsWindowApi()
     win = webview.create_window(
         WINDOW_TITLE,
         target_url,
+        js_api=api,
         width=860,
         height=620,
         min_size=(680, 480),
         resizable=True,
+        background_color="#000000",
         on_top=bool(args.on_top),
         text_select=True,
     )
+    api._window = win
 
     def _on_closing():
+        if api._dirty:
+            # WinForms waits for this handler. Call back into the WebView after
+            # returning so the UI thread is free to show the unsaved prompt.
+            threading.Thread(
+                target=win.evaluate_js,
+                args=("window.SettingsApp?.requestClose();",),
+                daemon=True,
+            ).start()
+            return False
         if os.name == "nt":
             try:
                 import ctypes

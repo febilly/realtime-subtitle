@@ -422,7 +422,10 @@
         function renderLocalDevicePickers(devices, { asrDevice, encoderDevice, translationDevice } = {}) {
             if (Array.isArray(devices)) lastLocalDevices = devices;
             const deviceOptions = localDeviceOptions(lastLocalDevices);
-            const markDirty = () => { localDraftDirty = true; };
+            const markDirty = () => {
+                localDraftDirty = true;
+                call('onLocalDraftChange');
+            };
             populateLocalSelect(elements.localAsrDevice, 'asrDevice', deviceOptions, asrDevice || 'auto', {
                 onChange: markDirty,
             });
@@ -1043,6 +1046,7 @@
                 void refreshLocalInferenceStatus();
             }
             lastLocalBackend = next;
+            call('onLocalDraftChange');
         }
 
         async function handleProviderChange() {
@@ -1128,15 +1132,20 @@
                 elements.localEncoderDevice,
                 elements.localTranslationDevice,
             ]) {
-                bind(select, 'change', () => { localDraftDirty = true; });
+                bind(select, 'change', () => { localDraftDirty = true; call('onLocalDraftChange'); });
             }
             for (const field of [elements.localRemoteServerUrl, elements.localRemoteTimeoutSeconds]) {
-                bind(field, 'input', () => { localDraftDirty = true; renderRemoteStatus(null); });
+                bind(field, 'input', () => {
+                    localDraftDirty = true;
+                    renderRemoteStatus(null);
+                    call('onLocalDraftChange');
+                });
             }
             for (const [, slider, output, mark] of localTimingSliders()) {
                 bind(slider, 'input', () => {
                     localDraftDirty = true;
                     renderTimingSlider(slider, output, mark);
+                    call('onLocalDraftChange');
                 });
             }
             return true;
@@ -1165,6 +1174,10 @@
             applyI18n,
             applyModeVisibility,
             applyRemoteServerSelection,
+            resetLocalDraft(config) {
+                localDraftDirty = false;
+                applyLocalInferenceConfig(config);
+            },
             close,
             destroy,
             fetchRelayPricing,

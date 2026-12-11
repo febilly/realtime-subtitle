@@ -85,10 +85,7 @@ describe('full-page feature packs wiring', () => {
 
             expect(doc.getElementById('oscTranslationButton').hidden).toBe(true);
             expect(doc.getElementById('vrOverlayButton').hidden).toBe(true);
-            expect(doc.getElementById('oscSettingsSection').hidden).toBe(true);
-            expect(doc.getElementById('vrOverlaySection').hidden).toBe(true);
             expect(doc.getElementById('furiganaButton').hidden).toBe(true);
-            expect(doc.getElementById('learningSettingsSection').hidden).toBe(true);
 
             // Confirm without checking anything
             doc.getElementById('featurePackConfirmButton').click();
@@ -105,7 +102,7 @@ describe('full-page feature packs wiring', () => {
         }
     });
 
-    it('pre-ticks vrchat and learning for upgrading users, edits packs from the Settings button, and preserves user prefs when toggled off/on', async () => {
+    it('pre-ticks upgrade packs and preserves main-window preferences when packs are toggled in standalone settings', async () => {
         const page = await createPageHarness({
             localStorage: {
                 vrOverlayEnabled: 'true',
@@ -129,7 +126,6 @@ describe('full-page feature packs wiring', () => {
             });
             expect(doc.getElementById('oscTranslationButton').hidden).toBe(false);
             expect(doc.getElementById('furiganaButton').hidden).toBe(false);
-            expect(doc.getElementById('learningSettingsSection').hidden).toBe(false);
             expect(doc.getElementById('furiganaButton').classList.contains('active')).toBe(true);
 
             // Confirm with default upgrade selection
@@ -137,68 +133,60 @@ describe('full-page feature packs wiring', () => {
             await page.flush(10);
             expect(doc.getElementById('featurePackDialog').hidden).toBe(true);
 
-            const setPack = async (packId, checked) => {
-                doc.getElementById('settingsFeaturePacksButton').click();
-                await page.flush(2);
-                expect(doc.getElementById('featurePackDialog').hidden).toBe(false);
-                expect(doc.getElementById('featurePackCancelButton').hidden).toBe(false);
-                const box = doc.querySelector(`#featurePackList .feature-pack-checkbox[value="${packId}"]`);
-                box.checked = checked;
-                box.dispatchEvent(new page.window.Event('change'));
-                doc.getElementById('featurePackConfirmButton').click();
-                await page.flush(6);
-                expect(doc.getElementById('featurePackDialog').hidden).toBe(true);
-            };
-
-            // Settings no longer lists the packs inline; the bottom-left button opens the picker.
-            doc.getElementById('settingsButton').click();
-            await page.flush(4);
-            expect(doc.getElementById('featurePacksSection')).toBeNull();
-            const packsButton = doc.getElementById('settingsFeaturePacksButton');
-            expect(packsButton.hidden).toBe(false);
-            expect(packsButton.closest('.settings-actions-left')).not.toBeNull();
-
-            // Cancel keeps the current selection.
-            packsButton.click();
-            await page.flush(2);
-            const learningBox = doc.querySelector('#featurePackList .feature-pack-checkbox[value="learning"]');
-            expect(learningBox.checked).toBe(true);
-            learningBox.checked = false;
-            learningBox.dispatchEvent(new page.window.Event('change'));
-            doc.getElementById('featurePackCancelButton').click();
-            await page.flush(4);
-            expect(doc.getElementById('furiganaButton').hidden).toBe(false);
-
-            // Turn Learning off -> hides furiganaButton & learningSettingsSection, preserves sessionStorage
-            await setPack('learning', false);
-            expect(doc.getElementById('furiganaButton').hidden).toBe(true);
-            expect(doc.getElementById('learningSettingsSection').hidden).toBe(true);
-            expect(doc.getElementById('furiganaButton').classList.contains('active')).toBe(false);
-            expect(page.window.sessionStorage.getItem('furiganaEnabled')).toBe('true');
-
-            // Re-enable Learning -> restores furiganaButton, learningSettingsSection & active state
-            await setPack('learning', true);
-            expect(doc.getElementById('furiganaButton').hidden).toBe(false);
-            expect(doc.getElementById('learningSettingsSection').hidden).toBe(false);
-            expect(doc.getElementById('furiganaButton').classList.contains('active')).toBe(true);
-
-            // Turn VRChat off -> hides VRChat UI & sends stop requests without wiping vrOverlayEnabled
-            await setPack('vrchat', false);
-            expect(doc.getElementById('oscTranslationButton').hidden).toBe(true);
-            expect(doc.getElementById('vrOverlayButton').hidden).toBe(true);
-            expect(doc.getElementById('oscSettingsSection').hidden).toBe(true);
-            expect(doc.getElementById('vrOverlaySection').hidden).toBe(true);
-            expect(page.window.localStorage.getItem('vrOverlayEnabled')).toBe('true');
-
-            const packPosts = page.fetchCalls.filter(([url, opts]) => (
-                new URL(String(url), 'http://localhost/').pathname === '/feature-packs'
-                && opts && opts.method === 'POST'
-            ));
-            expect(packPosts.length).toBeGreaterThanOrEqual(2);
-            const lastBody = JSON.parse(packPosts.at(-1)[1].body);
-            expect(lastBody).toEqual({
-                packs: { vrchat: false, learning: true, obs: false, transcript: false },
+            const settings = await createPageHarness({
+                page: 'settings',
+                url: 'http://localhost/settings#about',
+                featurePacks: checked,
             });
+            const closeSettings = vi.spyOn(settings.window, 'close').mockImplementation(() => {});
+            const settingsDoc = settings.document;
+            const learningBox = () => settingsDoc.querySelectorAll('#aboutPacksList input')[1];
+            try {
+                learningBox().click();
+                settingsDoc.getElementById('unsavedDiscardBtn').click();
+                expect(settings.window.SettingsApp.isDirty()).toBe(false);
+
+                const setPack = async (id, enabled) => {
+                    const index = ['vrchat', 'learning', 'obs', 'transcript'].indexOf(id);
+                    const box = settingsDoc.querySelectorAll('#aboutPacksList input')[index];
+                    expect(box.checked).toBe(!enabled);
+                    box.click();
+                    settingsDoc.getElementById('unsavedConfirmBtn').click();
+                    await settings.flush();
+                    const last = settings.fetchCalls.filter(([url, init]) => url === '/feature-packs' && init?.method === 'POST').at(-1);
+                    await page.emitFrame({ type: 'feature_packs', ...JSON.parse(last[1].body) });
+                };
+
+                // Turn Learning off -> hides furiganaButton, preserves sessionStorage
+                await setPack('learning', false);
+                expect(doc.getElementById('furiganaButton').hidden).toBe(true);
+                expect(doc.getElementById('furiganaButton').classList.contains('active')).toBe(false);
+                expect(page.window.sessionStorage.getItem('furiganaEnabled')).toBe('true');
+
+                // Re-enable Learning -> restores furiganaButton & active state
+                await setPack('learning', true);
+                expect(doc.getElementById('furiganaButton').hidden).toBe(false);
+                expect(doc.getElementById('furiganaButton').classList.contains('active')).toBe(true);
+
+                // Turn VRChat off -> hides VRChat UI & sends stop requests without wiping vrOverlayEnabled
+                await setPack('vrchat', false);
+                expect(doc.getElementById('oscTranslationButton').hidden).toBe(true);
+                expect(doc.getElementById('vrOverlayButton').hidden).toBe(true);
+                expect(page.window.localStorage.getItem('vrOverlayEnabled')).toBe('true');
+
+                const packPosts = settings.fetchCalls.filter(([url, opts]) => (
+                    new URL(String(url), 'http://localhost/').pathname === '/feature-packs'
+                    && opts && opts.method === 'POST'
+                ));
+                expect(packPosts.length).toBeGreaterThanOrEqual(2);
+                const lastBody = JSON.parse(packPosts.at(-1)[1].body);
+                expect(lastBody).toEqual({
+                    packs: { vrchat: false, learning: true, obs: false, transcript: false },
+                });
+            } finally {
+                closeSettings.mockRestore();
+                settings.close();
+            }
         } finally {
             page.close();
         }

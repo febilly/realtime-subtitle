@@ -56,8 +56,7 @@ describe('full-page UI feedback controller wiring', () => {
             expect(overlay.querySelector('.error-text').textContent)
                 .toBe('<img src=x onerror=alert(1)>');
             expect(overlay.querySelector('img')).toBeNull();
-            expect(page.document.getElementById('settingsPanel').hidden).toBe(false);
-            expect(page.document.getElementById('settingsOverlay').hidden).toBe(false);
+            expect(page.openedSettings()).toContain('listen');
         } finally {
             page.close();
         }
@@ -85,7 +84,7 @@ describe('full-page UI feedback controller wiring', () => {
 
             expect(toast.hidden).toBe(true);
             expect(toast.querySelectorAll('.toast')).toHaveLength(0);
-            expect(page.document.getElementById('settingsPanel').hidden).toBe(false);
+            expect(page.openedSettings()).toContain('account');
         } finally {
             page.close();
         }
