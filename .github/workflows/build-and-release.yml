@@ -206,7 +206,8 @@ jobs:
       run: |
         commit_sha=$(printf '%s' "${{ github.sha }}" | cut -c1-7)
         commit_msg=$(git log -1 --pretty=%B)
-        timestamp=$(date -u +"%Y%m%d-%H%M%S")
+        # 和 Yakutan 一样用提交时间，而不是构建时间
+        timestamp=$(git log -1 --date=format:%Y%m%d-%H%M%S --pretty=%cd)
         tag="v${timestamp}-${commit_sha}"
         echo "sha=${commit_sha}" >> "$GITHUB_OUTPUT"
         echo "timestamp=${timestamp}" >> "$GITHUB_OUTPUT"
@@ -216,6 +217,17 @@ jobs:
           echo "${commit_msg}"
           echo "EOF"
         } >> "$GITHUB_OUTPUT"
+
+    # 文件名带上提交日期（同 Yakutan）：RealtimeSubtitle-<日期>.exe / RealtimeSubtitle-<日期>-linux-x86_64.AppImage
+    - name: Add date to file names
+      id: files
+      run: |
+        exe="RealtimeSubtitle-${{ steps.commit_info.outputs.timestamp }}.exe"
+        appimage="RealtimeSubtitle-${{ steps.commit_info.outputs.timestamp }}-linux-x86_64.AppImage"
+        mv ./release-artifacts/RealtimeSubtitle.exe "./release-artifacts/${exe}"
+        mv ./release-artifacts/RealtimeSubtitle-linux-x86_64.AppImage "./release-artifacts/${appimage}"
+        echo "exe=${exe}" >> "$GITHUB_OUTPUT"
+        echo "appimage=${appimage}" >> "$GITHUB_OUTPUT"
 
     - name: Create Release
       uses: softprops/action-gh-release@v1
@@ -227,10 +239,10 @@ jobs:
 
           **Commit Message**: ${{ steps.commit_info.outputs.message }}
           **Commit SHA**: ${{ steps.commit_info.outputs.sha }}
-          **Build Time**: ${{ steps.commit_info.outputs.timestamp }}
+          **Commit Date**: ${{ steps.commit_info.outputs.timestamp }}
         files: |
-          ./release-artifacts/RealtimeSubtitle.exe
-          ./release-artifacts/RealtimeSubtitle-linux-x86_64.AppImage
+          ./release-artifacts/${{ steps.files.outputs.exe }}
+          ./release-artifacts/${{ steps.files.outputs.appimage }}
         draft: false
         prerelease: true
       env:
