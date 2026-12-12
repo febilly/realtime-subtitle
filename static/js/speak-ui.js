@@ -79,6 +79,7 @@
         let microphones = { available: true, default: null, devices: [] };
         let popover = null;
         let draft = null;
+        let draftTouched = false;
         let activePickers = [];
         let busy = false;
 
@@ -251,6 +252,7 @@
             if (popover) popover.remove();
             popover = null;
             draft = null;
+            draftTouched = false;
             documentRef.removeEventListener('mousedown', onOutsideClick, true);
             documentRef.removeEventListener('keydown', onEscapeKey, true);
             windowRef.removeEventListener('resize', positionPopover, true);
@@ -323,13 +325,14 @@
             closePickers();
             popover.replaceChildren();
 
-            // Header: title + master switch
+            // Header: title + master switch (drafted, applied on Confirm)
             const header = node('div', 'popover-header-row');
             header.appendChild(node('h2', 'lang-popover-title', t('speak_popover_title')));
             const masterToggle = ui.buildToggleSwitch({
-                value: String(!!config.enabled),
+                value: String(!!draft.enabled),
                 onChange: (val) => {
-                    void toggleEnabled(val === 'true');
+                    draft.enabled = val === 'true';
+                    draftTouched = true;
                 },
             });
             masterToggle.id = 'speakMasterToggle';
@@ -364,7 +367,7 @@
             }
             const micPicker = ui.buildCustomSelect(micEntries, {
                 value: draft.microphone_device_id || '',
-                onChange: (val) => { draft.microphone_device_id = val; },
+                onChange: (val) => { draft.microphone_device_id = val; draftTouched = true; },
                 disabled: busy || !microphones.available,
             });
             activePickers.push(micPicker);
@@ -383,6 +386,7 @@
                 btn.addEventListener('click', () => {
                     if (draft.mode === mVal) return;
                     draft.mode = mVal;
+                    draftTouched = true;
                     renderPopoverBody();
                 });
                 modeSeg.appendChild(btn);
@@ -398,6 +402,7 @@
                         desc: t('speak_lang_smart_primary_desc'),
                     }],
                     onChange: (val) => {
+                        draftTouched = true;
                         if (val === '__smart__') {
                             draft.smart_target_primary = true;
                         } else {
@@ -409,7 +414,7 @@
                 targetField.picker.id = 'speakTargetLangPicker';
                 const fallbackField = buildLangField(t('speak_fallback_lang_label'), draft.fallback_language, {
                     emptyLabel: t('speak_fallback_none'),
-                    onChange: (val) => { draft.fallback_language = val; },
+                    onChange: (val) => { draft.fallback_language = val; draftTouched = true; },
                 });
                 fallbackField.picker.id = 'speakFallbackLangPicker';
                 langCard.append(targetField.wrap, fallbackField.wrap);
@@ -442,10 +447,12 @@
             applyBtn.addEventListener('click', async () => {
                 if (!draft || busy) return;
                 const res = await pushPatch({
+                    enabled: !!draft.enabled,
                     microphone_device_id: draft.microphone_device_id,
                     mode: draft.mode,
                     target_language: draft.target_language,
                     fallback_language: draft.fallback_language,
+                    smart_target_primary: !!draft.smart_target_primary,
                 });
                 if (res) hidePopover();
             });
@@ -471,11 +478,14 @@
             if (isLocked() || !vrchatEnabled) return false;
             if (popover) return hidePopover();
             documentRef.querySelectorAll('.custom-tooltip.visible').forEach((el) => el.classList.remove('visible'));
+            draftTouched = false;
             draft = {
+                enabled: !!config.enabled,
                 microphone_device_id: config.microphone_device_id || '',
                 mode: config.mode || 'translate',
                 target_language: config.target_language || 'ja',
                 fallback_language: config.fallback_language || '',
+                smart_target_primary: !!config.smart_target_primary,
             };
             popover = node('div', 'lang-popover speak-popover popover-flex-dialog');
             popover.setAttribute('role', 'dialog');
@@ -492,13 +502,15 @@
                 fetchState(),
                 fetchImpl ? apiJson('/microphones', { cache: 'no-store' }) : Promise.resolve(null),
             ]);
-            if (stateRes.status === 'fulfilled' && stateRes.value?.config && draft) {
+            if (stateRes.status === 'fulfilled' && stateRes.value?.config && draft && !draftTouched) {
                 const c = stateRes.value.config;
                 draft = {
+                    enabled: !!c.enabled,
                     microphone_device_id: c.microphone_device_id || '',
                     mode: c.mode || 'translate',
                     target_language: c.target_language || 'ja',
                     fallback_language: c.fallback_language || '',
+                    smart_target_primary: !!c.smart_target_primary,
                 };
             }
             if (micRes.status === 'fulfilled' && micRes.value) {

@@ -94,10 +94,17 @@ describe('SpeakUI single-line status bar and symmetric popover', () => {
         expect(document.getElementById('applySpeakSettings')).not.toBeNull();
         expect(document.querySelector('.speak-env-warning')).not.toBeNull();
 
-        // Click master switch to enable Speak -> single-line status bar appears
+        // Click master switch -> drafted only (does NOT apply immediately), popover stays open
         document.getElementById('speakMasterToggle').click();
         await new Promise((r) => setTimeout(r, 0));
+        expect(currentCfg.enabled).toBe(false);
+        expect(speakUi.isOpen()).toBe(true);
+
+        // Clicking Apply commits the switch and closes the popover
+        document.getElementById('applySpeakSettings').click();
+        await new Promise((r) => setTimeout(r, 0));
         expect(currentCfg.enabled).toBe(true);
+        expect(speakUi.isOpen()).toBe(false);
         expect(document.getElementById('speakBar').hidden).toBe(false);
 
         // Speak update forwards to unified subtitle pipeline callback
@@ -112,7 +119,8 @@ describe('SpeakUI single-line status bar and symmetric popover', () => {
         });
         expect(onSpeakUpdate).toHaveBeenCalledTimes(1);
 
-        // "More settings ->" opens settings on the 'speak' tab
+        // Reopen popover and verify "More settings ->" opens settings on the 'speak' tab
+        await speakUi.showPopover();
         document.getElementById('speakMoreSettingsButton').click();
         expect(onMore).toHaveBeenCalledWith('speak');
         expect(speakUi.isOpen()).toBe(false);
@@ -228,8 +236,19 @@ describe('AudioSourceUI merged listen popover', () => {
         expect(document.getElementById('listenOscPopoverToggle')).not.toBeNull();
         expect(document.getElementById('listenMoreSettingsButton')).not.toBeNull();
 
+        // Click master switch -> drafted only, does NOT call onToggleListen yet
         document.getElementById('listenMasterToggle').click();
+        expect(onToggleListen).not.toHaveBeenCalled();
+        expect(ui.isOpen()).toBe(true);
+
+        // Clicking Apply commits the switch and closes the popover
+        document.getElementById('applyAudioSettings').click();
+        await new Promise((r) => setTimeout(r, 0));
         expect(onToggleListen).toHaveBeenCalledWith(false);
+        expect(ui.isOpen()).toBe(false);
+
+        // Reopen and verify "More settings ->" opens settings on the 'listen' tab
+        await ui.show();
         document.getElementById('listenMoreSettingsButton').click();
         expect(onMore).toHaveBeenCalledWith('listen');
         dom.window.close();

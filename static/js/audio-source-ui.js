@@ -30,6 +30,8 @@
         let langDraft = null;
         let oscDraft = false;
         let oscInitial = false;
+        let listenActiveDraft = true;
+        let listenActiveInitial = true;
         const node = (tag, className, text) => {
             const result = document.createElement(tag);
             result.className = className;
@@ -312,8 +314,8 @@
         function render() {
             const isListenMode = listenOnly();
             if (view && panel.contains(view.desktopContent)) {
-                if (view.listenMasterToggle && typeof options.isListenActive === 'function') {
-                    view.listenMasterToggle.value = String(!!options.isListenActive());
+                if (view.listenMasterToggle) {
+                    view.listenMasterToggle.value = String(listenActiveDraft);
                 }
                 if (view.desktopToggle) {
                     view.desktopToggle.value = String(draft.desktop_enabled);
@@ -345,10 +347,12 @@
                 const header = node('div', 'popover-header-row');
                 header.appendChild(node('h2', 'lang-popover-title', t('listen_popover_title')));
                 if (typeof options.onToggleListen === 'function') {
-                    const active = typeof options.isListenActive === 'function' ? !!options.isListenActive() : true;
                     listenMasterToggle = ui.buildToggleSwitch({
-                        value: String(active),
-                        onChange: (val) => { void options.onToggleListen(val === 'true'); },
+                        value: String(listenActiveDraft),
+                        onChange: (val) => {
+                            listenActiveDraft = val === 'true';
+                            clearError();
+                        },
                     });
                     listenMasterToggle.id = 'listenMasterToggle';
                     listenMasterToggle.setAttribute('aria-label', t('listen_popover_title'));
@@ -582,6 +586,8 @@
             if (langDraft && draft.remember) langDraft.remember = true;
             oscInitial = typeof options.getOscEnabled === 'function' ? !!options.getOscEnabled() : false;
             oscDraft = oscInitial;
+            listenActiveInitial = typeof options.isListenActive === 'function' ? !!options.isListenActive() : true;
+            listenActiveDraft = listenActiveInitial;
             panel = node('div', 'lang-popover audio-source-popover popover-flex-dialog');
             panel.setAttribute('role', 'dialog');
             panel.setAttribute('aria-label', t(listenOnly() ? 'listen_popover_title' : 'audio_capture_title'));
@@ -604,7 +610,7 @@
                 error('audio_source_required');
                 return false;
             }
-            if (draft.desktop_enabled && draft.desktop_mode === 'window' && !draft.window) {
+            if ((!listenOnly() || listenActiveDraft) && draft.desktop_enabled && draft.desktop_mode === 'window' && !draft.window) {
                 error('audio_window_required');
                 return false;
             }
@@ -616,9 +622,12 @@
             stateRequest += 1;
             syncControlsEnabled(true);
             try {
-                accept(await request('/audio-source', {
-                    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ settings: draft }),
-                }));
+                const audioChanged = !settings || JSON.stringify(draft) !== JSON.stringify(settings);
+                if (!listenOnly() || listenActiveDraft || audioChanged) {
+                    accept(await request('/audio-source', {
+                        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ settings: draft }),
+                    }));
+                }
                 if (languageUI && langDraft && typeof languageUI.setDraft === 'function' && typeof languageUI.applyDraft === 'function') {
                     const prev = languageUI.createDraft();
                     const langChanged = (
@@ -635,6 +644,9 @@
                 }
                 if (typeof options.setOscEnabled === 'function' && oscDraft !== oscInitial) {
                     await options.setOscEnabled(oscDraft);
+                }
+                if (typeof options.onToggleListen === 'function' && listenActiveDraft !== listenActiveInitial) {
+                    await options.onToggleListen(listenActiveDraft);
                 }
                 busy = false;
                 hide();
