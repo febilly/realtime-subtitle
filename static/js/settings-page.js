@@ -1168,6 +1168,7 @@
         const cfg = state.uiConfig || {};
         const dl = draft.listen;
         $('listenEnabledToggle').checked = !!dl.enabled;
+        $('listenMasterLabel').textContent = dl.enabled ? t('settings_enabled') : t('settings_disabled');
         $('navListenDot').className = `nav-status-dot ${dl.enabled && !cfg.recognition_paused ? 'on' : ''}`;
 
         const provider = dl.provider || 'soniox';
@@ -1263,6 +1264,7 @@
         const env = state.speak?.env || {};
 
         $('speakEnabledToggle').checked = !!c.enabled;
+        $('speakMasterLabel').textContent = c.enabled ? t('settings_enabled') : t('settings_disabled');
         let dotClass = '';
         if (st.state === 'error' && st.error) dotClass = 'error';
         else if (c.enabled && st.muted_by_vrchat) dotClass = 'muted';
