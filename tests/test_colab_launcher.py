@@ -49,7 +49,7 @@ def test_build_runtime_bundle_is_deterministic_and_contains_required_v2_files(tm
         assert b'QWEN_WORKERS="${QWEN_WORKERS:-4}"' in sh_data
         assert b'--qwen-workers "${QWEN_WORKERS}"' in sh_data
         assert b'export REMOTE_QWEN_BATCH_WAIT_MS="${REMOTE_QWEN_BATCH_WAIT_MS:-${YAKUTAN_QWEN_BATCH_WAIT_MS:-0}}"' in sh_data
-        assert b'export LOCAL_INCREMENTAL_TRIGGER_SILENCE_MS="${LOCAL_INCREMENTAL_TRIGGER_SILENCE_MS:-0}"' in sh_data
+        assert b"LOCAL_INCREMENTAL_TRIGGER_SILENCE_MS" not in sh_data
         assert b"LOCAL_VAD_SILENCE_DURATION" not in sh_data
 
 
