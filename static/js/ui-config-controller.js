@@ -125,7 +125,10 @@
             if (typeof data.relay_available === 'boolean') {
                 runtimePatch.relayAvailable = data.relay_available;
             }
-            if (typeof data.server_url === 'string') runtimePatch.relayServerUrl = data.server_url;
+            const officialServerUrl = (typeof data.server_official_url === 'string' && data.server_official_url)
+                ? data.server_official_url
+                : data.server_url;
+            if (typeof officialServerUrl === 'string') runtimePatch.relayServerUrl = officialServerUrl;
             runtimePatch.creditsPurchaseUrl = safeHttpUrl(data.credits_purchase_url);
             updateState(runtimePatch);
             call('resetFirstRedeemBonus', data.first_redeem_bonus_credits);

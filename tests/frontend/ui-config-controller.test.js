@@ -284,4 +284,13 @@ describe('UiConfigController state mapping and action order', () => {
         expect(page.runtime.sonioxNoTranslationFactor).toBe(0.5);
         expect(page.actions.sessionCostReset).not.toHaveBeenCalled();
     });
+
+    it('prefers server_official_url over server_url for UI login and browser links', () => {
+        const page = createHarness();
+        page.controller.apply({
+            server_url: 'https://relay-mirror.example',
+            server_official_url: 'https://official.example',
+        });
+        expect(page.runtime.relayServerUrl).toBe('https://official.example');
+    });
 });
