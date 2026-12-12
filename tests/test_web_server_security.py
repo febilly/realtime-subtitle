@@ -594,6 +594,55 @@ class TestWebServerSecurity:
                 )
 
     @async_test
+    async def test_browser_and_login_urls_always_use_official_url_even_when_relay_mirror_active(self):
+        with patch_modules({
+            "aiohttp": MagicMock(),
+            "aiohttp.web": MagicMock(),
+            "realtime_subtitle.core.config": MagicMock(),
+            "realtime_subtitle.llm.llm_client": MagicMock(),
+        }):
+            import realtime_subtitle.core.config as config
+            config.RELAY_AVAILABLE = True
+            config.RELAY_MODE = False
+            config.SUBTITLE_SERVER_URL = "https://official.example"
+            config.current_server_url.return_value = "https://relay-mirror.example"
+            config.relay_rest_url.side_effect = (
+                lambda path="": "https://relay-mirror.example"
+                + (path if str(path).startswith("/") else "/" + str(path))
+            )
+            from realtime_subtitle.web.web_server import WebServer
+            import aiohttp.web as web
+
+            ws = WebServer(self.mock_session(), self.mock_logger())
+            manager = self.mock_manager()
+            manager.relay_token = "ss_token"
+            ws.provider_manager = manager
+            ws._server_request = AsyncMock(return_value=(200, {
+                "web_login_code": "WEB-999",
+                "expires_at": "2026-06-22T00:01:00.000Z",
+            }))
+
+            web.json_response.side_effect = lambda data, status=200: (data, status)
+
+            # 1. Opening user web page in browser must use the official main URL.
+            request = AsyncMock()
+            request.remote = "127.0.0.1"
+            request.query = {}
+            response_data, status = await ws.account_web_login_url_handler(request)
+            assert status == 200
+            assert response_data["url"] == "https://official.example/app/#/login?web_login_code=WEB-999"
+
+            # 2. Dashboard link shown on the browser login callback page must use the official main URL.
+            assert ws._dashboard_url() == "https://official.example/app/#/"
+
+            # 3. /account/status must expose the official main URL to the UI.
+            ws._server_request = AsyncMock(return_value=(200, {"display_name": "Alice", "trust_rank": "user"}))
+            status_data, status_code = await ws.account_status_handler(request)
+            assert status_code == 200
+            assert status_data["server_url"] == "https://official.example"
+            assert status_data["server_official_url"] == "https://official.example"
+
+    @async_test
     async def test_account_ticket_proxies_use_the_saved_relay_token(self):
         with patch_modules({
             "aiohttp": MagicMock(),
