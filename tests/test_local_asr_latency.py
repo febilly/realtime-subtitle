@@ -113,6 +113,15 @@ def test_known_boundary_still_gets_fast_confirmation(monkeypatch):
     assert recognizer._enqueue_transcribe.call_args.kwargs["present"] is True
 
 
+def test_silence_only_is_per_recognizer_and_suppresses_semantic_commits(monkeypatch):
+    monkeypatch.setattr(config, "LOCAL_INCREMENTAL_ASR", True)
+    monkeypatch.setattr(config, "LOCAL_SEMANTIC_BOUNDARY_ENABLED", True)
+    listen = _recognizer(monkeypatch, [])
+    speak = LocalQwenRecognizer(Mock(), Mock(), silence_only=True)
+    assert not speak._semantic_boundary_enabled()
+    assert listen._semantic_boundary_enabled()
+
+
 def test_semantic_scan_is_presented_before_physical_location(monkeypatch):
     captured = []
     recognizer = _recognizer(monkeypatch, captured)

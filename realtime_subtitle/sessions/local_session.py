@@ -519,7 +519,7 @@ class LocalInferenceSession(SonioxSession):
 
             remote_stream = RemoteSubtitleStreamClient(
                 self._server_url,
-                init_config=self._remote_stream_config(),
+                init_config={**self._remote_stream_config(), "segmentation_mode": "sentence"},
                 on_frame=self._on_remote_frame,
                 on_final=self._on_remote_final,
                 on_error=self._broadcast_local_error,

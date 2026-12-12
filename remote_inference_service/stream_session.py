@@ -386,6 +386,14 @@ async def handle_subtitle_stream(
         }))
         return
 
+    segmentation_mode = init.get("segmentation_mode", "sentence")
+    if segmentation_mode not in ("sentence", "silence"):
+        await websocket.send(json.dumps({
+            "type": "error", "code": "unsupported_segmentation_mode",
+            "message": "segmentation_mode must be 'sentence' or 'silence'",
+        }))
+        return
+
     decoder = RawOpusDecoder(16000)
     loop = asyncio.get_running_loop()
     outgoing: asyncio.Queue[str | None] = asyncio.Queue()
@@ -425,6 +433,7 @@ async def handle_subtitle_stream(
         on_frame,
         on_final,
         on_error,
+        silence_only=segmentation_mode == "silence",
     )
     pipeline.set_machine_translation(stream_cfg.snapshot()[5])
 
@@ -450,6 +459,7 @@ async def handle_subtitle_stream(
         corpus_text=stream_cfg.corpus_text,
         engine_factory=lambda: _ServerASREngineAdapter(asr_manager, loop, cancelled=disconnected),
         enable_boundary_scout=False,
+        silence_only=segmentation_mode == "silence",
     )
 
     async def sender_loop() -> None:
@@ -469,6 +479,7 @@ async def handle_subtitle_stream(
     try:
         recognizer.start()
         await websocket.send(json.dumps({
+            "segmentation_mode": segmentation_mode,
             "type": "init_ok",
             "protocol_version": PROTOCOL_VERSION,
             "service": STREAM_SERVICE,

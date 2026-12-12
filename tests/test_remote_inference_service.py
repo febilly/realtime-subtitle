@@ -178,7 +178,7 @@ class _FakeASRManager:
 
     async def transcribe(self, name, state, audio, payload):
         self.calls.append({"name": name, "samples": int(audio.size), "payload": dict(payload)})
-        return {"text": "Hello world.", "language": "en"}, "", {"run_ms": 1.0}
+        return {"text": getattr(self, "text", "Hello world."), "language": "en"}, "", {"run_ms": 1.0}
 
 
 class _FakeHyMTBackend:
@@ -260,6 +260,14 @@ def test_end_to_end_opus_stream_server_pipeline_and_handshake_validation(monkeyp
             err = json.loads(ws.recv(timeout=3))
             assert err["type"] == "error" and err["code"] == "unsupported_audio_encoding"
 
+        with sync_connect(url, open_timeout=3) as ws:
+            ws.send(json.dumps({
+                "type": "init", "protocol_version": PROTOCOL_VERSION,
+                "service": STREAM_SERVICE, "audio_encoding": "opus",
+                "segmentation_mode": "unknown",
+            }))
+            assert json.loads(ws.recv(timeout=3))["code"] == "unsupported_segmentation_mode"
+
         # 2. Full-duplex Opus roundtrip: client encodes PCM -> Opus -> server decodes -> VAD -> ASR -> Hy-MT3 -> client!
         frames: list[dict] = []
         finals: list[dict] = []
@@ -283,6 +291,7 @@ def test_end_to_end_opus_stream_server_pipeline_and_handshake_validation(monkeyp
         info = client.start()
         assert info["translation_model"] == "hymt3-7b"
         assert info["audio_encoding"] == REQUIRED_AUDIO_ENCODING
+        assert info["segmentation_mode"] == "sentence"
 
         # Feed 0.4s of 440Hz tone (voiced speech) + 0.3s of silence so VAD endpoints cleanly.
         t = np.arange(FRAME_SAMPLES * 10, dtype=np.float32) / 16000.0
@@ -305,6 +314,19 @@ def test_end_to_end_opus_stream_server_pipeline_and_handshake_validation(monkeyp
             for frame in frames
             for row in frame.get("local_segments", [])
         )
+
+        asr_manager.text = "Hello world. Still talking!"
+        finals.clear()
+        client = RemoteSubtitleStreamClient(
+            url, init_config={"segmentation_mode": "silence", "translation_enabled": False},
+            on_frame=frames.append, on_final=finals.append, on_error=errors.append,
+        )
+        assert client.start()["segmentation_mode"] == "silence"
+        client.send(voiced)
+        client.send(silence)
+        client.stop()
+        assert errors == []
+        assert [row["source"] for row in finals] == [asr_manager.text]
     finally:
         loop = stop_holder.get("loop")
         fut = stop_holder.get("future")

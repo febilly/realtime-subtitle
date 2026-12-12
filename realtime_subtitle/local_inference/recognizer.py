@@ -73,12 +73,14 @@ class LocalQwenRecognizer:
         corpus_text: str | None = None,
         engine_factory: Callable[[], Any] | None = None,
         enable_boundary_scout: bool = True,
+        silence_only: bool = False,
     ) -> None:
         self._on_result = on_result
         self._on_error = on_error
         self._source_language = source_language or "auto"
         self._corpus_text = (corpus_text or "").strip()
         self._engine_factory = engine_factory
+        self._silence_only = silence_only
         self._enable_boundary_scout = bool(enable_boundary_scout)
         self._audio_queue: queue.Queue[bytes] = queue.Queue(maxsize=128)
         # ``send`` must never block behind model inference, but lifecycle
@@ -223,9 +225,8 @@ class LocalQwenRecognizer:
         self._engine = engine
         return engine
 
-    @staticmethod
-    def _semantic_boundary_enabled() -> bool:
-        return bool(
+    def _semantic_boundary_enabled(self) -> bool:
+        return not self._silence_only and bool(
             getattr(config, "LOCAL_INCREMENTAL_ASR", True)
             and getattr(config, "LOCAL_SEMANTIC_BOUNDARY_ENABLED", False)
         )

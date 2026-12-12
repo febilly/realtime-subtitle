@@ -181,6 +181,9 @@ class RemoteSubtitleStreamClient:
         for packet in packets:
             self._enqueue_audio(packet)
 
+    def set_corpus_text(self, text: str | None) -> None:
+        self.update_config({"corpus_text": text or ""})
+
     def update_config(self, updates: dict[str, Any]) -> None:
         payload = {"type": "config_update", **updates}
         self._enqueue_control(json.dumps(payload, ensure_ascii=False))
@@ -316,6 +319,8 @@ class RemoteSubtitleStreamClient:
                 ):
                     raise RuntimeError("远程推理流式握手不兼容，需要 protocol v2 (Opus) 推理服务")
 
+                if self._init_config.get("segmentation_mode") == "silence" and reply.get("segmentation_mode") != "silence":
+                    logger.warning("Remote server did not confirm silence segmentation; punctuation may split speech")
                 self.server_info = reply
                 handshake_done = True
                 self._ready_event.set()
