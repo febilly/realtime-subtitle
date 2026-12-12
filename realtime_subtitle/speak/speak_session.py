@@ -168,6 +168,8 @@ class SpeakSession:
         self._last_partial_translation = ""
         self._last_partial_secondary = ""
         self._last_partial_translate_time = 0.0
+        self._final_lock = asyncio.Lock()
+        self._asr_revision = 0
         self._translate_seq = 0
         self._applied_seq = 0
 
@@ -370,6 +372,28 @@ class SpeakSession:
                 await asyncio.to_thread(asr.start)
                 self._asr_client = asr
                 self._state = "listening"
+            elif self.config.asr_provider == "remote":
+                import realtime_subtitle.core.config as core_config
+                from realtime_subtitle.local_inference.remote_client import RemoteSubtitleStreamClient
+
+                asr = RemoteSubtitleStreamClient(
+                    core_config.LOCAL_INFERENCE_SERVER_URL,
+                    init_config={
+                        "segmentation_mode": "sentence",
+                        "source_language": self.config.source_language or "auto",
+                        "corpus_text": self.config.hotwords or "",
+                        "translation": "none",
+                        "translation_enabled": False,
+                        "machine_translation": False,
+                    },
+                    on_frame=self._on_remote_frame,
+                    on_final=lambda row: self._on_remote_row(row, True),
+                    on_error=self._on_local_asr_error,
+                    timeout=core_config.LOCAL_INFERENCE_REMOTE_TIMEOUT_SECONDS,
+                )
+                await asyncio.to_thread(asr.start)
+                self._asr_client = asr
+                self._state = "listening"
             else:
                 asr = QwenAudio3WsClient(
                     on_result=self._on_qwen_asr_result,
@@ -536,7 +560,18 @@ class SpeakSession:
     def _on_local_asr_result(self, text: str, is_final: bool, raw: Optional[dict]) -> None:
         self._handle_asr_result(text, is_final, raw or {})
 
-    def _on_local_asr_error(self, error: Exception) -> None:
+    def _on_remote_frame(self, frame: dict) -> None:
+        # Final rows arrive separately, including on a graceful stop.
+        for row in frame.get("local_segments") or ():
+            if isinstance(row, dict) and not row.get("is_final"):
+                self._on_remote_row(row, False)
+
+    def _on_remote_row(self, row: dict, final: bool) -> None:
+        self._on_local_asr_result(
+            row.get("source") or "", final, {"language": row.get("source_language")}
+        )
+
+    def _on_local_asr_error(self, error: Exception | str) -> None:
         self._on_qwen_asr_error("local_asr_error", str(error))
 
     def _handle_asr_result(self, text: str, is_final: bool, raw: Dict[str, Any]) -> None:
@@ -548,11 +583,33 @@ class SpeakSession:
             return
         gen = self._session_generation
         asyncio.run_coroutine_threadsafe(
-            self._process_utterance(cleaned, is_final, raw, gen),
+            self._process_asr_result(cleaned, is_final, raw, gen),
             loop,
         )
 
     # ── Translation + OSC + WebSocket publishing ──────────────────────
+
+    async def _process_asr_result(self, text: str, final: bool, raw: dict, generation: int) -> None:
+        from realtime_subtitle.text.sentence_segmentation import split_text_at_sentence_boundaries
+
+        if generation != self._session_generation or not self._running:
+            return
+        self._asr_revision += 1
+        revision = self._asr_revision
+        if not final:
+            # Only the newest draft waiting behind a final is still useful.
+            if self._final_lock.locked():
+                async with self._final_lock:
+                    if revision != self._asr_revision:
+                        return
+            await self._process_utterance(text, False, raw, generation)
+            return
+        # A VAD or cloud final can contain several sentences. Translate them
+        # in order so a faster later sentence cannot overtake an earlier one.
+        async with self._final_lock:
+            for sentence in split_text_at_sentence_boundaries(text):
+                if sentence.strip():
+                    await self._process_utterance(sentence.strip(), True, raw, generation)
 
     async def _process_utterance(
         self,

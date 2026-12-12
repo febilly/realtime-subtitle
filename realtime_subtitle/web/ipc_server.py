@@ -48,6 +48,7 @@ class IPCServer:
         self._lock = asyncio.Lock()
         self._session = None
         self._foreign_speech_listeners = []
+        self.is_others_sending_osc = None
 
     def set_session(self, session):
         self._session = session
@@ -149,10 +150,11 @@ class IPCServer:
             if self._session is not None:
                 self._session.update_ipc_message(text, ongoing)
             
-            if ongoing:
-                osc_manager.send_preview_message_with_history(text, ongoing=True, own=True)
-            else:
-                osc_manager.add_message_and_send(text, ongoing=False, own=True)
+            osc_manager.add_speak_lines_and_send(
+                text.splitlines(), ongoing=ongoing,
+                combined_with_others=bool(self.is_others_sending_osc and self.is_others_sending_osc()),
+                record_history=not ongoing,
+            )
 
         elif msg_type == MessageType.HEARTBEAT.value:
             logger.debug("[IPC] Received HEARTBEAT from %s", addr)

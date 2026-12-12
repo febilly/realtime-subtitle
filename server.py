@@ -946,6 +946,7 @@ def main():
         session.set_transcript_recorder(web_server.transcript_recorder)
 
     ipc_server.set_session(session)
+    ipc_server.is_others_sending_osc = web_server._is_others_sending_osc
     if getattr(web_server, "speak_session", None) is not None:
         ipc_server.add_foreign_speech_listener(web_server.speak_session.record_foreign_speech)
     import realtime_subtitle.sessions.realtime_session_base as realtime_session_base

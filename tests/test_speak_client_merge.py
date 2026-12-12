@@ -284,6 +284,29 @@ class _FakeTranslator(SpeakTranslator):
 
 
 @pytest.mark.asyncio
+async def test_speak_multi_sentence_final_rolls_in_source_order(monkeypatch):
+    from unittest.mock import AsyncMock, Mock
+
+    mgr = OSCManager()
+    mgr.clear_history()
+    sent = Mock()
+    monkeypatch.setattr(mgr, "send_text_sync", sent)
+    session = SpeakSession(AsyncMock(), osc_mgr=mgr)
+    session.loop = asyncio.get_running_loop()
+    session._running = True
+    session.config.target_language = "ja"
+    session._translator = _FakeTranslator()
+    try:
+        await session._process_asr_result("你好。明天见！", True, {"language": "zh"}, session._session_generation)
+        assert [call.args[0] for call in sent.call_args_list] == [
+            "[ja]你好。\n你好。",
+            "[ja]你好。\n你好。\n[ja]明天见！\n明天见！",
+        ]
+    finally:
+        mgr.clear_history()
+
+
+@pytest.mark.asyncio
 async def test_speak_session_osc_formats_single_vs_combined_and_sync():
     broadcasts = []
 
@@ -318,13 +341,13 @@ async def test_speak_session_osc_formats_single_vs_combined_and_sync():
         session._translator = fake_tr
         session._secondary_translator = fake_tr
 
-        # Case 2 (only Speak sending): each language on its own line, NO parentheses, NO >>>, single utterance
+        # Each language has its own prefix. A preview is never committed.
         await session._process_utterance("你好", False, {"language": "zh"}, session._session_generation)
         assert sent_texts[-1] == ("[ja]你好\n[en]你好\n你好", True)
 
         await session._process_utterance("你好世界", True, {"language": "zh"}, session._session_generation)
         assert sent_texts[-1] == ("[ja]你好世界\n[en]你好世界\n你好世界", False)
-        # Single utterance mode does NOT stack prior own sentences
+        # The partial was replaced by the final.
         assert "你好\n" not in sent_texts[-1][0]
 
         # Case 3 (both Listen and Speak sending): merges with others' history, every Speak line starts with ">>> "
@@ -334,7 +357,7 @@ async def test_speak_session_osc_formats_single_vs_combined_and_sync():
         await session._process_utterance("马上到", True, {"language": "zh"}, session._session_generation)
         combined_text, combined_ongoing = sent_texts[-1]
         assert combined_ongoing is False
-        assert combined_text == "S1：大家好\n>>> [ja]马上到\n>>> 马上到"
+        assert combined_text == ">>> [ja]你好世界\n>>> [en]你好世界\n>>> 你好世界\nS1：大家好\n>>> [ja]马上到\n>>> 马上到"
 
         speak_updates = [b for b in broadcasts if b.get("type") == "speak_update"]
         assert len(speak_updates) == 3
@@ -382,6 +405,34 @@ async def test_speak_session_never_sends_bare_source_before_translation():
     finally:
         mgr.send_text_sync = orig_send
         mgr.set_typing_sync = orig_typing
+
+
+@pytest.mark.asyncio
+async def test_speak_remote_asr_requests_sentences_and_delivers_final_once(monkeypatch):
+    from unittest.mock import Mock
+    from realtime_subtitle.local_inference import remote_client
+    from realtime_subtitle.speak import speak_session
+
+    client = Mock()
+    monkeypatch.setattr(remote_client, "RemoteSubtitleStreamClient", client)
+    monkeypatch.setattr(speak_session, "AudioStreamer", Mock())
+    session = SpeakSession(Mock(), osc_mgr=OSCManager())
+    session._on_local_asr_result = Mock()
+    try:
+        await session.apply_config({"asr_provider": "remote", "mode": "asr_only", "enabled": True})
+        options = client.call_args.kwargs
+        assert options["init_config"]["segmentation_mode"] == "sentence"
+        assert not options["init_config"]["translation_enabled"]
+        row = {"source": "First. Second!", "source_language": "en"}
+        options["on_frame"]({"local_segments": [row]})
+        options["on_frame"]({"local_segments": [dict(row, is_final=True)]})
+        options["on_final"](row)
+        assert [c.args for c in session._on_local_asr_result.call_args_list] == [
+            ("First. Second!", False, {"language": "en"}),
+            ("First. Second!", True, {"language": "en"}),
+        ]
+    finally:
+        await session.stop()
 
 
 def test_osc_manager_multi_mute_listeners():

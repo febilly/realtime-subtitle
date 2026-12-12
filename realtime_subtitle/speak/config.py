@@ -15,7 +15,7 @@ DASHSCOPE_RECOGNITION_URL_CN = "wss://dashscope.aliyuncs.com/api-ws/v1/inference
 DASHSCOPE_RECOGNITION_URL_INTL = "wss://dashscope-intl.aliyuncs.com/api-ws/v1/inference"
 QWEN_AUDIO3_MODEL = "qwen-audio-3.1-asr-flash-streaming"
 
-VALID_ASR_PROVIDERS = ("qwen", "local")
+VALID_ASR_PROVIDERS = ("qwen", "local", "remote")
 VALID_MODES = ("translate", "asr_only")
 VALID_FORMALITIES = ("low", "medium", "high")
 
@@ -190,6 +190,16 @@ def resolve_speak_cloud_llm_config() -> Dict[str, Any]:
 
 def get_speak_env_status() -> Dict[str, Any]:
     """Return non-secret readiness info for BYOK environment variables and local models."""
+    from urllib.parse import urlsplit
+    import realtime_subtitle.core.config as core_config
+
+    try:
+        remote = urlsplit(core_config.LOCAL_INFERENCE_SERVER_URL)
+        remote_host = remote.hostname or ""
+        if remote.port:
+            remote_host += f":{remote.port}"
+    except ValueError:
+        remote_host = ""
     dashscope_key = resolve_dashscope_api_key()
     llm_cfg = resolve_speak_cloud_llm_config()
     local_asr_ready = False
@@ -209,6 +219,7 @@ def get_speak_env_status() -> Dict[str, Any]:
         "llm_api_key_present": bool(llm_cfg["api_key"]),
         "llm_base_url_present": bool(llm_cfg["base_url"]),
         "llm_model": llm_cfg["model"],
+        "remote_asr_host": remote_host,
         "local_asr_ready": local_asr_ready,
         "local_mt_ready": local_mt_ready,
     }
@@ -217,7 +228,7 @@ def get_speak_env_status() -> Dict[str, Any]:
 @dataclass
 class SpeakConfig:
     enabled: bool = False
-    asr_provider: str = "qwen"              # "qwen" | "local" (local = pure local ASR + local MT)
+    asr_provider: str = "qwen"              # "qwen" | "local" | "remote"
     mode: str = "translate"                 # "translate" | "asr_only"
     microphone_device_id: str = ""
     source_language: str = "auto"
@@ -226,7 +237,7 @@ class SpeakConfig:
     fallback_language: str = ""             # "" = do not translate when speaking target language
     smart_target_primary: bool = False
     smart_target_secondary: bool = False
-    show_original_in_chatbox: bool = False
+    show_original_in_chatbox: bool = True
     send_partial_to_chatbox: bool = True
     follow_vrchat_mute: bool = True
     vad_enabled: bool = True
@@ -241,11 +252,11 @@ class SpeakConfig:
         """Return effective translation backend: 'none' | 'cloud' | 'local'.
 
         Qwen (cloud) pairs with existing cloud LLM_* settings;
-        Local is pure local (shared Qwen3-ASR + shared Hy-MT weights).
+        Local and remote ASR both use local Hy-MT for Speak translation.
         """
         if self.mode == "asr_only":
             return "none"
-        return "local" if self.asr_provider == "local" else "cloud"
+        return "local" if self.asr_provider in ("local", "remote") else "cloud"
 
     def to_dict(self) -> Dict[str, Any]:
         data = asdict(self)

@@ -336,7 +336,7 @@
                 secondary_target_language: sp.secondary_target_language || '',
                 smart_target_primary: !!sp.smart_target_primary,
                 smart_target_secondary: !!sp.smart_target_secondary,
-                show_original_in_chatbox: !!sp.show_original_in_chatbox,
+                show_original_in_chatbox: sp.show_original_in_chatbox !== false,
                 follow_vrchat_mute: sp.follow_vrchat_mute !== false,
                 vad_enabled: sp.vad_enabled !== false,
                 vad_threshold: Number(sp.vad_threshold ?? 0.5),
@@ -871,6 +871,7 @@
             speakEngineCardTitle: 'settings_card_recognition_engine',
             speakAsrQwenTitle: 'speak_asr_qwen',
             speakAsrLocalTitle: 'provider_local',
+            speakAsrRemoteTitle: 'local_inference_remote',
             speakQwenDesc: 'speak_engine_qwen_desc',
             speakLocalDesc: 'speak_engine_local_desc',
             speakModelLangCardTitle: 'settings_card_translation_flow',
@@ -1206,6 +1207,20 @@
             qwenPills.appendChild(makePill('DASHSCOPE_API_KEY', !!env.dashscope_env_present));
             if (c.mode !== 'asr_only') {
                 qwenPills.appendChild(makePill(env.llm_model ? `LLM (${env.llm_model})` : 'LLM_API_KEY', !!env.llm_env_present));
+            }
+        }
+        const remotePills = $('speakRemotePills');
+        if (remotePills) {
+            const url = draft.listen.local_config?.server_url;
+            let host = env.remote_asr_host || '';
+            if (url) {
+                try { host = new URL(url).host; } catch (_) {}
+            }
+            $('speakRemoteDesc').textContent = host
+                ? `Qwen3-ASR ? ${host}` : `Qwen3-ASR ? ${t('local_remote_server_url')}`;
+            remotePills.replaceChildren();
+            if (c.mode !== 'asr_only') {
+                remotePills.appendChild(makePill(`${t('local_translation_label')} ? Hy-MT`, !!env.local_mt_ready));
             }
         }
         const localPills = $('speakLocalPills');

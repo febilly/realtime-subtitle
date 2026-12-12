@@ -20,7 +20,7 @@
         fallback_language: '',
         smart_target_primary: false,
         smart_target_secondary: false,
-        show_original_in_chatbox: false,
+        show_original_in_chatbox: true,
         send_partial_to_chatbox: true,
         follow_vrchat_mute: true,
         vad_enabled: true,

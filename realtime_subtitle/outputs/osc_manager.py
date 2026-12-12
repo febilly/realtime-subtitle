@@ -515,7 +515,18 @@ class OSCManager:
         except Exception as error:
             logger.warning("[OSC Filter] Failed to notify the frontend: %s", error)
 
-    def _format_line(self, msg: HistoryMessage) -> str:
+    def _format_speak_group(self, text: str, prefix: str) -> str:
+        # Format from raw language lines so switching modes also updates
+        # previous sentences and reclaims the space used by arrows.
+        lines = text.split("\n")
+        budget = MAX_LENGTH - len(lines) * (len(prefix) + 1) + 1
+        order = sorted(range(len(lines)), key=lambda i: len(lines[i]))
+        for remaining, index in zip(range(len(lines), 0, -1), order):
+            lines[index] = self._truncate_text(lines[index], max_length=budget // remaining)
+            budget -= len(lines[index])
+        return "\n".join(prefix + line for line in lines)
+
+    def _format_line(self, msg: HistoryMessage, *, combined_with_others: bool = True) -> str:
         """根据消息来源格式化单行文本。
 
         优先级：显式 prefix（如内置自己说话混排时的 ">>> "）> 外部 yakutan own（>...<）
@@ -523,8 +534,8 @@ class OSCManager:
         """
         text = getattr(msg, "text", "") or ""
         prefix = getattr(msg, "prefix", None)
-        if prefix:
-            return f"{prefix}{text}"
+        if prefix is not None:
+            return self._format_speak_group(text, prefix if combined_with_others else "")
         if getattr(msg, "own", False):
             return f">{text}<"
         speaker = (getattr(msg, "speaker", "") or "").strip()
@@ -544,7 +555,9 @@ class OSCManager:
             return len(f"S{speaker}：")
         return 0
 
-    def _build_combined_history_from_messages(self, history: list[HistoryMessage]) -> str:
+    def _build_combined_history_from_messages(
+        self, history: list[HistoryMessage], *, combined_with_others: bool = True,
+    ) -> str:
         """基于给定消息列表组合文本（会就地调整传入列表）"""
         header = getattr(self, "_header_line", "") or ""
         header_enabled = bool(header)
@@ -556,10 +569,10 @@ class OSCManager:
             lines.append(header)
 
         for msg in history:
-            lines.append(self._format_line(msg))
+            lines.append(self._format_line(msg, combined_with_others=combined_with_others))
 
         # 限制行数（保留最新），头部算一行
-        while len(lines) > max_lines:
+        while sum(1 + line.count("\n") for line in lines) > max_lines:
             # 如果有头部，先尝试移除最早的消息行（不能移除头部）
             if header_enabled and len(lines) == 1:
                 break
@@ -581,7 +594,7 @@ class OSCManager:
             return ""
 
         # 超长时优先删除旧的整条消息（不删除头部）
-        while len(combined) > MAX_LENGTH and len(lines) > 1:
+        while len(combined) > MAX_LENGTH and len(history) > 1:
             # 删除 header 后的第一条消息，如果没有 header 就删第一条
             drop_index = 1 if header_enabled and len(lines) > 1 else 0
             if drop_index < len(lines):
@@ -716,77 +729,22 @@ class OSCManager:
         record_history: bool = True,
         own_prefix: str = ">>> ",
     ) -> str:
-        """Send built-in Speak lines (one line per language) to VRChat chatbox.
-
-        - When ``combined_with_others`` is False (only Speak is sending):
-          replaces the whole chatbox with just this utterance, one language per
-          line, no prefix and no parentheses.
-        - When ``combined_with_others`` is True (both Listen and Speak send):
-          merges each line into the shared chronological chatbox history with
-          ``own_prefix`` (``>>> ``) at the start of every line.
-
-        Returns the final formatted text passed to ``send_text_sync`` (empty if nothing sent).
-        """
-        safe_lines = [str(line or "").strip() for line in (lines or [])]
-        safe_lines = [line for line in safe_lines if line]
+        """Keep a sentence and all its language lines in one history entry."""
+        safe_lines = [" ".join(str(line or "").splitlines()).strip() for line in lines]
+        safe_lines = [line for line in safe_lines if line][:9]
         if not safe_lines:
             return ""
 
-        if not combined_with_others:
-            # Single-utterance mode: fit lines within MAX_LENGTH (144) & 9 lines,
-            # preserving earlier lines (primary translation) first.
-            capped = safe_lines[:9]
-            built: list[str] = []
-            used = 0
-            for idx, line in enumerate(capped):
-                sep = 1 if idx > 0 else 0
-                remaining = MAX_LENGTH - used - sep
-                if remaining <= 0:
-                    break
-                if len(line) <= remaining:
-                    built.append(line)
-                    used += sep + len(line)
-                else:
-                    truncated = self._truncate_text(line, max_length=remaining)
-                    if truncated:
-                        built.append(truncated)
-                    break
-            combined = "\n".join(built)
-            if combined:
-                self.send_text_sync(combined, ongoing)
-            return combined
-
+        text = "\n".join(safe_lines)
         now = time.time()
         with self._state_lock:
             self._prune_history_locked(now)
-            if record_history:
-                for line in safe_lines:
-                    msg_id = self._next_msg_id
-                    self._next_msg_id += 1
-                    self._message_history.append(
-                        HistoryMessage(
-                            text=line,
-                            timestamp=now,
-                            speaker="?",
-                            own=False,
-                            msg_id=msg_id,
-                            prefix=own_prefix,
-                        )
-                    )
-                combined = self._build_combined_history_locked()
-            else:
-                preview_history = list(self._message_history)
-                for line in safe_lines:
-                    preview_history.append(
-                        HistoryMessage(
-                            text=line,
-                            timestamp=now,
-                            speaker="?",
-                            own=False,
-                            prefix=own_prefix,
-                        )
-                    )
-                combined = self._build_combined_history_from_messages(preview_history)
+            history = self._message_history if record_history else list(self._message_history)
+            if not combined_with_others:
+                # Never replay Listen messages after Listen stops sending.
+                history[:] = [m for m in history if m.prefix is not None]
+            history.append(HistoryMessage(text=text, timestamp=now, prefix=own_prefix))
+            combined = self._build_combined_history_from_messages(history, combined_with_others=combined_with_others)
 
         if combined:
             self.send_text_sync(combined, ongoing)
