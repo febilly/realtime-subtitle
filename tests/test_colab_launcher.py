@@ -46,6 +46,29 @@ def test_build_runtime_bundle_is_deterministic_and_contains_required_v2_files(tm
         assert "runtime/realtime_subtitle/local_inference/models/firered_vad/Stream-VAD/fireredvad_stream_vad_with_cache.onnx" in names
         sh_data = tf.extractfile("colab_start.sh").read()
         assert b"\r\n" not in sh_data
+        assert b'QWEN_WORKERS="${QWEN_WORKERS:-4}"' in sh_data
+        assert b'--qwen-workers "${QWEN_WORKERS}"' in sh_data
+        assert b'export REMOTE_QWEN_BATCH_WAIT_MS="${REMOTE_QWEN_BATCH_WAIT_MS:-${YAKUTAN_QWEN_BATCH_WAIT_MS:-0}}"' in sh_data
+        assert b'export LOCAL_INCREMENTAL_TRIGGER_SILENCE_MS="${LOCAL_INCREMENTAL_TRIGGER_SILENCE_MS:-0}"' in sh_data
+        assert b"LOCAL_VAD_SILENCE_DURATION" not in sh_data
+
+
+def test_colab_forwards_asr_overrides(monkeypatch):
+    overrides = {
+        "QWEN_WORKERS": "2",
+        "REMOTE_QWEN_BATCH_WAIT_MS": "25",
+        "LOCAL_INCREMENTAL_TRIGGER_SILENCE_MS": "10",
+    }
+    for key, value in overrides.items():
+        monkeypatch.setenv(key, value)
+    with patch.object(subprocess, "Popen") as popen:
+        proc = popen.return_value
+        proc.stdout = ["__RS_COLAB_EXIT__=0\n"]
+        proc.wait.return_value = 0
+        colab_launcher._start_remote_services("colab", "test", colab_launcher.parse_args(["start"]))
+        code = proc.stdin.write.call_args.args[0]
+    for key, value in overrides.items():
+        assert f"{key!r}: {value!r}" in code
 
 
 def test_normalize_gpu_rejects_unknown_values():

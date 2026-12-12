@@ -335,7 +335,10 @@ def _start_remote_services(
     }
     if auth_token:
         env_vars["REMOTE_AUTH_TOKEN"] = auth_token
-    for passthrough in ("HF_TOKEN", "HF_ENDPOINT", "MT_HF_REPO", "MT_HF_FILENAME", "MT_HF_REVISION", "LLAMA_CUDA_VARIANT"):
+    for passthrough in (
+        "HF_TOKEN", "HF_ENDPOINT", "MT_HF_REPO", "MT_HF_FILENAME", "MT_HF_REVISION", "LLAMA_CUDA_VARIANT",
+        "QWEN_WORKERS", "REMOTE_QWEN_BATCH_WAIT_MS", "LOCAL_INCREMENTAL_TRIGGER_SILENCE_MS",
+    ):
         val = os.environ.get(passthrough, "").strip()
         if val:
             env_vars[passthrough] = val
