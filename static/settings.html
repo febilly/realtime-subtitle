@@ -139,9 +139,7 @@
                         </div>
                     </div>
 
-                    <div class="info-banner" id="listenLocalStatusBanner" hidden>
-                        <span id="listenLocalStatusText"></span>
-                    </div>
+                    <div class="status-pill-row" id="listenLocalStatusBanner" hidden></div>
                 </div>
 
                 <section class="card" id="localInferenceSection" hidden>
@@ -238,22 +236,24 @@
                     </div>
                 </div>
 
-                <!-- Display & Chatbox: Visual Flow Cards + 2-Col Toggle Tiles -->
+                <!-- Display & Chatbox: Unified Flow Segmented Bar + Divider + 2-Col Toggle Tiles -->
                 <div class="card">
                     <div class="card-title" id="listenDisplayCardTitle">Display &amp; chatbox</div>
                     <div class="compact-field">
                         <span class="compact-label" id="listenFlowDirLabel">Subtitle flow</span>
-                        <div class="direction-grid" id="listenFlowDirSeg">
-                            <button class="direction-card seg-btn active" type="button" data-val="up">
-                                <span class="direction-glyph" aria-hidden="true">↑</span>
-                                <span class="direction-text" id="listenFlowUpBtn">Upward (newest at bottom)</span>
+                        <div class="seg-group seg-group-2 flow-seg-bar" id="listenFlowDirSeg">
+                            <button class="seg-btn active" type="button" data-val="up">
+                                <svg class="flow-seg-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5"/><path d="m5 12 7-7 7 7"/></svg>
+                                <span id="listenFlowUpBtn">Upward (newest at bottom)</span>
                             </button>
-                            <button class="direction-card seg-btn" type="button" data-val="down">
-                                <span class="direction-glyph" aria-hidden="true">↓</span>
-                                <span class="direction-text" id="listenFlowDownBtn">Downward (newest at top)</span>
+                            <button class="seg-btn" type="button" data-val="down">
+                                <svg class="flow-seg-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14"/><path d="m19 12-7 7-7-7"/></svg>
+                                <span id="listenFlowDownBtn">Downward (newest at top)</span>
                             </button>
                         </div>
                     </div>
+
+                    <div class="card-divider"></div>
 
                     <div class="tile-grid">
                         <label class="toggle-tile" for="listenSpeakerLabelsToggle">
@@ -330,7 +330,7 @@
                     </div>
                 </div>
 
-                <!-- 2-Column Visual Engine Selector with inline readiness chips -->
+                <!-- 2-Column Visual Engine Selector: Qwen vs Self-hosted (+ Deployment location sub-panel) -->
                 <div class="card">
                     <div class="card-title" id="speakEngineCardTitle">Recognition engine</div>
                     <div class="choice-grid choice-grid-2" id="speakAsrProviderSeg">
@@ -342,22 +342,28 @@
                             <div class="choice-card-desc" id="speakQwenDesc">Cloud streaming ASR + LLM translation</div>
                             <div class="choice-card-pills" id="speakQwenPills"></div>
                         </button>
-                        <button class="choice-card seg-btn" type="button" data-val="local" id="speakAsrLocalBtn">
+                        <button class="choice-card seg-btn" type="button" data-val="self_hosted" id="speakAsrSelfHostedBtn">
                             <div class="choice-card-top">
-                                <span class="choice-card-title" id="speakAsrLocalTitle">Local</span>
+                                <span class="choice-card-title" id="speakAsrSelfHostedTitle">Self-hosted</span>
                                 <span class="choice-check" aria-hidden="true"></span>
                             </div>
-                            <div class="choice-card-desc" id="speakLocalDesc">Offline Qwen3-ASR + Hy-MT on your GPU</div>
-                            <div class="choice-card-pills" id="speakLocalPills"></div>
+                            <div class="choice-card-desc" id="speakSelfHostedDesc">Qwen3-ASR + Hy-MT on this PC or a remote server</div>
+                            <div class="choice-card-pills" id="speakSelfHostedPills"></div>
                         </button>
-                        <button class="choice-card seg-btn" type="button" data-val="remote" style="grid-column: 1 / -1">
-                            <div class="choice-card-top">
-                                <span class="choice-card-title" id="speakAsrRemoteTitle">Remote inference server</span>
-                                <span class="choice-check" aria-hidden="true"></span>
+                    </div>
+
+                    <div class="self-hosted-sub" id="speakSelfHostedSub" hidden>
+                        <div class="deploy-location-bar">
+                            <span class="compact-label" id="speakDeployLocationLabel">Deployment location</span>
+                            <div class="seg-group" id="speakDeployLocationSeg">
+                                <button class="seg-btn active" type="button" data-val="local" id="speakDeployLocalBtn">This computer</button>
+                                <button class="seg-btn" type="button" data-val="remote" id="speakDeployRemoteBtn">Remote inference server</button>
                             </div>
-                            <div class="choice-card-desc" id="speakRemoteDesc"></div>
-                            <div class="choice-card-pills" id="speakRemotePills"></div>
-                        </button>
+                        </div>
+                        <div class="deploy-detail-strip" id="speakDeployDetailStrip">
+                            <div class="deploy-detail-left" id="speakDeployDetailLeft"></div>
+                            <button class="btn btn-secondary btn-xs" type="button" id="speakDeployActionBtn">Manage local models</button>
+                        </div>
                     </div>
                 </div>
 
@@ -529,6 +535,8 @@
                             <span class="theme-card-label" id="outputThemeChromaLabel">Chroma</span>
                         </button>
                     </div>
+
+                    <div class="card-divider"></div>
 
                     <div class="tile-grid">
                         <label class="toggle-tile" for="outputAlwaysOnTopToggle">
