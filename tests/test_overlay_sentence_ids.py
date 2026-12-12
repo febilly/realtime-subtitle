@@ -70,3 +70,51 @@ def test_stale_id_does_not_funnel_later_turns_into_a_finished_row():
     model = SubtitleModel()
     model.apply_update({"final_tokens": tokens + [translation("补充。", "old", pair_by_id=True)]})
     assert rows(model) == [("First.", "第一句。补充。"), ("Second.", "")]
+
+
+def test_realign_translations_moves_translation_without_disturbing_sources():
+    model = SubtitleModel()
+    model.apply_update({"final_tokens": [
+        original("That much.", "g-1"), SEPARATOR,
+        original("Instead, use this time to practice.", "g-2"), SEPARATOR,
+        translation("相反，利用这段时间来练习。", "g-1", pair_by_id=True),
+    ]})
+    assert rows(model) == [
+        ("That much.", "相反，利用这段时间来练习。"),
+        ("Instead, use this time to practice.", ""),
+    ]
+
+    assert model.realign_translations([
+        {"sentence_id": "g-1", "translation_tokens": []},
+        {
+            "sentence_id": "g-2",
+            "translation_tokens": [translation("相反，利用这段时间来练习。", "g-2", pair_by_id=True)],
+        },
+    ]) is True
+    assert rows(model) == [
+        ("That much.", ""),
+        ("Instead, use this time to practice.", "相反，利用这段时间来练习。"),
+    ]
+
+
+def test_realign_translations_ignores_unknown_sentence_ids_and_local_only_models():
+    model = SubtitleModel()
+    model.apply_update({
+        "local_segments": [{
+            "id": "spk-1",
+            "order": 1,
+            "revision": 1,
+            "source": "My own speech.",
+            "translation": "我自己的发言。",
+            "source_language": "en",
+            "target_language": "zh",
+            "is_final": True,
+        }],
+    })
+    assert model.realign_translations([
+        {
+            "sentence_id": "g-99",
+            "translation_tokens": [translation("不该混进来的听译。", "g-99", pair_by_id=True)],
+        },
+    ]) is False
+    assert rows(model) == [("My own speech.", "我自己的发言。")]

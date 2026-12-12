@@ -371,6 +371,13 @@ class WebServer:
         active: list[str] = []
         if self.has_obs_client():
             active.append("obs")
+        overlay_manager = getattr(self, "overlay_manager", None)
+        if overlay_manager is not None and bool(getattr(overlay_manager, "is_visible", False)):
+            if (
+                (callable(getattr(overlay_manager, "is_open", None)) and overlay_manager.is_open())
+                or getattr(self, "overlay_ws", None) is not None
+            ):
+                active.append("desktop_overlay")
         vr_manager = getattr(self, "vr_overlay_manager", None)
         if vr_manager is not None and bool(getattr(vr_manager, "is_visible", False)):
             if callable(getattr(vr_manager, "is_open", None)) and vr_manager.is_open():
@@ -811,9 +818,6 @@ class WebServer:
         provider = config.TRANSLATION_PROVIDER
         manager = self.provider_manager
         capabilities = get_capabilities(provider)
-        # The links the UI builds (login, dashboard) use the route chosen at startup.
-        if config.RELAY_AVAILABLE:
-            await self._await_server_route()
         # In hosted mode the LLM tuning (availability, context window, timeout) is
         # delivered by the server; refresh it so the fields below reflect it.
         if config.RELAY_MODE:
@@ -866,9 +870,11 @@ class WebServer:
             "soniox_custom_url": bool(config.SONIOX_CUSTOM_URL),
             "provider_models": self._provider_models_payload(),
             # Subtitle-server relay (hosted mode) availability. The server URL is
-            # read only from .env and is never editable in the UI.
+            # read only from .env and is never editable in the UI. Always expose
+            # the official main URL to the UI/login/browser even when backend
+            # traffic is routed through a relay mirror.
             "relay_available": bool(config.RELAY_AVAILABLE),
-            "server_url": config.current_server_url(),
+            "server_url": config.SUBTITLE_SERVER_URL,
             "server_official_url": config.SUBTITLE_SERVER_URL,
             "credits_purchase_url": "",
             "first_redeem_bonus_credits": 0,
@@ -1966,7 +1972,7 @@ class WebServer:
 
     @staticmethod
     def _dashboard_url():
-        base = str(config.current_server_url() or "").rstrip("/")
+        base = str(config.SUBTITLE_SERVER_URL or "").rstrip("/")
         return (base + "/app/#/") if base else ""
 
     @staticmethod
@@ -2028,7 +2034,7 @@ class WebServer:
         token = self._relay_token()
         payload = {
             "relay_available": bool(config.RELAY_AVAILABLE),
-            "server_url": config.current_server_url(),
+            "server_url": config.SUBTITLE_SERVER_URL,
             "server_official_url": config.SUBTITLE_SERVER_URL,
             "mode": manager.mode if manager else "direct",
             "logged_in": bool(token),
@@ -2221,8 +2227,7 @@ class WebServer:
         status, data = await self._server_request("POST", "/me/web-login-code", token=token)
         if status != 200 or not isinstance(data, dict) or not data.get("web_login_code"):
             return web.json_response(data, status=status)
-        await self._await_server_route()
-        base = config.relay_rest_url("/app/")
+        base = f"{str(config.SUBTITLE_SERVER_URL or '').rstrip('/')}/app/"
         from urllib.parse import quote
         url = f"{base}#/login?web_login_code={quote(str(data['web_login_code']))}"
         next_path = str(request.query.get("next") or "").strip()
@@ -4516,7 +4521,7 @@ class WebServer:
             html = f.read()
             initial_config = {
                 "relay_available": bool(config.RELAY_AVAILABLE),
-                "server_url": config.current_server_url(),
+                "server_url": config.SUBTITLE_SERVER_URL,
                 "server_official_url": config.SUBTITLE_SERVER_URL,
                 "lock_manual_controls": bool(LOCK_MANUAL_CONTROLS),
                 "is_remote_client": not self._is_loopback_request(request),

@@ -348,7 +348,9 @@ settingsPorts.applyBundledCjkFontPreference(useBundledCjkFont, { sync: true });
 
 // ---- Subtitle-server relay (hosted mode) state ----
 let relayAvailable = !!INITIAL_UI_CONFIG.relay_available;
-let relayServerUrl = typeof INITIAL_UI_CONFIG.server_url === 'string' ? INITIAL_UI_CONFIG.server_url : '';
+let relayServerUrl = (typeof INITIAL_UI_CONFIG.server_official_url === 'string' && INITIAL_UI_CONFIG.server_official_url)
+    ? INITIAL_UI_CONFIG.server_official_url
+    : (typeof INITIAL_UI_CONFIG.server_url === 'string' ? INITIAL_UI_CONFIG.server_url : '');
 const settingsStore = SettingsStore.create({
     storage: localStorage,
     // Saved sign-ins are keyed by the official site, so they survive picking

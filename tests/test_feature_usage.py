@@ -237,6 +237,38 @@ async def test_web_server_reports_obs_vr_overlay_packs_and_ws_reading_features(m
                 server = module.WebServer(session, MagicMock())
             server.broadcast_to_clients = AsyncMock()
 
+            # Pre-warmed desktop overlay (open but hidden) must not be reported on attach
+            overlay_mgr = MagicMock()
+            overlay_mgr.is_visible = False
+            overlay_mgr.is_open.return_value = True
+            server.overlay_manager = overlay_mgr
+
+            relay_ws = _FakeWs()
+            server.feature_usage.attach_stream(relay_ws)
+            assert relay_ws.sent == [{"type": "feature_packs", "enabled": []}]
+
+            # Opening desktop overlay mid-stream reports desktop_overlay once; closing does not report
+            overlay_open_req = AsyncMock()
+            overlay_open_req.remote = "127.0.0.1"
+            overlay_open_req.json = AsyncMock(return_value={"action": "open"})
+            await server.overlay_post_handler(overlay_open_req)
+            assert {"type": "feature_used", "feature": "desktop_overlay"} in relay_ws.sent
+
+            await server.overlay_post_handler(overlay_open_req)
+            assert sum(1 for m in relay_ws.sent if m == {"type": "feature_used", "feature": "desktop_overlay"}) == 1
+
+            # Next stream while desktop overlay remains visible re-emits desktop_overlay on attach
+            server.feature_usage.detach_stream(relay_ws)
+            relay_ws2 = _FakeWs()
+            server.feature_usage.attach_stream(relay_ws2)
+            assert {"type": "feature_used", "feature": "desktop_overlay"} in relay_ws2.sent
+
+            overlay_close_req = AsyncMock()
+            overlay_close_req.remote = "127.0.0.1"
+            overlay_close_req.json = AsyncMock(return_value={"action": "close"})
+            await server.overlay_post_handler(overlay_close_req)
+
+            server.feature_usage.detach_stream(relay_ws2)
             relay_ws = _FakeWs()
             server.feature_usage.attach_stream(relay_ws)
             assert relay_ws.sent == [{"type": "feature_packs", "enabled": []}]

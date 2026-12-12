@@ -19,6 +19,17 @@ from websockets.sync.client import connect as sync_connect
 DEFAULT_SONIOX_WEBSOCKET_URL = "wss://stt-rt.soniox.com/transcribe-websocket"
 
 
+def soniox_auth_headers(api_key: str) -> dict[str, str]:
+    """Handshake headers for a direct Soniox WebSocket connection.
+
+    Soniox takes the key at connect time (Authorization header for server and
+    desktop clients; works for permanent keys and both temporary-key formats)
+    and no longer in the start frame. Send only this, never also an
+    ``api_key`` in the start frame or a ``soniox-api-key`` subprotocol.
+    """
+    return {"Authorization": f"Bearer {str(api_key or '').strip()}"}
+
+
 def validate_soniox_api_key(
     api_key: str,
     websocket_url: str | None = None,
@@ -31,7 +42,6 @@ def validate_soniox_api_key(
     url = websocket_url or os.environ.get("SONIOX_WEBSOCKET_URL") or DEFAULT_SONIOX_WEBSOCKET_URL
     connect_impl = sync_connect if connect_func is None else connect_func
     config = {
-        "api_key": api_key,
         "model": model,
         "audio_format": "pcm_s16le",
         "sample_rate": 16000,
@@ -40,7 +50,7 @@ def validate_soniox_api_key(
     }
 
     try:
-        with connect_impl(url) as ws:
+        with connect_impl(url, additional_headers=soniox_auth_headers(api_key)) as ws:
             ws.send(json.dumps(config))
             try:
                 message = ws.recv(timeout=recv_timeout)

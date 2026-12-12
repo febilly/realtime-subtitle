@@ -17,6 +17,7 @@ from realtime_subtitle.core.config import (
 )
 from realtime_subtitle.audio.audio_router import AudioSendRouter
 from realtime_subtitle.sessions.stream_session_runtime import StreamState as _StreamState
+from realtime_subtitle.core.soniox_key_setup import soniox_auth_headers
 from realtime_subtitle.sessions.soniox_client import get_config
 from realtime_subtitle.sessions.soniox_audio import SonioxOpusWebSocket
 from realtime_subtitle.audio.opus_audio import FRAME_SAMPLES
@@ -1067,8 +1068,15 @@ class SonioxSession(RealtimeSessionBase):
             print(f"Connecting to relay Soniox ({label}{purpose})...")
             ws = sync_connect(relay_info["url"], **connect_kwargs)
         else:
+            # Direct mode (own key or SONIOX_TEMP_KEY_URL temp key): Soniox wants
+            # the key in the handshake. The start frame must not carry it: from
+            # 2027-01-15 a key sent only there is rejected with 401.
+            stream_config.pop("api_key", None)
             print(f"Connecting to Soniox ({label}{purpose})...")
-            ws = sync_connect(config.SONIOX_WEBSOCKET_URL)
+            ws = sync_connect(
+                config.SONIOX_WEBSOCKET_URL,
+                additional_headers=soniox_auth_headers(api_key),
+            )
         try:
             ws.send(json.dumps(stream_config))
             ws = SonioxOpusWebSocket(ws, sample_rate=self.sample_rate)

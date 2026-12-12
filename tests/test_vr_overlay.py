@@ -220,7 +220,10 @@ def test_offscreen_frame_draws_every_visible_button(window):
     window._laser_inside = True
     window._update_button_visibility()
     image = window._grab_frame()
-    assert image.width() == round(window.width() * image.devicePixelRatio())
+    dpr = image.devicePixelRatio()
+    assert image.width() == round((window.width() + 2 * vo.VR_OUTER_HIT_MARGIN) * dpr)
+    assert image.height() == round((window.height() + 2 * vo.VR_OUTER_HIT_MARGIN) * dpr)
+    assert image.pixelColor(0, 0).alpha() == 0   # transparent outer grab margin
     # every button the laser can hit is actually rendered (none hidden by graphics effects)
     for button in window._all_buttons:
         assert button.graphicsEffect() is None
@@ -317,10 +320,215 @@ def test_gl_mouse_coordinates_map_back_to_the_canvas():
         tx, ty = x0 + 1 + cx * 2, y0 + 1 + cy * 2
         assert vo.mouse_to_canvas(tx, ty, mouse_map) == pytest.approx((cx, cy))
     assert vo.mouse_to_canvas(12.0, 34.0, None) == (12.0, 34.0)
+    assert vo.mouse_to_canvas(12.0, 34.0, None, flip_y=True, canvas_height=140.0) == pytest.approx((12.0, 106.0))
+    assert vo.mouse_to_canvas(0.0, 140.0, None, flip_y=True, canvas_height=140.0) == pytest.approx((0.0, 0.0))
+    assert vo.mouse_to_canvas(861.0, 0.0, None, flip_y=True, canvas_height=140.0) == pytest.approx((861.0, 140.0))
 
 
 def scale_calls(overlay):
     return [(c.args[1].v[0], c.args[1].v[1]) for c in overlay.setOverlayMouseScale.call_args_list]
+
+
+def test_d3d11_uploader_submits_exact_size_double_buffered_textures_and_preserves_pixels():
+    if sys.platform != "win32":
+        pytest.skip("D3D11 uploader is Windows-only")
+    from PySide6.QtGui import QColor, QImage
+
+    uploader = vo.D3D11TextureUploader()
+    try:
+        if not uploader._ensure():
+            pytest.skip("D3D11 hardware device unavailable on this host")
+
+        submitted = []
+        overlay = MagicMock()
+        overlay.setOverlayTexture.side_effect = lambda handle, tex: submitted.append(
+            (handle, tex.handle, tex.eType, tex.eColorSpace))
+
+        frame1 = QImage(4, 2, QImage.Format_RGBA8888_Premultiplied)
+        frame1.fill(QColor(0, 0, 0, 0))
+        frame1.setPixelColor(0, 0, QColor(255, 0, 0, 255))     # top-left
+        frame1.setPixelColor(3, 1, QColor(0, 200, 50, 255))    # bottom-right
+        frame1.setDevicePixelRatio(2.0)                        # supersampled DPR must not affect upload
+        assert uploader.submit(overlay, 7, frame1)
+
+        frame2 = QImage(4, 2, QImage.Format_RGBA8888_Premultiplied)
+        frame2.fill(QColor(10, 20, 30, 255))
+        assert uploader.submit(overlay, 7, frame2)
+
+        (h1, tex1, kind1, cs1), (_, tex2, kind2, _) = submitted
+        assert h1 == 7
+        assert kind1 == vo.openvr.TextureType_DirectX and kind2 == vo.openvr.TextureType_DirectX
+        assert cs1 == vo.openvr.ColorSpace_Auto
+        assert tex1 != tex2  # double-buffered: never overwrite the texture SteamVR may be reading
+        overlay.setOverlayTextureBounds.assert_not_called()
+
+        # Copy tex1 into a CPU-readable STAGING texture to verify exact RGBA bytes & top-down layout.
+        class _MappedSubresource(ctypes.Structure):
+            _fields_ = [
+                ("pData", ctypes.c_void_p),
+                ("RowPitch", ctypes.c_uint32),
+                ("DepthPitch", ctypes.c_uint32),
+            ]
+
+        desc = vo._D3D11_TEXTURE2D_DESC()
+        desc.Width, desc.Height = 4, 2
+        desc.MipLevels, desc.ArraySize = 1, 1
+        desc.Format = vo._DXGI_FORMAT_R8G8B8A8_UNORM
+        desc.SampleDesc.Count = 1
+        desc.Usage = 3          # D3D11_USAGE_STAGING
+        desc.CPUAccessFlags = 0x20000  # D3D11_CPU_ACCESS_READ
+        create_tex = vo._com_method(
+            uploader._device, 5, ctypes.c_long,
+            ctypes.POINTER(vo._D3D11_TEXTURE2D_DESC), ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))
+        staging = ctypes.c_void_p()
+        assert create_tex(uploader._device, ctypes.byref(desc), None, ctypes.byref(staging)) >= 0
+        try:
+            copy_res = vo._com_method(uploader._context, 47, None, ctypes.c_void_p, ctypes.c_void_p)
+            map_res = vo._com_method(
+                uploader._context, 14, ctypes.c_long,
+                ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+                ctypes.POINTER(_MappedSubresource))
+            unmap_res = vo._com_method(uploader._context, 15, None, ctypes.c_void_p, ctypes.c_uint32)
+            copy_res(uploader._context, staging, ctypes.c_void_p(tex1))
+            mapped = _MappedSubresource()
+            assert map_res(uploader._context, staging, 0, 1, 0, ctypes.byref(mapped)) >= 0  # D3D11_MAP_READ = 1
+            try:
+                raw = ctypes.string_at(mapped.pData, mapped.RowPitch * 2)
+                assert list(raw[0:4]) == [255, 0, 0, 255]
+                row1 = mapped.RowPitch
+                assert list(raw[row1 + 3 * 4:row1 + 4 * 4]) == [0, 200, 50, 255]
+                assert list(raw[4:8]) == [0, 0, 0, 0]
+            finally:
+                unmap_res(uploader._context, staging, 0)
+        finally:
+            vo._com_release(staging)
+
+        # Canvas resized: textures are reallocated to the exact new size.
+        larger = QImage(6, 4, QImage.Format_RGBA8888_Premultiplied)
+        larger.fill(QColor(0, 0, 0, 0))
+        assert uploader.submit(overlay, 7, larger)
+        assert uploader._size == (6, 4)
+        assert submitted[-1][1] not in (tex1, tex2)
+    finally:
+        uploader.release()
+
+
+def test_find_dxgi_adapter_matches_exact_luid():
+    if sys.platform != "win32":
+        pytest.skip("DXGI is Windows-only")
+    adapter, name, matched = vo._find_dxgi_adapter(0)
+    if adapter is None:
+        pytest.skip("no DXGI adapter available")
+    try:
+        assert not matched
+        desc = vo._DXGI_ADAPTER_DESC1()
+        get_desc1 = vo._com_method(adapter, 10, ctypes.c_long, ctypes.POINTER(vo._DXGI_ADAPTER_DESC1))
+        assert get_desc1(adapter, ctypes.byref(desc)) >= 0
+        luid = vo._luid_to_uint64(desc.AdapterLuid)
+    finally:
+        vo._com_release(adapter)
+
+    matched_adapter, matched_name, is_matched = vo._find_dxgi_adapter(luid)
+    try:
+        assert matched_adapter is not None and is_matched
+        assert matched_name == name
+    finally:
+        vo._com_release(matched_adapter)
+
+
+def test_d3d11_frames_keep_canvas_mouse_scale_and_reset_gl_bounds(monkeypatch):
+    from PySide6.QtGui import QImage
+    backend = vo.VrBackend()
+    backend.overlay, backend.handle = MagicMock(), 3
+    backend.set_size((861, 140), 0.001)
+    assert scale_calls(backend.overlay)[-1] == (861, 140)
+
+    monkeypatch.setattr(backend._d3d11_uploader, "submit", lambda *a, **kw: True)
+    backend._uploader.used = True
+    backend._mouse_map = (1, 2, 3, 4)
+    image = QImage(1722, 280, QImage.Format_RGBA8888_Premultiplied)
+    assert backend.set_frame(image)
+    assert backend._mouse_map is None
+    assert backend._mouse_flip_y is True
+    assert backend._uploader.used is False
+    assert scale_calls(backend.overlay)[-1] == (861, 140)
+    (_, full), _ = backend.overlay.setOverlayTextureBounds.call_args
+    assert (full.uMin, full.vMin, full.uMax, full.vMax) == (0.0, 0.0, 1.0, 1.0)
+
+
+def test_d3d11_poll_flips_mouse_y_and_resets_on_fallback(monkeypatch):
+    if vo.openvr is None:
+        pytest.skip("openvr not installed")
+    from PySide6.QtGui import QImage
+
+    backend = vo.VrBackend()
+    backend.system, backend.overlay, backend.handle = MagicMock(), MagicMock(), 3
+    backend.system.pollNextEvent.return_value = False
+    backend.set_size((860, 240), 0.001)
+
+    queued = []
+
+    def fake_poll_overlay(_handle, ev):
+        if not queued:
+            return (False, ev)
+        et, x, y, button, device = queued.pop(0)
+        ev.eventType = et
+        ev.trackedDeviceIndex = device
+        ev.data.mouse.x = x
+        ev.data.mouse.y = y
+        ev.data.mouse.button = button
+        return (True, ev)
+
+    backend.overlay.pollNextOverlayEvent.side_effect = fake_poll_overlay
+
+    # D3D11 path: SteamVR reports GL-space mouse.y (0 = bottom, H = top); poll flips to top-left canvas.
+    monkeypatch.setattr(backend._d3d11_uploader, "submit", lambda *a, **kw: True)
+    image = QImage(1720, 480, QImage.Format_RGBA8888_Premultiplied)
+    assert backend.set_frame(image)
+    queued.extend([
+        (vo.openvr.VREvent_MouseMove, 100.0, 220.0, 0, 3),
+        (vo.openvr.VREvent_MouseButtonDown, 100.0, 240.0, vo.openvr.VRMouseButton_Left, 3),
+        (vo.openvr.VREvent_MouseButtonUp, 100.0, 0.0, vo.openvr.VRMouseButton_Left, 3),
+        (vo.openvr.VREvent_MouseButtonDown, 430.0, 60.0, vo.openvr.VRMouseButton_Middle, 4),
+    ])
+    assert backend.poll() == [
+        ("move", pytest.approx(100.0), pytest.approx(20.0), 3),
+        ("down", pytest.approx(100.0), pytest.approx(0.0), 3),
+        ("up", pytest.approx(100.0), pytest.approx(240.0), 3),
+        ("grip_down", pytest.approx(430.0), pytest.approx(180.0), 4),
+    ]
+
+    # Resizing in D3D11 mode updates both mouse scale and the Y flip height.
+    backend.set_size((900, 300), 0.001)
+    assert scale_calls(backend.overlay)[-1] == (900, 300)
+    queued.append((vo.openvr.VREvent_MouseMove, 50.0, 270.0, 0, 3))
+    assert backend.poll() == [("move", pytest.approx(50.0), pytest.approx(30.0), 3)]
+
+    # Falling back to OpenGL disables D3D11 Y flip and uses gl_mouse_map instead.
+    monkeypatch.setattr(backend._d3d11_uploader, "submit", lambda *a, **kw: False)
+    monkeypatch.setattr(backend._uploader, "submit", lambda *a: True)
+    assert backend.set_frame(QImage(1800, 600, QImage.Format_RGBA8888_Premultiplied))
+    assert backend._mouse_flip_y is False
+    x0, y0, _, _, _ = vo.gl_upload_layout(1800, 600)
+    queued.append((vo.openvr.VREvent_MouseMove, x0 + 1 + 50.0 * 2, y0 + 1 + 30.0 * 2, 0, 3))
+    assert backend.poll() == [("move", pytest.approx(50.0), pytest.approx(30.0), 3)]
+
+    # Falling back to SetOverlayRaw also keeps Y unflipped.
+    monkeypatch.setattr(backend._uploader, "submit", lambda *a: False)
+    raw_img = QImage(2, 2, QImage.Format_RGBA8888_Premultiplied)
+    raw_img.fill(0)
+    assert backend.set_frame(raw_img)
+    assert backend._mouse_flip_y is False
+    queued.append((vo.openvr.VREvent_MouseMove, 50.0, 30.0, 0, 3))
+    assert backend.poll() == [("move", pytest.approx(50.0), pytest.approx(30.0), 3)]
+
+    # Re-entering D3D11 and disconnecting resets the flag.
+    monkeypatch.setattr(backend._d3d11_uploader, "submit", lambda *a, **kw: True)
+    assert backend.set_frame(image)
+    assert backend._mouse_flip_y is True
+    monkeypatch.setattr(vo.openvr, "shutdown", lambda: None)
+    backend.disconnect()
+    assert backend._mouse_flip_y is False
 
 
 def test_gl_frames_use_a_texture_sized_mouse_scale(monkeypatch):
@@ -330,6 +538,7 @@ def test_gl_frames_use_a_texture_sized_mouse_scale(monkeypatch):
     backend.set_size((861, 140), 0.001)
     assert scale_calls(backend.overlay)[-1] == (861, 140)
 
+    monkeypatch.setattr(backend._d3d11_uploader, "submit", lambda *a, **kw: False)
     monkeypatch.setattr(backend._uploader, "submit", lambda *a: True)
     image = QImage(1722, 280, QImage.Format_RGBA8888_Premultiplied)
     assert backend.set_frame(image)
@@ -345,10 +554,11 @@ def test_gl_frames_use_a_texture_sized_mouse_scale(monkeypatch):
     assert scale_calls(backend.overlay)[-1] == (861, 200)
 
 
-def test_set_frame_falls_back_to_raw_without_gl(monkeypatch):
+def test_set_frame_falls_back_to_raw_without_d3d11_or_gl(monkeypatch):
     from PySide6.QtGui import QImage
     backend = vo.VrBackend()
     backend.overlay, backend.handle = MagicMock(), 3
+    monkeypatch.setattr(backend._d3d11_uploader, "submit", lambda *a, **kw: False)
     monkeypatch.setattr(backend._uploader, "submit", lambda *a: False)
     image = QImage(2, 2, QImage.Format_RGBA8888_Premultiplied)
     image.fill(0)
@@ -595,13 +805,38 @@ async def test_vr_overlay_unavailable_without_manager(web_server_module):
 # ------------------------------------------------- grip grab / push / snap --
 def test_push_relative_moves_along_the_controller_ray_and_clamps():
     rel = vo.mat_mul(vo.translation(0.0, 0.0, -1.0), vo.rotation_ypr(0.3, 0.0, 0.0))
-    farther = vo.push_relative(rel, math.log(2), 1.0)
-    assert [farther[i][3] for i in range(3)] == pytest.approx([0.0, 0.0, -2.0])
+    farther = vo.push_relative(rel, 2.0, 1.0)
+    assert [farther[i][3] for i in range(3)] == pytest.approx([0.0, 0.0, -4.0])
     assert [row[:3] for row in farther] == [row[:3] for row in rel]   # orientation kept
     nearest = vo.push_relative(rel, -50.0, 1.0)
     assert -nearest[2][3] == pytest.approx(vo.GRAB_MIN_DISTANCE)
     farthest = vo.push_relative(rel, 50.0, 1.0)
     assert -farthest[2][3] == pytest.approx(vo.GRAB_MAX_DISTANCE)
+    # Already closer than GRAB_MIN_DISTANCE: pulling hard still stays strictly positive
+    very_close = vo.translation(0.0, 0.0, -0.1)
+    pulled = vo.push_relative(very_close, -50.0, 1.0)
+    assert -pulled[2][3] == pytest.approx(0.1)
+
+
+def test_push_relative_is_sublinear_in_distance_and_frame_rate_independent():
+    dt = 0.01
+    rate = 2.0
+    deltas = []
+    for d in (0.25, 1.0, 4.0):
+        out = vo.push_relative(vo.translation(0.0, 0.0, -d), rate, dt)
+        deltas.append(-out[2][3] - d)
+    assert 0 < deltas[0] < deltas[1] < deltas[2]       # farther is faster
+    # Speed scales as sqrt(dist): 4m vs 0.25m is ~4x faster, not 16x
+    assert deltas[2] / deltas[0] == pytest.approx(4.0, rel=0.05)
+
+    start = vo.translation(0.0, 0.0, -1.0)
+    stepped = start
+    for _ in range(10):
+        stepped = vo.push_relative(stepped, rate, 0.05)
+    direct = vo.push_relative(start, rate, 0.5)
+    assert stepped[2][3] == pytest.approx(direct[2][3])
+    returned = vo.push_relative(direct, -rate, 0.5)
+    assert returned[2][3] == pytest.approx(start[2][3])
 
 
 def test_snap_to_viewer_axes_reports_which_axis_snapped():
@@ -754,9 +989,57 @@ def test_scroll_events_push_the_grabbed_panel(grabbable, monkeypatch, press, rel
 
 def test_scroll_push_rate_normalises_by_the_peak():
     assert vo.scroll_push_rate(0.0, 10.0) == 0.0
-    assert vo.scroll_push_rate(1.0, 10.0) == 0.0             # inside the small dead zone
+    assert vo.scroll_push_rate(1.5, 10.0) == 0.0             # on/inside the dead zone
+    assert vo.scroll_push_rate(2.0, 10.0) == pytest.approx(vo.GRAB_PUSH_MAX_RATE)
+    assert vo.scroll_push_rate(-2.0, 10.0) == pytest.approx(-vo.GRAB_PUSH_MAX_RATE)
     assert vo.scroll_push_rate(10.0, 10.0) == pytest.approx(vo.GRAB_PUSH_MAX_RATE)
     assert vo.scroll_push_rate(-10.0, 10.0) == pytest.approx(-vo.GRAB_PUSH_MAX_RATE)
+
+
+def test_scroll_grab_rates_picks_dominant_axis():
+    assert vo.scroll_grab_rates(1.0, 1.0, 10.0) == (0.0, 0.0)
+    # Mostly vertical (diagonal): pushes only, does not accidentally scale
+    assert vo.scroll_grab_rates(3.0, 8.0, 10.0) == pytest.approx((0.0, vo.GRAB_PUSH_MAX_RATE))
+    # Mostly horizontal (diagonal): SteamVR reports xdelta < 0 when pushing right (enlarge)
+    assert vo.scroll_grab_rates(-8.0, 3.0, 10.0) == pytest.approx((vo.GRAB_SCALE_MAX_RATE, 0.0))
+    assert vo.scroll_grab_rates(8.0, 3.0, 10.0) == pytest.approx((-vo.GRAB_SCALE_MAX_RATE, 0.0))
+
+
+def test_scale_meters_per_px_clamps_and_is_symmetric():
+    base = vo.DEFAULT_METERS_PER_PX
+    bigger = vo.scale_meters_per_px(base, math.log(2), 1.0)
+    assert bigger == pytest.approx(base * 2.0)
+    assert vo.scale_meters_per_px(bigger, -math.log(2), 1.0) == pytest.approx(base)
+    assert vo.scale_meters_per_px(base, 50.0, 1.0) == pytest.approx(vo.MAX_METERS_PER_PX)
+    assert vo.scale_meters_per_px(base, -50.0, 1.0) == pytest.approx(vo.MIN_METERS_PER_PX)
+
+
+@pytest.mark.parametrize("press, release", [("down", "up"), ("grip_down", "grip_up")])
+def test_horizontal_scroll_scales_the_grabbed_panel(grabbable, monkeypatch, press, release):
+    window, fake = grabbable
+    clock = [1000.0]
+    monkeypatch.setattr(vo.time, "monotonic", lambda: clock[0])
+    fake.events.append((press, 200.0, 100.0, 3))
+    window._tick()
+    assert window._grab["kind"] == "move"
+    start_scale = window.meters_per_px
+    start_dist = distance(window)
+    for _ in range(30):                           # stick pushed right in the menu (xdelta < 0)
+        fake.events.append(("scroll", -0.4, 0.0, 3))
+        clock[0] += 0.011
+        window._tick()
+    assert window.meters_per_px > start_scale * 1.1
+    assert distance(window) == pytest.approx(start_dist)
+    largest = window.meters_per_px
+    for _ in range(30):                           # stick pushed left (xdelta > 0)
+        fake.events.append(("scroll", 0.4, 0.0, 3))
+        clock[0] += 0.011
+        window._tick()
+    assert window.meters_per_px < largest
+    fake.events.append((release, 200.0, 100.0, 3))
+    window._tick()
+    assert window._grab is None
+    assert float(window.settings.value("meters_per_px")) == pytest.approx(window.meters_per_px)
 
 
 def test_snap_highlight_holds_after_release_then_fades(grabbable, monkeypatch):
@@ -824,8 +1107,203 @@ def test_roll_snap_highlights_top_and_bottom_edges_in_theme_blue(window):
     base = window._grab_frame()
     img = window._compose_highlight(base, (0.0, 1.0))
     dpr = img.devicePixelRatio()
-    mid_x = round(window.width() / 2 * dpr)
-    mid_y = round(window.height() / 2 * dpr)
-    top = img.pixelColor(mid_x, 1)
+    pad = vo.VR_OUTER_HIT_MARGIN
+    inset = vo.SNAP_HIGHLIGHT_WIDTH / 2
+    mid_x = round((pad + window.width() / 2) * dpr)
+    mid_y = round((pad + window.height() / 2) * dpr)
+    top = img.pixelColor(mid_x, round((pad + inset) * dpr))
     assert (top.red(), top.green(), top.blue()) == vo.SNAP_HIGHLIGHT_COLOR
-    assert img.pixelColor(1, mid_y) == base.pixelColor(1, mid_y)   # sides untouched
+    left_px = round((pad + inset) * dpr)
+    assert img.pixelColor(left_px, mid_y) == base.pixelColor(left_px, mid_y)   # sides untouched
+
+
+def test_resize_hover_and_drag_highlight_active_edges_and_corners(grabbable):
+    window, fake = grabbable
+    w, h = window.width(), window.height()
+    pad = vo.VR_OUTER_HIT_MARGIN
+    inset = vo.SNAP_HIGHLIGHT_WIDTH / 2
+    r = vo.ow.BG_RADIUS
+    rc = r - inset
+
+    # Interior hover: no resize highlight
+    window._on_laser_move(QPoint(w // 2, h // 2))
+    assert window._edge_highlight() == (0.0, 0.0, 0.0, 0.0)
+
+    # Hovering the right edge lights only the right edge in theme blue
+    window._on_laser_move(QPoint(w - 5, h // 2))
+    assert window._edge_highlight() == (0.0, 0.0, 1.0, 0.0)
+    img = window._last_frame
+    dpr = img.devicePixelRatio()
+    right_px = img.pixelColor(round((pad + w - inset) * dpr), round((pad + h / 2) * dpr))
+    left_px = img.pixelColor(round((pad + inset) * dpr), round((pad + h / 2) * dpr))
+    assert (right_px.red(), right_px.green(), right_px.blue()) == vo.SNAP_HIGHLIGHT_COLOR
+    assert (left_px.red(), left_px.green(), left_px.blue()) != vo.SNAP_HIGHLIGHT_COLOR
+
+    # Hovering a button inside the bottom-right margin does NOT light resize edges
+    bx, by = button_center(window, window.btn_close)
+    window._on_laser_move(QPoint(round(bx), round(by)))
+    assert window._hover_button is window.btn_close
+    assert window._edge_highlight() == (0.0, 0.0, 0.0, 0.0)
+
+    # Pressing trigger on a button does not light resize edges even if cursor drifts to an edge
+    window._on_laser_down(QPoint(round(bx), round(by)), device=3)
+    window._on_laser_move(QPoint(w + 10, h + 10))
+    assert window._edge_highlight() == (0.0, 0.0, 0.0, 0.0)
+    window._on_laser_up(QPoint(w + 10, h + 10))
+    # Released outside the button on the bottom-right outer corner: right + bottom + corner arc light up
+    assert window._edge_highlight() == (0.0, 0.0, 1.0, 1.0)
+    corner_img = window._last_frame
+    arc_x = round((pad + w - r + rc * math.cos(math.radians(45))) * dpr)
+    arc_y = round((pad + h - r + rc * math.sin(math.radians(45))) * dpr)
+    arc_px = corner_img.pixelColor(arc_x, arc_y)
+    assert (arc_px.red(), arc_px.green(), arc_px.blue()) == vo.SNAP_HIGHLIGHT_COLOR
+
+    # Pressing trigger starts resize and keeps the dragged edges lit even as stale cursor events arrive
+    window._on_laser_down(QPoint(w + 10, h + 10), device=3)
+    assert window._grab["kind"] == "resize"
+    assert window._edge_highlight() == (0.0, 0.0, 1.0, 1.0)
+    window._on_laser_move(QPoint(w // 2, h // 2))
+    assert window._edge_highlight() == (0.0, 0.0, 1.0, 1.0)
+
+    # Releasing trigger over interior clears the highlight; leaving panel also clears it
+    window._on_laser_up(QPoint(w // 2, h // 2))
+    assert window._grab is None
+    assert window._edge_highlight() == (0.0, 0.0, 0.0, 0.0)
+
+    window._on_laser_move(QPoint(-10, h // 2))
+    assert window._edge_highlight() == (1.0, 0.0, 0.0, 0.0)
+    fake.events.append(("leave", 0.0, 0.0, 3))
+    window._tick()
+    assert window._edge_highlight() == (0.0, 0.0, 0.0, 0.0)
+
+    # Grip grab on an edge moves instead of resizing and does not light resize edges
+    window._on_laser_move(QPoint(-10, h // 2))
+    assert window._edge_highlight() == (1.0, 0.0, 0.0, 0.0)
+    window._on_laser_grip_down(QPoint(-10, h // 2), device=3)
+    assert window._grab["kind"] == "move"
+    assert window._resize_highlight_edges() == (False, False, False, False)
+
+
+def test_outer_hit_margin_extends_resize_and_grip_outside_visible_rect(grabbable):
+    window, fake = grabbable
+    w0, h0 = window.width(), window.height()
+    outer_left = QPoint(-12, h0 // 2)
+    world = window._world_pose(fake.poses)
+    lx, ly = vo.canvas_to_local(outer_left.x(), outer_left.y(), (w0, h0), window.meters_per_px)
+    hit = vo._point(vo.mat_mul(world, vo.translation(lx, ly, 0.0)))
+    fake.poses[3] = vo.translation(hit[0], hit[1], hit[2] + 0.8)
+
+    # Trigger in outer margin starts left-edge resize with no initial jump and grows leftward
+    window._on_laser_move(outer_left)
+    assert window._edge_highlight() == (1.0, 0.0, 0.0, 0.0)
+    window._on_laser_down(outer_left, device=3)
+    assert window._grab["kind"] == "resize"
+    assert window._grab["edges"] == (True, False, False, False)
+    window._tick()
+    assert window.width() == w0
+
+    fake.poses[3] = vo.translation(hit[0] - 0.1, hit[1], hit[2] + 0.8)
+    window._tick()
+    assert window.width() - w0 == pytest.approx(0.1 / window.meters_per_px, abs=3)
+    window._on_laser_up(outer_left)
+
+    # Grip in outer margin also grabs the panel to move
+    window._on_laser_grip_down(QPoint(window.width() + 12, -12), device=3)
+    assert window._grab["kind"] == "move" and window._grab["via"] == "grip"
+
+
+def test_backend_outer_hit_margin_preserves_visible_width_and_maps_all_paths(monkeypatch):
+    if vo.openvr is None:
+        pytest.skip("openvr not installed")
+    from PySide6.QtGui import QImage
+
+    backend = vo.VrBackend()
+    backend.system, backend.overlay, backend.handle = MagicMock(), MagicMock(), 3
+    backend.system.pollNextEvent.return_value = False
+
+    w, h, m, mpp = 860, 240, vo.VR_OUTER_HIT_MARGIN, 0.001
+    ow, oh = w + 2 * m, h + 2 * m
+    backend.set_size((w, h), mpp, margin=m)
+    backend.overlay.setOverlayWidthInMeters.assert_called_with(3, pytest.approx(ow * mpp))
+    assert scale_calls(backend.overlay)[-1] == (ow, oh)
+
+    queued = []
+
+    def fake_poll_overlay(_handle, ev):
+        if not queued:
+            return (False, ev)
+        et, x, y, button, device = queued.pop(0)
+        ev.eventType = et
+        ev.trackedDeviceIndex = device
+        ev.data.mouse.x = x
+        ev.data.mouse.y = y
+        ev.data.mouse.button = button
+        return (True, ev)
+
+    backend.overlay.pollNextOverlayEvent.side_effect = fake_poll_overlay
+
+    # D3D11 path: outer top-left (0, oh) -> (-m, -m); visible top-left (m, h+m) -> (0, 0);
+    # outer bottom-right (ow, 0) -> (w+m, h+m)
+    monkeypatch.setattr(backend._d3d11_uploader, "submit", lambda *a, **kw: True)
+    assert backend.set_frame(QImage(ow * 2, oh * 2, QImage.Format_RGBA8888_Premultiplied))
+    queued.extend([
+        (vo.openvr.VREvent_MouseMove, 0.0, float(oh), 0, 3),
+        (vo.openvr.VREvent_MouseMove, float(m), float(h + m), 0, 3),
+        (vo.openvr.VREvent_MouseMove, float(ow), 0.0, 0, 3),
+    ])
+    assert backend.poll() == [
+        ("move", pytest.approx(-m), pytest.approx(-m), 3),
+        ("move", pytest.approx(0.0), pytest.approx(0.0), 3),
+        ("move", pytest.approx(w + m), pytest.approx(h + m), 3),
+    ]
+
+    # OpenGL path: maps padded texture bounds back to visible canvas coords [-m, w+m] x [-m, h+m]
+    monkeypatch.setattr(backend._d3d11_uploader, "submit", lambda *a, **kw: False)
+    monkeypatch.setattr(backend._uploader, "submit", lambda *a: True)
+    assert backend.set_frame(QImage(ow * 2, oh * 2, QImage.Format_RGBA8888_Premultiplied))
+    x0, y0, _, _, _ = vo.gl_upload_layout(ow * 2, oh * 2)
+    queued.extend([
+        (vo.openvr.VREvent_MouseMove, float(x0 + 1), float(y0 + 1), 0, 3),
+        (vo.openvr.VREvent_MouseMove, float(x0 + 1 + m * 2), float(y0 + 1 + m * 2), 0, 3),
+        (vo.openvr.VREvent_MouseMove, float(x0 + 1 + ow * 2), float(y0 + 1 + oh * 2), 0, 3),
+    ])
+    assert backend.poll() == [
+        ("move", pytest.approx(-m), pytest.approx(-m), 3),
+        ("move", pytest.approx(0.0), pytest.approx(0.0), 3),
+        ("move", pytest.approx(w + m), pytest.approx(h + m), 3),
+    ]
+
+    # SetOverlayRaw fallback: restores padded mouse scale and maps outer/visible corners
+    monkeypatch.setattr(backend._uploader, "submit", lambda *a: False)
+    raw = QImage(2, 2, QImage.Format_RGBA8888_Premultiplied)
+    raw.fill(0)
+    assert backend.set_frame(raw)
+    assert scale_calls(backend.overlay)[-1] == (ow, oh)
+    queued.extend([
+        (vo.openvr.VREvent_MouseMove, 0.0, 0.0, 0, 3),
+        (vo.openvr.VREvent_MouseMove, float(m), float(m), 0, 3),
+        (vo.openvr.VREvent_MouseMove, float(ow), float(oh), 0, 3),
+    ])
+    assert backend.poll() == [
+        ("move", pytest.approx(-m), pytest.approx(-m), 3),
+        ("move", pytest.approx(0.0), pytest.approx(0.0), 3),
+        ("move", pytest.approx(w + m), pytest.approx(h + m), 3),
+    ]
+
+
+def test_world_mode_places_overlay_once_headset_pose_becomes_available(window):
+    fake = FakeBackend()
+    fake.steamvr_running = True
+    fake.poses = {}  # headset not worn / no valid pose yet on connect
+    placed = []
+    fake.set_transform_absolute = lambda m: placed.append(m)
+    window.vr = fake
+    window.set_attach_mode(vo.ATTACH_WORLD)
+    window.pose = None
+    window._on_message(json.dumps({"type": "vr_overlay_visibility", "visible": True}))
+    assert fake.connected and window.pose is None and placed == []
+
+    fake.poses[0] = vo.translation(0.0, 1.6, 0.0)
+    window._tick()
+    assert window.pose is not None
+    assert len(placed) == 1

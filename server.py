@@ -889,6 +889,18 @@ def main():
     from realtime_subtitle.core.config import (
         SERVER_HOST, SERVER_PORT, AUTO_OPEN_WEBVIEW,
     )
+    if AUTO_OPEN_WEBVIEW:
+        # 没有 WebView2 时 pywebview 会退回 IE 内核，界面无法使用；先让用户装上再启动。
+        from realtime_subtitle.core import webview2_runtime
+        try:
+            can_continue = (not webview2_runtime.needs_check()
+                            or webview2_runtime.ensure_webview2_runtime())
+        except Exception as error:
+            print(f"⚠️  WebView2 Runtime check failed: {error}")
+            can_continue = True
+        if not can_continue:
+            print("👋 WebView2 Runtime is required; exiting")
+            sys.exit(0)
     # After config has loaded .env, so both sources are checked.
     from realtime_subtitle.core.legacy_env import warn_legacy_settings
     warn_legacy_settings(sys.argv[1:])

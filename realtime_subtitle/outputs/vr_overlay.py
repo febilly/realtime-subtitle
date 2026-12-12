@@ -7,14 +7,15 @@
 冻结（PyInstaller）后由主程序通过 `--run-vr-overlay` 重新拉起自身进入这里。
 
 实现方式：直接复用桌面悬浮窗的 OverlayWindow（同一套字幕模型、渲染、按钮），
-但窗口不上屏（WA_DontShowOnScreen），而是离屏渲染成图片，传成 OpenGL 纹理经
-IVROverlay::SetOverlayTexture 贴到 SteamVR 悬浮层上（GL 不可用时退回 SetOverlayRaw）。字号、透明度等设置存在独立的
+但窗口不上屏（WA_DontShowOnScreen），而是离屏渲染成图片，在 Windows 上优先上传成
+与 SteamVR 同显卡的 Direct3D 11 纹理经 IVROverlay::SetOverlayTexture 提交（不可用时
+依次退回 OpenGL 纹理、SetOverlayRaw）。字号、透明度等设置存在独立的
 QSettings("RealtimeSubtitle", "VROverlay")，与桌面悬浮窗互不影响。
 
 交互：SteamVR 把手柄射线在悬浮层上的落点当作鼠标事件发给我们（只有打开 SteamVR
 菜单/仪表盘时射线才会出现）。射线指向悬浮层时显示按钮条；扳机按住背景、或按住握持键
 （任何位置，不会点到按钮）即「抓住」悬浮层，它会随手柄在 VR 空间中移动/旋转（俯仰
-接近正对头显、翻滚接近水平时轻微吸附），抓着时推拉摇杆调远近；扳机按住边缘拖动调整大小。
+接近正对头显、翻滚接近水平时轻微吸附），抓着时摇杆前后推拉调远近、左右推缩放大小；扳机按住边缘拖动调整大小。
 菜单打开时 SteamVR 不给任何程序读手柄（实测），这些都只能靠菜单激光转发来的鼠标/滚动
 事件：扳机=左键，握持键=中键（Touch 系手柄的默认菜单绑定），摇杆=平滑滚动。
 桌面版的「鼠标穿透」在 VR 里没有意义，已去掉，换成整体缩放按钮。
@@ -39,8 +40,8 @@ import logging
 import tempfile
 import threading
 
-from PySide6.QtCore import Qt, QTimer, QPoint, QPointF, QEvent, QLocale
-from PySide6.QtGui import QColor, QImage, QPainter, QPen, QRegion
+from PySide6.QtCore import Qt, QTimer, QPoint, QPointF, QRectF, QEvent, QLocale
+from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QPen, QRegion
 from PySide6.QtWidgets import QApplication, QWidget
 
 import realtime_subtitle.outputs.overlay_window as ow
@@ -62,6 +63,9 @@ VR_MAX_W, VR_MAX_H = 1600, 900
 VR_DEFAULT_W, VR_DEFAULT_H = 860, 240
 # 射线比鼠标抖得多，边缘缩放热区比桌面版（8px）宽很多。
 VR_RESIZE_MARGIN = 22
+# 四边向外延伸的透明可抓取边距（逻辑像素）：提交给 SteamVR 的纹理四周多留这圈透明区，
+# 射线落到可见圆角矩形外一点也能触发缩放/抓取，同时可见区域的物理尺寸与中心不变。
+VR_OUTER_HIT_MARGIN = 24
 
 # 每个画布像素对应的物理尺寸（米）；整体缩放按钮就是调它。
 DEFAULT_METERS_PER_PX = 0.0011
@@ -92,20 +96,24 @@ BODY_YAW_SMOOTHING_SECONDS = 0.03      # 角速度的平滑时间常数（让加
 # 拖动时俯仰接近正对头显、翻滚接近水平时的吸附角度。
 SNAP_DEGREES = 5.0
 
-# 抓住时用摇杆前后推拉调整距离：推到底时距离每秒变化 e^GRAB_PUSH_MAX_RATE 倍（按比例
-# 变化，远近手感一致），出了死区按平方曲线加速。
-GRAB_PUSH_MAX_RATE = 1.2
+# 抓住时用摇杆调整距离与大小：
+#   前后推拉：瞬时速度 v(dist) = rate * sqrt(dist)（越远越快，但不与距离成正比，贴近手柄时也
+#     不会太慢；1m 处速度为 GRAB_PUSH_MAX_RATE m/s），超出死区即全速。
+#   左右推拉：缩放每像素物理尺寸（每秒变化 e^GRAB_SCALE_MAX_RATE 倍），超出死区即全速。
+GRAB_PUSH_MAX_RATE = 2.8
+GRAB_SCALE_MAX_RATE = 1.0
 # 菜单打开时摇杆只能以滚动事件（ScrollSmooth）拿到，单位未知：按观测到的最大滚动速度
 # 归一化成「推到底=1」，并记住这个峰值（存在设置里）。摇杆漂移由 SteamVR 自己的滚动死区
 # 挡掉，这里再留一个小死区。
 SCROLL_DEADZONE = 0.15
 SCROLL_MIN_PEAK = 1e-3
-SCROLL_SMOOTHING_SECONDS = 0.08
+SCROLL_SMOOTHING_SECONDS = 0.025
 GRAB_MIN_DISTANCE = 0.2   # 悬浮层中心到手柄的距离范围（米）
 GRAB_MAX_DISTANCE = 8.0
 
 # 抓住时吸附上的轴，把对应的边高亮（翻滚→上下边，俯仰→左右边）；
 # 松手后保持一会儿，让用户确认松手时的手抖没把它带歪，然后淡出。
+# 射线悬停在可缩放边缘以及拖动调整尺寸的过程中，也用同一高亮色描亮对应的边。
 SNAP_HIGHLIGHT_COLOR = (59, 130, 246)   # #3b82f6，与主界面主题色一致
 SNAP_HIGHLIGHT_WIDTH = 4.0
 SNAP_HIGHLIGHT_HOLD = 0.5
@@ -229,13 +237,30 @@ def snap_to_viewer_axes(m, viewer_position, degrees=SNAP_DEGREES):
     return rotation_ypr(yaw, pitch, roll, (m[0][3], m[1][3], m[2][3])), snap_pitch, snap_roll
 
 
-def scroll_push_rate(value, peak):
-    """滚动速度 → 距离的对数变化率：按峰值归一化，小死区，平方曲线。"""
+def scroll_push_rate(value, peak, max_rate=GRAB_PUSH_MAX_RATE):
+    """滚动速度 → 推拉/缩放速率：按峰值归一化，超出死区即全速。"""
     n = value / max(peak, SCROLL_MIN_PEAK)
-    excess = (abs(n) - SCROLL_DEADZONE) / (1.0 - SCROLL_DEADZONE)
-    if excess <= 0:
+    if abs(n) <= SCROLL_DEADZONE:
         return 0.0
-    return math.copysign(GRAB_PUSH_MAX_RATE * min(1.0, excess) ** 2, value)
+    return math.copysign(max_rate, value)
+
+
+def scroll_grab_rates(scroll_x, scroll_y, peak):
+    """摇杆水平/垂直滚动速度 → (缩放速率, 推拉速率)；取主导轴，避免斜推同时触发两项。
+
+    SteamVR 菜单平滑滚动里，摇杆向右推 xdelta 为负、向左推为正，这里取反使右推放大、左推缩小。
+    """
+    if abs(scroll_x) > abs(scroll_y):
+        return scroll_push_rate(-scroll_x, peak, GRAB_SCALE_MAX_RATE), 0.0
+    return 0.0, scroll_push_rate(scroll_y, peak, GRAB_PUSH_MAX_RATE)
+
+
+def scale_meters_per_px(meters_per_px, rate, dt):
+    """按对数速率缩放每像素物理尺寸并限位，保证帧率无关与放大/缩小对称。"""
+    if rate == 0 or dt <= 0:
+        return meters_per_px
+    scaled = meters_per_px * math.exp(rate * dt)
+    return min(max(scaled, MIN_METERS_PER_PX), MAX_METERS_PER_PX)
 
 
 def _point(m):
@@ -274,13 +299,18 @@ def ray_hit_in_plane(plane, origin, direction):
 
 
 def push_relative(relative, rate, dt):
-    """沿「手柄→悬浮层中心」连线推远/拉近抓取中的悬浮层（relative 为手柄系下的姿态）。"""
+    """沿「手柄→悬浮层中心」连线推远/拉近抓取中的悬浮层（relative 为手柄系下的姿态）。
+
+    按 d(dist)/dt = rate * sqrt(dist) 精确积分：sqrt(new_dist) = sqrt(dist) + 0.5 * rate * dt，
+    帧率无关、推拉对称，并保证结果严格为正。
+    """
     t = [relative[i][3] for i in range(3)]
     dist = math.sqrt(sum(v * v for v in t))
-    if rate == 0 or dist < 1e-6:
+    if rate == 0 or dt <= 0 or dist < 1e-6:
         return relative
-    new_dist = dist * math.exp(rate * dt)
-    # 只在推拉方向上限位：本来就在范围外时不会被一下拽回来
+    root = math.sqrt(dist) + 0.5 * rate * dt
+    new_dist = root * root if root > 0.0 else 0.0
+    # 只在推拉方向上限位：本来就在范围外时不会被一下拽回来，同时保证距离始终为正
     if rate > 0:
         new_dist = min(new_dist, max(dist, GRAB_MAX_DISTANCE))
     else:
@@ -459,16 +489,304 @@ def _pose_from_json(value):
 
 
 # ===========================================================================
-# 帧上传：OpenGL 纹理（SetOverlayTexture）
+# 帧上传：Direct3D 11 纹理（Windows 首选） / OpenGL 纹理（备选）
 # ===========================================================================
 # SetOverlayRaw 是给不常更新的图片用的：每次调用 SteamVR 都要重建悬浮层纹理，字幕
-# 一更新悬浮层就会闪一下。频繁更新应交 GPU 纹理（Valve 的 Qt 悬浮层示例也是 GL 纹理）。
-# 只用 GL 1.1 函数，直接从 opengl32.dll 调，不依赖（打包时被排除的）QtOpenGL 模块。
+# 一更新悬浮层就会闪一下。Windows 上 SteamVR 合成器本身是 Direct3D 11，直接提交
+# DX11 纹理（并按 IVRSystem::GetOutputDevice 返回的 LUID 选同一块 GPU）既避开
+# OpenGL↔DX11 跨 API 互操作（SteamVR 2.19 新覆盖层过滤、AMD 驱动、双显卡笔记本均更稳），
+# 也不受 GL 固定共享纹理尺寸与 bounds 裁剪的限制。DX11 不可用时再退回 OpenGL → SetOverlayRaw。
+
+_D3D_DRIVER_TYPE_UNKNOWN = 0
+_D3D_DRIVER_TYPE_HARDWARE = 1
+_D3D11_SDK_VERSION = 7
+_DXGI_FORMAT_R8G8B8A8_UNORM = 28
+_D3D11_USAGE_DEFAULT = 0
+_D3D11_BIND_SHADER_RESOURCE = 0x8
+_D3D11_BIND_RENDER_TARGET = 0x20
+_D3D11_RESOURCE_MISC_SHARED = 0x2
+
+
+class _GUID(ctypes.Structure):
+    _fields_ = [
+        ("Data1", ctypes.c_uint32),
+        ("Data2", ctypes.c_uint16),
+        ("Data3", ctypes.c_uint16),
+        ("Data4", ctypes.c_ubyte * 8),
+    ]
+
+
+class _LUID(ctypes.Structure):
+    _fields_ = [
+        ("LowPart", ctypes.c_uint32),
+        ("HighPart", ctypes.c_int32),
+    ]
+
+
+class _DXGI_ADAPTER_DESC1(ctypes.Structure):
+    _fields_ = [
+        ("Description", ctypes.c_wchar * 128),
+        ("VendorId", ctypes.c_uint32),
+        ("DeviceId", ctypes.c_uint32),
+        ("SubSysId", ctypes.c_uint32),
+        ("Revision", ctypes.c_uint32),
+        ("DedicatedVideoMemory", ctypes.c_size_t),
+        ("DedicatedSystemMemory", ctypes.c_size_t),
+        ("SharedSystemMemory", ctypes.c_size_t),
+        ("AdapterLuid", _LUID),
+        ("Flags", ctypes.c_uint32),
+    ]
+
+
+class _DXGI_SAMPLE_DESC(ctypes.Structure):
+    _fields_ = [
+        ("Count", ctypes.c_uint32),
+        ("Quality", ctypes.c_uint32),
+    ]
+
+
+class _D3D11_TEXTURE2D_DESC(ctypes.Structure):
+    _fields_ = [
+        ("Width", ctypes.c_uint32),
+        ("Height", ctypes.c_uint32),
+        ("MipLevels", ctypes.c_uint32),
+        ("ArraySize", ctypes.c_uint32),
+        ("Format", ctypes.c_uint32),
+        ("SampleDesc", _DXGI_SAMPLE_DESC),
+        ("Usage", ctypes.c_uint32),
+        ("BindFlags", ctypes.c_uint32),
+        ("CPUAccessFlags", ctypes.c_uint32),
+        ("MiscFlags", ctypes.c_uint32),
+    ]
+
+
+_IID_IDXGIFactory1 = _GUID(
+    0x770AAE78, 0xF26F, 0x4DBA,
+    (ctypes.c_ubyte * 8)(0xA8, 0x29, 0x25, 0x3C, 0x83, 0xD1, 0xB3, 0x87),
+)
+
+
+def _com_method(ptr, index, restype, *argtypes):
+    vtbl = ctypes.cast(ptr, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+    return ctypes.WINFUNCTYPE(restype, ctypes.c_void_p, *argtypes)(vtbl[index])
+
+
+def _com_release(ptr):
+    if ptr and ptr.value:
+        _com_method(ptr, 2, ctypes.c_ulong)(ptr)
+        ptr.value = None
+
+
+def _luid_to_uint64(luid: _LUID) -> int:
+    return (luid.LowPart & 0xFFFFFFFF) | ((luid.HighPart & 0xFFFFFFFF) << 32)
+
+
+def _find_dxgi_adapter(adapter_luid: int):
+    """按 OpenVR 返回的 LUID 枚举 DXGI 显卡，返回 (adapter_ptr, description, matched)。"""
+    dxgi = ctypes.WinDLL("dxgi")
+    create_factory = dxgi.CreateDXGIFactory1
+    create_factory.argtypes = [ctypes.POINTER(_GUID), ctypes.POINTER(ctypes.c_void_p)]
+    create_factory.restype = ctypes.c_long
+    factory = ctypes.c_void_p()
+    hr = create_factory(ctypes.byref(_IID_IDXGIFactory1), ctypes.byref(factory))
+    if hr < 0 or not factory.value:
+        return None, "", False
+    try:
+        enum_adapters1 = _com_method(
+            factory, 12, ctypes.c_long, ctypes.c_uint32, ctypes.POINTER(ctypes.c_void_p))
+        first_adapter, first_desc = None, ""
+        index = 0
+        while True:
+            adapter = ctypes.c_void_p()
+            hr = enum_adapters1(factory, index, ctypes.byref(adapter))
+            if hr < 0 or not adapter.value:
+                break
+            desc = _DXGI_ADAPTER_DESC1()
+            get_desc1 = _com_method(adapter, 10, ctypes.c_long, ctypes.POINTER(_DXGI_ADAPTER_DESC1))
+            if get_desc1(adapter, ctypes.byref(desc)) >= 0:
+                if adapter_luid and _luid_to_uint64(desc.AdapterLuid) == adapter_luid:
+                    _com_release(first_adapter)
+                    return adapter, desc.Description, True
+                if first_adapter is None:
+                    first_adapter, first_desc = adapter, desc.Description
+                else:
+                    _com_release(adapter)
+            else:
+                _com_release(adapter)
+            index += 1
+        return first_adapter, first_desc, False
+    finally:
+        _com_release(factory)
+
+
+class D3D11TextureUploader:
+    """在 Windows 上用原生 Direct3D 11 纹理把 QImage 交给 SteamVR。
+
+    按 SteamVR 的显卡 LUID 创建设备，避免双显卡笔记本跨 GPU 提交；纹理按实际画布尺寸
+    双缓冲分配，尺寸变化时重建，无需固定大纹理裁剪或上下翻转。任何一步失败都返回 False，
+    由调用方退回 OpenGL 或 SetOverlayRaw。
+    """
+
+    def __init__(self):
+        self._device = None
+        self._context = None
+        self._textures = []
+        self._size = None
+        self._next = 0
+        self._adapter_luid = 0
+        self.adapter_name = ""
+        self.failed = False
+
+    def _release_textures(self):
+        for tex in self._textures:
+            _com_release(tex)
+        self._textures = []
+        self._size = None
+        self._next = 0
+
+    def release(self, reset_failed: bool = False):
+        self._release_textures()
+        _com_release(self._context)
+        _com_release(self._device)
+        self._context = None
+        self._device = None
+        self._adapter_luid = 0
+        self.adapter_name = ""
+        if reset_failed:
+            self.failed = False
+
+    def _ensure(self, adapter_luid: int = 0) -> bool:
+        if self._device is not None:
+            if adapter_luid and self._adapter_luid != adapter_luid:
+                self.release()
+            else:
+                return True
+        if self.failed or sys.platform != "win32":
+            self.failed = True
+            return False
+        adapter = None
+        try:
+            d3d11 = ctypes.WinDLL("d3d11")
+            create_device = d3d11.D3D11CreateDevice
+            create_device.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.POINTER(ctypes.c_void_p),
+                ctypes.POINTER(ctypes.c_uint32),
+                ctypes.POINTER(ctypes.c_void_p),
+            ]
+            create_device.restype = ctypes.c_long
+            adapter, adapter_name, matched = _find_dxgi_adapter(adapter_luid)
+            driver_type = _D3D_DRIVER_TYPE_UNKNOWN if adapter is not None else _D3D_DRIVER_TYPE_HARDWARE
+            device = ctypes.c_void_p()
+            context = ctypes.c_void_p()
+            feature_level = ctypes.c_uint32()
+            hr = create_device(
+                adapter, driver_type, None, 0, None, 0, _D3D11_SDK_VERSION,
+                ctypes.byref(device), ctypes.byref(feature_level), ctypes.byref(context),
+            )
+            if hr < 0 or not device.value or not context.value:
+                raise OSError(f"D3D11CreateDevice failed: 0x{hr & 0xFFFFFFFF:08x}")
+        except Exception:
+            log.exception("D3D11 texture upload unavailable, falling back to OpenGL")
+            self.failed = True
+            return False
+        finally:
+            _com_release(adapter)
+        self._device = device
+        self._context = context
+        self._adapter_luid = adapter_luid
+        self.adapter_name = adapter_name
+        log.info("D3D11 overlay uploader ready: adapter=%s (luid_matched=%s, feature_level=0x%x)",
+                 adapter_name or "default", matched, feature_level.value)
+        return True
+
+    def _ensure_textures(self, w: int, h: int):
+        if self._size == (w, h) and len(self._textures) == 2:
+            return
+        create_tex = _com_method(
+            self._device, 5, ctypes.c_long,
+            ctypes.POINTER(_D3D11_TEXTURE2D_DESC), ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p),
+        )
+        desc = _D3D11_TEXTURE2D_DESC()
+        desc.Width = w
+        desc.Height = h
+        desc.MipLevels = 1
+        desc.ArraySize = 1
+        desc.Format = _DXGI_FORMAT_R8G8B8A8_UNORM
+        desc.SampleDesc.Count = 1
+        desc.SampleDesc.Quality = 0
+        desc.Usage = _D3D11_USAGE_DEFAULT
+        desc.BindFlags = _D3D11_BIND_SHADER_RESOURCE | _D3D11_BIND_RENDER_TARGET
+        desc.CPUAccessFlags = 0
+        desc.MiscFlags = _D3D11_RESOURCE_MISC_SHARED
+        new_textures = []
+        try:
+            for _ in range(2):
+                tex = ctypes.c_void_p()
+                hr = create_tex(self._device, ctypes.byref(desc), None, ctypes.byref(tex))
+                if hr < 0 or not tex.value:
+                    raise OSError(f"CreateTexture2D({w}x{h}) failed: 0x{hr & 0xFFFFFFFF:08x}")
+                new_textures.append(tex)
+        except Exception:
+            for tex in new_textures:
+                _com_release(tex)
+            raise
+        self._release_textures()
+        self._textures = new_textures
+        self._size = (w, h)
+
+    def submit(self, overlay, handle, image: QImage, adapter_luid: int = 0) -> bool:
+        w, h = image.width(), image.height()
+        if w <= 0 or h <= 0:
+            return False
+        if not self._ensure(adapter_luid):
+            return False
+        try:
+            if image.format() != QImage.Format_RGBA8888_Premultiplied:
+                image = image.convertToFormat(QImage.Format_RGBA8888_Premultiplied)
+            self._ensure_textures(w, h)
+            tex = self._textures[self._next]
+            buf = (ctypes.c_ubyte * image.sizeInBytes()).from_buffer_copy(image.constBits())
+            update_subresource = _com_method(
+                self._context, 48, None,
+                ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p,
+                ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32,
+            )
+            flush = _com_method(self._context, 111, None)
+            # D3D11 第 0 行在顶部，与 QImage 一致，直接按行步长上传（预乘 alpha）。
+            update_subresource(self._context, tex, 0, None, buf, image.bytesPerLine(), 0)
+            flush(self._context)
+            texture = openvr.Texture_t()
+            texture.handle = tex.value
+            texture.eType = openvr.TextureType_DirectX
+            texture.eColorSpace = openvr.ColorSpace_Auto
+            overlay.setOverlayTexture(handle, texture)
+            flush(self._context)
+            self._next = 1 - self._next
+            return True
+        except Exception:
+            log.exception("D3D11 texture upload failed, falling back to OpenGL")
+            self.release()
+            self.failed = True
+            return False
+
+
+# OpenGL 备选路径：只用 GL 1.1 函数，直接从 opengl32.dll 调，不依赖 QtOpenGL 模块。
+_GL_VENDOR = 0x1F00
+_GL_RENDERER = 0x1F01
 _GL_TEXTURE_2D = 0x0DE1
 _GL_TEXTURE_MAG_FILTER = 0x2800
 _GL_TEXTURE_MIN_FILTER = 0x2801
 _GL_TEXTURE_WRAP_S = 0x2802
 _GL_TEXTURE_WRAP_T = 0x2803
+_GL_TEXTURE_BASE_LEVEL = 0x813C
+_GL_TEXTURE_MAX_LEVEL = 0x813D
 _GL_LINEAR = 0x2601
 _GL_CLAMP_TO_EDGE = 0x812F
 _GL_UNPACK_ALIGNMENT = 0x0CF5
@@ -481,8 +799,8 @@ _GL_UNSIGNED_BYTE = 0x1401
 # vrclient 日志只有一次 "Created shared texture"）：画布变大后新画面会被裁掉。所以 GL 纹理
 # 固定按最大画布尺寸分配，每帧只把画面传到正中间一块，再用 texture bounds 只显示这一块
 # （bounds 参与悬浮层宽高比计算）。区域上下对称，v 轴不论按哪个方向算都选中同一块。
-GL_TEXTURE_W = int(VR_MAX_W * SUPERSAMPLE) + 4
-GL_TEXTURE_H = int(VR_MAX_H * SUPERSAMPLE) + 4
+GL_TEXTURE_W = int((VR_MAX_W + 2 * VR_OUTER_HIT_MARGIN) * SUPERSAMPLE) + 4
+GL_TEXTURE_H = int((VR_MAX_H + 2 * VR_OUTER_HIT_MARGIN) * SUPERSAMPLE) + 4
 
 
 def gl_upload_layout(w, h, tex_w=GL_TEXTURE_W, tex_h=GL_TEXTURE_H):
@@ -510,11 +828,16 @@ def gl_mouse_map(w, h, canvas_size):
     return (x0 + 1, y0 + 1, w / max(1, cw), h / max(1, ch))
 
 
-def mouse_to_canvas(x, y, mouse_map):
-    if mouse_map is None:
-        return x, y  # mouse scale 就是画布尺寸
-    ox, oy, sx, sy = mouse_map
-    return (x - ox) / sx, (y - oy) / sy
+def mouse_to_canvas(x, y, mouse_map, flip_y=False, canvas_height=0.0, margin=0.0):
+    if mouse_map is not None:
+        ox, oy, sx, sy = mouse_map
+        x, y = (x - ox) / sx, (y - oy) / sy
+    if flip_y:
+        y = canvas_height - y
+    if margin:
+        x -= margin
+        y -= margin
+    return x, y
 
 
 class GlTextureUploader:
@@ -553,16 +876,24 @@ class GlTextureUploader:
                 raise RuntimeError("makeCurrent failed")
             ids = (ctypes.c_uint * 2)()
             gl.glGenTextures(2, ids)
+            zero_buf = bytes(GL_TEXTURE_W * GL_TEXTURE_H * 4)
             for tex in ids:
                 gl.glBindTexture(_GL_TEXTURE_2D, tex)
                 gl.glTexParameteri(_GL_TEXTURE_2D, _GL_TEXTURE_MIN_FILTER, _GL_LINEAR)
                 gl.glTexParameteri(_GL_TEXTURE_2D, _GL_TEXTURE_MAG_FILTER, _GL_LINEAR)
                 gl.glTexParameteri(_GL_TEXTURE_2D, _GL_TEXTURE_WRAP_S, _GL_CLAMP_TO_EDGE)
                 gl.glTexParameteri(_GL_TEXTURE_2D, _GL_TEXTURE_WRAP_T, _GL_CLAMP_TO_EDGE)
-                # 只分配不填数据：bounds 之外的内容不会显示
+                gl.glTexParameteri(_GL_TEXTURE_2D, _GL_TEXTURE_BASE_LEVEL, 0)
+                gl.glTexParameteri(_GL_TEXTURE_2D, _GL_TEXTURE_MAX_LEVEL, 0)
+                # 用全透明像素初始化，避免宽核过滤采样到 bounds 之外的未初始化显存
                 gl.glTexImage2D(_GL_TEXTURE_2D, 0, _GL_RGBA8, GL_TEXTURE_W, GL_TEXTURE_H, 0,
-                                _GL_RGBA, _GL_UNSIGNED_BYTE, None)
+                                _GL_RGBA, _GL_UNSIGNED_BYTE, zero_buf)
             gl.glBindTexture(_GL_TEXTURE_2D, 0)
+            gl.glGetString.restype = ctypes.c_char_p
+            gl.glGetString.argtypes = [ctypes.c_uint]
+            vendor = (gl.glGetString(_GL_VENDOR) or b"").decode("utf-8", errors="replace")
+            renderer = (gl.glGetString(_GL_RENDERER) or b"").decode("utf-8", errors="replace")
+            log.info("OpenGL overlay uploader ready: vendor=%s, renderer=%s", vendor, renderer)
         except Exception:
             log.exception("OpenGL texture upload unavailable, using SetOverlayRaw")
             self.failed = True
@@ -632,9 +963,15 @@ class VrBackend:
         self.system = None
         self.overlay = None
         self.handle = None
+        self._d3d11_uploader = D3D11TextureUploader()
         self._uploader = GlTextureUploader()
+        self._adapter_luid = 0
+        self._raw_logged = False
         self._canvas_size = (VR_DEFAULT_W, VR_DEFAULT_H)
+        self._hit_margin = 0
+        self._overlay_size = (VR_DEFAULT_W, VR_DEFAULT_H)
         self._mouse_map = None     # GL 路径下光标坐标的换算参数，见 gl_mouse_map
+        self._mouse_flip_y = False  # D3D11 路径下 VREvent_Mouse_t 以左下为原点，需翻转 y
         self._mouse_scale = None   # 上次设置的 (handle, mouse scale)
         self._event = openvr.VREvent_t() if openvr is not None else None
         self._poses = ((openvr.TrackedDevicePose_t * openvr.k_unMaxTrackedDeviceCount)()
@@ -660,6 +997,12 @@ class VrBackend:
             self.overlay.setOverlayFlag(self.handle, openvr.VROverlayFlags_IsPremultiplied, True)
             # 菜单打开时读不到摇杆，但激光指着悬浮层推摇杆会以滚动事件发给我们
             self.overlay.setOverlayFlag(self.handle, openvr.VROverlayFlags_SendVRSmoothScrollEvents, True)
+            try:
+                self._adapter_luid, _ = self.system.getOutputDevice(openvr.TextureType_DirectX)
+            except Exception:
+                self._adapter_luid = 0
+            log.info("Connected to SteamVR (overlay handle=%s, adapter_luid=0x%x)",
+                     self.handle, self._adapter_luid)
             return True
         except Exception:
             self.disconnect()
@@ -676,10 +1019,17 @@ class VrBackend:
                 openvr.shutdown()
             except Exception:
                 pass
+        self._d3d11_uploader.release(reset_failed=True)
+        self._uploader._bounds = None
+        self._adapter_luid = 0
+        self._raw_logged = False
         self.system = None
         self.overlay = None
         self.handle = None
+        self._hit_margin = 0
+        self._overlay_size = self._canvas_size
         self._mouse_map = None
+        self._mouse_flip_y = False
         self._mouse_scale = None
 
     def set_visible(self, visible: bool):
@@ -693,15 +1043,19 @@ class VrBackend:
         except Exception:
             pass
 
-    def set_size(self, size, meters_per_px):
+    def set_size(self, size, meters_per_px, margin=0):
         if not self.connected:
             return
         try:
             w, h = size
+            m = max(0, int(margin))
+            ow, oh = w + 2 * m, h + 2 * m
             self._canvas_size = (w, h)
-            self.overlay.setOverlayWidthInMeters(self.handle, w * meters_per_px)
+            self._hit_margin = m
+            self._overlay_size = (ow, oh)
+            self.overlay.setOverlayWidthInMeters(self.handle, ow * meters_per_px)
             if self._mouse_map is None:
-                self._set_mouse_scale(w, h)
+                self._set_mouse_scale(ow, oh)
         except Exception:
             pass
 
@@ -739,26 +1093,43 @@ class VrBackend:
         except Exception:
             pass
 
+    def _reset_full_texture_mapping(self):
+        if self._uploader.used:
+            # GL 路径设过 bounds：DX11 / SetOverlayRaw 传的是整张图，恢复成整张
+            full = openvr.VRTextureBounds_t()
+            full.uMin, full.vMin, full.uMax, full.vMax = 0.0, 0.0, 1.0, 1.0
+            self.overlay.setOverlayTextureBounds(self.handle, full)
+            self._uploader.used = False
+        if self._mouse_map is not None:
+            self._mouse_map = None
+            self._set_mouse_scale(*self._overlay_size)
+
     def set_frame(self, image: QImage) -> bool:
         if not self.connected:
             return False
+        if self._d3d11_uploader.submit(self.overlay, self.handle, image, adapter_luid=self._adapter_luid):
+            # TextureType_DirectX 的 VREvent_Mouse_t 以左下为原点（GL 空间，y 向上），
+            # 与画布（左上原点、y 向下）相反；而 GL 路径因 SteamVR 内部翻转 V 轴反而同向。
+            self._mouse_flip_y = True
+            try:
+                self._reset_full_texture_mapping()
+            except Exception:
+                pass
+            return True
         if self._uploader.submit(self.overlay, self.handle, image):
+            self._mouse_flip_y = False
             try:
                 self._set_mouse_scale(GL_TEXTURE_W, GL_TEXTURE_H)
-                self._mouse_map = gl_mouse_map(image.width(), image.height(), self._canvas_size)
+                self._mouse_map = gl_mouse_map(image.width(), image.height(), self._overlay_size)
             except Exception:
                 pass
             return True
         try:
-            if self._uploader.used:
-                # GL 路径设过 bounds：SetOverlayRaw 传的是整张图，恢复成整张
-                full = openvr.VRTextureBounds_t()
-                full.uMin, full.vMin, full.uMax, full.vMax = 0.0, 0.0, 1.0, 1.0
-                self.overlay.setOverlayTextureBounds(self.handle, full)
-                self._uploader.used = False
-            if self._mouse_map is not None:
-                self._mouse_map = None
-                self._set_mouse_scale(*self._canvas_size)
+            self._mouse_flip_y = False
+            self._reset_full_texture_mapping()
+            if not self._raw_logged:
+                log.info("Using SetOverlayRaw fallback for VR overlay frames")
+                self._raw_logged = True
             w, h = image.width(), image.height()
             # RGBA8888 每行 4 字节对齐，bytesPerLine 恰为 w*4，整块即紧凑像素数据。
             buf = (ctypes.c_ubyte * image.sizeInBytes()).from_buffer_copy(image.constBits())
@@ -829,7 +1200,11 @@ class VrBackend:
                 et = ev.eventType
                 mouse = ev.data.mouse
                 device = ev.trackedDeviceIndex
-                x, y = mouse_to_canvas(mouse.x, mouse.y, self._mouse_map)
+                x, y = mouse_to_canvas(
+                    mouse.x, mouse.y, self._mouse_map,
+                    flip_y=self._mouse_flip_y, canvas_height=self._overlay_size[1],
+                    margin=self._hit_margin,
+                )
                 if et == openvr.VREvent_MouseMove:
                     out.append(("move", x, y, device))
                 elif et == openvr.VREvent_MouseButtonDown and mouse.button == openvr.VRMouseButton_Left:
@@ -889,10 +1264,11 @@ class VrOverlayWindow(ow.OverlayWindow):
         self._reported_connected = False  # 服务端在打开时已默认「未连接」
         self._laser_inside = False
         self._hover_button = None
+        self._hover_resize_edges = (False, False, False, False)
         self._pressed_button = None
         self._grab = None
-        self._scroll_accum = 0.0       # 本帧收到的滚动量（菜单里推摇杆）
-        self._scroll_stats = [0, 0.0]  # 本次抓取的滚动事件数、总量（写日志用于校准）
+        self._scroll_accum = [0.0, 0.0]     # 本帧收到的滚动量 [x, y]（菜单里推摇杆）
+        self._scroll_stats = [0, 0.0, 0.0]  # 本次抓取的滚动事件数、x/y 总量（写日志用于校准）
         self._snap_axes = (False, False)   # 抓取中 (俯仰, 翻滚) 是否吸附上
         self._snap_release = None          # 松手时刻，用于高亮的保持与淡出
         self._dirty = True
@@ -1011,14 +1387,18 @@ class VrOverlayWindow(ow.OverlayWindow):
         self._dirty = True
 
     def _grab_frame(self) -> QImage:
-        scale = supersample_scale(self.width(), self.height())
+        pad = VR_OUTER_HIT_MARGIN
+        total_w = self.width() + 2 * pad
+        total_h = self.height() + 2 * pad
+        scale = supersample_scale(total_w, total_h)
         self.text.set_render_scale(scale)
-        img = QImage(round(self.width() * scale), round(self.height() * scale),
+        img = QImage(round(total_w * scale), round(total_h * scale),
                      QImage.Format_RGBA8888_Premultiplied)
         img.setDevicePixelRatio(scale)
         img.fill(Qt.transparent)
         # 只画控件自身与子控件；不铺窗口底色（背景由 paintEvent 按透明度自绘）。
-        self.render(img, QPoint(0, 0), QRegion(), QWidget.RenderFlag.DrawChildren)
+        # 四周留出 VR_OUTER_HIT_MARGIN 透明区，让射线在可见矩形外一点也能抓取/缩放。
+        self.render(img, QPoint(pad, pad), QRegion(), QWidget.RenderFlag.DrawChildren)
         return img
 
     def _snap_highlight(self):
@@ -1040,34 +1420,95 @@ class VrOverlayWindow(ow.OverlayWindow):
             return (0.0, 0.0)
         return (alpha if snap_pitch else 0.0, alpha if snap_roll else 0.0)
 
+    def _resize_highlight_edges(self):
+        """(左, 上, 右, 下) 调整尺寸高亮：拖动缩放中或悬停在按下即可缩放的位置时亮起。"""
+        if self._grab is not None:
+            if self._grab["kind"] == "resize":
+                return self._grab["edges"]
+            return (False, False, False, False)
+        if self._laser_inside and self._pressed_button is None:
+            return self._hover_resize_edges
+        return (False, False, False, False)
+
+    def _edge_highlight(self):
+        """合并吸附高亮与缩放高亮，返回 (左, 上, 右, 下) 四条边的不透明度 0..1。"""
+        sides_alpha, ends_alpha = self._snap_highlight()
+        rl, rt, rr, rb = self._resize_highlight_edges()
+        return (
+            1.0 if rl else sides_alpha,
+            1.0 if rt else ends_alpha,
+            1.0 if rr else sides_alpha,
+            1.0 if rb else ends_alpha,
+        )
+
     def _compose_highlight(self, base: QImage, highlight) -> QImage:
-        sides_alpha, ends_alpha = highlight
-        if sides_alpha <= 0 and ends_alpha <= 0:
+        if len(highlight) == 2:
+            sides_alpha, ends_alpha = highlight
+            edges = (sides_alpha, ends_alpha, sides_alpha, ends_alpha)
+        else:
+            edges = tuple(highlight)
+        if max(edges) <= 0:
             return base
         img = base.copy()
+        pad = VR_OUTER_HIT_MARGIN
         w, h = self.width(), self.height()
+        x0, y0 = pad, pad
+        x1, y1 = pad + w, pad + h
         inset = SNAP_HIGHLIGHT_WIDTH / 2
         r = ow.BG_RADIUS
+        rc = r - inset
+        d = 2 * rc
+        # 四条边顺时针顺序：左、上、右、下；相邻边同时亮起时用对应圆角弧平滑连通。
+        edge_starts = (
+            (x0 + inset, y1 - r),
+            (x0 + r, y0 + inset),
+            (x1 - inset, y0 + r),
+            (x1 - r, y1 - inset),
+        )
+        edge_ends = (
+            (x0 + inset, y0 + r),
+            (x1 - r, y0 + inset),
+            (x1 - inset, y1 - r),
+            (x0 + r, y1 - inset),
+        )
+        corner_arcs = (
+            (QRectF(x0 + inset, y0 + inset, d, d), 180.0),
+            (QRectF(x1 - inset - d, y0 + inset, d, d), 90.0),
+            (QRectF(x1 - inset - d, y1 - inset - d, d, d), 0.0),
+            (QRectF(x0 + inset, y1 - inset - d, d, d), 270.0),
+        )
         painter = QPainter(img)
         painter.setRenderHint(QPainter.Antialiasing)
-        for alpha, lines in (
-            # 翻滚吸附：上下两条边（水平了）
-            (ends_alpha, ((r, inset, w - r, inset), (r, h - inset, w - r, h - inset))),
-            # 俯仰吸附：左右两条边（正对头显了）
-            (sides_alpha, ((inset, r, inset, h - r), (w - inset, r, w - inset, h - r))),
-        ):
-            if alpha <= 0:
-                continue
+        for alpha in sorted({a for a in edges if a > 0}):
+            active = [a == alpha for a in edges]
+            path = QPainterPath()
+            if all(active):
+                path.addRoundedRect(
+                    QRectF(x0 + inset, y0 + inset, w - 2 * inset, h - 2 * inset), rc, rc)
+            else:
+                for start in range(4):
+                    if not active[start] or active[(start - 1) % 4]:
+                        continue
+                    idx = start
+                    path.moveTo(*edge_starts[idx])
+                    while True:
+                        path.lineTo(*edge_ends[idx])
+                        nxt = (idx + 1) % 4
+                        if not active[nxt]:
+                            break
+                        rect, start_angle = corner_arcs[idx]
+                        path.arcTo(rect, start_angle, -90.0)
+                        idx = nxt
             pen = QPen(QColor(*SNAP_HIGHLIGHT_COLOR, round(255 * alpha)), SNAP_HIGHLIGHT_WIDTH)
             pen.setCapStyle(Qt.RoundCap)
+            pen.setJoinStyle(Qt.RoundJoin)
             painter.setPen(pen)
-            for x1, y1, x2, y2 in lines:
-                painter.drawLine(QPointF(x1, y1), QPointF(x2, y2))
+            painter.drawPath(path)
         painter.end()
         return img
 
     def _push_frame(self):
-        highlight = self._snap_highlight()  # 隐藏时也推进，淡出结束后才会退回低帧率
+        highlight = self._edge_highlight()  # 隐藏时也推进，淡出结束后才会退回低帧率
         if self._vr_visible and self.vr.connected:
             changed = self._dirty or self._base_frame is None
             if changed:
@@ -1178,7 +1619,7 @@ class VrOverlayWindow(ow.OverlayWindow):
         size = (self.width(), self.height())
         if self._placed_size != (size, self.meters_per_px):
             self._placed_size = (size, self.meters_per_px)
-            self.vr.set_size(size, self.meters_per_px)
+            self.vr.set_size(size, self.meters_per_px, VR_OUTER_HIT_MARGIN)
         if self.pose is None:
             # 固定在世界但还没有位置：等头显姿态有效后放到正前方
             hmd = self._hmd_pose(poses)
@@ -1251,13 +1692,17 @@ class VrOverlayWindow(ow.OverlayWindow):
             if kind == "leave":
                 # 射线离开悬浮层后收不到按键松开事件，抓取/缩放就此结束，避免「粘」在手上
                 self._end_laser_interaction()
+                if self._vr_visible and self.vr.connected:
+                    self._push_frame()
                 continue
             if kind == "scroll":
-                self._scroll_accum += y   # 菜单里推/拉摇杆（y 为 ydelta）
+                self._scroll_accum[0] += x   # 左右推摇杆（xdelta）：缩放大小
+                self._scroll_accum[1] += y   # 前后推摇杆（ydelta）：推远/拉近
                 self._scroll_stats[0] += 1
-                self._scroll_stats[1] += y
+                self._scroll_stats[1] += x
+                self._scroll_stats[2] += y
                 continue
-            # 鼠标坐标与画布同向（实测：左上原点、y 向下），不需要翻转
+            # VrBackend.poll() 已统一换算成画布坐标（左上原点、y 向下）
             pos = QPoint(round(x), round(y))
             if kind == "move":
                 self._on_laser_move(pos)
@@ -1268,16 +1713,16 @@ class VrOverlayWindow(ow.OverlayWindow):
             elif kind == "grip_down":
                 self._on_laser_grip_down(pos, device)
             elif kind == "grip_up":
-                self._on_laser_grip_up()
+                self._on_laser_grip_up(pos)
         if not (self._vr_visible and self.vr.connected):
             return
         if self._grab is not None and self._grab["kind"] == "move":
             self._continue_grab()
         elif self._grab is not None and self._grab["kind"] == "resize":
             self._continue_resize()
-        elif self.attach_mode == ATTACH_BODY:
+        elif self.attach_mode == ATTACH_BODY or self.pose is None:
             self._apply_placement()
-        self._scroll_accum = 0.0
+        self._scroll_accum = [0.0, 0.0]
 
     def _update_button_visibility(self):
         """父类用桌面光标位置决定按钮显隐；VR 里改由射线是否落在悬浮层上决定。"""
@@ -1323,22 +1768,41 @@ class VrOverlayWindow(ow.OverlayWindow):
         return (pos.x() <= m, pos.y() <= m,
                 pos.x() >= self.width() - m, pos.y() >= self.height() - m)
 
-    def _on_laser_move(self, pos):
+    def _ensure_laser_inside(self):
         if not self._laser_inside:
             log.info("laser entered the panel")
             self._laser_inside = True
             self._update_button_visibility()
+
+    def _set_hover_resize_edges(self, edges):
+        if edges == self._hover_resize_edges:
+            return
+        self._hover_resize_edges = edges
+        if self._vr_visible and self.vr.connected:
+            self._push_frame()
+
+    def _update_hover(self, pos):
+        button = self._button_at(pos)
+        self._set_hover_button(button)
+        self._set_hover_resize_edges(
+            (False, False, False, False) if button is not None else self._edges_at_vr(pos)
+        )
+
+    def _on_laser_move(self, pos):
+        self._ensure_laser_inside()
         if self._grab is not None:
             return  # 抓取/缩放都按手柄姿态逐帧计算，不用光标坐标
         if self._pressed_button is None:
-            self._set_hover_button(self._button_at(pos))
+            self._update_hover(pos)
 
     def _on_laser_down(self, pos, device):
-        self._on_laser_move(pos)
+        self._ensure_laser_inside()
         if self._grab is not None:
             return  # 已经在抓（例如握持键抓着时又按了扳机）
         button = self._button_at(pos)
         if button is not None:
+            self._set_hover_button(button)
+            self._set_hover_resize_edges((False, False, False, False))
             if button.isEnabled():
                 self._pressed_button = button
                 button.setDown(True)
@@ -1349,6 +1813,7 @@ class VrOverlayWindow(ow.OverlayWindow):
         if any(edges):
             self._start_resize(pos, edges, device)
         else:
+            self._set_hover_resize_edges((False, False, False, False))
             self._start_grab(pos, device)
 
     def _on_laser_up(self, pos):
@@ -1358,26 +1823,34 @@ class VrOverlayWindow(ow.OverlayWindow):
             pressed.setDown(False)
             if self._button_at(pos) is pressed and pressed.isEnabled():
                 pressed.click()
-            self._set_hover_button(self._button_at(pos))
             self._dirty = True
+        ended_resize = self._grab is not None and self._grab.get("kind") == "resize"
         if self._grab is not None and self._grab.get("via") == "trigger":
             self._end_grab()
+        if self._laser_inside and self._grab is None and self._pressed_button is None:
+            self._update_hover(pos)
+        if ended_resize and self._vr_visible and self.vr.connected:
+            self._push_frame()
 
     def _on_laser_grip_down(self, pos, device):
         """握持键（菜单里是中键）：在悬浮层任何位置按下都是抓取，不点按钮、不缩放。"""
-        self._on_laser_move(pos)
+        self._ensure_laser_inside()
         if self._grab is not None:
             return
         if self._pressed_button is not None:
             self._pressed_button.setDown(False)
             self._pressed_button = None
         self._set_hover_button(None)
+        self._set_hover_resize_edges((False, False, False, False))
         log.info("grip grab (menu middle-click) from device %s", device)
         self._start_grab(pos, device, via="grip")
 
-    def _on_laser_grip_up(self):
+    def _on_laser_grip_up(self, pos=None):
         if self._grab is not None and self._grab.get("via") == "grip":
             self._end_grab()
+        if (pos is not None and self._laser_inside
+                and self._grab is None and self._pressed_button is None):
+            self._update_hover(pos)
 
     def _end_laser_interaction(self):
         if self._pressed_button is not None:
@@ -1386,6 +1859,7 @@ class VrOverlayWindow(ow.OverlayWindow):
         if self._grab is not None:
             self._end_grab()
         self._set_hover_button(None)
+        self._hover_resize_edges = (False, False, False, False)
         if self._laser_inside:
             log.info("laser left the panel")
             self._laser_inside = False
@@ -1398,10 +1872,10 @@ class VrOverlayWindow(ow.OverlayWindow):
         if grab["kind"] == "move" and any(self._snap_axes):
             self._snap_release = time.monotonic()  # 高亮保持一会儿再淡出
         if self._scroll_stats[0]:
-            log.info("scroll during grab: %d events, total ydelta %.3f, peak rate %.3f/s",
-                     self._scroll_stats[0], self._scroll_stats[1], self.scroll_peak)
+            log.info("scroll during grab: %d events, total delta (%.3f, %.3f), peak rate %.3f/s",
+                     self._scroll_stats[0], self._scroll_stats[1], self._scroll_stats[2], self.scroll_peak)
             self.settings.setValue("scroll_peak", self.scroll_peak)
-        self._scroll_stats = [0, 0.0]
+        self._scroll_stats = [0, 0.0, 0.0]
         self._save_geometry()
 
     # 抓取：悬浮层与手柄刚性相连，随手柄在空间中移动/旋转
@@ -1446,15 +1920,20 @@ class VrOverlayWindow(ow.OverlayWindow):
         grab = self._grab
         now = time.monotonic()
         dt, grab["time"] = min(now - grab["time"], 0.1), now
-        # 推/拉摇杆：沿手柄→悬浮层的连线调整距离。菜单里摇杆只能从滚动事件拿到，
-        # 先平滑再按峰值归一化
-        raw = self._scroll_accum / dt if dt > 0 else 0.0
+        # 推/拉摇杆：前后调距离，左右调大小。菜单里摇杆只能从滚动事件拿到，
+        # 先平滑再按峰值归一化，取主导轴避免斜推同时触发两项。
+        raw_x = self._scroll_accum[0] / dt if dt > 0 else 0.0
+        raw_y = self._scroll_accum[1] / dt if dt > 0 else 0.0
         k = 1.0 - math.exp(-dt / SCROLL_SMOOTHING_SECONDS) if dt > 0 else 0.0
-        grab["scroll"] = grab.get("scroll", 0.0) + (raw - grab.get("scroll", 0.0)) * k
-        self.scroll_peak = max(self.scroll_peak, abs(grab["scroll"]))
-        rate = scroll_push_rate(grab["scroll"], self.scroll_peak)
-        if rate:
-            grab["relative"] = push_relative(grab["relative"], rate, dt)
+        sx = grab.get("scroll_x", 0.0) + (raw_x - grab.get("scroll_x", 0.0)) * k
+        sy = grab.get("scroll_y", 0.0) + (raw_y - grab.get("scroll_y", 0.0)) * k
+        grab["scroll_x"], grab["scroll_y"] = sx, sy
+        self.scroll_peak = max(self.scroll_peak, abs(sx), abs(sy))
+        scale_rate, push_rate = scroll_grab_rates(sx, sy, self.scroll_peak)
+        if push_rate:
+            grab["relative"] = push_relative(grab["relative"], push_rate, dt)
+        if scale_rate:
+            self.meters_per_px = scale_meters_per_px(self.meters_per_px, scale_rate, dt)
 
         poses = self.vr.device_poses()
         controller = poses.get(grab["device"])
@@ -1503,6 +1982,11 @@ class VrOverlayWindow(ow.OverlayWindow):
             "start_size": size,
             "start_local": canvas_to_local(pos.x(), pos.y(), size, self.meters_per_px),
         }
+        self._hover_resize_edges = (False, False, False, False)
+        self._snap_axes = (False, False)
+        self._snap_release = None
+        if self._vr_visible and self.vr.connected:
+            self._push_frame()
 
     def _continue_resize(self):
         grab = self._grab

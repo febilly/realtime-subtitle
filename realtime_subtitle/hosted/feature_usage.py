@@ -18,6 +18,7 @@ logger = logging.getLogger(__name__)
 
 FEATURE_PACK_IDS = ("vrchat", "learning", "obs", "transcript")
 FEATURE_IDS = (
+    "desktop_overlay",
     "osc",
     "vr_overlay",
     "furigana_ja",

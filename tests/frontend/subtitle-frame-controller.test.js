@@ -5,6 +5,7 @@ function createHarness(options = {}) {
         markSpecPending: vi.fn(() => ({ changed: true })),
         applySpecTranslation: vi.fn(() => ({ changed: true })),
         applyRefineResult: vi.fn(() => ({ changed: true })),
+        realignTranslations: vi.fn(() => ({ changed: true })),
         retract: vi.fn(() => ({ removed: true })),
         revealPendingForRestart: vi.fn(() => ({
             translateChanged: false,
@@ -49,6 +50,7 @@ describe('SubtitleFrameController frame boundary', () => {
             'spec_translation_pending',
             'spec_translation',
             'refine_result',
+            'subtitle_realign',
             'subtitle_retract',
             'clear',
             'update',
@@ -125,6 +127,22 @@ describe('SubtitleFrameController speculative and refine frames', () => {
 });
 
 describe('SubtitleFrameController retract, clear, and update frames', () => {
+    it('applies subtitle_realign updates and renders only on change', () => {
+        const page = createHarness();
+        const updates = [
+            { sentence_id: 'g-1', translation_tokens: [] },
+            { sentence_id: 'g-2', translation_tokens: [{ text: '译文', llm_sentence_id: 'g-2' }] },
+        ];
+
+        expect(page.controller.handle({ type: 'subtitle_realign', updates })).toBe(true);
+        expect(page.session.realignTranslations).toHaveBeenCalledWith(updates);
+        expect(page.renderSubtitles).toHaveBeenCalledOnce();
+
+        page.session.realignTranslations.mockReturnValueOnce({ changed: false });
+        page.controller.handle({ type: 'subtitle_realign', updates: [] });
+        expect(page.renderSubtitles).toHaveBeenCalledOnce();
+    });
+
     it('invalidates and renders only when a trimmed sentence id is removed', () => {
         const page = createHarness();
 

@@ -5,6 +5,7 @@
         'spec_translation_pending',
         'spec_translation',
         'refine_result',
+        'subtitle_realign',
         'subtitle_retract',
         'clear',
         'update',
@@ -49,6 +50,16 @@
                     translateMode: !!state.translateMode,
                 }).changed) {
                     renderSubtitles();
+                }
+                return true;
+            }
+
+            if (frame.type === 'subtitle_realign') {
+                if (typeof session.realignTranslations === 'function') {
+                    const result = session.realignTranslations(frame.updates);
+                    if (result && result.changed) {
+                        renderSubtitles();
+                    }
                 }
                 return true;
             }
