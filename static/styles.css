@@ -277,6 +277,23 @@ body.dark-theme .lang-popover {
 .audio-source-popover .lang-popover-title { margin-bottom: 10px; }
 .audio-source-popover .audio-source-section { margin-bottom: 8px; padding: 10px 11px; }
 .audio-source-section .settings-row { padding: 0; }
+.audio-source-section .capture-icon + .settings-row-text { flex: 1; }
+.audio-source-section .capture-icon {
+    width: 16px;
+    height: 16px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 2;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    flex: none;
+}
+.audio-source-popover .audio-mix-hint { margin: 0 2px 8px; font-size: 12px; line-height: 1.4; }
+.audio-source-popover:has(.audio-mix-hint:not([hidden])) .audio-source-section {
+    margin-bottom: 6px;
+    padding-block: 8px;
+}
+.audio-source-popover:has(.audio-mix-hint:not([hidden])) .popover-remember { margin: 6px 0; }
 .audio-source-options { margin-top: 10px; }
 .audio-source-options:first-child { margin-top: 0; }
 .audio-source-options[hidden] { display: none; }

@@ -1616,6 +1616,10 @@ function handleMessageFrame(data) {
         void hostedAccount.maybeShowTicketUnreadReminder();
         return;
     }
+    if (data && data.type === 'audio_source_changed') {
+        if (!isRemoteClient) void audioSourceUi.syncFromBackend();
+        return;
+    }
     if (data && data.type === 'listen_enabled' && typeof data.enabled === 'boolean') {
         listenEnabled = data.enabled;
         if (typeof data.paused === 'boolean') isPaused = data.paused;

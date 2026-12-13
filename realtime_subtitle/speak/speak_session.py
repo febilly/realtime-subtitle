@@ -75,7 +75,7 @@ class _MicMeterAndGateSink:
         self._pre_roll: deque[bytes] = deque()
         self._pre_roll_size = 0
         self._in_speech = False
-        self._last_voice_time = 0.0
+        self._quiet_samples = 0
         self._last_level_emit = 0.0
         self._muted = False
 
@@ -112,7 +112,7 @@ class _MicMeterAndGateSink:
         # Map 0.1..0.95 UI threshold onto an intuitive RMS speech threshold.
         rms_thresh = 0.004 + (self._vad_threshold ** 2) * 0.045
         if rms >= rms_thresh:
-            self._last_voice_time = now
+            self._quiet_samples = 0
             if not self._in_speech:
                 self._in_speech = True
                 while self._pre_roll:
@@ -122,7 +122,13 @@ class _MicMeterAndGateSink:
             return
 
         if self._in_speech:
-            if now - self._last_voice_time <= max(self._final_silence_s + 0.15, self._tail_s):
+            # DashScope measures silence in received audio, not wall time. Its
+            # speech endpoint can trail our RMS gate (especially on quiet
+            # consonants). Leave room for that lag and server frame batching,
+            # or the last sentence stays partial until the next utterance.
+            tail_samples = self._sample_rate * max(self._final_silence_s + 0.8, self._tail_s)
+            if self._quiet_samples < tail_samples:
+                self._quiet_samples += samples.size
                 self._downstream_send(data)
                 return
             self._in_speech = False

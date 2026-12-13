@@ -109,6 +109,7 @@ class TestWebServerSecurity:
             session.get_audio_capture_settings.return_value = settings
             server = module.WebServer(session, self.mock_logger())
             server.provider_manager = MagicMock()
+            server.broadcast_to_clients = AsyncMock()
             request = AsyncMock()
             request.remote = "127.0.0.1"
             request.json.return_value = {"settings": settings}
@@ -118,6 +119,13 @@ class TestWebServerSecurity:
             assert data["settings"] == settings
             session.set_audio_capture_settings.assert_called_once_with(settings, persist=True)
             server.provider_manager._capture_audio_preferences.assert_called_once_with(session)
+            server.broadcast_to_clients.assert_awaited_once_with({"type": "audio_source_changed"})
+
+            server.broadcast_to_clients.reset_mock()
+            session.set_audio_capture_settings.return_value = (False, "Selected audio window is unavailable")
+            _, status = await server.set_audio_source_handler(request)
+            assert status == 400
+            server.broadcast_to_clients.assert_not_awaited()
 
     @async_test
     async def test_missing_saved_window_status_is_reported_before_capture_starts(self):

@@ -3110,6 +3110,9 @@ class WebServer:
             success, message = self.session.set_audio_capture_settings(payload["settings"], persist=True)
             if success and self.provider_manager is not None:
                 self.provider_manager._capture_audio_preferences(self.session)
+            if success:
+                # Device IDs and window titles are only available via the loopback GET.
+                await self.broadcast_to_clients({"type": "audio_source_changed"})
             return web.json_response({"status": "ok" if success else "error", "message": message,
                                       "source": self.session.get_audio_source(),
                                       "settings": self.session.get_audio_capture_settings()},
@@ -3132,6 +3135,8 @@ class WebServer:
                 self.provider_manager.audio_source = self.session.get_audio_source()
             except Exception:
                 self.provider_manager.audio_source = source
+        if success:
+            await self.broadcast_to_clients({"type": "audio_source_changed"})
         status_code = 200 if success else 400
         response = {
             "status": "ok" if success else "error",
@@ -3574,7 +3579,7 @@ class WebServer:
                 self.feature_packs[pack_id] = raw_packs[pack_id]
 
         packs_state = self.get_feature_packs_state()
-        # Disabling the pack removes all microphone controls in the main window.
+        # The dedicated Speak stream is only available with the VRChat pack.
         speak = getattr(self, "speak_session", None)
         if not packs_state.get("vrchat") and speak is not None and speak.config.enabled:
             await speak.toggle(False)

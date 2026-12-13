@@ -702,6 +702,67 @@ async def test_gemini_mic_has_own_stream_turn_and_relay(monkeypatch, hosted):
     other.ws.close.assert_not_called()
 
 
+def test_qwen_gate_sends_enough_quiet_audio_even_when_capture_stalls(monkeypatch):
+    from types import SimpleNamespace
+    from realtime_subtitle.speak import speak_session
+
+    now = 1.0
+    monkeypatch.setattr(speak_session, "time", SimpleNamespace(monotonic=lambda: now))
+    sent = []
+    gate = speak_session._MicMeterAndGateSink(
+        sent.append, on_level=lambda level: None, vad_gate_enabled=True, final_silence_s=0.8,
+    )
+    voice = b"\x00\x40" * 1024
+    quiet = bytes(len(voice))
+    gate.send(voice)
+    now += 2  # a delayed device callback does not advance the server's audio clock
+    for _ in range(50):
+        gate.send(quiet)
+    assert sent == [voice] + [quiet] * 25  # 1.6 s, then the gate closes
+    gate.send(voice)
+    assert sent[-1] == voice
+    gate.set_muted(True)
+    count = len(sent)
+    gate.send(quiet)
+    assert len(sent) == count
+
+
+def test_gemini_mic_language_only_heartbeats_do_not_hold_turn_open(monkeypatch):
+    from types import SimpleNamespace
+    from realtime_subtitle.speak import gemini_asr_client
+
+    now = 0.0
+    monkeypatch.setattr(gemini_asr_client, "time", SimpleNamespace(monotonic=lambda: now))
+    rows = []
+    mic = gemini_asr_client.GeminiMicClient(
+        target="zh", key_resolver=None, on_result=lambda *row: rows.append(row),
+        on_error=MagicMock(), on_state=MagicMock(),
+    )
+    mic.resume()
+    mic._receive({"serverContent": {"inputTranscription": {"text": "Good morning."}}})
+    now = 2.0
+    mic._flush_if_due()
+    assert not rows[-1][1]  # still waiting for the translation
+    mic._receive({"serverContent": {"outputTranscription": {"text": "早安。"}}})
+    now = 3.0
+    mic._receive({"serverContent": {"inputTranscription": {"languageCode": "en"}}})
+    mic._flush_if_due()
+    assert not rows[-1][1]
+    now = 3.6
+    mic._flush_if_due()
+    mic._receive({"serverContent": {"turnComplete": True}})
+    assert len(rows) == 3
+    assert rows[-1][0:2] == ("Good morning.", True)
+    assert rows[-1][2]["native_translation"] == "早安。"
+    mic._receive({"serverContent": {"inputTranscription": {"text": "Bye"}}})
+    assert rows[-1][0] == "Bye" and not rows[-1][2]["native_translation"]
+    now = 8.0
+    mic.pause()
+    mic.resume()
+    mic._flush_if_due()
+    assert not rows[-1][1]  # never flush the old stream after mute
+
+
 def test_remote_mic_reopens_after_mute_and_drops_flushed_rows(monkeypatch):
     from realtime_subtitle.local_inference import remote_client
     from realtime_subtitle.speak.remote_asr_client import RemoteMicClient

@@ -74,6 +74,16 @@
             }
         }
 
+        async function syncFromBackend() {
+            if (busy) return;
+            const previous = settings;
+            if (!await fetchState() || !panel || busy) return;
+            if (JSON.stringify(draft) === JSON.stringify(previous)) {
+                draft = clone(settings);
+                render();
+            }
+        }
+
         function startMonitoring() {
             if (monitorTimer !== null) return;
             monitorTimer = window.setInterval(async () => {
@@ -163,8 +173,9 @@
         }
 
         function createDevicePicker(key, data) {
+            const kind = key === 'output_device_id' ? 'output' : 'microphone';
             const entries = [{ value: '', label: data.default?.name
-                ? t('microphone_device_default', { name: data.default.name }) : t('microphone_device_default_unknown') },
+                ? t(kind + '_device_default', { name: data.default.name }) : t(kind + '_device_default_unknown') },
             ...(data.devices || []).map((item) => ({ value: item.id, label: item.name }))];
             if (draft[key] && !entries.some((entry) => entry.value === draft[key])) {
                 entries.push({ value: draft[key], label: t('audio_device_missing') });
@@ -296,12 +307,20 @@
             const box = node('section', 'settings-card audio-source-section');
             const row = node('label', 'settings-row');
             const label = node('span', 'settings-row-text', t(labelKey));
+            const icon = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+            icon.setAttribute('class', 'capture-icon');
+            icon.setAttribute('aria-hidden', 'true');
+            const use = document.createElementNS(icon.namespaceURI, 'use');
+            use.setAttribute('href', 'icons/lucide-sprite.svg#' + (enabledKey === 'desktop_enabled' ? 'volume-2' : 'mic'));
+            icon.appendChild(use);
+            row.appendChild(icon);
             label.id = `audio-${enabledKey}-label`;
             const content = node('div', 'audio-source-options');
             content.hidden = !draft[enabledKey];
             const toggle = ui.buildToggleSwitch({ value: String(draft[enabledKey]), onChange: (value) => {
                 draft[enabledKey] = value === 'true';
                 content.hidden = !draft[enabledKey];
+                if (view?.mixHint) view.mixHint.hidden = !(draft.desktop_enabled && draft.microphone_enabled);
                 clearError();
             } });
             toggle.id = `audio-${enabledKey}`;
@@ -325,6 +344,7 @@
                     view.micToggle.value = String(draft.microphone_enabled);
                     view.micContent.hidden = !draft.microphone_enabled;
                 }
+                if (view.mixHint) view.mixHint.hidden = !(draft.desktop_enabled && draft.microphone_enabled);
                 view.rememberSwitch.value = String(draft.remember);
                 syncDesktopModeButtons();
                 renderDesktopPicker();
@@ -398,9 +418,13 @@
             scrollBody.appendChild(desktopSection.box);
 
             let micSection = null;
+            let mixHint = null;
             if (!isListenMode) {
                 micSection = section('audio_microphone_capture', 'microphone_enabled');
                 scrollBody.appendChild(micSection.box);
+                mixHint = node('p', 'field-hint audio-mix-hint', t('capture_mix_hint'));
+                mixHint.hidden = !(draft.desktop_enabled && draft.microphone_enabled);
+                scrollBody.appendChild(mixHint);
             }
 
             // Merged Translation language section (replaces standalone sidebar translation button)
@@ -540,6 +564,7 @@
 
             view = {
                 isListenMode,
+                mixHint,
                 listenMasterToggle,
                 desktopToggle: desktopSection.toggle,
                 desktopContent: desktopSection.content,
@@ -678,7 +703,7 @@
             position();
         }
 
-        return { show, hide, fetchState, startMonitoring, applyDraft, refreshView, getDraft: () => draft, isOpen: () => !!panel };
+        return { show, hide, fetchState, syncFromBackend, startMonitoring, applyDraft, refreshView, getDraft: () => draft, isOpen: () => !!panel };
     }
 
     root.AudioSourceUI = { create };

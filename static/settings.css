@@ -295,6 +295,71 @@ html, body {
 
 .select-input-flex { flex: 1; min-width: 0; }
 
+.source-refresh, #listenInputSeg .seg-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 7px;
+}
+.source-refresh {
+    padding: 3px 5px;
+    background: transparent;
+    border: none;
+    border-radius: 5px;
+    color: var(--accent);
+    cursor: pointer;
+    font: inherit;
+    font-size: 12px;
+    font-weight: 600;
+}
+.source-refresh:hover { background: var(--accent-soft); }
+.source-refresh:disabled { opacity: 0.55; cursor: progress; }
+#listenSourceCard svg {
+    width: 15px;
+    height: 15px;
+    flex-shrink: 0;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 2;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+}
+#listenInputSeg .seg-btn { min-height: 35px; padding-inline: 5px; font-weight: 600; }
+.capture-inputs {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(235px, 100%), 1fr));
+    align-items: end;
+    gap: 12px;
+}
+#listenSourceModeSeg { align-self: flex-start; max-width: 100%; }
+#listenSourceModeSeg .seg-btn { font-size: 11.5px; padding: 4px 9px; }
+#listenMicLabel { display: flex; align-items: center; min-height: 29px; }
+.capture-inputs select { text-overflow: ellipsis; }
+.capture-inputs:has(#listenDesktopField[hidden]) #listenMicLabel { display: none; }
+.capture-inputs:has(#listenMicField[hidden]) #listenDesktopField {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    align-items: center;
+    gap: 10px;
+}
+.capture-inputs:has(#listenMicField[hidden]) #listenSourceModeSeg { align-self: center; }
+.capture-hint { margin: 0; font-size: 12px; line-height: 1.5; color: var(--muted); }
+.capture-remember {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding-top: 10px;
+    border-top: 1px solid var(--border);
+    font-size: 12.5px;
+    font-weight: 600;
+    cursor: pointer;
+}
+@media (max-width: 760px) {
+    .capture-inputs:has(#listenMicField[hidden]) #listenDesktopField { grid-template-columns: minmax(0, 1fr); }
+    #listenInputSeg .seg-btn { gap: 4px; }
+}
+
 /* ── Pattern A: Visual Engine / Mode Choice Cards ── */
 .choice-grid {
     display: grid;

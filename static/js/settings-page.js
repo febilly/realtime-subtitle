@@ -230,7 +230,9 @@
         const seg = $(segId);
         if (!seg) return;
         seg.querySelectorAll('.seg-btn').forEach((btn) => {
-            btn.classList.toggle('active', btn.dataset.val === String(value));
+            const active = btn.dataset.val === String(value);
+            btn.classList.toggle('active', active);
+            btn.setAttribute('aria-pressed', String(active));
         });
     }
 
@@ -403,6 +405,7 @@
     function normalizeWindowRef(winObj) {
         if (!winObj || typeof winObj !== 'object') return null;
         return {
+            pid: winObj.pid ?? null,
             hwnd: winObj.hwnd ?? null,
             created: winObj.created ?? null,
             executable: winObj.executable || '',
@@ -410,9 +413,36 @@
         };
     }
 
+    function captureDraft(data) {
+        const audio = data?.settings || {};
+        return {
+            input: audio.microphone_enabled ? (audio.desktop_enabled ? 'mix' : 'microphone')
+                : (data?.source === 'microphone' || data?.source === 'mix' ? data.source : 'system'),
+            desktop_mode: audio.desktop_mode === 'window' ? 'window' : 'output',
+            output_device_id: audio.output_device_id || '',
+            microphone_device_id: audio.microphone_device_id || '',
+            window: normalizeWindowRef(audio.window),
+            remember: !!audio.remember,
+        };
+    }
+
+    function captureSettings(snapshot) {
+        const { listen, packs } = snapshot;
+        const input = packs.vrchat ? 'system' : listen.input;
+        return {
+            ...state.audioSource?.settings,
+            desktop_enabled: input !== 'microphone',
+            microphone_enabled: input !== 'system',
+            desktop_mode: listen.desktop_mode,
+            output_device_id: listen.output_device_id,
+            microphone_device_id: listen.microphone_device_id,
+            window: listen.window,
+            remember: listen.remember,
+        };
+    }
+
     function buildSnapshotFromState() {
         const cfg = state.uiConfig || {};
-        const audio = state.audioSource?.settings || {};
         const provider = cfg.provider || 'soniox';
         const modelInfo = (cfg.provider_models || {})[provider];
         const modelOptions = modelInfo && Array.isArray(modelInfo.options) ? modelInfo.options : [];
@@ -423,9 +453,7 @@
             geminiKey: settingsStore.loadProviderSettings().keys.gemini || '',
             listen: {
                 enabled: cfg.listen_enabled !== false,
-                desktop_mode: audio.desktop_mode === 'window' ? 'window' : 'output',
-                output_device_id: audio.output_device_id || '',
-                window: normalizeWindowRef(audio.window),
+                ...captureDraft(state.audioSource),
                 provider,
                 model: currentModel,
                 soniox_region: SettingsPolicy.normalizeSonioxRegion(cfg.soniox_region) || 'us',
@@ -531,6 +559,15 @@
         const errors = [];
         const b = baseline;
         const d = draft;
+        const capture = captureSettings(d);
+        const sourceChanged = JSON.stringify(capture) !== JSON.stringify(captureSettings(b));
+        if (sourceChanged && capture.desktop_enabled && capture.desktop_mode === 'window' && !capture.window) {
+            setSavingUi(false);
+            selectSection('listen');
+            showToast(t('audio_window_required'), true);
+            $('listenSourceSelect').focus();
+            return false;
+        }
         let localChanged = JSON.stringify(d.listen.local_config) !== JSON.stringify(b.listen.local_config);
         const connectionChanged = d.account.mode !== b.account.mode;
         const geminiChanged = d.geminiKey !== b.geminiKey;
@@ -591,8 +628,36 @@
             }
         };
 
-        // 1. Feature packs
-        if (JSON.stringify(d.packs) !== JSON.stringify(b.packs)) {
+        // Stop before applying changes. Start only after the new provider,
+        // device and language are ready, so the old input never opens briefly.
+        const applyListenSwitch = (enabled) => runStep(async () => {
+            const res = await apiJson('/listen/enabled', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ enabled }),
+            });
+            b.listen.enabled = enabled;
+            state.uiConfig.listen_enabled = enabled;
+            localStorage.setItem('listenEnabled', enabled ? 'true' : 'false');
+        });
+        // Never feed a newly selected input to the old provider during a switch.
+        if (b.listen.enabled && (!d.listen.enabled || (sourceChanged && setupChanged))) {
+            await applyListenSwitch(false);
+        }
+
+        // Remove mixed mic capture before exposing an independent Speak stream.
+        // In the opposite direction, stop Speak before opening the shared mic.
+        const applyCapture = () => runStep(async () => {
+            state.audioSource = await apiJson('/audio-source', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ settings: capture }),
+            });
+        });
+        if (!errors.length && sourceChanged && d.packs.vrchat) await applyCapture();
+
+        // Feature packs
+        if (!errors.length && JSON.stringify(d.packs) !== JSON.stringify(b.packs)) {
             await runStep(async () => {
                 const res = await apiJson('/feature-packs', {
                     method: 'POST',
@@ -610,44 +675,11 @@
             });
         }
 
-        // Stop before applying changes. Start only after the new provider,
-        // device and language are ready, so the old input never opens briefly.
-        const applyListenSwitch = () => runStep(async () => {
-            const res = await apiJson('/listen/enabled', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ enabled: d.listen.enabled }),
-            });
-            localStorage.setItem('listenEnabled', res.enabled ? 'true' : 'false');
-        });
-        if (!d.listen.enabled && b.listen.enabled) await applyListenSwitch();
-
-        // 3. Listen audio source
-        const sourceChanged = (
-            d.listen.desktop_mode !== b.listen.desktop_mode
-            || d.listen.output_device_id !== b.listen.output_device_id
-            || JSON.stringify(d.listen.window) !== JSON.stringify(b.listen.window)
-        );
-        if (sourceChanged) {
-            if (d.listen.desktop_mode === 'window' && !d.listen.window) {
-                errors.push(t('audio_window_required'));
-            } else {
-                await runStep(async () => {
-                    const nextSettings = {
-                        ...(state.audioSource?.settings || {}),
-                        desktop_enabled: true,
-                        microphone_enabled: false,
-                        desktop_mode: d.listen.desktop_mode,
-                        output_device_id: d.listen.output_device_id,
-                        window: d.listen.window,
-                    };
-                    await apiJson('/audio-source', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ settings: nextSettings }),
-                    });
-                });
-            }
+        if (!errors.length && sourceChanged && !d.packs.vrchat) await applyCapture();
+        if (errors.length) {
+            setSavingUi(false);
+            showToast(errors[0], true);
+            return false;
         }
 
         // 4. Listen provider / model / api key / account mode
@@ -797,7 +829,7 @@
             localStorage.setItem('autoRestartEnabled', String(d.listen.auto_restart));
         }
 
-        if (d.listen.enabled && !b.listen.enabled && !errors.length) await applyListenSwitch();
+        if (d.listen.enabled && !b.listen.enabled && !errors.length) await applyListenSwitch(true);
 
         // 6. Speak config (batched into one POST /speak/config with changed keys)
         const speakPatch = {};
@@ -1019,7 +1051,13 @@
             listenSourceCardTitle: 'settings_card_audio_source',
             listenModeOutputBtn: 'audio_output_mode',
             listenModeWindowBtn: 'audio_window_mode',
-            listenRefreshSourcesBtn: 'audio_refresh_sources',
+            listenRefreshSourcesLabel: 'audio_refresh_sources',
+            listenDesktopLabel: 'capture_desktop',
+            listenMicrophoneLabel: 'capture_microphone',
+            listenMixLabel: 'capture_mix',
+            listenMixHint: 'capture_mix_hint',
+            listenMicLabel: 'microphone_device',
+            listenRememberLabel: 'capture_remember',
             listenEngineCardTitle: 'settings_card_recognition_engine',
             listenProviderLocalTitle: 'speak_asr_self_hosted',
             listenSonioxDesc: 'listen_engine_soniox_desc',
@@ -1226,22 +1264,53 @@
 
     // ── Renderers (always render from `draft`) ───────────────────────
 
+    function populateDevicePicker(el, data, selected, kind) {
+        const entries = [
+            {
+                value: '',
+                label: data.default?.name
+                    ? t(kind + '_device_default', { name: data.default.name })
+                    : t(kind + '_device_default_unknown'),
+            },
+            ...(data.devices || []).map((device) => ({ value: device.id, label: device.name })),
+        ];
+        if (selected && !entries.some(item => item.value === selected)) {
+            entries.push({ value: selected, label: t('audio_device_missing') });
+        }
+        populateSelect(el, entries, selected);
+        el.disabled = data.available === false;
+        el.title = el.selectedOptions[0]?.textContent || '';
+    }
+
     function renderListenSourcePicker() {
         if (!draft) return;
-        const mode = draft.listen.desktop_mode;
+        const split = draft.packs.vrchat;
+        const dl = draft.listen;
+        const source = split ? 'system' : dl.input;
+        const title = t(split ? 'settings_nav_listen' : 'settings_nav_audio');
+        $('navListenLabel').textContent = title;
+        $('listenPageTitle').textContent = title;
+        const icon = { system: 'volume-2', microphone: 'mic', mix: 'blend' }[source];
+        document.querySelectorAll('#navListen use, #pageListen .page-title-badge use')
+            .forEach(el => el.setAttribute('href', 'icons/lucide-sprite.svg#' + icon));
+        $('listenInputSeg').hidden = split;
+        setSegActive('listenInputSeg', source);
+        $('listenDesktopField').hidden = source === 'microphone';
+        $('listenMicField').hidden = source === 'system';
+        $('listenMixHint').hidden = source !== 'mix';
+        $('listenRememberRow').hidden = split;
+        $('listenRememberToggle').checked = dl.remember;
+        populateDevicePicker($('listenMicSelect'), state.microphones, dl.microphone_device_id, 'microphone');
+
+        const mode = dl.desktop_mode;
         setSegActive('listenSourceModeSeg', mode);
+        $('listenSourceSelect').setAttribute('aria-labelledby', mode === 'output' ? 'listenModeOutputBtn' : 'listenModeWindowBtn');
+        $('listenModeWindowBtn').disabled = state.windows.available === false;
+        $('listenModeWindowBtn').title = state.windows.available === false ? t('audio_window_unsupported') : '';
         if (mode === 'output') {
-            const entries = [
-                {
-                    value: '',
-                    label: state.outputs.default?.name
-                        ? t('microphone_device_default', { name: state.outputs.default.name })
-                        : t('microphone_device_default_unknown'),
-                },
-                ...(state.outputs.devices || []).map((d) => ({ value: d.id, label: d.name })),
-            ];
-            populateSelect($('listenSourceSelect'), entries, draft.listen.output_device_id || '');
+            populateDevicePicker($('listenSourceSelect'), state.outputs, dl.output_device_id, 'output');
         } else {
+            $('listenSourceSelect').disabled = state.windows.available === false;
             const wins = state.windows.windows || [];
             const entries = [
                 { value: '', label: t('audio_choose_window') },
@@ -1250,8 +1319,12 @@
                     return { value: String(idx), label: `[${exe}] ${w.title}` };
                 }),
             ];
-            const idx = wins.findIndex((w) => w.hwnd === draft.listen.window?.hwnd && w.created === draft.listen.window?.created);
-            populateSelect($('listenSourceSelect'), entries, idx >= 0 ? String(idx) : '');
+            const idx = wins.findIndex((w) => w.hwnd === dl.window?.hwnd && w.created === dl.window?.created);
+            const missing = idx < 0 && dl.window;
+            if (missing) entries.push({ value: 'missing', label: t('audio_window_missing') });
+            const select = $('listenSourceSelect');
+            populateSelect(select, entries, missing ? 'missing' : idx >= 0 ? String(idx) : '');
+            select.title = select.disabled ? t('audio_window_unsupported') : select.selectedOptions[0]?.textContent || '';
         }
     }
 
@@ -1379,16 +1452,7 @@
         $('speakMasterLabel').textContent = c.enabled ? t('settings_enabled') : t('settings_disabled');
         renderSpeakStatus();
 
-        const micEntries = [
-            {
-                value: '',
-                label: state.microphones.default?.name
-                    ? t('microphone_device_default', { name: state.microphones.default.name })
-                    : t('microphone_device_default_unknown'),
-            },
-            ...(state.microphones.devices || []).map((d) => ({ value: d.id, label: d.name })),
-        ];
-        populateSelect($('speakMicSelect'), micEntries, c.microphone_device_id || '');
+        populateDevicePicker($('speakMicSelect'), state.microphones, c.microphone_device_id, 'microphone');
 
         const provider = c.asr_provider || 'qwen';
         const isAsrOnly = c.mode === 'asr_only';
@@ -1643,6 +1707,7 @@
         ];
         const host = $('aboutPacksList');
         host.replaceChildren();
+        let micOnlyEnabled = null;
         packDefs.forEach((p) => {
             const tile = document.createElement('label');
             tile.className = 'toggle-tile';
@@ -1661,6 +1726,16 @@
             toggle.checked = !!draft.packs[p.id];
             toggle.addEventListener('change', () => {
                 draft.packs[p.id] = toggle.checked;
+                if (p.id === 'vrchat' && draft.listen.input === 'microphone') {
+                    // Switching to separate streams must not start capturing
+                    // desktop audio the user wasn't already sharing.
+                    if (toggle.checked) {
+                        micOnlyEnabled = draft.listen.enabled;
+                        draft.listen.enabled = false;
+                    } else if (micOnlyEnabled !== null) {
+                        draft.listen.enabled = micOnlyEnabled;
+                    }
+                }
                 renderListenSection();
                 renderSpeakSection();
                 renderOutputSection();
@@ -1797,6 +1872,26 @@
             syncDirtyState();
         });
 
+        bindSeg('listenInputSeg', (source) => {
+            if (!draft || draft.packs.vrchat) return;
+            draft.listen.input = source;
+            renderListenSourcePicker();
+            syncDirtyState();
+        });
+        $('listenSourceCard').addEventListener('change', (e) => {
+            if (e.target.matches('select')) e.target.title = e.target.selectedOptions[0]?.textContent || '';
+        });
+        $('listenMicSelect').addEventListener('change', (e) => {
+            if (!draft) return;
+            draft.listen.microphone_device_id = e.target.value;
+            syncDirtyState();
+        });
+        $('listenRememberToggle').addEventListener('change', (e) => {
+            if (!draft) return;
+            draft.listen.remember = e.target.checked;
+            syncDirtyState();
+        });
+
         bindSeg('listenSourceModeSeg', (mode) => {
             if (!draft) return;
             draft.listen.desktop_mode = mode;
@@ -1807,6 +1902,7 @@
         $('listenSourceSelect').addEventListener('change', (e) => {
             if (!draft) return;
             if (draft.listen.desktop_mode === 'window') {
+                if (e.target.value === 'missing') return;
                 const idx = Number(e.target.value);
                 const winObj = Number.isInteger(idx) && e.target.value !== '' ? (state.windows.windows || [])[idx] : null;
                 draft.listen.window = normalizeWindowRef(winObj);
@@ -1817,10 +1913,18 @@
         });
 
         $('listenRefreshSourcesBtn').addEventListener('click', async () => {
-            const [o, w] = await Promise.allSettled([
+            $('listenRefreshSourcesBtn').disabled = true;
+            const [o, w, m] = await Promise.allSettled([
                 apiJson('/output-devices', { cache: 'no-store' }),
                 apiJson('/audio-windows', { cache: 'no-store' }),
+                apiJson('/microphones', { cache: 'no-store' }),
             ]);
+            $('listenRefreshSourcesBtn').disabled = false;
+            if (m.status === 'fulfilled') {
+                state.microphones = m.value;
+                populateDevicePicker($('speakMicSelect'), state.microphones, draft.speak.microphone_device_id, 'microphone');
+            }
+            if ([o, w, m].some(r => r.status === 'rejected')) showToast(t('audio_sources_load_failed'), true);
             if (o.status === 'fulfilled') state.outputs = o.value;
             if (w.status === 'fulfilled') state.windows = w.value;
             renderListenSourcePicker();
@@ -1931,6 +2035,7 @@
         $('speakRefreshMicsBtn').addEventListener('click', async () => {
             try {
                 state.microphones = await apiJson('/microphones', { cache: 'no-store' });
+                renderListenSourcePicker();
                 renderSpeakSection();
             } catch (_) {}
         });
@@ -2157,6 +2262,20 @@
         window.addEventListener('pywebviewready', syncDirtyState);
     }
 
+    async function syncCaptureFromBackend() {
+        const data = await apiJson('/audio-source', { cache: 'no-store' });
+        if (!draft || saving) return;
+        const edited = JSON.stringify(captureSettings(draft)) !== JSON.stringify(captureSettings(baseline));
+        state.audioSource = data;
+        const next = captureDraft(data);
+        Object.assign(baseline.listen, next);
+        if (!edited) {
+            Object.assign(draft.listen, next);
+            renderListenSourcePicker();
+        }
+        syncDirtyState();
+    }
+
     function connectWs() {
         try {
             const proto = window.location.protocol === 'https:' ? 'wss' : 'ws';
@@ -2166,6 +2285,10 @@
                     const frame = JSON.parse(ev.data);
                     if (frame.type === 'settings_navigate' && frame.section) {
                         selectSection(frame.section);
+                        return;
+                    }
+                    if (frame.type === 'audio_source_changed' && !saving) {
+                        void syncCaptureFromBackend().catch(() => showToast(t('audio_sources_load_failed'), true));
                         return;
                     }
                     // Meter, mute, pause and speech events must not replace a

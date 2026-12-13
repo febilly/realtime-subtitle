@@ -4,11 +4,17 @@ from __future__ import annotations
 import json
 import logging
 import threading
+import time
 import uuid
 
 from realtime_subtitle.core import config
 from realtime_subtitle.sessions import gemini_client
-from realtime_subtitle.sessions.gemini_session import normalize_gemini_text
+from realtime_subtitle.sessions.gemini_session import (
+    _GEMINI_TRANSLATION_SETTLE_SECONDS,
+    _GEMINI_UNTRANSLATED_SECONDS,
+    normalize_gemini_text,
+)
+from realtime_subtitle.text.sentence_segmentation import is_sentence_ending_punctuation
 
 
 logger = logging.getLogger(__name__)
@@ -38,6 +44,22 @@ class GeminiMicClient:
 
     def _reset_turn(self):
         self._source = self._output = self._language = ""
+        self._deadline = None
+
+    def _emit(self, final):
+        if self._source.strip():
+            self._on_result(self._source.strip(), final, {
+                "language": self._language, "native_target": self.target,
+                "native_translation": self._output.strip(),
+            })
+        if final:
+            self._reset_turn()
+
+    def _flush_if_due(self):
+        if (self._deadline is not None and time.monotonic() >= self._deadline
+                and self._active.is_set() and not self._stop.is_set()
+                and self._stream_epoch == self._turn_epoch):
+            self._emit(True)
 
     def _connect(self):
         return gemini_client.connect_live(
@@ -95,13 +117,18 @@ class GeminiMicClient:
             self._output += normalize_gemini_text(translated["text"], self._output[-1:], self.target)
         final = bool(content.get("turnComplete") or content.get("turn_complete")
                      or frame.get("goAway") is not None or frame.get("go_away") is not None)
-        if self._source.strip() and (final or original.get("text") or (self.target and translated.get("text"))):
-            self._on_result(self._source.strip(), final, {
-                "language": self._language, "native_target": self.target,
-                "native_translation": self._output.strip(),
-            })
         if final:
-            self._reset_turn()
+            self._emit(True)
+        elif original.get("text") or (self.target and translated.get("text")):
+            # Live Translate may send only languageCode heartbeats in silence,
+            # with no turnComplete. Only text advances the settling deadline.
+            complete = is_sentence_ending_punctuation(self._source) and (
+                not self.target or is_sentence_ending_punctuation(self._output)
+            )
+            self._deadline = time.monotonic() + (
+                _GEMINI_TRANSLATION_SETTLE_SECONDS if complete else _GEMINI_UNTRANSLATED_SECONDS
+            )
+            self._emit(False)
 
     def _run(self):
         while True:
@@ -116,6 +143,7 @@ class GeminiMicClient:
                 self._on_state("listening")
                 while (self._active.is_set() and not self._stop.is_set()
                        and self._stream_epoch == self._turn_epoch):
+                    self._flush_if_due()
                     try:
                         raw = self._stream.recv(timeout=0.25)
                     except TimeoutError:

@@ -1,6 +1,40 @@
 const { createPageHarness, defaultFetchResponse } = require('./helpers/page-harness');
 
 describe('full-page audio window startup recovery', () => {
+    it('updates the sidebar and open audio panel when another window changes capture', async () => {
+        let source = 'system';
+        const page = await createPageHarness({
+            localStorage: {
+                'featurePacks.v1': JSON.stringify({ version: 1, confirmed: true, enabled: { vrchat: false } }),
+            },
+            fetch: async (url, options) => {
+                if (url === '/audio-source') return { ok: true, json: async () => ({ source }) };
+                return defaultFetchResponse(url, options);
+            },
+        });
+        try {
+            const doc = page.document;
+            doc.getElementById('audioSourceButton').click();
+            await page.flush(6);
+            const mic = doc.getElementById('audio-microphone_enabled');
+            expect(mic.getAttribute('aria-checked')).toBe('false');
+            source = 'mix';
+            await page.emitFrame({ type: 'audio_source_changed' });
+            expect(doc.querySelector('#audioSourceIcon use').getAttribute('href')).toMatch(/#blend$/);
+            expect(mic.getAttribute('aria-checked')).toBe('true');
+            expect(doc.querySelector('.audio-mix-hint').hidden).toBe(false);
+            mic.click();
+            source = 'microphone';
+            await page.emitFrame({ type: 'audio_source_changed' });
+            expect(doc.querySelector('#audioSourceIcon use').getAttribute('href')).toMatch(/#mic$/);
+            expect(mic.getAttribute('aria-checked')).toBe('false');
+            doc.getElementById('applyAudioSettings').previousElementSibling.click();
+            expect(page.fetchCalls.some(([url, req]) => url === '/audio-source' && req?.method === 'POST')).toBe(false);
+        } finally {
+            page.close();
+        }
+    });
+
     it('can re-enable capture from the mixed audio panel without the VRChat pack', async () => {
         const page = await createPageHarness({
             localStorage: {

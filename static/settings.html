@@ -84,19 +84,46 @@
                     </label>
                 </header>
 
-                <!-- Compact Audio Source Strip -->
-                <div class="card">
+                <div class="card" id="listenSourceCard">
                     <div class="card-header-bar">
                         <div class="card-title" id="listenSourceCardTitle">Audio source</div>
-                        <div class="seg-group" id="listenSourceModeSeg">
-                            <button class="seg-btn active" type="button" data-val="output" id="listenModeOutputBtn">System output</button>
-                            <button class="seg-btn" type="button" data-val="window" id="listenModeWindowBtn">Specific window</button>
+                        <button class="source-refresh" type="button" id="listenRefreshSourcesBtn">
+                            <svg aria-hidden="true"><use href="icons/lucide-sprite.svg#rotate-cw"></use></svg>
+                            <span id="listenRefreshSourcesLabel">Refresh</span>
+                        </button>
+                    </div>
+                    <div class="seg-group seg-group-full" id="listenInputSeg" role="group" aria-labelledby="listenSourceCardTitle" hidden>
+                        <button class="seg-btn" type="button" data-val="system">
+                            <svg aria-hidden="true"><use href="icons/lucide-sprite.svg#volume-2"></use></svg>
+                            <span id="listenDesktopLabel">Desktop</span>
+                        </button>
+                        <button class="seg-btn" type="button" data-val="microphone">
+                            <svg aria-hidden="true"><use href="icons/lucide-sprite.svg#mic"></use></svg>
+                            <span id="listenMicrophoneLabel">Microphone</span>
+                        </button>
+                        <button class="seg-btn" type="button" data-val="mix">
+                            <svg aria-hidden="true"><use href="icons/lucide-sprite.svg#blend"></use></svg>
+                            <span id="listenMixLabel">Desktop + mic</span>
+                        </button>
+                    </div>
+                    <div class="capture-inputs">
+                        <div class="compact-field" id="listenDesktopField">
+                            <div class="seg-group" id="listenSourceModeSeg">
+                                <button class="seg-btn active" type="button" data-val="output" id="listenModeOutputBtn">System output</button>
+                                <button class="seg-btn" type="button" data-val="window" id="listenModeWindowBtn">Specific window</button>
+                            </div>
+                            <select class="select-input" id="listenSourceSelect"></select>
+                        </div>
+                        <div class="compact-field" id="listenMicField" hidden>
+                            <label class="compact-label" id="listenMicLabel" for="listenMicSelect">Microphone device</label>
+                            <select class="select-input" id="listenMicSelect"></select>
                         </div>
                     </div>
-                    <div class="source-strip">
-                        <select class="select-input select-input-flex" id="listenSourceSelect" aria-label="Device or window"></select>
-                        <button class="btn btn-secondary btn-sm" type="button" id="listenRefreshSourcesBtn">Refresh</button>
-                    </div>
+                    <p class="capture-hint" id="listenMixHint" hidden></p>
+                    <label class="capture-remember" id="listenRememberRow" for="listenRememberToggle" hidden>
+                        <span id="listenRememberLabel">Remember audio sources</span>
+                        <input type="checkbox" class="switch-input" id="listenRememberToggle">
+                    </label>
                 </div>
 
                 <!-- 3-Column Visual Engine Selector -->
