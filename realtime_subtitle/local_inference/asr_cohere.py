@@ -27,6 +27,10 @@ from .repetition_guard import has_repeated_block, tail_repeats, text_units
 
 logger = logging.getLogger(__name__)
 COHERE_SAMPLE_RATE = 16000
+# Silent warmup lengths (seconds) covering small, medium, and large ggml-vulkan
+# encoder tile buckets so shader pipelines compile once at load instead of
+# stalling live captions mid-session.
+_VULKAN_WARMUP_SECONDS = (1.0, 3.68, 5.12)
 
 # The 14 languages supported by Cohere Transcribe 2.0.
 COHERE_LANG_MAP = {
@@ -231,6 +235,30 @@ class CohereTranscribe2ASREngine:
             requested_device,
             self.active_device,
         )
+        if str(info.get("backend") or "").lower() == "vulkan":
+            self._warmup_vulkan_pipelines()
+
+    def _warmup_vulkan_pipelines(self) -> None:
+        """Pre-compile ggml-vulkan encoder shader buckets at startup."""
+        started = time.monotonic()
+        try:
+            for seconds in _VULKAN_WARMUP_SECONDS:
+                silence = np.zeros(int(round(seconds * COHERE_SAMPLE_RATE)), dtype=np.float32)
+                self._request(
+                    {
+                        "cmd": "transcribe",
+                        "language": "",
+                        "transcript_style": "verbatim",
+                    },
+                    silence.tobytes(),
+                )
+        except Exception as exc:
+            logger.warning("Cohere Transcribe 2.0 Vulkan warmup failed (continuing): %s", exc)
+            return
+        logger.info(
+            "Cohere Transcribe 2.0 Vulkan shader warmup finished in %.0f ms",
+            (time.monotonic() - started) * 1000.0,
+        )
 
     def _spawn_worker(self) -> None:
         repo_root = Path(__file__).resolve().parents[2]
@@ -238,6 +266,10 @@ class CohereTranscribe2ASREngine:
         env["GGML_VK_ENABLE_MEMORY_PRIORITY"] = "1"
         env.pop("GGML_VK_ALLOW_SYSMEM_FALLBACK", None)
         env["GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM"] = "1"
+        # VK_NV_cooperative_matrix2 causes 2-12s per-shape shader compile stalls
+        # on cold Vulkan caches across variable ASR clip lengths; standard Vulkan
+        # shaders match steady-state latency (~100ms) with ~4x faster cold compile.
+        env.setdefault("GGML_VK_DISABLE_COOPMAT2", "1")
 
         kwargs: dict[str, Any] = {
             "stdin": subprocess.PIPE,

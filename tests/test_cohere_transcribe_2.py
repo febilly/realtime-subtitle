@@ -661,3 +661,77 @@ def test_recognizer_final_preserves_dropped_previous_sentence_for_cohere():
         ("Short reply.", True),
     ]
 
+
+def test_cohere_engine_disables_coopmat2_and_warms_vulkan_pipelines(tmp_path, monkeypatch):
+    fake_worker = tmp_path / "fake_vk_worker.py"
+    fake_worker.write_text(
+        """
+import os, sys, json, struct
+import numpy as np
+
+proto_fd = os.dup(1)
+os.dup2(2, 1)
+out = os.fdopen(proto_fd, "wb", buffering=0)
+inp = sys.stdin.buffer
+
+def read_exact(n):
+    buf = bytearray()
+    while len(buf) < n:
+        c = inp.read(n - len(buf))
+        if not c:
+            return None
+        buf.extend(c)
+    return bytes(buf)
+
+def write_msg(msg):
+    b = json.dumps(msg).encode("utf-8")
+    out.write(struct.pack(">I", len(b)) + b)
+    out.flush()
+
+warm_sizes = []
+while True:
+    raw = read_exact(4)
+    if raw is None:
+        break
+    (hlen,) = struct.unpack(">I", raw)
+    hdr = json.loads(read_exact(hlen).decode("utf-8"))
+    plen = int(hdr.get("payload_bytes") or 0)
+    payload = read_exact(plen) if plen else b""
+    cmd = hdr["cmd"]
+    if cmd == "init":
+        write_msg({
+            "ok": True,
+            "version": "0.6.0",
+            "device": "Vulkan GPU 0 (Stub)",
+            "backend": "vulkan",
+        })
+    elif cmd == "transcribe":
+        arr = np.frombuffer(payload, dtype=np.float32)
+        warm_sizes.append(int(arr.size))
+        write_msg({
+            "ok": True,
+            "text": f"cm2={os.environ.get('GGML_VK_DISABLE_COOPMAT2', '')};n={len(warm_sizes)}",
+            "language": "en",
+            "timings": {},
+        })
+    elif cmd == "shutdown":
+        write_msg({"ok": True})
+        break
+""",
+        encoding="utf-8",
+    )
+    fake_model = tmp_path / "cohere-transcribe-2.0-Q5_K_M.gguf"
+    fake_model.write_bytes(b"GGUFstub")
+
+    monkeypatch.delenv("GGML_VK_DISABLE_COOPMAT2", raising=False)
+    monkeypatch.setattr(asr_cohere, "_worker_command", lambda: [sys.executable, str(fake_worker)])
+    monkeypatch.setattr(asr_cohere, "resolve_device", lambda dev: (0, 0, "auto"))
+
+    engine = asr_cohere.CohereTranscribe2ASREngine(model_path=fake_model, runtime_dir=tmp_path)
+    try:
+        res = engine.transcribe(np.zeros(480, dtype=np.float32), update_context=True)
+        # Warmup ran 3 silent passes before the live call, and disabled NV_coopmat2.
+        assert res is not None
+        assert res["text"] == f"cm2=1;n={len(asr_cohere._VULKAN_WARMUP_SECONDS) + 1}"
+    finally:
+        engine.unload()
