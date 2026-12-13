@@ -1,6 +1,35 @@
 const { createPageHarness, defaultFetchResponse } = require('./helpers/page-harness');
 
 describe('full-page audio window startup recovery', () => {
+    it('can re-enable capture from the mixed audio panel without the VRChat pack', async () => {
+        const page = await createPageHarness({
+            localStorage: {
+                listenEnabled: 'false',
+                'featurePacks.v1': JSON.stringify({ version: 1, confirmed: true, enabled: { vrchat: false } }),
+            },
+            uiConfig: { listen_enabled: false },
+            fetch: async (url, options) => {
+                if (url === '/listen/enabled') return { ok: true, json: async () => ({ enabled: true }) };
+                return defaultFetchResponse(url, options);
+            },
+        });
+        try {
+            const doc = page.document;
+            doc.getElementById('audioSourceButton').click();
+            await page.flush(6);
+            const toggle = doc.getElementById('listenMasterToggle');
+            expect(toggle.getAttribute('aria-checked')).toBe('false');
+            expect(doc.getElementById('audio-microphone_enabled')).not.toBeNull();
+            toggle.click();
+            expect(page.fetchCalls.some(([url]) => url === '/listen/enabled')).toBe(false);
+            doc.getElementById('applyAudioSettings').click();
+            await page.flush();
+            expect(page.fetchCalls.some(([url]) => url === '/listen/enabled')).toBe(true);
+        } finally {
+            page.close();
+        }
+    });
+
     it.each([false, true])(
         'keeps startup recovery silent and flashes only while waiting (%j)', async (missing) => {
             const page = await createPageHarness({

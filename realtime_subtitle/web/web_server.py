@@ -297,13 +297,23 @@ class WebServer:
         self._login_states = {}
         from realtime_subtitle.speak import SpeakSession
 
-        self.listen_enabled = str(
+        self.listen_enabled = bool(LOCK_MANUAL_CONTROLS) or str(
             (stored_settings or {}).get("listenEnabled", "true")
         ).strip().lower() != "false"
         self._global_paused = False
+        # A cloud Listen provider never submits local_config at startup.
+        # Restore the shared deployment before Speak can open its microphone.
+        try:
+            saved = json.loads(stored_settings.get("providerSettings.v1") or "{}")
+            local = saved.get("localConfig")
+            if isinstance(local, dict) and not LOCK_MANUAL_CONTROLS:
+                self._apply_local_config(local)
+        except (ValueError, TypeError, AttributeError):
+            logger.warning("Ignoring invalid saved inference settings")
         self.speak_session = SpeakSession(
             self.broadcast_to_clients,
             osc_mgr=osc_manager,
+            gemini_key_resolver=self._speak_gemini_key,
             is_others_sending_osc=self._is_others_sending_osc,
         )
         raw_speak = stored_settings.get("speakSettings.v1") if isinstance(stored_settings, dict) else None
@@ -314,9 +324,30 @@ class WebServer:
                     # Restore saved preferences without auto-opening the mic before startup sync.
                     restored = dict(parsed_speak)
                     restored["enabled"] = False
+                    if restored.get("asr_provider") in ("local", "remote"):
+                        restored["asr_provider"] = config.LOCAL_INFERENCE_BACKEND
                     self.speak_session.config.apply_patch(restored)
             except Exception:
                 pass
+
+    def _speak_gemini_key(self):
+        from realtime_subtitle.sessions.gemini_client import get_api_key
+
+        # Never pass a relay account token to the provider-key connection.
+        key = getattr(self.provider_manager, "runtime_keys", {}).get("gemini")
+        if key is None:
+            try:
+                settings = json.loads(local_store.load().get("providerSettings.v1") or "{}")
+                key = (settings.get("keys") or {}).get("gemini")
+            except (ValueError, TypeError, AttributeError):
+                pass
+        return key or get_api_key()
+
+    def _recognition_paused(self):
+        return self._global_paused or (
+            self.listen_enabled and bool(getattr(self.session, "is_paused", False))
+            and not (self.speak_session and self.speak_session.config.enabled)
+        )
 
     def set_window_on_top_callback(self, callback):
         self.window_on_top_callback = callback
@@ -622,8 +653,11 @@ class WebServer:
                     await ws.send_str(json.dumps(recent_frame))
 
             # 发送当前识别暂停状态给新连入的客户端
-            is_paused = getattr(self.session, "is_paused", False)
-            await ws.send_str(json.dumps({"type": "recognition_paused", "paused": is_paused}))
+            await ws.send_str(json.dumps({
+                "type": "recognition_paused", "paused": self._recognition_paused(),
+                "listen_enabled": self.listen_enabled,
+                "speak_enabled": self.speak_session.config.enabled,
+            }))
 
             await ws.send_str(json.dumps({
                 "type": "subtitle_font_preference",
@@ -824,13 +858,7 @@ class WebServer:
             await self._refresh_hosted_llm_config()
         payload = {
             "offline_mode": bool(getattr(self, "offline_mode", False)),
-            "recognition_paused": bool(
-                self._global_paused
-                or (
-                    bool(getattr(self.session, "is_paused", False))
-                    and not bool(getattr(getattr(self, "speak_session", None), "config", None) and self.speak_session.config.enabled)
-                )
-            ),
+            "recognition_paused": self._recognition_paused(),
             "listen_enabled": bool(self.listen_enabled),
             "speak_enabled": bool(getattr(self, "speak_session", None) and self.speak_session.config.enabled),
             "global_paused": bool(self._global_paused),
@@ -838,6 +866,10 @@ class WebServer:
             "providers": ["soniox", "gemini", "local"],
             "capabilities": capabilities,
             "languages": get_language_codes_ordered(provider),
+            "provider_languages": {
+                name: get_language_codes_ordered(name) for name in config.PROVIDER_CAPABILITIES
+            },
+            "soniox_diarization_available": config._compute_enable_speaker_diarization("soniox"),
             "lock_manual_controls": bool(LOCK_MANUAL_CONTROLS),
             "enable_chroma_theme": bool(ENABLE_CHROMA_THEME),
             "translation_target_lang": self.session.get_translation_target_lang(),
@@ -1081,17 +1113,7 @@ class WebServer:
                 )
             local_config = local_config or {}
             try:
-                config.set_local_inference_config(
-                    backend=local_config.get("backend"),
-                    server_url=local_config.get("server_url"),
-                    remote_timeout_seconds=local_config.get("remote_timeout_seconds"),
-                    asr_device=local_config.get("asr_device"),
-                    encoder_device=local_config.get("encoder_device"),
-                    translation_device=local_config.get("translation_device"),
-                    translation_model=local_config.get("translation_model"),
-                    vad_silence_duration=local_config.get("vad_silence_duration"),
-                    incremental_max_update_interval=local_config.get("incremental_max_update_interval"),
-                )
+                WebServer._apply_local_config(local_config)
             except (ValueError, TypeError) as error:
                 return web.json_response({"status": "error", "message": str(error)}, status=400)
 
@@ -1195,6 +1217,9 @@ class WebServer:
         )
         if offline and not result.get("error"):
             self.offline_mode = True
+            speak = getattr(self, "speak_session", None)
+            if speak and speak.config.enabled and speak.config.asr_provider != "local":
+                await speak.toggle(False)
         if not result.get("started") and result.get("error") and api_key is None:
             # No key provided and env had none either.
             return web.json_response(
@@ -1296,6 +1321,31 @@ class WebServer:
             and self.session.thread.is_alive()
             and not getattr(self.session, "is_paused", False)
         )
+
+    @staticmethod
+    def _apply_local_config(settings):
+        return config.set_local_inference_config(**{
+            key: settings[key] for key in (
+                "backend", "server_url", "remote_timeout_seconds", "asr_device",
+                "encoder_device", "translation_device", "translation_model",
+                "vad_silence_duration", "incremental_max_update_interval",
+            ) if key in settings
+        })
+
+    async def local_inference_config_handler(self, request):
+        denied = self._check_local_management_access(request)
+        if denied is not None:
+            return denied
+        try:
+            settings = await request.json()
+            if not isinstance(settings, dict):
+                raise ValueError("Invalid local_config")
+            if getattr(self, "offline_mode", False) and settings.get("backend") == "remote":
+                raise ValueError("Offline mode requires local inference")
+            applied = self._apply_local_config(settings)
+        except (ValueError, TypeError) as error:
+            return web.json_response({"status": "error", "message": str(error)}, status=400)
+        return web.json_response({"status": "ok", "config": applied})
 
     def _local_inference_config_payload(self) -> dict:
         return {
@@ -2681,6 +2731,12 @@ class WebServer:
                     self.provider_manager.target_lang_1 = l1
                     self.provider_manager.target_lang_2 = l2
 
+            # Save the new targets even while stopped. Reconnects and manual
+            # restarts must never turn an explicitly disabled input back on.
+            if not self.listen_enabled or self._global_paused:
+                self.session.translation = translation_mode
+                return web.json_response({"status": "ok", "paused": self._recognition_paused()})
+
             if (is_auto and config.TRANSLATION_PROVIDER == "local"
                     and getattr(self.session, "is_paused", False)):
                 self.session.translation = translation_mode
@@ -2889,7 +2945,7 @@ class WebServer:
             )
 
         speak_on = bool(getattr(self, "speak_session", None) and self.speak_session.config.enabled)
-        if self.is_pack_enabled("vrchat") and not self.listen_enabled and not speak_on:
+        if not self.listen_enabled and not speak_on:
             return web.json_response(
                 {"status": "error", "code": "both_disabled", "message": "Both Listen and Speak switches are off"},
                 status=409,
@@ -2901,9 +2957,9 @@ class WebServer:
             if speak_on:
                 await self.speak_session.set_paused(False)
 
-            # When Listen switch is off (with VRChat pack enabled), keep Listen stopped
+            # When the Listen switch is off, keep Listen stopped
             # and only resume Speak.
-            if self.is_pack_enabled("vrchat") and not self.listen_enabled:
+            if not self.listen_enabled:
                 await self.broadcast_to_clients({
                     "type": "recognition_paused",
                     "paused": False,
@@ -2974,36 +3030,34 @@ class WebServer:
             payload = {}
         enabled = bool(payload.get("enabled")) if isinstance(payload, dict) and "enabled" in payload else (not self.listen_enabled)
         async with self._session_lifecycle_lock():
+            if not enabled:
+                await asyncio.to_thread(self.session.pause)
+                if self.provider_manager is not None:
+                    await self.provider_manager._sync_ipc(False)
+            elif not self._global_paused and self.session.is_paused:
+                try:
+                    resumed = self.session.resume(
+                        api_key=self.get_api_key(),
+                        audio_format="pcm_s16le",
+                        translation=(self.provider_manager.translation_mode if self.provider_manager is not None
+                                     else getattr(self.session, "translation", None) or TRANSLATION_MODE),
+                        loop=asyncio.get_running_loop(),
+                    )
+                    if not resumed:
+                        raise RuntimeError("Failed to resume recognition")
+                except Exception as err:
+                    logger.warning("Failed to resume listen on toggle: %s", err)
+                    return web.json_response({"status": "error", "message": str(err)}, status=500)
+                if self.provider_manager is not None:
+                    await self.provider_manager._sync_ipc(True)
             self.listen_enabled = enabled
             try:
                 local_store.merge(updates={"listenEnabled": "true" if enabled else "false"})
             except Exception:
-                pass
-            if not enabled:
-                await asyncio.to_thread(self.session.pause)
-            elif not self._global_paused and getattr(self.session, "is_paused", False):
-                get_api_key = self.get_api_key
-                if callable(get_api_key):
-                    try:
-                        api_key = get_api_key()
-                        loop = asyncio.get_event_loop()
-                        resume_translation = (
-                            self.provider_manager.translation_mode
-                            if self.provider_manager is not None
-                            else (getattr(self.session, "translation", None) or TRANSLATION_MODE)
-                        )
-                        resumed = self.session.resume(
-                            api_key=api_key,
-                            audio_format="pcm_s16le",
-                            translation=resume_translation,
-                            loop=loop,
-                        )
-                        if resumed and self.provider_manager is not None:
-                            await self.provider_manager._sync_ipc(True)
-                    except Exception as err:
-                        logger.warning("Failed to resume listen on toggle: %s", err)
+                logger.warning("Could not persist Listen switch", exc_info=True)
         await self.broadcast_to_clients({
             "type": "listen_enabled",
+            "paused": self._recognition_paused(),
             "enabled": bool(self.listen_enabled),
         })
         return web.json_response({"status": "ok", "enabled": bool(self.listen_enabled)})
@@ -3262,7 +3316,7 @@ class WebServer:
         except Exception:
             payload = {}
         section = str((payload.get("section") if isinstance(payload, dict) else "") or "listen").strip().lower()
-        if section not in ("listen", "speak", "output", "account", "about"):
+        if section not in ("listen", "speak", "output", "models", "packs", "account", "about"):
             section = "listen"
         cb = getattr(self, "open_settings_callback", None)
         if callable(cb):
@@ -3288,6 +3342,13 @@ class WebServer:
             return web.json_response({"status": "error", "message": "Speak session unavailable"}, status=503)
         return web.json_response({"status": "ok", **self.speak_session.get_full_state()})
 
+    @staticmethod
+    def _vrchat_disabled_response():
+        return web.json_response({
+            "status": "error", "code": "vrchat_pack_disabled",
+            "message": "VRChat feature pack is disabled",
+        }, status=409)
+
     async def speak_config_post_handler(self, request):
         if not self._is_loopback_request(request):
             return web.json_response({"status": "error", "message": "localhost only"}, status=403)
@@ -3302,6 +3363,26 @@ class WebServer:
         if not isinstance(payload, dict):
             return web.json_response({"status": "error", "message": "Invalid JSON payload"}, status=400)
         patch = payload.get("config") if isinstance(payload.get("config"), dict) else payload
+        if getattr(self, "offline_mode", False):
+            if patch.get("asr_provider", "local") != "local" or "gemini_api_key" in patch:
+                return web.json_response({
+                    "status": "error", "message": "Offline mode requires local recognition",
+                }, status=409)
+            patch["asr_provider"] = "local"
+        if "gemini_api_key" in patch and self.provider_manager is not None:
+            key = str(patch.pop("gemini_api_key") or "").strip()
+            if key:
+                ok, error = await asyncio.to_thread(self._validate_provider_key, "gemini", key)
+                if not ok:
+                    return web.json_response({"status": "error", "message": error}, status=400)
+            # Empty means explicitly cleared. The saved settings still contain
+            # the old key until the browser receives this response.
+            self.provider_manager.runtime_keys["gemini"] = key
+        if self.speak_session.get_status_payload()["paused"] != self._global_paused:
+            await self.speak_session.set_paused(self._global_paused)
+        # Key validation and pause synchronization may have yielded to a pack change.
+        if patch.get("enabled") and not self.is_pack_enabled("vrchat"):
+            return self._vrchat_disabled_response()
         state = await self.speak_session.apply_config(patch)
         return web.json_response({"status": "ok", **state})
 
@@ -3317,7 +3398,14 @@ class WebServer:
         except Exception:
             payload = {}
         enabled = bool(payload.get("enabled")) if isinstance(payload, dict) and "enabled" in payload else (not self.speak_session.config.enabled)
-        state = await self.speak_session.toggle(enabled)
+        if self.speak_session.get_status_payload()["paused"] != self._global_paused:
+            await self.speak_session.set_paused(self._global_paused)
+        if enabled and not self.is_pack_enabled("vrchat"):
+            return self._vrchat_disabled_response()
+        if enabled and getattr(self, "offline_mode", False):
+            state = await self.speak_session.apply_config({"enabled": True, "asr_provider": "local"})
+        else:
+            state = await self.speak_session.toggle(enabled)
         return web.json_response({"status": "ok", **state})
 
     async def speak_target_language_handler(self, request):
@@ -3486,6 +3574,10 @@ class WebServer:
                 self.feature_packs[pack_id] = raw_packs[pack_id]
 
         packs_state = self.get_feature_packs_state()
+        # Disabling the pack removes all microphone controls in the main window.
+        speak = getattr(self, "speak_session", None)
+        if not packs_state.get("vrchat") and speak is not None and speak.config.enabled:
+            await speak.toggle(False)
         self.transcript_recorder.set_pack_enabled(packs_state.get("transcript", False))
         if self.session is not None and hasattr(self.session, "set_vrchat_pack_enabled"):
             self.session.set_vrchat_pack_enabled(packs_state.get("vrchat", False))
@@ -4619,6 +4711,7 @@ class WebServer:
         app.router.add_get('/api-key-status', self.api_key_status_handler) # 新增路由
         app.router.add_post('/setup', self.setup_handler)
         app.router.add_post('/use-env', self.use_env_handler)
+        app.router.add_post('/local-inference/config', self.local_inference_config_handler)
         app.router.add_get('/local-inference/status', self.local_inference_status_handler)
         app.router.add_post('/local-inference/probe', self.local_inference_probe_handler)
         app.router.add_post('/local-inference/download', self.local_inference_download_handler)

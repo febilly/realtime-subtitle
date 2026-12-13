@@ -27,6 +27,22 @@ function buildSpeakDom() {
 }
 
 describe('SpeakUI single-line status bar and symmetric popover', () => {
+    it('keeps the online engine preference when the offline runtime uses local ASR', () => {
+        const dom = buildSpeakDom();
+        const storage = dom.window.localStorage;
+        storage.setItem('speakSettings.v1', JSON.stringify({ asr_provider: 'gemini' }));
+        const ui = SpeakUI.create({
+            document: dom.window.document, window: dom.window, storage, settingsUI: SettingsUI,
+            isOffline: () => true,
+        });
+        ui.handleWsFrame({ type: 'speak_config', config: { asr_provider: 'local', target_language: 'ko' } });
+        expect(ui.getConfig().asr_provider).toBe('local');
+        expect(JSON.parse(storage.getItem('speakSettings.v1'))).toMatchObject({
+            asr_provider: 'gemini', target_language: 'ko',
+        });
+        dom.window.close();
+    });
+
     it('renders symmetric popover with starred pickers, toggles Speak, applies changes, and opens more settings', async () => {
         const dom = buildSpeakDom();
         const { document } = dom.window;
@@ -236,14 +252,29 @@ describe('AudioSourceUI merged listen popover', () => {
         expect(document.getElementById('listenOscPopoverToggle')).not.toBeNull();
         expect(document.getElementById('listenMoreSettingsButton')).not.toBeNull();
 
-        // Click master switch -> drafted only, does NOT call onToggleListen yet
+        // Cancel discards a switch without touching the active capture.
         document.getElementById('listenMasterToggle').click();
+        document.getElementById('applyAudioSettings').previousElementSibling.click();
+        expect(onToggleListen).not.toHaveBeenCalled();
+        expect(ui.isOpen()).toBe(false);
+
+        await ui.show();
+        const toggle = document.getElementById('listenMasterToggle');
+        expect(toggle.getAttribute('aria-checked')).toBe('true');
+        toggle.click();
         expect(onToggleListen).not.toHaveBeenCalled();
         expect(ui.isOpen()).toBe(true);
 
-        // Clicking Apply commits the switch and closes the popover
+        // A failed Apply keeps the draft available for retry.
+        onToggleListen.mockRejectedValueOnce(new Error('unavailable'));
+        expect(await ui.applyDraft()).toBe(false);
+        expect(ui.isOpen()).toBe(true);
+        expect(toggle.getAttribute('aria-checked')).toBe('false');
+        expect(onToggleListen).toHaveBeenCalledWith(false);
+        onToggleListen.mockClear();
         document.getElementById('applyAudioSettings').click();
         await new Promise((r) => setTimeout(r, 0));
+        expect(onToggleListen).toHaveBeenCalledTimes(1);
         expect(onToggleListen).toHaveBeenCalledWith(false);
         expect(ui.isOpen()).toBe(false);
 

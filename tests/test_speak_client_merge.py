@@ -7,7 +7,7 @@ from __future__ import annotations
 import asyncio
 import threading
 import time
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
@@ -244,6 +244,10 @@ def test_smart_language_fallback_and_draft_merge():
     )
     assert p2 == "en"
     assert s2 is None
+    assert resolve_effective_targets(
+        source_language="ja", target_language="zh", secondary_target_language="ja",
+        fallback_language="en", smart_primary=False, smart_secondary=False,
+    ) == ("zh", "en")
 
     assert merge_with_draft("Hello world today", "Hello world") == "Hello world today"
 
@@ -266,8 +270,10 @@ async def test_deepseek_translator_distinguishes_partial_vs_final():
     )
     assert r_partial.is_partial is True
     assert r_final.is_partial is False
-    assert "Source text has been updated below" in captured[0][1]["content"]
-    assert "Now the complete sentence has arrived" in captured[1][1]["content"]
+    for messages in captured:
+        assert "Provisional translation: こん" in messages[1]["content"]
+        assert "Rewrite affected parts" in messages[1]["content"]
+        assert "[FILLER_ONLY]" in messages[0]["content"]
 
 
 # ── 5. SpeakSession -> OSC (own=True) & WebSocket Broadcasts ─────────
@@ -298,6 +304,9 @@ async def test_speak_multi_sentence_final_rolls_in_source_order(monkeypatch):
     session._translator = _FakeTranslator()
     try:
         await session._process_asr_result("你好。明天见！", True, {"language": "zh"}, session._session_generation)
+        assert len(session._recent_utterances) == 1
+        assert session._recent_utterances[0]["source"] == "你好。明天见！"
+        assert session._recent_utterances[0]["translation"] == "[ja]你好。[ja]明天见！"
         assert [call.args[0] for call in sent.call_args_list] == [
             "[ja]你好。\n你好。",
             "[ja]你好。\n你好。\n[ja]明天见！\n明天见！",
@@ -342,8 +351,8 @@ async def test_speak_session_osc_formats_single_vs_combined_and_sync():
         session._secondary_translator = fake_tr
 
         # Each language has its own prefix. A preview is never committed.
-        await session._process_utterance("你好", False, {"language": "zh"}, session._session_generation)
-        assert sent_texts[-1] == ("[ja]你好\n[en]你好\n你好", True)
+        await session._process_utterance("你好，世", False, {"language": "zh"}, session._session_generation)
+        assert sent_texts[-1] == ("[ja]你好，\n[en]你好，\n你好，", True)
 
         await session._process_utterance("你好世界", True, {"language": "zh"}, session._session_generation)
         assert sent_texts[-1] == ("[ja]你好世界\n[en]你好世界\n你好世界", False)
@@ -360,7 +369,7 @@ async def test_speak_session_osc_formats_single_vs_combined_and_sync():
         assert combined_text == ">>> [ja]你好世界\n>>> [en]你好世界\n>>> 你好世界\nS1：大家好\n>>> [ja]马上到\n>>> 马上到"
 
         speak_updates = [b for b in broadcasts if b.get("type") == "speak_update"]
-        assert len(speak_updates) == 3
+        assert len(speak_updates) == 4
         assert speak_updates[-1]["is_self"] is True
         assert speak_updates[-1]["side"] == "speak"
     finally:
@@ -479,6 +488,7 @@ async def test_web_server_speak_and_settings_routes(monkeypatch):
     }
 
     ws_srv = WebServer(dummy_session, MagicMock())
+    ws_srv.get_api_key = MagicMock(return_value="test-key")
     ws_srv.feature_packs["vrchat"] = True
     opened_sections = []
     ws_srv.set_open_settings_callback(lambda sec: (opened_sections.append(sec) or True))
@@ -505,6 +515,22 @@ async def test_web_server_speak_and_settings_routes(monkeypatch):
         r_resume_blocked = await client.post("/resume")
         assert r_resume_blocked.status == 409
 
+        for auto in (True, False):
+            response = await client.post("/restart", json={"auto": auto, "translation_mode": "one_way"})
+            assert response.status == 200
+        ws_srv.speak_session.config.enabled = True
+        ws_srv.speak_session.set_paused = AsyncMock()
+        assert (await client.post("/resume")).status == 200
+        ws_srv.speak_session.set_paused.assert_awaited_once_with(False)
+        dummy_session.start.assert_not_called()
+        dummy_session.resume.assert_not_called()
+        dummy_session.pause.assert_called_once()
+        ws_srv.speak_session.config.enabled = False
+        dummy_session.is_paused = True
+        dummy_session.resume.return_value = False
+        assert (await client.post("/listen/enabled", json={"enabled": True})).status == 500
+        assert not ws_srv.listen_enabled
+        dummy_session.resume.return_value = True
         r_listen_on = await client.post("/listen/enabled", json={"enabled": True})
         assert r_listen_on.status == 200
         assert (await r_listen_on.json())["enabled"] is True
@@ -530,3 +556,224 @@ async def test_web_server_speak_and_settings_routes(monkeypatch):
         r_so = await client.get("/speak-overlay")
         assert r_so.status == 200
         assert (await r_so.json())["available"] is False
+
+        ws_srv.speak_session.config.enabled = True
+        disabled = await client.post("/feature-packs", json={"packs": {"vrchat": False}})
+        assert disabled.status == 200
+        assert not ws_srv.speak_session.config.enabled
+        for path in ("/speak/toggle", "/speak/config"):
+            stale = await client.post(path, json={"enabled": True})
+            assert stale.status == 409
+            assert (await stale.json())["code"] == "vrchat_pack_disabled"
+        await client.post("/feature-packs", json={"packs": {"vrchat": True}})
+        assert not ws_srv.speak_session.config.enabled
+
+        ws_srv.offline_mode = True
+        for provider in ("gemini", "qwen", "remote"):
+            cloud = await client.post("/speak/config", json={"asr_provider": provider})
+            assert cloud.status == 409
+        ws_srv.speak_session.config.asr_provider = "qwen"
+        ws_srv.speak_session.apply_config = AsyncMock(return_value={})
+        for path in ("/speak/toggle", "/speak/config"):
+            response = await client.post(path, json={"enabled": True})
+            assert response.status == 200
+            ws_srv.speak_session.apply_config.assert_awaited_with({"enabled": True, "asr_provider": "local"})
+
+
+@pytest.mark.asyncio
+async def test_speak_stream_only_translates_stable_prefix_and_final():
+    session = SpeakSession(AsyncMock(), osc_mgr=MagicMock())
+    session._running = True
+    session._translator = _FakeTranslator()
+    for text in ("价格", "价格3.5", "价格3.5元，", "价格3.5元，我", "价格3.5元，我要"):
+        await session._process_asr_result(text, False, {"language": "zh"}, 0)
+    assert session._translator.calls == [("价格3.5元，", "ja", True)]
+    await session._process_asr_result("价格3.5元，我要两份。", True, {"language": "zh"}, 0)
+    assert session._translator.calls[-1] == ("价格3.5元，我要两份。", "ja", False)
+    assert session._osc_manager.add_speak_lines_and_send.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_speak_late_partial_cannot_overwrite_final_or_send_osc():
+    session = SpeakSession(AsyncMock(), osc_mgr=MagicMock())
+    session._running = True
+    session._translator = _FakeTranslator()
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def delayed(text, *, is_partial, **kwargs):
+        if is_partial:
+            started.set()
+            await release.wait()
+        return SpeakTranslationResult(text, is_partial, "fake")
+
+    session._translator.translate = delayed
+    task = asyncio.create_task(session._process_asr_result("以前，我", False, {"language": "zh"}, 0))
+    await asyncio.wait_for(started.wait(), 1)
+    await session._process_asr_result("以后再说。", True, {"language": "zh"}, 0)
+    release.set()
+    await task
+    session._osc_manager.add_speak_lines_and_send.assert_called_once()
+    assert not session._drafts
+    assert session._recent_utterances[-1]["translation"] == "以后再说。"
+
+
+@pytest.mark.asyncio
+async def test_speak_filler_does_not_fall_back_to_raw_chatbox():
+    session = SpeakSession(AsyncMock(), osc_mgr=MagicMock())
+    session._running = True
+    session._translator = DeepSeekStreamingTranslator()
+    session._translator._call_chat = AsyncMock(return_value="[FILLER_ONLY]")
+    await session._process_asr_result("那个……", True, {"language": "zh"}, 0)
+    session._osc_manager.add_speak_lines_and_send.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hosted", [False, True])
+async def test_gemini_mic_has_own_stream_turn_and_relay(monkeypatch, hosted):
+    import json
+    import queue
+    from types import SimpleNamespace
+    from realtime_subtitle.core import config
+    from realtime_subtitle.sessions import gemini_client, gemini_session
+    from realtime_subtitle.speak import speak_session
+
+    frames = queue.Queue()
+    listen, mic = MagicMock(), MagicMock()
+    def receive(timeout):
+        try:
+            return json.dumps(frames.get(timeout=timeout))
+        except queue.Empty:
+            raise TimeoutError
+
+    def send(data):
+        if isinstance(data, str):
+            req = json.loads(data)
+            assert req["type"] == "llm.request"
+            frames.put({"type": "llm.response", "id": req["id"], "content": "おはよう"})
+
+    mic.recv.side_effect = receive
+    mic.send.side_effect = send
+    mic.relay_session_id = "mic-session"
+    connect = MagicMock(side_effect=[listen, mic])
+    monkeypatch.setattr(gemini_client, "connect_live", connect)
+    monkeypatch.setattr(config, "RELAY_MODE", hosted)
+    monkeypatch.setattr(speak_session, "AudioStreamer", MagicMock())
+    other = gemini_session.GeminiSession._open_stream_state(
+        SimpleNamespace(sample_rate=16000, relay_run_id="listen-run"),
+        "listen", 1, "pcm_s16le", "one_way", "ko",
+    )
+    key = MagicMock(return_value="mic-key")
+    done, preview = asyncio.Event(), asyncio.Event()
+
+    async def broadcast(frame):
+        if frame["type"] == "speak_update" and frame["translation"] and not frame["is_final"]:
+            preview.set()
+        if frame["type"] == "speak_update" and frame["is_final"]:
+            done.set()
+
+    osc = MagicMock()
+    session = SpeakSession(broadcast, osc_mgr=osc, gemini_key_resolver=key)
+    try:
+        await session.apply_config({"enabled": True, "asr_provider": "gemini", "target_language": "zh",
+                                    "secondary_target_language": "ja" if hosted else ""})
+        assert session._running, session._error_message
+        assert connect.call_count == 2
+        assert connect.call_args.kwargs["run_id"] != "listen-run"
+        assert connect.call_args.kwargs["hosted"] is hosted
+        assert connect.call_args.args == ("hosted" if hosted else "mic-key", "one_way", "zh")
+        assert key.called is (not hosted)
+        session._asr_client.send(b"audio")
+        mic.send.assert_called_with(b"audio")
+        other.ws.send.assert_not_called()
+        frames.put({"serverContent": {"inputTranscription": {"languageCode": "en-US", "text": "Good"}}})
+        frames.put({"serverContent": {"outputTranscription": {"text": "早"}}})
+        await asyncio.wait_for(preview.wait(), 1)
+        frames.put({"serverContent": {"inputTranscription": {"text": " morning"}}})
+        frames.put({"serverContent": {"outputTranscription": {"text": "安"}, "turnComplete": True}})
+        await asyncio.wait_for(done.wait(), 2)
+        row = session._recent_utterances[-1]
+        assert row["source"] == "Good morning"
+        assert row["translation"] == "早安"
+        assert row["secondary_translation"] == ("おはよう" if hosted else "")
+        assert osc.add_speak_lines_and_send.call_count == 2
+    finally:
+        await session.stop()
+    mic.close.assert_called_once()
+    other.ws.close.assert_not_called()
+
+
+def test_remote_mic_reopens_after_mute_and_drops_flushed_rows(monkeypatch):
+    from realtime_subtitle.local_inference import remote_client
+    from realtime_subtitle.speak.remote_asr_client import RemoteMicClient
+
+    factory, final = MagicMock(), MagicMock()
+    monkeypatch.setattr(remote_client, "RemoteSubtitleStreamClient", factory)
+    opened, stopped = threading.Event(), threading.Event()
+    factory.side_effect = lambda *a, **kw: MagicMock(stop=stopped.set)
+    mic = RemoteMicClient("ws://127.0.0.1:18775", init_config={}, timeout=1,
+                          on_open=opened.set, on_frame=MagicMock(), on_final=final, on_error=MagicMock())
+    mic.start()
+    try:
+        old = factory.call_args.kwargs["on_final"]
+        opened.clear()
+        mic.pause()
+        assert stopped.wait(1)
+        mic.resume()
+        assert opened.wait(1)
+        assert factory.call_count == 2
+        old({"source": "stale"})
+        factory.call_args.kwargs["on_final"]({"source": "current"})
+        final.assert_called_once_with({"source": "current"})
+    finally:
+        mic.stop()
+
+
+@pytest.mark.asyncio
+async def test_speak_revising_back_to_a_draft_invalidates_replacement():
+    session = SpeakSession(AsyncMock(), osc_mgr=MagicMock())
+    session._running = True
+    session._translator = _FakeTranslator()
+
+    async def partial(text):
+        await session._process_asr_result(text, False, {"language": "zh"}, 0)
+
+    await partial("去东京，明")
+    await asyncio.gather(partial("去京都，明天"), partial("去东京，明天"))
+    assert session._translator.calls == [("去东京，", "ja", True)]
+    assert session._osc_manager.add_speak_lines_and_send.call_count == 1
+    latest = [call.args[0] for call in session._broadcast_callback.await_args_list
+              if call.args[0]["type"] == "speak_update"][-1]
+    assert latest["translation"] == "[ja]去东京，"
+    assert latest["source"] == "去东京，明天"
+
+
+@pytest.mark.asyncio
+async def test_remote_mic_uses_bundled_translation_without_local_model(monkeypatch):
+    from realtime_subtitle.local_inference import remote_client
+    from realtime_subtitle.speak import speak_session
+
+    factory = MagicMock()
+    monkeypatch.setattr(remote_client, "RemoteSubtitleStreamClient", factory)
+    monkeypatch.setattr(speak_session, "AudioStreamer", MagicMock())
+    local = MagicMock(side_effect=AssertionError("remote must not load local MT"))
+    monkeypatch.setattr(speak_session, "LocalSpeakTranslator", local)
+    session = SpeakSession(AsyncMock(), osc_mgr=MagicMock())
+    try:
+        await session.apply_config({"enabled": True, "asr_provider": "remote",
+                                    "target_language": "ja", "fallback_language": "en"})
+        assert session._running, session._error_message
+        options = factory.call_args.kwargs
+        assert options["init_config"]["machine_translation"]
+        assert options["init_config"]["translation"] == "two_way"
+        session._translator.translate = AsyncMock()
+        options["on_final"]({"source": "おはよう", "source_language": "ja",
+                             "target_language": "en", "translation": "Good morning"})
+        for _ in range(20):
+            if session._recent_utterances:
+                break
+            await asyncio.sleep(0)
+        assert session._recent_utterances[-1]["translation"] == "Good morning"
+        local.assert_not_called()
+        session._translator.translate.assert_not_awaited()
+    finally:
+        await session.stop()

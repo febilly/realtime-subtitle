@@ -1,6 +1,22 @@
 const LanguageCatalog = require('../../static/js/language-catalog');
 
 describe('LanguageCatalog', () => {
+    it('uses the UI locale for the picker and the fallback with both outputs', () => {
+        vi.stubGlobal('I18N', { lang: 'zh-CN' });
+        try {
+            const catalog = LanguageCatalog.create(['ja', 'en', 'ko']);
+            expect(catalog.displayName('ja')).toBe('Japanese - 日语');
+            expect(catalog.displayName('en')).toBe('English - 英语');
+            const t = (key, args) => args?.languages || '自动选定的语言';
+            const config = { target_language: 'zh', secondary_target_language: 'ja' };
+            expect(LanguageCatalog.fallbackLabel(config, t)).toBe('中文/日语');
+            config.smart_target_primary = true;
+            expect(LanguageCatalog.fallbackLabel(config, t)).toBe('自动选定的语言/日语');
+        } finally {
+            vi.unstubAllGlobals();
+        }
+    });
+
     it('builds localized labels while preserving backend code spelling', () => {
         expect(LanguageCatalog.buildLanguageList(['EN', 'zh-hans', 'custom'])).toEqual([
             { code: 'EN', en: 'English', native: 'English' },

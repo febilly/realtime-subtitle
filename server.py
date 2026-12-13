@@ -583,12 +583,15 @@ class ProviderManager:
 
         # A paused restore must not start any provider. For local mode this also
         # avoids loading weights until the user starts it.
-        start_paused = bool(start_paused and not self.lock_manual_controls)
+        start_paused = not self.lock_manual_controls and (
+            start_paused or not getattr(self.web_server, "listen_enabled", True)
+            or getattr(self.web_server, "_global_paused", False) is True
+        )
         new_session.is_paused = start_paused
         self.setup_required = False
 
         # Resolve key and start (or mark setup_required).
-        key, error = self._resolve_current_key()
+        key, error = (None, None) if start_paused else self._resolve_current_key()
         started = False
         if key and not start_paused:
             try:

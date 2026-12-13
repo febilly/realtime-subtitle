@@ -132,7 +132,7 @@
 
         function getProviderDisplayName(provider) {
             if (provider === 'gemini') return t('provider_gemini');
-            if (provider === 'local') return t('provider_local');
+            if (provider === 'local') return t('speak_asr_self_hosted');
             return t('provider_soniox');
         }
 
@@ -141,8 +141,8 @@
         }
 
         function getProviderDescription(provider) {
-            // Local recognition runs on this computer even in hosted mode.
-            if (getMode() === 'relay' && provider !== 'local') {
+            if (provider === 'local') return t('speak_engine_self_hosted_desc');
+            if (getMode() === 'relay') {
                 const info = relayPricing && relayPricing[provider];
                 if (!info) return t('provider_relay_desc_loading');
                 const summary = freePoolsSummary(info.free_pools);
@@ -869,7 +869,7 @@
             setText('providerLabel', 'api_selection');
             setText('providerSonioxLabel', 'provider_soniox');
             setText('providerGeminiLabel', 'provider_gemini');
-            setText('providerLocalLabel', 'provider_local');
+            setText('providerLocalLabel', 'speak_asr_self_hosted');
             updateProviderAvailability();
             setText('localInferenceLabel', 'local_models');
             setText('localInferenceBackendLabel', 'local_inference_backend');

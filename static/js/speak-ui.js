@@ -98,7 +98,11 @@
 
         function persistConfig(next) {
             try {
-                if (storage) storage.setItem(STORAGE_KEY, JSON.stringify(next));
+                if (!storage) return;
+                // Offline mode overrides the engine for this run only.
+                const saved = options.isOffline?.()
+                    ? { ...next, asr_provider: loadStoredConfig().asr_provider } : next;
+                storage.setItem(STORAGE_KEY, JSON.stringify(saved));
             } catch (_) {}
         }
 
@@ -343,7 +347,7 @@
             const scrollBody = node('div', 'popover-scroll-body');
 
             // Env warning only if cloud mode is missing required env vars
-            if (config.asr_provider === 'qwen') {
+            if (config.asr_provider === 'qwen' && !options.isHosted?.() && !options.isOffline?.()) {
                 const missing = [];
                 if (!envStatus.dashscope_env_present) missing.push('DASHSCOPE_API_KEY');
                 if (draft.mode !== 'asr_only' && !envStatus.llm_env_present) missing.push('LLM_API_KEY / LLM_BASE_URL');
@@ -409,10 +413,13 @@
                             draft.smart_target_primary = false;
                             draft.target_language = val;
                         }
+                        renderPopoverBody();
                     },
                 });
                 targetField.picker.id = 'speakTargetLangPicker';
-                const fallbackField = buildLangField(t('speak_fallback_lang_label'), draft.fallback_language, {
+                const fallbackLabel = root.LanguageCatalog?.fallbackLabel?.({ ...config, ...draft }, t)
+                    || t('speak_fallback_lang_label');
+                const fallbackField = buildLangField(fallbackLabel, draft.fallback_language, {
                     emptyLabel: t('speak_fallback_none'),
                     onChange: (val) => { draft.fallback_language = val; draftTouched = true; },
                 });
@@ -541,7 +548,7 @@
                 if (typeof frame.enabled === 'boolean') config.enabled = frame.enabled;
                 updateButtonVisual();
                 renderSpeakBar();
-                if (popover) renderPopoverBody();
+                // Live ASR status must not destroy an open picker or its draft.
                 onStateChanged({ config, status, env: envStatus });
                 return true;
             }

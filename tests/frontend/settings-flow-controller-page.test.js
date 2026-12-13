@@ -1,4 +1,4 @@
-const { createPageHarness } = require('./helpers/page-harness');
+const { createPageHarness, defaultFetchResponse } = require('./helpers/page-harness');
 
 describe('standalone settings flow', () => {
     it('opens the dedicated window from the gear without rendering a drawer', async () => {
@@ -82,6 +82,198 @@ describe('standalone settings flow', () => {
             expect(close).toHaveBeenCalledOnce();
         } finally {
             close.mockRestore();
+            page.close();
+        }
+    });
+});
+
+
+describe('Listen and Speak preferences', () => {
+    it('discards switches without applying them and stops Listen only on confirmation', async () => {
+        const page = await createPageHarness({ page: 'settings', featurePacks: { vrchat: true } });
+        try {
+            const doc = page.document;
+            const listen = doc.getElementById('listenEnabledToggle');
+            const speak = doc.getElementById('speakEnabledToggle');
+            const writes = () => page.fetchCalls.filter(([url, req]) =>
+                req?.method === 'POST' && ['/listen/enabled', '/speak/config', '/feature-packs'].includes(url));
+            listen.click();
+            speak.click();
+            doc.querySelector('#aboutPacksList input').click();
+            await page.flush();
+            expect(writes()).toEqual([]);
+            doc.getElementById('unsavedDiscardBtn').click();
+            expect(listen.checked).toBe(true);
+            expect(speak.checked).toBe(false);
+            expect(writes()).toEqual([]);
+            listen.click();
+            expect(writes()).toEqual([]);
+            doc.getElementById('unsavedConfirmBtn').click();
+            await page.flush();
+            expect(writes()).toHaveLength(1);
+            expect(writes()[0][0]).toBe('/listen/enabled');
+            expect(JSON.parse(writes()[0][1].body)).toEqual({ enabled: false });
+        } finally {
+            page.close();
+        }
+    });
+
+    it('keeps speaker labels in place, limits them to Soniox and separates model and pack settings', async () => {
+        const page = await createPageHarness({
+            page: 'settings',
+            featurePacks: { vrchat: true },
+            uiConfig: { provider: 'gemini', mode: 'relay', relay_available: true, speaker_diarization_enabled: false },
+        });
+        try {
+            const doc = page.document;
+            const labels = doc.getElementById('listenSpeakerLabelsToggle');
+            expect(labels.disabled).toBe(true);
+            expect(labels.closest('[hidden]')).toBeNull();
+            expect(doc.getElementById('listenSleepSilenceToggle').closest('details')).toBeNull();
+            expect(doc.getElementById('accountMoreDetails').hidden).toBe(true);
+            expect(doc.getElementById('speakQwenPills').hidden).toBe(true);
+            doc.querySelector('#listenProviderSeg [data-val="soniox"]').click();
+            expect(labels.disabled).toBe(false);
+            doc.getElementById('listenProviderLocalBtn').click();
+            expect(labels.disabled).toBe(true);
+            doc.getElementById('navModels').click();
+            expect(doc.querySelector('.settings-page.active #localInferenceSection')).toBeTruthy();
+            doc.getElementById('navPacks').click();
+            expect(doc.querySelector('.settings-page.active #aboutPacksList')).toBeTruthy();
+            expect([...doc.querySelectorAll('#speakAsrProviderSeg button')].map(el => el.dataset.val))
+                .toEqual(['qwen', 'gemini', 'self_hosted']);
+        } finally {
+            page.close();
+        }
+    });
+
+    it('does not apply newly hidden mic, OSC or VR switches when disabling VRChat', async () => {
+        const page = await createPageHarness({
+            page: 'settings',
+            fetch: async (url, request) => {
+                const response = defaultFetchResponse(url, { ...request, featurePacks: { vrchat: true } });
+                if (url === '/vr-overlay') response.json = async () => ({ available: true });
+                return response;
+            },
+        });
+        try {
+            const doc = page.document;
+            for (const id of ['speakEnabledToggle', 'listenOscToggle', 'outputListenVrToggle']) {
+                doc.getElementById(id).click();
+            }
+            const pack = doc.querySelector('#aboutPacksList input');
+            pack.click();
+            expect(doc.getElementById('navSpeak').hidden).toBe(true);
+            pack.click();
+            expect(doc.getElementById('speakEnabledToggle').checked).toBe(true);
+            pack.click();
+            const writes = () => page.fetchCalls.filter(([url, req]) => req?.method === 'POST'
+                && ['/speak/config', '/feature-packs', '/osc-translation', '/vr-overlay'].includes(url));
+            expect(writes()).toHaveLength(0);
+            doc.getElementById('unsavedConfirmBtn').click();
+            await page.flush();
+            expect(writes().map(([url]) => url)).toEqual(['/feature-packs']);
+        } finally {
+            page.close();
+        }
+    });
+
+    it('tracks the draft provider for language variants and Soniox-only settings', async () => {
+        const page = await createPageHarness({
+            page: 'settings',
+            uiConfig: {
+                provider: 'gemini', translation_target_lang: 'zh-hant',
+                provider_languages: { gemini: ['zh-hans', 'zh-hant', 'en'], soniox: ['en', 'zh'] },
+                capabilities: { segment_mode: false }, interrupt_repair_supported: false,
+            },
+        });
+        try {
+            const doc = page.document;
+            const pickerValue = () => doc.querySelector('#listenTargetLangHost .custom-select').value;
+            expect(pickerValue()).toBe('zh-hant');
+            for (const provider of ['soniox', 'gemini']) {
+                doc.querySelector('#listenProviderSeg [data-val="' + provider + '"]').click();
+                expect(doc.getElementById('listenSegmentModeRow').hidden).toBe(provider !== 'soniox');
+                expect(doc.getElementById('listenInterruptRepairRow').hidden).toBe(provider !== 'soniox');
+                expect(pickerValue()).toBe(provider === 'soniox' ? 'zh' : 'zh-hant');
+            }
+        } finally {
+            page.close();
+        }
+    });
+
+    it('keeps pickers mounted on live state changes and gates inactive controls', async () => {
+        const page = await createPageHarness({ page: 'settings', featurePacks: { vrchat: true } });
+        try {
+            const doc = page.document;
+            const picker = doc.querySelector('#speakTargetLangHost button');
+            const target = doc.querySelector('#listenTargetLangHost button');
+            await page.emitFrame({ type: 'speak_status', state: 'speaking', enabled: true });
+            await page.emitFrame({ type: 'recognition_paused', paused: true });
+            expect(doc.querySelector('#speakTargetLangHost button')).toBe(picker);
+            expect(doc.querySelector('#listenTargetLangHost button')).toBe(target);
+            expect(doc.getElementById('speakEnabledToggle').checked).toBe(true);
+            expect(doc.getElementById('outputVrAttachSelect').disabled).toBe(true);
+            expect(doc.getElementById('outputVrResetBtn').disabled).toBe(true);
+            doc.getElementById('speakVadEnabledToggle').click();
+            expect(doc.getElementById('speakVadThresholdRange').disabled).toBe(true);
+            expect(doc.getElementById('speakTailProtectionRange').disabled).toBe(true);
+            expect(doc.getElementById('speakVadSilenceRange').disabled).toBe(false);
+            doc.getElementById('speakAsrSelfHostedBtn').click();
+            expect(doc.querySelector('#speakMoreDetails .slider-grid').hidden).toBe(true);
+            expect(doc.getElementById('speakHotwordsInput').closest('[hidden]')).toBeNull();
+        } finally {
+            page.close();
+        }
+    });
+
+    it('locks both providers to the local deployment when offline', async () => {
+        const page = await createPageHarness({
+            page: 'settings', featurePacks: { vrchat: true },
+            uiConfig: { provider: 'local', offline_mode: true },
+        });
+        try {
+            const doc = page.document;
+            expect(doc.querySelectorAll('#speakAsrProviderSeg button:disabled')).toHaveLength(3);
+            expect(doc.getElementById('listenSleepSilenceToggle').disabled).toBe(true);
+            expect(doc.querySelector('#speakAsrProviderSeg .active').dataset.val).toBe('self_hosted');
+            expect(doc.getElementById('speakQwenPills').hidden).toBe(true);
+            expect(doc.getElementById('accountMoreDetails').hidden).toBe(true);
+        } finally {
+            page.close();
+        }
+    });
+
+    it('saves a remote mic without switching the cloud Listen provider', async () => {
+        const page = await createPageHarness({
+            page: 'settings',
+            fetch: async (url, request) => {
+                const response = defaultFetchResponse(url, { ...request, featurePacks: { vrchat: true } });
+                if (url === '/speak/config') response.json = async () => ({
+                    config: { enabled: true, asr_provider: 'qwen' },
+                });
+                if (url === '/local-inference/status') response.json = async () => ({
+                    config: { backend: 'remote', server_url: 'ws://127.0.0.1:18775' },
+                });
+                return response;
+            },
+        });
+        try {
+            const doc = page.document;
+            doc.getElementById('navSpeak').click();
+            doc.getElementById('speakAsrSelfHostedBtn').click();
+            expect(doc.getElementById('deploymentTag').classList.contains('active')).toBe(true);
+            const address = doc.getElementById('localRemoteServerUrl');
+            address.value = 'ws://127.0.0.1:18877';
+            address.dispatchEvent(new page.window.Event('input', { bubbles: true }));
+            doc.getElementById('unsavedConfirmBtn').click();
+            await page.flush();
+            const posts = page.fetchCalls.filter(([, req]) => req?.method === 'POST');
+            const getBody = (path) => JSON.parse(posts.find(([url]) => url === path)[1].body);
+            expect(getBody('/local-inference/config').server_url).toBe('ws://127.0.0.1:18877');
+            expect(getBody('/speak/config').asr_provider).toBe('remote');
+            expect(posts.some(([url]) => url === '/setup')).toBe(false);
+        } finally {
             page.close();
         }
     });

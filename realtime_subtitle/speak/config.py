@@ -15,7 +15,7 @@ DASHSCOPE_RECOGNITION_URL_CN = "wss://dashscope.aliyuncs.com/api-ws/v1/inference
 DASHSCOPE_RECOGNITION_URL_INTL = "wss://dashscope-intl.aliyuncs.com/api-ws/v1/inference"
 QWEN_AUDIO3_MODEL = "qwen-audio-3.1-asr-flash-streaming"
 
-VALID_ASR_PROVIDERS = ("qwen", "local", "remote")
+VALID_ASR_PROVIDERS = ("qwen", "gemini", "local", "remote")
 VALID_MODES = ("translate", "asr_only")
 VALID_FORMALITIES = ("low", "medium", "high")
 
@@ -194,7 +194,7 @@ def get_speak_env_status() -> Dict[str, Any]:
     import realtime_subtitle.core.config as core_config
 
     try:
-        remote = urlsplit(core_config.LOCAL_INFERENCE_SERVER_URL)
+        remote = urlsplit(str(core_config.LOCAL_INFERENCE_SERVER_URL))
         remote_host = remote.hostname or ""
         if remote.port:
             remote_host += f":{remote.port}"
@@ -228,7 +228,7 @@ def get_speak_env_status() -> Dict[str, Any]:
 @dataclass
 class SpeakConfig:
     enabled: bool = False
-    asr_provider: str = "qwen"              # "qwen" | "local" | "remote"
+    asr_provider: str = "qwen"              # "qwen" | "gemini" | "local" | "remote"
     mode: str = "translate"                 # "translate" | "asr_only"
     microphone_device_id: str = ""
     source_language: str = "auto"
@@ -249,14 +249,9 @@ class SpeakConfig:
     use_international_endpoint: bool = False
 
     def effective_translation_backend(self) -> str:
-        """Return effective translation backend: 'none' | 'cloud' | 'local'.
-
-        Qwen (cloud) pairs with existing cloud LLM_* settings;
-        Local and remote ASR both use local Hy-MT for Speak translation.
-        """
         if self.mode == "asr_only":
             return "none"
-        return "local" if self.asr_provider in ("local", "remote") else "cloud"
+        return "cloud" if self.asr_provider == "qwen" else self.asr_provider
 
     def to_dict(self) -> Dict[str, Any]:
         data = asdict(self)
@@ -268,6 +263,8 @@ class SpeakConfig:
         if not isinstance(patch, dict):
             return False
 
+        old_route = (self.mode, self.target_language, self.secondary_target_language,
+                     self.fallback_language, self.smart_target_primary, self.smart_target_secondary)
         restart_keys = {
             "asr_provider",
             "microphone_device_id",
@@ -308,7 +305,7 @@ class SpeakConfig:
 
         if "secondary_target_language" in patch:
             val = normalize_speak_lang(patch["secondary_target_language"], allow_empty=True)
-            self.secondary_target_language = "" if val == self.target_language else val
+            self.secondary_target_language = val
 
         if "fallback_language" in patch:
             self.fallback_language = normalize_speak_lang(patch["fallback_language"], allow_empty=True)
@@ -360,4 +357,8 @@ class SpeakConfig:
         if "hotwords" in patch:
             self.hotwords = normalize_hotwords_text(patch["hotwords"])
 
-        return needs_restart
+        if self.secondary_target_language == self.target_language and not self.smart_target_primary:
+            self.secondary_target_language = ""
+        route = (self.mode, self.target_language, self.secondary_target_language,
+                 self.fallback_language, self.smart_target_primary, self.smart_target_secondary)
+        return needs_restart or (self.asr_provider in ("gemini", "remote") and route != old_route)

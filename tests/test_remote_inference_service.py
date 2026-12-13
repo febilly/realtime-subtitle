@@ -429,3 +429,34 @@ def test_winutils_port_and_ip_checks():
         srv.bind(("127.0.0.1", 0))
         srv.listen(1)
         assert winutils.check_port_in_use(int(srv.getsockname()[1])) is True
+
+
+@pytest.mark.asyncio
+async def test_speak_remote_text_service_keeps_drafts_without_local_model(monkeypatch):
+    from realtime_subtitle.core import config
+    from realtime_subtitle.speak.translator import RemoteSpeakTranslator
+
+    backend = _FakeHyMTBackend()
+
+    async def handler(ws):
+        init = json.loads(await ws.recv())
+        assert init["service"] == "text_translation"
+        await stream_session.handle_text_translation(
+            ws, init, backend, lambda model, prompt, source: model.complete(prompt), 3,
+        )
+
+    async with async_serve(handler, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        monkeypatch.setattr(config, "LOCAL_INFERENCE_SERVER_URL", f"ws://127.0.0.1:{port}")
+        translator = RemoteSpeakTranslator()
+        try:
+            partial = await translator.translate("Hi,", source_language="en", target_language="zh",
+                                                 is_partial=True)
+            final = await translator.translate("Hi, world.", source_language="en", target_language="zh",
+                                               is_partial=False, previous_source="Hi,",
+                                               previous_translation=partial.text)
+            assert partial.text == "你好世界"
+            assert final.text == "你好世界。"
+            assert partial.text in backend.prompts[-1]
+        finally:
+            await translator.close()

@@ -28,6 +28,27 @@ from protocol import (
 )
 
 
+async def handle_text_translation(websocket, init, backend, translate_fn, history_limit):
+    """Yakutan v2 text service for smart/dual-output targets outside the audio stream."""
+    if init.get("protocol_version") != PROTOCOL_VERSION:
+        await websocket.send(json.dumps({"type": "error", "code": "unsupported_protocol"}))
+        return
+    await websocket.send(json.dumps({"type": "init_ok", "service": "text_translation",
+                                     "protocol_version": PROTOCOL_VERSION}))
+    async for raw in websocket:
+        payload = json.loads(raw) if isinstance(raw, str) else None
+        if not isinstance(payload, dict) or payload.get("type") != "translate_text":
+            await websocket.send(json.dumps({"type": "error", "code": "unsupported_message"}))
+            continue
+        source = str(payload.get("source") or "").strip()
+        prompt = build_translation_prompt(
+            payload, source, model_kind=backend.model_kind, history_limit=history_limit,
+        )
+        raw_text = await translate_fn(backend, prompt, source) if source else ""
+        text, _ = finalize_translation(payload, source, raw_text, model_kind=backend.model_kind)
+        await websocket.send(json.dumps({"type": "translation", "text": text}, ensure_ascii=False))
+
+
 def check_stream_dependencies() -> list[str]:
     """Return human-readable missing dependencies required for v2 Opus streaming."""
     missing: list[str] = []

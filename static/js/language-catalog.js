@@ -88,6 +88,27 @@
         yue: { en: 'Cantonese', native: '粵語' },
     };
 
+    const names = new Map();
+    function localizedName(code, locale = root.I18N?.lang) {
+        const key = String(code || '').toLowerCase();
+        if (!key) return '';
+        if (locale && typeof Intl.DisplayNames === 'function') {
+            try {
+                if (!names.has(locale)) names.set(locale, new Intl.DisplayNames([locale], { type: 'language' }));
+                const label = names.get(locale).of(key);
+                if (label && label !== key) return label;
+            } catch (_) { /* Unsupported locale or provider-specific code. */ }
+        }
+        return LANGUAGE_NAME_MAP[key]?.native || code;
+    }
+
+    function fallbackLabel(config, t) {
+        const primary = config.smart_target_primary ? t('speak_auto_output') : localizedName(config.target_language);
+        const second = config.smart_target_secondary ? t('speak_auto_output') : localizedName(config.secondary_target_language);
+        const languages = Array.from(new Set([primary, second].filter(Boolean))).join('/');
+        return t('speak_fallback_for', { languages });
+    }
+
     function buildLanguageList(codes) {
         return (codes || []).map((rawCode) => {
             const code = String(rawCode || '');
@@ -95,7 +116,7 @@
             return {
                 code,
                 en: info ? info.en : code,
-                native: info ? info.native : code,
+                native: localizedName(code),
             };
         });
     }
@@ -118,6 +139,7 @@
         function displayName(code) {
             const normalized = String(code || '').trim().toLowerCase();
             const info = languages.find((language) => String(language.code).toLowerCase() === normalized);
+            if (info && info.en === info.native) return info.en;
             return info ? `${info.en} - ${info.native}` : String(code || '');
         }
 
@@ -144,7 +166,7 @@
         return { setCodes, getLanguages, displayName, first, coerce };
     }
 
-    const api = { LANGUAGE_NAME_MAP, buildLanguageList, create };
+    const api = { LANGUAGE_NAME_MAP, localizedName, fallbackLabel, buildLanguageList, create };
     root.LanguageCatalog = api;
     if (typeof module !== 'undefined') {
         module.exports = api;

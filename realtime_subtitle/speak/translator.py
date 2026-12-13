@@ -1,17 +1,8 @@
 """Streaming translation interface and implementations for the Speak pipeline.
 
-Exposes a clean ``SpeakTranslator`` interface whose ``translate()`` method
-explicitly distinguishes partial streaming revisions (``is_partial=True``) from
-final sentence translations (``is_partial=False``), so hosted relay metering can
-later differentiate or price them cleanly.
-
-Implementations:
-- ``DeepSeekStreamingTranslator``: async ``aiohttp`` OpenAI-compatible client
-  implementing Yakutan's v12 smart-hybrid streaming prompt + completeness rescue
-  merge. Reads ``DEEPSEEK_API_KEY`` (falling back to ``LLM_API_KEY``).
-- ``LocalSpeakTranslator``: wraps a dedicated ``HyMT2API(backend="local")``
-  instance so Speak keeps its own revision chain/history while sharing the
-  loaded GGUF model weights in VRAM with Listen via ``acquire_local_engine``.
+Gemini Live and fixed-target remote sessions carry native translations.
+Cloud text translation uses LLM_* or the microphone's hosted transport.
+Self-hosted translation uses the shared local engine or a v2 text stream.
 """
 from __future__ import annotations
 
@@ -71,6 +62,27 @@ FORMALITY_GUIDES: Dict[str, Dict[str, str]] = {
 }
 
 
+def draft_source_tokens(text: str) -> tuple[str, ...]:
+    """Yakutan's prefix comparison keeps numbers, contractions and CJK characters intact."""
+    return tuple(re.findall(
+        r"\d+(?:[.,，]\d+)*|[A-Za-z]+(?:['’][A-Za-z]+)*|[^\s.,，。！？!?、;；…]",
+        text,
+    ))
+
+
+def streaming_segment(text: str) -> str:
+    """Only translate through punctuation once ASR has started the next clause."""
+    for i in range(len(text) - 1, -1, -1):
+        if text[i] not in "。？！，、.?!," or not text[i + 1:].strip():
+            continue
+        if text[i] in ".,，" and i and text[i - 1].isdigit() and text[i + 1].isdigit():
+            continue
+        segment = text[:i + 1].strip()
+        if len(segment.rstrip("。？！，、.?!,… ")) >= 2:
+            return segment
+    return ""
+
+
 def merge_with_draft(fresh_translation: str, draft: str) -> str:
     """Merge *draft* opening stability with *fresh_translation* completeness."""
     if not draft or not fresh_translation:
@@ -117,10 +129,11 @@ class SpeakTranslationResult:
     is_partial: bool
     backend: str
     error: Optional[str] = None
+    filler_only: bool = False
 
 
 class SpeakTranslator:
-    """Abstract streaming translator interface for Speak (BYOK or future hosted)."""
+    """Streaming translator interface for microphone speech."""
 
     backend_name: str = "base"
 
@@ -159,6 +172,7 @@ class DeepSeekStreamingTranslator(SpeakTranslator):
         extra_headers: Optional[Dict[str, str]] = None,
         extra_json: Optional[Dict[str, Any]] = None,
         timeout_seconds: float = 20.0,
+        hosted_transport=None,
     ) -> None:
         cfg = resolve_speak_cloud_llm_config()
         self.api_key = (api_key if api_key is not None else cfg["api_key"]).strip()
@@ -167,6 +181,7 @@ class DeepSeekStreamingTranslator(SpeakTranslator):
         self.extra_headers = extra_headers if extra_headers is not None else cfg.get("extra_headers")
         self.extra_json = extra_json if extra_json is not None else cfg.get("extra_json")
         self.timeout_seconds = float(timeout_seconds)
+        self._hosted_transport = hosted_transport
         self._session: Optional[aiohttp.ClientSession] = None
 
     def _endpoint_url(self) -> str:
@@ -195,8 +210,23 @@ class DeepSeekStreamingTranslator(SpeakTranslator):
         formality_guide = form_guides.get(formality, form_guides["medium"])
         return (
             f"You are a VRChat voice chat translator. Translate the user's message into {descriptor}.\n\n"
-            f"- Output ONLY in {descriptor}. No source-language words.\n"
-            "- Translate EVERY part completely. Never skip or shorten.\n"
+            f"- Output the translation in {descriptor}.\n"
+            '- Translate the message after "Translate this:". Each new message can change topics. '
+            "Use background for references, ambiguous meanings and terminology. "
+            "Preserve the specific people, objects and actions in the message, even if they differ from expectations. "
+            'For example, "pack the sail, leave the sale to me" refers to a boat sail and a transaction.\n'
+            "- Preserve meaning, including negation, names, numbers, uncertainty and changes of mind. "
+            "Translate the clear content of unfinished speech, even a single word.\n"
+            "- Omit filler anywhere in the sentence, including between clauses. Skip 'uh', 'um', 'you know', 'like', "
+            "'I mean', '那个', '就是说', 'えっと', 'あの', 'まあ' and 'なんか' when they only fill time. "
+            "Skip # pause markers. Never replace a filler with 嗯, 呃, 那个 or another hesitation, even in short fragments.\n"
+            "- Collapse stutters, false starts and empty repetition into one natural phrase. "
+            "For example, 'えっと、これ、これが、まあ、僕の目標です' means 'これが僕の目標です'. "
+            "Keep emphasis, answers, contrasts and meaningful uses such as 'Do you know Maya?', 'I like it', "
+            "'looks like rain', 'like twenty people', 'あの人' and 'Friday, no, Saturday'.\n"
+            "- Translate a standalone acknowledgment ('嗯', 'うん', 'uh-huh') as a reply. "
+            "After dropping fillers, translate whatever remains ('えーっと、明日' means '明日'). "
+            f"Only if nothing remains, output exactly [FILLER_ONLY].\n"
             "- Use friendly spoken style. Avoid robotic or textbook phrasing.\n"
             f"- Formality guide: {formality_guide}\n"
             "- For idioms/slang: translate the meaning naturally.\n"
@@ -228,6 +258,10 @@ class DeepSeekStreamingTranslator(SpeakTranslator):
         return False
 
     async def _call_chat(self, messages: List[Dict[str, str]]) -> str:
+        if self._hosted_transport is not None:
+            return _clean_llm_output(await self._hosted_transport.chat(
+                messages, temperature=0.2, max_tokens=512, timeout_seconds=self.timeout_seconds, retries=0,
+            ))
         if not self.api_key or not self.base_url or not self.model:
             raise RuntimeError(
                 "LLM_API_KEY, LLM_BASE_URL, and LLM_MODEL must be configured in environment variables."
@@ -287,19 +321,18 @@ class DeepSeekStreamingTranslator(SpeakTranslator):
             if len(history_lines) > 1:
                 parts.append("\n".join(history_lines))
 
+        if previous_translation and previous_source:
+            prefix = draft_source_tokens(previous_source)
+            if not prefix or draft_source_tokens(source)[:len(prefix)] != prefix:
+                previous_translation = None
+
         if previous_translation:
-            if is_partial:
-                parts.append(
-                    f"Your previous translation: {previous_translation.strip()}\n"
-                    "Source text has been updated below. Translate the full updated text. "
-                    "Keep wording consistent where meaning hasn't changed."
-                )
-            else:
-                parts.append(
-                    f"You previously translated part of this as: {previous_translation.strip()}\n"
-                    "Now the complete sentence has arrived. Translate the COMPLETE source text below. "
-                    "Start your translation the same way as your previous version, then continue."
-                )
+            parts.append(
+                f"Provisional translation: {previous_translation.strip()}\n"
+                "Translate the entire latest transcript below. Any part may have changed, including the start. "
+                "Rewrite affected parts and remove unsupported details. Reuse wording only where accurate, "
+                "natural and free of empty fillers."
+            )
 
         parts.append(f"Translate this: {source}")
         messages = [
@@ -309,6 +342,8 @@ class DeepSeekStreamingTranslator(SpeakTranslator):
 
         try:
             translated = await self._call_chat(messages)
+            if translated == "[FILLER_ONLY]":
+                return SpeakTranslationResult("", is_partial, self.backend_name, filler_only=True)
             if is_partial:
                 translated = _strip_trailing_ellipsis(translated)
                 return SpeakTranslationResult(text=translated, is_partial=True, backend=self.backend_name)
@@ -322,7 +357,7 @@ class DeepSeekStreamingTranslator(SpeakTranslator):
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": "\n\n".join(rescue_parts)},
                 ])
-                if fresh and len(fresh) > len(translated):
+                if fresh and fresh != "[FILLER_ONLY]" and len(fresh) > len(translated):
                     translated = merge_with_draft(fresh, translated)
 
             return SpeakTranslationResult(text=translated, is_partial=False, backend=self.backend_name)
@@ -333,6 +368,58 @@ class DeepSeekStreamingTranslator(SpeakTranslator):
                 backend=self.backend_name,
                 error=str(exc),
             )
+
+
+class RemoteSpeakTranslator(SpeakTranslator):
+    """One ordered v2 text channel per output language, separate from the audio socket."""
+
+    backend_name = "remote_mt"
+
+    def __init__(self):
+        from realtime_subtitle.core import config
+        from realtime_subtitle.local_inference.remote_client import normalize_server_url
+
+        self._url = normalize_server_url(config.LOCAL_INFERENCE_SERVER_URL)
+        self._timeout = config.LOCAL_INFERENCE_REMOTE_TIMEOUT_SECONDS
+        self._lock = asyncio.Lock()
+        self._ws = None
+
+    async def _request(self, payload, expected):
+        await self._ws.send(json.dumps(payload, ensure_ascii=False))
+        reply = json.loads(await asyncio.wait_for(self._ws.recv(), timeout=self._timeout))
+        if reply.get("type") != expected:
+            raise RuntimeError(reply.get("message") or reply.get("code") or "Invalid remote MT response")
+        return reply
+
+    async def translate(self, text, *, source_language, target_language, is_partial,
+                        previous_source=None, previous_translation=None, context_pairs=None, **kwargs):
+        from realtime_subtitle.local_inference.remote_client import PROTOCOL_VERSION, async_connect
+
+        async with self._lock:
+            try:
+                if self._ws is None:
+                    self._ws = await async_connect(self._url, open_timeout=self._timeout, close_timeout=1)
+                    hello = await self._request({
+                        "type": "init", "service": "text_translation", "protocol_version": PROTOCOL_VERSION,
+                    }, "init_ok")
+                    if hello.get("service") != "text_translation" or hello.get("protocol_version") != PROTOCOL_VERSION:
+                        raise RuntimeError("Remote server does not support v2 text_translation")
+                response = await self._request({
+                    "type": "translate_text", "source": text, "source_lang": source_language,
+                    "target_lang": target_language, "is_final": not is_partial,
+                    "previous_source": previous_source or "",
+                    "previous_translation": previous_translation or "",
+                    "history": [pair[0] for pair in context_pairs or ()],
+                }, "translation")
+                return SpeakTranslationResult(response.get("text") or "", is_partial, self.backend_name)
+            except (Exception, asyncio.CancelledError):
+                await self.close()
+                raise
+
+    async def close(self):
+        ws, self._ws = self._ws, None
+        if ws is not None:
+            await ws.close()
 
 
 class LocalSpeakTranslator(SpeakTranslator):
@@ -346,6 +433,7 @@ class LocalSpeakTranslator(SpeakTranslator):
 
         device = local_device or getattr(core_config, "LOCAL_TRANSLATION_DEVICE", "auto")
         self._api = HyMT2API(backend="local", local_device=device)
+        self._lock = asyncio.Lock()
         self._loaded = False
 
     def ensure_loaded(self) -> None:
@@ -385,7 +473,9 @@ class LocalSpeakTranslator(SpeakTranslator):
             )
 
         try:
-            out = await asyncio.to_thread(_run)
+            # Loading and updating a draft share HyMT session state.
+            async with self._lock:
+                out = await asyncio.to_thread(_run)
             if str(out).startswith("[ERROR]"):
                 return SpeakTranslationResult(
                     text="",
@@ -403,11 +493,9 @@ class LocalSpeakTranslator(SpeakTranslator):
             )
 
     async def close(self) -> None:
-        self._loaded = False
-        try:
+        async with self._lock:
+            self._loaded = False
             await asyncio.to_thread(self._api.close)
-        except Exception:
-            pass
 
 
 class SmartLanguageSelector:
@@ -418,7 +506,7 @@ class SmartLanguageSelector:
         self._min_samples = max(1, int(min_samples))
 
     def record(self, lang: Optional[str]) -> None:
-        norm = normalize_speak_lang(lang, allow_empty=True)
+        norm = normalize_speak_lang(lang, allow_empty=True, allow_auto=True)
         if norm and norm != "auto":
             self._history.append(norm)
 
@@ -428,7 +516,7 @@ class SmartLanguageSelector:
     def pick_targets(self, self_language: Optional[str], count: int = 1) -> List[str]:
         if len(self._history) < self._min_samples:
             return []
-        self_norm = normalize_speak_lang(self_language, allow_empty=True)
+        self_norm = normalize_speak_lang(self_language, allow_empty=True, allow_auto=True)
         candidates = [lang for lang in self._history if not self_norm or lang.lower() != self_norm.lower()]
         if not candidates:
             return []
@@ -475,27 +563,29 @@ def resolve_effective_targets(
     secondary = normalize_speak_lang(secondary_target_language, allow_empty=True)
 
     if smart_selector is not None and (smart_primary or smart_secondary):
-        picks = smart_selector.pick_targets(source_language, count=2 if (smart_primary and smart_secondary) else 1)
+        picks = smart_selector.pick_targets(source_language, count=2 if smart_secondary else 1)
+        if smart_secondary:
+            secondary = None
         if smart_primary and picks:
             primary = picks[0]
             if smart_secondary and len(picks) > 1:
                 secondary = picks[1]
         elif smart_secondary and picks:
-            secondary = picks[0]
+            secondary = next((lang for lang in picks if lang != primary), None)
 
-    src_base = normalize_speak_lang(source_language, allow_empty=True).split("-")[0].lower()
-    prim_base = primary.split("-")[0].lower() if primary else ""
+    src_base = (source_language or "").lower().split("-")[0]
+    fallback = normalize_speak_lang(fallback_language, allow_empty=True)
+    if fallback.lower().split("-")[0] == src_base:
+        fallback = ""
 
-    if src_base and src_base != "auto" and src_base == prim_base:
-        fb = normalize_speak_lang(fallback_language, allow_empty=True)
-        if fb and fb.split("-")[0].lower() != src_base:
-            primary = fb
-        else:
-            primary = None
+    def resolve(target):
+        if target and src_base and target.lower().split("-")[0] == src_base:
+            return fallback or None
+        return target or None
 
-    if secondary:
-        sec_base = secondary.split("-")[0].lower()
-        if (src_base and src_base == sec_base) or (primary and primary.lower() == secondary.lower()):
-            secondary = None
-
+    primary, secondary = resolve(primary), resolve(secondary)
+    if secondary == primary:
+        secondary = None
+    if not primary:
+        primary, secondary = secondary, None
     return primary, (secondary or None)

@@ -44,6 +44,15 @@
                         <span class="nav-item-label" id="navOutputLabel">Output</span>
                     </span>
                 </button>
+                <button class="nav-item" type="button" role="tab" data-section="models" id="navModels" aria-selected="false">
+                    <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><path d="M7 6.5h.01M7 17.5h.01"/></svg>
+                    <span class="nav-item-text" id="navModelsLabel">Self-hosted models</span>
+                    <span id="deploymentTag" class="deployment-tag"></span>
+                </button>
+                <button class="nav-item" type="button" role="tab" data-section="packs" id="navPacks" aria-selected="false">
+                    <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/><path d="M14 6.5h7M17.5 3v7"/></svg>
+                    <span class="nav-item-text" id="navPacksLabel">Feature packs</span>
+                </button>
                 <button class="nav-item" type="button" role="tab" data-section="account" id="navAccount" aria-selected="false">
                     <svg class="nav-icon" aria-hidden="true"><use href="icons/lucide-sprite.svg#bot"></use></svg>
                     <span class="nav-item-text">
@@ -99,21 +108,21 @@
                                 <span class="choice-card-title">Soniox</span>
                                 <span class="choice-check" aria-hidden="true"></span>
                             </div>
-                            <div class="choice-card-desc" id="listenSonioxDesc">Fast multilingual ASR &amp; two-way translation</div>
+                            <div class="choice-card-desc" id="listenSonioxDesc">Low latency and two-way translation, ideal for groups</div>
                         </button>
                         <button class="choice-card seg-btn" type="button" data-val="gemini">
                             <div class="choice-card-top">
                                 <span class="choice-card-title">Gemini</span>
                                 <span class="choice-check" aria-hidden="true"></span>
                             </div>
-                            <div class="choice-card-desc" id="listenGeminiDesc">Context-aware recognition &amp; translation</div>
+                            <div class="choice-card-desc" id="listenGeminiDesc">Natural, easy-to-read translations</div>
                         </button>
                         <button class="choice-card seg-btn" type="button" data-val="local" id="listenProviderLocalBtn">
                             <div class="choice-card-top">
-                                <span class="choice-card-title" id="listenProviderLocalTitle">Local</span>
+                                <span class="choice-card-title" id="listenProviderLocalTitle">Self-hosted</span>
                                 <span class="choice-check" aria-hidden="true"></span>
                             </div>
-                            <div class="choice-card-desc" id="listenLocalDesc">Offline local GPU models, zero API cost</div>
+                            <div class="choice-card-desc" id="listenLocalDesc">Qwen3-ASR + Hy-MT on this PC or a remote server</div>
                         </button>
                     </div>
 
@@ -141,80 +150,6 @@
 
                     <div class="status-pill-row" id="listenLocalStatusBanner" hidden></div>
                 </div>
-
-                <section class="card" id="localInferenceSection" hidden>
-                    <div class="settings-section-label" id="localInferenceLabel">Local models</div>
-                    <div class="form-field">
-                        <span id="localInferenceBackendLabel">Run location</span>
-                        <div id="localInferenceBackend"></div>
-                    </div>
-                    <div id="localRemoteControls" hidden>
-                        <label class="form-field" for="localRemoteServerUrl">
-                            <span id="localRemoteServerUrlLabel">Remote server address</span>
-                            <input id="localRemoteServerUrl" type="url" inputmode="url" spellcheck="false"
-                                   value="ws://127.0.0.1:18775">
-                        </label>
-                        <label class="form-field" for="localRemoteTimeoutSeconds">
-                            <span id="localRemoteTimeoutLabel">Connection timeout (seconds)</span>
-                            <input id="localRemoteTimeoutSeconds" type="number" min="1" max="600" step="1" placeholder="10">
-                        </label>
-                        <div class="local-model-header">
-                            <span class="local-model-status" id="localRemoteStatus">Not tested</span>
-                            <button class="secondary-button" id="localRemoteProbeButton" type="button">Test connection</button>
-                        </div>
-                    </div>
-                    <div id="localNativeControls">
-                        <div class="local-model-card local-models-summary-card">
-                            <div class="local-model-summary-row">
-                                <div class="local-model-summary-text">
-                                    <span class="local-model-summary-role" id="localAsrLabel">Speech recognition</span>
-                                    <strong id="localAsrName">Qwen3-ASR 1.7B</strong>
-                                </div>
-                                <span class="local-model-status" id="localAsrStatus">Checking…</span>
-                            </div>
-                            <div class="local-model-summary-row">
-                                <div class="local-model-summary-text">
-                                    <span class="local-model-summary-role" id="localTranslationLabel">Local translation</span>
-                                    <strong id="localTranslationName">Hy-MT3 1.8B (StreamRevise)</strong>
-                                </div>
-                                <span class="local-model-status" id="localTranslationStatus">Checking…</span>
-                            </div>
-                            <button class="secondary-button local-manage-models-button" id="localManageModelsButton" type="button">Manage local models</button>
-                        </div>
-                        <div class="form-field">
-                            <span id="localAsrDeviceLabel">Qwen decoder device</span>
-                            <div id="localAsrDevice"></div>
-                        </div>
-                        <div class="form-field">
-                            <span id="localEncoderDeviceLabel">Qwen audio encoder device</span>
-                            <div id="localEncoderDevice"></div>
-                        </div>
-                        <div class="form-field">
-                            <span id="localTranslationDeviceLabel">Translation model device</span>
-                            <div id="localTranslationDevice"></div>
-                        </div>
-                    </div>
-                    <label class="form-field range-field" for="localVadSilenceDuration">
-                        <span class="range-field-header">
-                            <span id="localVadSilenceLabel">Pause before a sentence ends</span>
-                            <output id="localVadSilenceValue" for="localVadSilenceDuration">0.8 s</output>
-                        </span>
-                        <span class="range-track" style="--default-frac: 0.25">
-                            <input id="localVadSilenceDuration" type="range" min="0.4" max="2" step="0.1" value="0.8" data-default="0.8">
-                            <span class="range-default-mark" id="localVadSilenceDefaultMark" aria-hidden="true"></span>
-                        </span>
-                    </label>
-                    <label class="form-field range-field" for="localMaxUpdateInterval">
-                        <span class="range-field-header">
-                            <span id="localMaxUpdateIntervalLabel">Subtitle refresh during nonstop speech</span>
-                            <output id="localMaxUpdateIntervalValue" for="localMaxUpdateInterval">4.0 s</output>
-                        </span>
-                        <span class="range-track" style="--default-frac: 0.428571">
-                            <input id="localMaxUpdateInterval" type="range" min="1" max="8" step="0.5" value="4" data-default="4">
-                            <span class="range-default-mark" id="localMaxUpdateIntervalDefaultMark" aria-hidden="true"></span>
-                        </span>
-                    </label>
-                </section>
 
                 <!-- Languages & Translation (2-column compact grid) -->
                 <div class="card">
@@ -273,39 +208,36 @@
                     </div>
                 </div>
 
-                <details class="more-details" id="listenMoreDetails">
-                    <summary class="more-summary" id="listenMoreSummary">More settings</summary>
-                    <div class="card more-card">
-                        <div class="compact-field" id="listenSegmentModeRow">
-                            <label class="compact-label" id="listenSegmentModeLabel" for="listenSegmentModeSelect">Sentence segmentation</label>
-                            <select class="select-input" id="listenSegmentModeSelect">
-                                <option value="punctuation" id="optSegPunct">By punctuation</option>
-                                <option value="endpoint" id="optSegEndpoint">By pause</option>
-                                <option value="translation" id="optSegTrans">By translation</option>
-                            </select>
-                        </div>
-                        <div class="tile-grid">
-                            <label class="toggle-tile" id="listenInterruptRepairRow" for="listenInterruptRepairToggle">
-                                <span class="tile-text">
-                                    <span class="tile-label" id="listenInterruptRepairLabel">Short-pause repair</span>
-                                </span>
-                                <input type="checkbox" class="switch-input" id="listenInterruptRepairToggle">
-                            </label>
-                            <label class="toggle-tile" for="listenSleepSilenceToggle">
-                                <span class="tile-text">
-                                    <span class="tile-label" id="listenSleepSilenceLabel">Sleep on silence</span>
-                                </span>
-                                <input type="checkbox" class="switch-input" id="listenSleepSilenceToggle">
-                            </label>
-                            <label class="toggle-tile" for="listenAutoRestartToggle">
-                                <span class="tile-text">
-                                    <span class="tile-label" id="listenAutoRestartLabel">Auto-restart on disconnect</span>
-                                </span>
-                                <input type="checkbox" class="switch-input" id="listenAutoRestartToggle">
-                            </label>
-                        </div>
+                <div class="card">
+                    <div class="compact-field" id="listenSegmentModeRow">
+                        <label class="compact-label" id="listenSegmentModeLabel" for="listenSegmentModeSelect">Sentence segmentation</label>
+                        <select class="select-input" id="listenSegmentModeSelect">
+                            <option value="punctuation" id="optSegPunct">By punctuation</option>
+                            <option value="endpoint" id="optSegEndpoint">By pause</option>
+                            <option value="translation" id="optSegTrans">By translation</option>
+                        </select>
                     </div>
-                </details>
+                    <div class="tile-grid">
+                        <label class="toggle-tile" id="listenInterruptRepairRow" for="listenInterruptRepairToggle">
+                            <span class="tile-text">
+                                <span class="tile-label" id="listenInterruptRepairLabel">Short-pause repair</span>
+                            </span>
+                            <input type="checkbox" class="switch-input" id="listenInterruptRepairToggle">
+                        </label>
+                        <label class="toggle-tile" for="listenSleepSilenceToggle">
+                            <span class="tile-text">
+                                <span class="tile-label" id="listenSleepSilenceLabel">Sleep on silence</span>
+                            </span>
+                            <input type="checkbox" class="switch-input" id="listenSleepSilenceToggle">
+                        </label>
+                        <label class="toggle-tile" for="listenAutoRestartToggle">
+                            <span class="tile-text">
+                                <span class="tile-label" id="listenAutoRestartLabel">Auto-restart on disconnect</span>
+                            </span>
+                            <input type="checkbox" class="switch-input" id="listenAutoRestartToggle">
+                        </label>
+                    </div>
+                </div>
             </section>
 
             <!-- ===================== 2. SPEAK (翻译自己声音) ===================== -->
@@ -333,14 +265,20 @@
                 <!-- 2-Column Visual Engine Selector: Qwen vs Self-hosted (+ Deployment location sub-panel) -->
                 <div class="card">
                     <div class="card-title" id="speakEngineCardTitle">Recognition engine</div>
-                    <div class="choice-grid choice-grid-2" id="speakAsrProviderSeg">
+                    <div class="choice-grid choice-grid-3" id="speakAsrProviderSeg">
                         <button class="choice-card seg-btn active" type="button" data-val="qwen" id="speakAsrQwenBtn">
                             <div class="choice-card-top">
                                 <span class="choice-card-title" id="speakAsrQwenTitle">Qwen</span>
                                 <span class="choice-check" aria-hidden="true"></span>
                             </div>
                             <div class="choice-card-desc" id="speakQwenDesc">Cloud streaming ASR + LLM translation</div>
-                            <div class="choice-card-pills" id="speakQwenPills"></div>
+                        </button>
+                        <button class="choice-card seg-btn" type="button" data-val="gemini" id="speakAsrGeminiBtn">
+                            <div class="choice-card-top">
+                                <span class="choice-card-title">Gemini</span>
+                                <span class="choice-check" aria-hidden="true"></span>
+                            </div>
+                            <div class="choice-card-desc" id="speakGeminiDesc">Natural, easy-to-read translations</div>
                         </button>
                         <button class="choice-card seg-btn" type="button" data-val="self_hosted" id="speakAsrSelfHostedBtn">
                             <div class="choice-card-top">
@@ -348,23 +286,16 @@
                                 <span class="choice-check" aria-hidden="true"></span>
                             </div>
                             <div class="choice-card-desc" id="speakSelfHostedDesc">Qwen3-ASR + Hy-MT on this PC or a remote server</div>
-                            <div class="choice-card-pills" id="speakSelfHostedPills"></div>
                         </button>
                     </div>
 
-                    <div class="self-hosted-sub" id="speakSelfHostedSub" hidden>
-                        <div class="deploy-location-bar">
-                            <span class="compact-label" id="speakDeployLocationLabel">Deployment location</span>
-                            <div class="seg-group" id="speakDeployLocationSeg">
-                                <button class="seg-btn active" type="button" data-val="local" id="speakDeployLocalBtn">This computer</button>
-                                <button class="seg-btn" type="button" data-val="remote" id="speakDeployRemoteBtn">Remote inference server</button>
-                            </div>
-                        </div>
-                        <div class="deploy-detail-strip" id="speakDeployDetailStrip">
-                            <div class="deploy-detail-left" id="speakDeployDetailLeft"></div>
-                            <button class="btn btn-secondary btn-xs" type="button" id="speakDeployActionBtn">Manage local models</button>
-                        </div>
+                    <div class="status-pill-row" id="speakQwenPills" hidden></div>
+                    <div class="status-pill-row" id="speakSelfHostedPills" hidden></div>
+                    <div class="compact-field engine-subfields" id="speakGeminiKeyRow" hidden>
+                        <label class="compact-label" id="speakGeminiKeyLabel" for="speakGeminiKey">API Key</label>
+                        <input class="text-input text-input-full" type="password" id="speakGeminiKey" autocomplete="off" spellcheck="false">
                     </div>
+                    <p id="speakGeminiHint" class="field-hint" hidden></p>
                 </div>
 
                 <!-- Visual Translation Flow Card (Smart Target fused directly into language pickers) -->
@@ -382,7 +313,11 @@
                             <span class="compact-label" id="speakSourceLangLabel">Spoken language</span>
                             <div class="lang-picker-host lang-picker-full" id="speakSourceLangHost"></div>
                         </div>
-                        <div class="lang-flow-arrow speak-translate-only" aria-hidden="true">→</div>
+                        <div class="lang-flow-arrow speak-translate-only" aria-hidden="true">
+                            <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                                <path d="M3 12h17m-6-6 6 6-6 6"/>
+                            </svg>
+                        </div>
                         <div class="compact-field speak-translate-only">
                             <span class="compact-label" id="speakTargetLangLabel">Target language</span>
                             <div class="lang-picker-host lang-picker-full" id="speakTargetLangHost"></div>
@@ -441,7 +376,7 @@
                 <details class="more-details" id="speakMoreDetails">
                     <summary class="more-summary" id="speakMoreSummary">More settings</summary>
                     <div class="card more-card">
-                        <div class="slider-grid">
+                        <div class="slider-grid qwen-only">
                             <div class="slider-card">
                                 <div class="slider-card-top">
                                     <span class="compact-label" id="speakVadSilenceLabel">Pause before finalizing</span>
@@ -465,7 +400,7 @@
                             </div>
                         </div>
 
-                        <div class="compact-field speak-translate-only">
+                        <div class="compact-field speak-translate-only qwen-only">
                             <span class="compact-label" id="speakFormalityLabel">Translation tone</span>
                             <div class="seg-group seg-group-full" id="speakFormalitySeg">
                                 <button class="seg-btn" type="button" data-val="low" id="speakFormalityLowBtn">Casual</button>
@@ -474,7 +409,7 @@
                             </div>
                         </div>
 
-                        <div class="tile-grid">
+                        <div class="tile-grid qwen-only">
                             <label class="toggle-tile" for="speakVadEnabledToggle">
                                 <span class="tile-text">
                                     <span class="tile-label" id="speakVadEnabledLabel">Voice activity detection (VAD)</span>
@@ -631,6 +566,99 @@
             </section>
 
             <!-- ===================== 4. ACCOUNT (账户) ===================== -->
+            <section class="settings-page" data-page="models" id="pageModels">
+                <header class="page-header">
+                    <div class="page-title-group">
+                        <span class="page-title-badge"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><path d="M7 6.5h.01M7 17.5h.01"/></svg></span>
+                        <h1 id="modelsPageTitle">Self-hosted models</h1>
+                    </div>
+                </header>
+                <section class="card" id="localInferenceSection">
+                    <div class="form-field">
+                        <span id="localInferenceBackendLabel">Run location</span>
+                        <div id="localInferenceBackend"></div>
+                    </div>
+                    <div id="localRemoteControls" hidden>
+                        <label class="form-field" for="localRemoteServerUrl">
+                            <span id="localRemoteServerUrlLabel">Remote server address</span>
+                            <input id="localRemoteServerUrl" type="url" inputmode="url" spellcheck="false"
+                                   value="ws://127.0.0.1:18775">
+                        </label>
+                        <label class="form-field" for="localRemoteTimeoutSeconds">
+                            <span id="localRemoteTimeoutLabel">Connection timeout (seconds)</span>
+                            <input id="localRemoteTimeoutSeconds" type="number" min="1" max="600" step="1" placeholder="10">
+                        </label>
+                        <div class="local-model-header">
+                            <span class="local-model-status" id="localRemoteStatus">Not tested</span>
+                            <button class="secondary-button" id="localRemoteProbeButton" type="button">Test connection</button>
+                        </div>
+                    </div>
+                    <div id="localNativeControls">
+                        <div class="local-model-card local-models-summary-card">
+                            <div class="local-model-summary-row">
+                                <div class="local-model-summary-text">
+                                    <span class="local-model-summary-role" id="localAsrLabel">Speech recognition</span>
+                                    <strong id="localAsrName">Qwen3-ASR 1.7B</strong>
+                                </div>
+                                <span class="local-model-status" id="localAsrStatus">Checking…</span>
+                            </div>
+                            <div class="local-model-summary-row">
+                                <div class="local-model-summary-text">
+                                    <span class="local-model-summary-role" id="localTranslationLabel">Local translation</span>
+                                    <strong id="localTranslationName">Hy-MT3 1.8B (StreamRevise)</strong>
+                                </div>
+                                <span class="local-model-status" id="localTranslationStatus">Checking…</span>
+                            </div>
+                            <button class="secondary-button local-manage-models-button" id="localManageModelsButton" type="button">Manage local models</button>
+                        </div>
+                        <div class="form-field">
+                            <span id="localAsrDeviceLabel">Qwen decoder device</span>
+                            <div id="localAsrDevice"></div>
+                        </div>
+                        <div class="form-field">
+                            <span id="localEncoderDeviceLabel">Qwen audio encoder device</span>
+                            <div id="localEncoderDevice"></div>
+                        </div>
+                        <div class="form-field">
+                            <span id="localTranslationDeviceLabel">Translation model device</span>
+                            <div id="localTranslationDevice"></div>
+                        </div>
+                    </div>
+                    <label class="form-field range-field" for="localVadSilenceDuration">
+                        <span class="range-field-header">
+                            <span id="localVadSilenceLabel">Pause before a sentence ends</span>
+                            <output id="localVadSilenceValue" for="localVadSilenceDuration">0.8 s</output>
+                        </span>
+                        <span class="range-track" style="--default-frac: 0.25">
+                            <input id="localVadSilenceDuration" type="range" min="0.4" max="2" step="0.1" value="0.8" data-default="0.8">
+                            <span class="range-default-mark" id="localVadSilenceDefaultMark" aria-hidden="true"></span>
+                        </span>
+                    </label>
+                    <label class="form-field range-field" for="localMaxUpdateInterval">
+                        <span class="range-field-header">
+                            <span id="localMaxUpdateIntervalLabel">Subtitle refresh during nonstop speech</span>
+                            <output id="localMaxUpdateIntervalValue" for="localMaxUpdateInterval">4.0 s</output>
+                        </span>
+                        <span class="range-track" style="--default-frac: 0.428571">
+                            <input id="localMaxUpdateInterval" type="range" min="1" max="8" step="0.5" value="4" data-default="4">
+                            <span class="range-default-mark" id="localMaxUpdateIntervalDefaultMark" aria-hidden="true"></span>
+                        </span>
+                    </label>
+                </section>
+            </section>
+
+            <section class="settings-page" data-page="packs" id="pagePacks">
+                <header class="page-header">
+                    <div class="page-title-group">
+                        <span class="page-title-badge"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/><path d="M14 6.5h7M17.5 3v7"/></svg></span>
+                        <h1 id="packsPageTitle">Feature packs</h1>
+                    </div>
+                </header>
+                <div class="card">
+                    <div class="tile-grid" id="aboutPacksList"></div>
+                </div>
+            </section>
+
             <section class="settings-page" data-page="account" id="pageAccount">
                 <header class="page-header">
                     <div class="page-title-group">
@@ -664,15 +692,21 @@
 
                 <div class="card" id="accountHostedCard" hidden>
                     <div class="card-title" id="accountHostedTitle">Account</div>
-                    <p class="field-hint" id="accountServerHint"></p>
-                    <p class="field-hint" id="accountIdentityHint"></p>
-                    <p class="field-hint" id="accountBalanceHint"></p>
-                    <div id="accountFreePools"></div>
-                    <div id="accountSubscriptionPools"></div>
-                    <div id="accountLlmSubscriptionPools"></div>
-                    <p class="field-hint" id="purchaseCreditsHint" hidden>
-                        <a id="purchaseCreditsLink" target="_blank" rel="noopener noreferrer"></a>
-                    </p>
+                    <div class="account-summary">
+                        <div class="account-identity">
+                            <p id="accountIdentityHint"></p>
+                            <p class="field-hint" id="accountServerHint"></p>
+                        </div>
+                        <div class="account-usage">
+                            <p class="field-hint" id="accountBalanceHint"></p>
+                            <div id="accountFreePools"></div>
+                            <div id="accountSubscriptionPools"></div>
+                            <div id="accountLlmSubscriptionPools"></div>
+                            <p class="field-hint" id="purchaseCreditsHint" hidden>
+                                <a id="purchaseCreditsLink" target="_blank" rel="noopener noreferrer"></a>
+                            </p>
+                        </div>
+                    </div>
                     <div class="compact-field" id="accountRedeemRow">
                         <label class="compact-label" id="accountRedeemLabel" for="redeemInput">Redeem code</label>
                         <div class="settings-inline-actions">
@@ -682,7 +716,7 @@
                         </div>
                         <p class="field-hint" id="firstRedeemBonusHint" hidden></p>
                     </div>
-                    <div class="settings-inline-actions">
+                    <div class="account-actions">
                         <button class="btn btn-secondary btn-sm" id="copyInviteButton" type="button">Copy invite link</button>
                         <button class="btn btn-secondary btn-sm" id="openUserWebButton" type="button">Open user web</button>
                         <button class="btn btn-secondary btn-sm" id="reLoginButton" type="button">Re-verify</button>
@@ -712,11 +746,6 @@
                         </div>
                     </div>
                 </header>
-
-                <div class="card">
-                    <div class="card-title" id="aboutPacksCardTitle">Feature packs</div>
-                    <div class="tile-grid" id="aboutPacksList"></div>
-                </div>
 
                 <div class="card">
                     <div class="card-title" id="aboutInfoCardTitle">Application</div>

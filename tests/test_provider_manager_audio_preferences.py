@@ -267,3 +267,24 @@ async def test_restoring_soniox_can_stay_paused(monkeypatch):
     assert manager.web_server.session.started is False
     assert manager.web_server.session.is_paused is True
     manager._sync_ipc.assert_awaited_once_with(False)
+
+
+@pytest.mark.asyncio
+async def test_listen_off_survives_seed_and_hot_switch_without_key_or_stream(monkeypatch):
+    config = _get_real_config()
+    monkeypatch_module(monkeypatch, "realtime_subtitle.core.config", config)
+    monkeypatch.setattr(config, "RELAY_AVAILABLE", False)
+    manager = ProviderManager(MagicMock(), MagicMock(), MagicMock(), AsyncMock())
+    manager.loop = asyncio.get_running_loop()
+    manager.provider = "soniox"
+    manager.web_server = SimpleNamespace(session=None, listen_enabled=False)
+    manager._sync_ipc = AsyncMock()
+    key = MagicMock(side_effect=AssertionError("must not fetch a key"))
+    monkeypatch.setattr(manager, "_provider_modules", lambda _: (SimpleNamespace(), FakeSession, key))
+    for action in (manager.seed_start, lambda: manager.apply_provider("gemini")):
+        result = await action()
+        assert result["started"] is False
+        assert manager.web_server.session.is_paused
+        assert not manager.web_server.session.started
+        manager._sync_ipc.assert_awaited_with(False)
+    key.assert_not_called()

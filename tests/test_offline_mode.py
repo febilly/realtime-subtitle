@@ -17,6 +17,9 @@ def server(monkeypatch):
         monkeypatch.setattr(module, "web", SimpleNamespace(json_response=lambda data, status=200: (data, status)))
         monkeypatch.setattr(config, "set_local_inference_config", Mock())
         instance = module.WebServer.__new__(module.WebServer)
+        instance.listen_enabled = True
+        instance._global_paused = False
+        instance.speak_session = None
         instance.provider_manager = SimpleNamespace(
             provider="local", mode="direct", relay_token="saved-token", boot_id="boot",
             setup_required=False, translation_mode="none", ui_translation_mode="accurate",
@@ -61,12 +64,16 @@ def test_simulated_hosted_outage_prevents_relay_ticket_requests(server, monkeypa
 def test_offline_setup_uses_downloaded_models_without_hosted_access(server, monkeypatch, translation, expected):
     instance, module = server
     monkeypatch.setattr("realtime_subtitle.local_inference.model_manager.get_all_local_models_status", lambda: models(translation=translation))
+    instance.speak_session = SimpleNamespace(
+        config=SimpleNamespace(enabled=True, asr_provider="gemini"), toggle=AsyncMock(),
+    )
     request = SimpleNamespace(remote="127.0.0.1", json=AsyncMock(return_value={
         "provider": "local", "offline_mode": True, "mode": "relay",
         "local_config": {"backend": "remote"},
     }))
     _, status = asyncio.run(instance.setup_handler(request))
     assert status == 200 and instance.offline_mode
+    instance.speak_session.toggle.assert_awaited_once_with(False)
     assert instance.provider_manager.ui_translation_mode == expected
     assert instance.provider_manager.translation_mode == "one_way"
     assert instance.provider_manager.apply_provider.call_args.kwargs["mode"] == "direct"
@@ -185,6 +192,8 @@ def test_ui_config_reports_cached_models_and_skips_hosted_calls_offline(server, 
     instance.provider_manager.target_lang_2 = "zh"
     data, status = asyncio.run(instance.ui_config_handler(SimpleNamespace()))
     assert status == 200 and data["offline_mode"] is offline
+    assert set(data["provider_languages"]) == {"soniox", "gemini", "local"}
+    assert data["provider_languages"][data["provider"]] == data["languages"]
     assert data["offline_models"] == {"asr": True, "translation": False}
     if offline:
         instance._server_request.assert_not_called()

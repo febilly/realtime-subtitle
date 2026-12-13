@@ -4100,6 +4100,19 @@ body.dark-theme .popover-sticky-footer {
 
 .popover-sticky-footer .lang-popover-actions {
     margin-top: 0;
+    gap: 6px;
+}
+
+@media (max-width: 420px) {
+    .popover-sticky-footer .lang-popover-actions > button {
+        flex: 1 1 auto;
+        min-width: 0;
+        padding-inline: 6px;
+        font-size: 13px;
+        line-height: 1.25;
+        white-space: normal;
+        overflow-wrap: anywhere;
+    }
 }
 
 .popover-more-button {

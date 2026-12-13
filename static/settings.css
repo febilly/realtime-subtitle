@@ -77,7 +77,10 @@ html, body {
 }
 
 /* ── Left sidebar navigation ── */
+.settings-shell [hidden] { display: none !important; }
+
 .settings-nav {
+    overflow-y: auto;
     width: 196px;
     flex-shrink: 0;
     background: var(--sidebar-bg);
@@ -272,6 +275,7 @@ html, body {
 
 .card-header-bar {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
     gap: 10px;
@@ -370,52 +374,18 @@ html, body {
     line-height: 1.35;
 }
 
-.choice-card-pills {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 5px;
-    margin-top: auto;
-    padding-top: 4px;
-    min-height: 26px;
-    align-items: center;
+.deployment-tag {
+    flex: none;
+    border-radius: 6px;
+    font-size: 10.5px;
+    font-weight: 600;
+    padding: 3px 6px;
+    background: var(--border);
+    color: var(--muted);
 }
-
-.self-hosted-sub {
-    padding-top: 11px;
-    border-top: 1px solid var(--border);
-    display: flex;
-    flex-direction: column;
-    gap: 9px;
-}
-.self-hosted-sub[hidden] { display: none !important; }
-
-.deploy-location-bar {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-}
-
-.deploy-detail-strip {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-    min-height: 36px;
-    padding: 6px 10px;
-    border-radius: 9px;
-    background: var(--tile-bg);
-    border: 1px solid var(--border);
-}
-
-.deploy-detail-left {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 6px;
-    min-width: 0;
-    flex: 1;
-}
+.deployment-tag.active { background: var(--accent-soft); color: var(--accent); }
+.nav-item-text, .choice-card-title { overflow-wrap: anywhere; }
+.choice-card { min-width: 0; }
 
 .status-pill-row {
     display: flex;
@@ -434,6 +404,9 @@ html, body {
     transition: opacity 0.16s ease, filter 0.16s ease;
 }
 
+#listenCloudSubfields:has(#listenApiKeyRow[hidden]):has(#listenSonioxRegionRow[hidden]) #listenModelRow {
+    grid-column: 1 / -1;
+}
 .engine-subfields {
     padding-top: 10px;
     border-top: 1px solid var(--border);
@@ -482,18 +455,11 @@ html, body {
 }
 
 .lang-flow-arrow {
-    margin-top: 25px;
-    width: 26px;
-    height: 26px;
-    border-radius: 50%;
-    background: var(--accent-soft);
+    display: grid;
+    place-items: center;
+    height: 38px;
+    margin-top: 18px;
     color: var(--accent);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    font-weight: 700;
-    font-size: 13px;
-    flex-shrink: 0;
 }
 
 .lang-secondary-row {
@@ -529,6 +495,12 @@ html, body {
 }
 
 .toggle-tile[hidden] { display: none !important; }
+
+.toggle-tile:has(.switch-input:disabled) {
+    opacity: .52;
+    cursor: not-allowed;
+    pointer-events: none;
+}
 
 .toggle-tile:hover {
     border-color: rgba(129, 140, 248, 0.34);
@@ -787,6 +759,7 @@ html, body {
 
 .slider-card-top {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
     gap: 4px;
@@ -860,7 +833,8 @@ input[type="range"] {
     padding: 5px 11px;
     border-radius: 6px;
     cursor: pointer;
-    white-space: nowrap;
+    white-space: normal;
+    overflow-wrap: anywhere;
     transition: background 0.14s ease, color 0.14s ease;
 }
 
@@ -990,6 +964,40 @@ input[type="range"] {
     color: var(--accent);
     border: 1px solid var(--accent-border);
 }
+
+#accountHostedCard { gap: 15px; }
+.account-summary, .account-actions {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+}
+.account-summary > div {
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    gap: 6px;
+    padding: 14px;
+    border-radius: 10px;
+    background: var(--tile-bg);
+    border: 1px solid var(--border);
+    overflow-wrap: anywhere;
+}
+.account-summary p { margin: 0; }
+#accountIdentityHint, #accountBalanceHint { color: var(--text); font-weight: 600; font-size: 13px; }
+.account-usage > div:empty { display: none; }
+.account-summary:has(.account-usage[hidden]) { grid-template-columns: 1fr; }
+#accountRedeemRow .settings-inline-actions { margin: 0; flex-wrap: nowrap; }
+#redeemInput { flex: 1; min-width: 0; }
+.account-actions { grid-template-columns: repeat(auto-fit, minmax(112px, 1fr)); }
+.account-actions .btn { white-space: normal; height: auto; min-height: 34px; }
+#localInferenceSection .form-field { color: var(--muted); gap: 6px; margin: 0; }
+#localRemoteControls, #localNativeControls { display: grid; gap: 12px; }
+#localInferenceSection .form-field input:not([type="range"]) {
+    background: var(--input-bg);
+    border-color: var(--border);
+    color: var(--text);
+}
+#localInferenceSection .local-model-header { align-items: center; }
 
 .env-diag-grid {
     display: grid;
@@ -1185,6 +1193,12 @@ input[type="range"] {
     margin: 5px 4px;
 }
 
+.custom-select-menu button.custom-select-option { color: var(--text); }
+.custom-select-menu button.custom-select-option.selected {
+    color: var(--text);
+    background: var(--accent-soft);
+}
+
 .custom-select-option {
     display: flex;
     align-items: center;
@@ -1342,3 +1356,27 @@ input[type="range"] {
 
 body.has-unsaved-bar .settings-shell { height: calc(100vh - 54px); }
 body.has-unsaved-bar .settings-toast { bottom: 70px; }
+
+/* Keep paired settings full-width when the VRChat pack is off. */
+.overlay-cards-grid:has(#outputVrRow[hidden]),
+.tile-grid:has(#listenOscRow[hidden]) {
+    grid-template-columns: minmax(0, 1fr);
+}
+
+.tile-text, .overlay-card-head, .compact-label, .choice-card-desc {
+    overflow-wrap: anywhere;
+}
+
+.slider-card input[type="range"] { margin-top: auto; }
+.slider-card:has(input:disabled),
+.choice-card:disabled:not(.active) { opacity: 0.55; }
+.choice-card:disabled { cursor: not-allowed; }
+
+@media (max-width: 760px) {
+    .settings-nav { width: 172px; padding-inline: 7px; }
+    .nav-item { gap: 7px; padding: 8px; overflow-wrap: anywhere; }
+    .settings-content { padding: 16px 14px 24px; }
+    .card { padding: 12px; }
+    .overlay-cards-grid { grid-template-columns: minmax(0, 1fr); }
+    .seg-group .seg-btn { padding-inline: 7px; }
+}

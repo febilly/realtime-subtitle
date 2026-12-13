@@ -38,6 +38,7 @@ function setup(overrides = {}) {
     });
     return {
         dom,
+        catalog,
         state,
         controller,
         restartRecognition,
@@ -135,6 +136,15 @@ describe('LanguageUI', () => {
         expect(page.controller.show()).toBe(true);
         page.controller.destroy();
     });
+    it('seeds en/zh/ja/ko across Chinese script variants and respects saved choices', () => {
+        const { dom, controller, catalog } = setup();
+        catalog.setCodes(['ko', 'ja', 'zh-hans', 'en', 'fr']);
+        expect(controller.getFavoriteLanguages()).toEqual(['en', 'zh', 'ja', 'ko']);
+        dom.window.localStorage.setItem('favoriteLanguages', JSON.stringify(['fr', 'zh-hans']));
+        expect(controller.getFavoriteLanguages()).toEqual(['fr', 'zh']);
+        dom.window.close();
+    });
+
     it('coerces supported language codes and seeds favorites', () => {
         const { dom, controller } = setup();
         expect(controller.coerceSupportedLanguageCode('JA', 'en')).toBe('ja');
@@ -150,6 +160,23 @@ describe('LanguageUI', () => {
         expect(controller.getFavoriteLanguages()).toEqual(['en', 'zh', 'ja']);
         expect(warning).toHaveBeenCalledOnce();
         warning.mockRestore();
+        dom.window.close();
+    });
+
+    it('keeps menu scrolling separate from scrolling the enclosing settings page', () => {
+        const { dom, controller } = setup();
+        const picker = controller.buildPicker('en');
+        const parent = dom.window.document.createElement('div');
+        parent.appendChild(picker);
+        dom.window.document.body.appendChild(parent);
+        const trigger = picker.querySelector('button');
+        trigger.click();
+        const menu = dom.window.document.querySelector('.custom-select-menu');
+        menu.dispatchEvent(new dom.window.Event('scroll'));
+        expect(menu.hidden).toBe(false);
+        parent.dispatchEvent(new dom.window.Event('scroll'));
+        expect(menu.hidden).toBe(true);
+        expect(trigger.getAttribute('aria-expanded')).toBe('false');
         dom.window.close();
     });
 

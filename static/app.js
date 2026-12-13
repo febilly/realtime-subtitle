@@ -802,8 +802,7 @@ function isVrchatPackOn() {
 }
 
 function isBothSwitchesOff() {
-    if (!isVrchatPackOn()) return false;
-    const speakOn = !!(speakUi && speakUi.getConfig().enabled);
+    const speakOn = !!(isVrchatPackOn() && speakUi && speakUi.getConfig().enabled);
     return !listenEnabled && !speakOn;
 }
 
@@ -815,9 +814,7 @@ function syncSwitchIndicators() {
     if (pauseButton) {
         pauseButton.disabled = bothOff || lockManualControls;
         pauseButton.classList.toggle('is-disabled', bothOff);
-        if (bothOff) {
-            pauseButton.title = t('pause_disabled_both_off');
-        }
+        pauseButton.title = bothOff ? t('pause_disabled_both_off') : t(isPaused ? 'resume' : 'pause');
     }
     if (subtitleSession.buildRenderTokens().length === 0) {
         subtitleRuntimeController.render();
@@ -826,18 +823,15 @@ function syncSwitchIndicators() {
 
 async function setListenEnabled(enabled) {
     const next = !!enabled;
-    try {
-        const resp = await fetch('/listen/enabled', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ enabled: next }),
-        });
-        const data = await resp.json().catch(() => ({}));
-        if (resp.ok) {
-            listenEnabled = typeof data.enabled === 'boolean' ? data.enabled : next;
-            localStorage.setItem('listenEnabled', listenEnabled ? 'true' : 'false');
-        }
-    } catch (_) {}
+    const resp = await fetch('/listen/enabled', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: next }),
+    });
+    const data = await resp.json();
+    if (!resp.ok || data.enabled !== next) throw new Error(data.message || t('audio_apply_failed'));
+    listenEnabled = next;
+    localStorage.setItem('listenEnabled', String(next));
     syncSwitchIndicators();
     return listenEnabled;
 }
@@ -920,6 +914,8 @@ const audioSourceUi = AudioSourceUI.create({
 
 const speakUi = (typeof SpeakUI !== 'undefined' && speakButton)
     ? SpeakUI.create({
+        isOffline: () => offlineMode,
+        isHosted: () => settingsPorts.getConnectionMode() === 'relay',
         document,
         window,
         fetch,
@@ -1622,6 +1618,7 @@ function handleMessageFrame(data) {
     }
     if (data && data.type === 'listen_enabled' && typeof data.enabled === 'boolean') {
         listenEnabled = data.enabled;
+        if (typeof data.paused === 'boolean') isPaused = data.paused;
         audioSourceUi.refreshView();
         syncSwitchIndicators();
         return;

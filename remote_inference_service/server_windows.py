@@ -53,7 +53,7 @@ from protocol import (  # noqa: E402
     stop_sequences_for,
     warmup_prompt,
 )
-from stream_session import check_stream_dependencies, handle_subtitle_stream  # noqa: E402
+from stream_session import check_stream_dependencies, handle_subtitle_stream, handle_text_translation  # noqa: E402
 from winutils import check_dependencies, get_local_ips  # noqa: E402
 
 
@@ -587,6 +587,7 @@ async def main() -> None:
                 current_status = _model_status(models_root, args.llama_url, translation_model=model_kind)
                 await websocket.send(json.dumps({
                     "type": "health_ok",
+                    "text_translation": True,
                     "protocol_version": PROTOCOL_VERSION,
                     "service": STREAM_SERVICE,
                     "audio_encoding": REQUIRED_AUDIO_ENCODING,
@@ -598,6 +599,9 @@ async def main() -> None:
                 return
             if message.get("type") != "init":
                 await websocket.send(json.dumps({"type": "error", "code": "init_required"}))
+                return
+            if message.get("service") == "text_translation":
+                await handle_text_translation(websocket, message, hymt, _translate, args.history_limit)
                 return
             await handle_subtitle_stream(
                 websocket,

@@ -343,9 +343,10 @@
             const stickyFooter = node('div', 'popover-sticky-footer');
 
             let listenMasterToggle = null;
-            if (isListenMode) {
+            if (isListenMode || typeof options.onToggleListen === 'function') {
+                const title = t(isListenMode ? 'listen_popover_title' : 'audio_capture_title');
                 const header = node('div', 'popover-header-row');
-                header.appendChild(node('h2', 'lang-popover-title', t('listen_popover_title')));
+                header.appendChild(node('h2', 'lang-popover-title', title));
                 if (typeof options.onToggleListen === 'function') {
                     listenMasterToggle = ui.buildToggleSwitch({
                         value: String(listenActiveDraft),
@@ -355,7 +356,7 @@
                         },
                     });
                     listenMasterToggle.id = 'listenMasterToggle';
-                    listenMasterToggle.setAttribute('aria-label', t('listen_popover_title'));
+                    listenMasterToggle.setAttribute('aria-label', title);
                     header.appendChild(listenMasterToggle);
                 }
                 panel.appendChild(header);
@@ -538,6 +539,7 @@
             panel.appendChild(stickyFooter);
 
             view = {
+                isListenMode,
                 listenMasterToggle,
                 desktopToggle: desktopSection.toggle,
                 desktopContent: desktopSection.content,
@@ -606,11 +608,13 @@
 
         async function applyDraft() {
             if (busy || !draft || locked()) return false;
-            if (!draft.desktop_enabled && !draft.microphone_enabled) {
+            const validSource = draft.microphone_enabled || draft.desktop_enabled;
+            const missingWindow = draft.desktop_enabled && draft.desktop_mode === 'window' && !draft.window;
+            if (listenActiveDraft && !validSource) {
                 error('audio_source_required');
                 return false;
             }
-            if ((!listenOnly() || listenActiveDraft) && draft.desktop_enabled && draft.desktop_mode === 'window' && !draft.window) {
+            if (listenActiveDraft && missingWindow) {
                 error('audio_window_required');
                 return false;
             }
@@ -622,8 +626,14 @@
             stateRequest += 1;
             syncControlsEnabled(true);
             try {
+                // On Apply, stop first so a device or language change cannot
+                // restart the old input. Enabling waits until those changes finish.
+                if (options.onToggleListen && !listenActiveDraft && listenActiveInitial) {
+                    await options.onToggleListen(false);
+                    listenActiveInitial = false;
+                }
                 const audioChanged = !settings || JSON.stringify(draft) !== JSON.stringify(settings);
-                if (!listenOnly() || listenActiveDraft || audioChanged) {
+                if (listenActiveDraft || (audioChanged && validSource && !missingWindow)) {
                     accept(await request('/audio-source', {
                         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ settings: draft }),
                     }));
@@ -663,6 +673,7 @@
 
         function refreshView() {
             if (!panel) return;
+            if (view && view.isListenMode !== listenOnly()) return hide();
             render();
             position();
         }

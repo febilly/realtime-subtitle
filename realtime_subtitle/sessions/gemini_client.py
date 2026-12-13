@@ -137,7 +137,7 @@ def get_setup_message(translation: str, translation_target_lang: str | None = No
 
         if effective_target is not None:
             canonical = canonicalize_language_code(effective_target)
-            if not is_supported_language_code(canonical):
+            if not is_supported_language_code(canonical, "gemini"):
                 raise ValueError(f"Unsupported translation target language: {effective_target}")
             target_lang = canonical
     else:
@@ -258,6 +258,7 @@ def connect_live(
     translation_target_lang: str | None = None,
     sample_rate: int = 16000,
     run_id: str | None = None,
+    *, hosted: bool | None = None,
 ) -> GeminiLiveStream:
     """连接Gemini Live API并完成setup握手，返回可用的流包装对象。
 
@@ -269,7 +270,8 @@ def connect_live(
     # Hosted mode: connect through the subtitle-server relay. The server mints a
     # short-lived backend ticket URL and injects its own upstream key.
     import realtime_subtitle.core.config as _config
-    hosted = bool(_config.RELAY_MODE)
+    if hosted is None:
+        hosted = bool(_config.RELAY_MODE)
     relay_session_id = None
     if hosted:
         # Mirror the model the setup frame carries (models/<GEMINI_MODEL>) so the

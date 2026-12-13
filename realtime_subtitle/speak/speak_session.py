@@ -1,26 +1,16 @@
 """Independent microphone ("Speak") recognition, translation, and OSC session.
 
-Completely decoupled from Listen's ProviderManager and global relay state:
-- Owns its own microphone AudioStreamer, ASR client (Qwen-Audio-3.1 WS or
-  shared-weight LocalQwenRecognizer), translator (DeepSeek streaming or
-  shared-weight HyMT2API), VRChat MuteSelf listener, and error reporting.
-- Always sends finalized (and optional partial) spoken output to VRChat chatbox
-  via ``osc_manager`` using ``own=True`` so it merges seamlessly with Listen's
-  optional OSC subtitles using the existing ``>…<`` history mechanism.
-- Broadcasts dedicated WebSocket events (``speak_status``, ``speak_update``,
-  ``speak_error``, ``speak_config``) consumed by the main window Speak bar,
-  optional inline timeline, settings window, and separate "Me" desktop/VR
-  overlays.
+Owns its microphone, recognizer, translation context and VRChat mute state.
+Listen can share model weights and credentials, never the audio or connection.
 """
 from __future__ import annotations
 
 import asyncio
 import logging
-import math
-import threading
 import time
 import uuid
 from collections import deque
+from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -32,6 +22,10 @@ from .qwen_asr_client import QwenAudio3WsClient, QwenEndpointInfo
 from .translator import (
     DeepSeekStreamingTranslator,
     LocalSpeakTranslator,
+    RemoteSpeakTranslator,
+    SpeakTranslationResult,
+    draft_source_tokens,
+    streaming_segment,
     SmartLanguageSelector,
     SpeakTranslator,
     detect_simple_language,
@@ -39,6 +33,20 @@ from .translator import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class _Draft:
+    source: str
+    targets: tuple
+    translations: tuple[str, str]
+
+
+def _join_fragment(previous: str, current: str) -> str:
+    if not previous or not current:
+        return previous or current
+    separator = "" if previous[-1] in "。！？，、；：…）］】》」』" else " "
+    return previous + separator + current
 
 
 class _MicMeterAndGateSink:
@@ -53,6 +61,7 @@ class _MicMeterAndGateSink:
         vad_threshold: float = 0.50,
         tail_protection_ms: int = 200,
         pre_roll_ms: int = 400,
+        final_silence_s: float = 0.5,
         sample_rate: int = 16000,
     ) -> None:
         self._downstream_send = downstream_send
@@ -60,6 +69,7 @@ class _MicMeterAndGateSink:
         self._vad_gate_enabled = bool(vad_gate_enabled)
         self._vad_threshold = float(vad_threshold)
         self._tail_s = max(0.0, float(tail_protection_ms) / 1000.0)
+        self._final_silence_s = final_silence_s
         self._sample_rate = sample_rate
         self._pre_roll_bytes = int(sample_rate * 2 * (pre_roll_ms / 1000.0))
         self._pre_roll: deque[bytes] = deque()
@@ -112,7 +122,7 @@ class _MicMeterAndGateSink:
             return
 
         if self._in_speech:
-            if now - self._last_voice_time <= max(0.6, self._tail_s):
+            if now - self._last_voice_time <= max(self._final_silence_s + 0.15, self._tail_s):
                 self._downstream_send(data)
                 return
             self._in_speech = False
@@ -131,6 +141,7 @@ class SpeakSession:
         broadcast_callback: Callable[[Dict[str, Any]], Any],
         *,
         osc_mgr=None,
+        gemini_key_resolver: Optional[Callable[[], str]] = None,
         endpoint_resolver: Optional[Callable[[str], QwenEndpointInfo]] = None,
         translator_factory: Optional[Callable[[str], SpeakTranslator]] = None,
         is_others_sending_osc: Optional[Callable[[], bool]] = None,
@@ -138,6 +149,10 @@ class SpeakSession:
         self._broadcast_callback = broadcast_callback
         self._osc_manager = osc_mgr if osc_mgr is not None else osc_manager
         self._endpoint_resolver = endpoint_resolver
+        self._gemini_key_resolver = gemini_key_resolver
+        self._gemini_transport = None
+        self._remote_bundled = False
+        self._remote_order = float("-inf")
         self._translator_factory = translator_factory
         self._is_others_sending_osc = is_others_sending_osc
 
@@ -163,17 +178,14 @@ class SpeakSession:
         self._secondary_translator: Optional[SpeakTranslator] = None
 
         self._current_utterance_id: Optional[str] = None
-        self._last_partial_source = ""
-        self._last_translated_source = ""
-        self._last_partial_translation = ""
-        self._last_partial_secondary = ""
-        self._last_partial_translate_time = 0.0
+        self._drafts = deque(maxlen=12)
         self._final_lock = asyncio.Lock()
         self._asr_revision = 0
-        self._translate_seq = 0
-        self._applied_seq = 0
-
+        self._preview_revision = 0
+        self._pending_segment = None
+        self._latest_source = ""
         self._context_pairs: deque[Tuple[str, str]] = deque(maxlen=8)
+        self._secondary_context = deque(maxlen=8)
         self._asr_context_lines: deque[Tuple[float, str]] = deque(maxlen=12)
         self._recent_utterances: deque[Dict[str, Any]] = deque(maxlen=50)
         self._smart_selector = SmartLanguageSelector(window_size=5, min_samples=2)
@@ -250,7 +262,18 @@ class SpeakSession:
     async def apply_config(self, patch: Dict[str, Any]) -> Dict[str, Any]:
         async with self._lifecycle_lock:
             was_enabled = self.config.enabled
-            needs_restart = self.config.apply_patch(patch)
+            previous = self.config.to_dict()
+            needs_restart = self.config.apply_patch(patch) or bool(patch.get("restart_stream"))
+            if any(previous[k] != getattr(self.config, k) for k in (
+                "target_language", "secondary_target_language", "mode", "fallback_language",
+                "smart_target_primary", "smart_target_secondary", "formality",
+            )):
+                self._session_generation += 1
+                self._reset_utterance()
+                self._context_pairs.clear()
+                self._secondary_context.clear()
+            if previous["follow_vrchat_mute"] != self.config.follow_vrchat_mute and self._running:
+                self._apply_vrchat_mute(self.config.follow_vrchat_mute and self._osc_manager.get_last_mute_value() is True)
 
             if self._audio_sink is not None:
                 self._audio_sink.update_vad(
@@ -288,16 +311,8 @@ class SpeakSession:
         """Temporarily pause/resume Speak audio input without changing config.enabled."""
         async with self._lifecycle_lock:
             self._paused = bool(paused)
-            effective_mute = self._paused or (self.config.follow_vrchat_mute and self._muted_by_vrchat)
-            if self._audio_sink is not None:
-                self._audio_sink.set_muted(effective_mute)
             if self._running:
-                if self._paused:
-                    self._state = "paused"
-                elif self.config.follow_vrchat_mute and self._muted_by_vrchat:
-                    self._state = "muted"
-                else:
-                    self._state = "listening"
+                self._apply_vrchat_mute(self.config.follow_vrchat_mute and self._muted_by_vrchat)
             await self._broadcast(self.get_status_payload())
             return self.get_full_state()
 
@@ -320,6 +335,18 @@ class SpeakSession:
         if self._translator_factory is not None:
             self._translator = self._translator_factory(wanted)
             self._secondary_translator = self._translator_factory(wanted)
+        elif wanted == "remote":
+            self._translator = RemoteSpeakTranslator()
+            self._secondary_translator = RemoteSpeakTranslator()
+        elif wanted == "gemini":
+            from realtime_subtitle.core import config
+            from realtime_subtitle.hosted.hosted_llm import HostedLlmTransport
+
+            # Gemini Live supplies the fixed primary translation itself. Only
+            # extra/dynamic targets need text translation on this same relay.
+            self._gemini_transport = HostedLlmTransport() if config.RELAY_MODE else None
+            self._translator = DeepSeekStreamingTranslator(hosted_transport=self._gemini_transport)
+            self._secondary_translator = DeepSeekStreamingTranslator(hosted_transport=self._gemini_transport)
         elif wanted == "local":
             self._translator = LocalSpeakTranslator()
             self._secondary_translator = LocalSpeakTranslator()
@@ -329,6 +356,9 @@ class SpeakSession:
         self._translator_backend = wanted
 
     async def _close_translators_locked(self) -> None:
+        if self._gemini_transport is not None:
+            self._gemini_transport.reset()
+            self._gemini_transport = None
         for attr in ("_translator", "_secondary_translator"):
             tr = getattr(self, attr, None)
             setattr(self, attr, None)
@@ -348,16 +378,32 @@ class SpeakSession:
         self._session_generation += 1
         self._error_code = ""
         self._error_message = ""
-        self._current_utterance_id = None
-        self._last_partial_source = ""
-        self._last_partial_translation = ""
-        self._last_partial_secondary = ""
+        self._reset_utterance()
+        self._remote_order = float("-inf")
+        self._remote_bundled = False
         self._state = "connecting"
 
         try:
             await self._ensure_translators_locked()
 
-            if self.config.asr_provider == "local":
+            if self.config.asr_provider == "gemini":
+                from .gemini_asr_client import GeminiMicClient
+
+                asr = GeminiMicClient(
+                    target=self.config.target_language if self.config.mode == "translate" else "",
+                    key_resolver=self._gemini_key_resolver,
+                    on_result=self._handle_asr_result,
+                    on_error=self._on_qwen_asr_error,
+                    on_state=self._on_asr_state_change,
+                    transport=self._gemini_transport,
+                )
+                if self._gemini_transport:
+                    self._gemini_transport.configure(self.loop, asr.send)
+                muted = self.config.follow_vrchat_mute and self._osc_manager.get_last_mute_value() is True
+                self._asr_client = asr
+                await asyncio.to_thread(asr.start, paused=self._paused or muted)
+                self._state = "listening"
+            elif self.config.asr_provider == "local":
                 from realtime_subtitle.local_inference.recognizer import LocalQwenRecognizer
 
                 # LocalQwenRecognizer acquires weights from shared_asr registry,
@@ -374,25 +420,44 @@ class SpeakSession:
                 self._state = "listening"
             elif self.config.asr_provider == "remote":
                 import realtime_subtitle.core.config as core_config
-                from realtime_subtitle.local_inference.remote_client import RemoteSubtitleStreamClient
+                from .remote_asr_client import RemoteMicClient
 
-                asr = RemoteSubtitleStreamClient(
+                c = self.config
+                self._remote_bundled = c.mode == "translate" and not (
+                    c.smart_target_primary or c.smart_target_secondary or c.secondary_target_language
+                )
+                if c.mode == "translate" and not self._remote_bundled:
+                    from realtime_subtitle.local_inference.remote_client import probe_remote_server
+                    status = await asyncio.to_thread(
+                        probe_remote_server, core_config.LOCAL_INFERENCE_SERVER_URL,
+                        timeout=core_config.LOCAL_INFERENCE_REMOTE_TIMEOUT_SECONDS,
+                    )
+                    if not status.get("text_translation"):
+                        raise RuntimeError(status.get("error") or
+                                           "Smart and dual outputs require a v2 server with text_translation")
+                translation = "two_way" if c.fallback_language and c.fallback_language != c.target_language else "one_way"
+                asr = RemoteMicClient(
                     core_config.LOCAL_INFERENCE_SERVER_URL,
                     init_config={
                         "segmentation_mode": "sentence",
                         "source_language": self.config.source_language or "auto",
                         "corpus_text": self.config.hotwords or "",
-                        "translation": "none",
-                        "translation_enabled": False,
-                        "machine_translation": False,
+                        "translation": translation if self._remote_bundled else "none",
+                        "translation_enabled": self._remote_bundled,
+                        "machine_translation": self._remote_bundled,
+                        "translation_target_lang": c.target_language,
+                        "target_lang_1": c.target_language,
+                        "target_lang_2": c.fallback_language or c.target_language,
                     },
+                    on_open=self._on_remote_open,
                     on_frame=self._on_remote_frame,
                     on_final=lambda row: self._on_remote_row(row, True),
                     on_error=self._on_local_asr_error,
                     timeout=core_config.LOCAL_INFERENCE_REMOTE_TIMEOUT_SECONDS,
                 )
-                await asyncio.to_thread(asr.start)
+                muted = self.config.follow_vrchat_mute and self._osc_manager.get_last_mute_value() is True
                 self._asr_client = asr
+                await asyncio.to_thread(asr.start, paused=self._paused or muted)
                 self._state = "listening"
             else:
                 asr = QwenAudio3WsClient(
@@ -412,6 +477,7 @@ class SpeakSession:
             sink = _MicMeterAndGateSink(
                 self._asr_client.send,
                 on_level=self._on_mic_level,
+                final_silence_s=self.config.vad_silence_duration,
                 vad_gate_enabled=self.config.vad_enabled and self.config.asr_provider == "qwen",
                 vad_threshold=self.config.vad_threshold,
                 tail_protection_ms=self.config.tail_protection_ms,
@@ -425,7 +491,6 @@ class SpeakSession:
                 chunk_size=1024,
                 microphone_device_id=self.config.microphone_device_id,
             )
-            streamer.start()
             self._audio_streamer = streamer
 
             if not self._mute_listener_registered:
@@ -434,12 +499,11 @@ class SpeakSession:
 
             # Apply current VRChat mute or global pause state immediately.
             current_mute = self._osc_manager.get_last_mute_value()
-            if self.config.follow_vrchat_mute and current_mute is True:
-                self._apply_vrchat_mute(True)
-            if self._paused:
-                if self._audio_sink is not None:
-                    self._audio_sink.set_muted(True)
-                self._state = "paused"
+            if self._paused or (self.config.follow_vrchat_mute and current_mute is True):
+                self._apply_vrchat_mute(self.config.follow_vrchat_mute and current_mute is True)
+            elif self.config.asr_provider in ("gemini", "remote"):
+                asr.resume()
+            streamer.start()
 
             self._running = True
             logger.info(
@@ -464,6 +528,9 @@ class SpeakSession:
     async def _stop_locked(self) -> None:
         self._session_generation += 1
         self._running = False
+        self._reset_utterance()
+        if self._audio_sink is not None:
+            self._audio_sink.set_muted(True)
         self._mic_level = 0.0
         self._muted_by_vrchat = False
 
@@ -494,11 +561,15 @@ class SpeakSession:
     def _on_vrchat_mute_changed(self, muted: bool) -> None:
         if not self._running or not self.config.follow_vrchat_mute:
             return
-        self._apply_vrchat_mute(bool(muted))
+        if self.loop and not self.loop.is_closed():
+            self.loop.call_soon_threadsafe(self._apply_vrchat_mute, bool(muted))
 
     def _apply_vrchat_mute(self, muted: bool) -> None:
         self._muted_by_vrchat = bool(muted)
         effective_mute = self._paused or self._muted_by_vrchat
+        if effective_mute:
+            self._session_generation += 1
+            self._reset_utterance()
         if self._audio_sink is not None:
             self._audio_sink.set_muted(effective_mute)
         asr = self._asr_client
@@ -560,6 +631,10 @@ class SpeakSession:
     def _on_local_asr_result(self, text: str, is_final: bool, raw: Optional[dict]) -> None:
         self._handle_asr_result(text, is_final, raw or {})
 
+    def _on_remote_open(self):
+        self._remote_order = float("-inf")
+        self._on_asr_state_change("listening")
+
     def _on_remote_frame(self, frame: dict) -> None:
         # Final rows arrive separately, including on a graceful stop.
         for row in frame.get("local_segments") or ():
@@ -567,16 +642,23 @@ class SpeakSession:
                 self._on_remote_row(row, False)
 
     def _on_remote_row(self, row: dict, final: bool) -> None:
-        self._on_local_asr_result(
-            row.get("source") or "", final, {"language": row.get("source_language")}
-        )
+        order = row.get("order")
+        if isinstance(order, (int, float)):
+            if not final and order < self._remote_order:
+                return
+            self._remote_order = max(self._remote_order, order)
+        raw = {"language": row.get("source_language")}
+        if self._remote_bundled:
+            raw.update(native_target=row.get("target_language") or self.config.target_language,
+                       native_translation=row.get("translation") or "")
+        self._on_local_asr_result(row.get("source") or "", final, raw)
 
     def _on_local_asr_error(self, error: Exception | str) -> None:
         self._on_qwen_asr_error("local_asr_error", str(error))
 
     def _handle_asr_result(self, text: str, is_final: bool, raw: Dict[str, Any]) -> None:
         cleaned = str(text or "").strip()
-        if not cleaned or not self._running:
+        if not cleaned or not self._running or self._paused or self._muted_by_vrchat:
             return
         loop = self.loop
         if loop is None or loop.is_closed():
@@ -589,200 +671,176 @@ class SpeakSession:
 
     # ── Translation + OSC + WebSocket publishing ──────────────────────
 
+    def _reset_utterance(self):
+        self._preview_revision += 1
+        self._pending_segment = None
+        self._latest_source = ""
+        self._current_utterance_id = None
+        self._drafts.clear()
+
+    def _matching_draft(self, source, targets):
+        tokens = draft_source_tokens(source)
+        best, longest = None, 0
+        for draft in self._drafts:
+            if draft.targets != targets:
+                continue
+            prefix = draft_source_tokens(draft.source)
+            if prefix and len(prefix) >= longest and tokens[:len(prefix)] == prefix:
+                best, longest = draft, len(prefix)
+        return best
+
+    def _active(self, generation):
+        return (generation == self._session_generation and self._running
+                and not self._paused and not self._muted_by_vrchat)
+
     async def _process_asr_result(self, text: str, final: bool, raw: dict, generation: int) -> None:
         from realtime_subtitle.text.sentence_segmentation import split_text_at_sentence_boundaries
 
-        if generation != self._session_generation or not self._running:
+        if not self._active(generation):
             return
         self._asr_revision += 1
         revision = self._asr_revision
         if not final:
-            # Only the newest draft waiting behind a final is still useful.
             if self._final_lock.locked():
                 async with self._final_lock:
                     if revision != self._asr_revision:
                         return
             await self._process_utterance(text, False, raw, generation)
             return
-        # A VAD or cloud final can contain several sentences. Translate them
-        # in order so a faster later sentence cannot overtake an earlier one.
+
+        # Invalidate even a running preview *before* waiting for this final.
+        self._preview_revision += 1
         async with self._final_lock:
-            for sentence in split_text_at_sentence_boundaries(text):
-                if sentence.strip():
-                    await self._process_utterance(sentence.strip(), True, raw, generation)
+            # Native translations are aligned to whole turns, never split a
+            # translated turn into N sources carrying the same translation.
+            sentences = [text] if "native_target" in raw else split_text_at_sentence_boundaries(text)
+            sentences = [s.strip() for s in sentences if s.strip()]
+            group = {} if len(sentences) > 1 else None
+            for index, sentence in enumerate(sentences):
+                await self._process_utterance(
+                    sentence, True, raw, generation, group=group, last=index == len(sentences) - 1,
+                )
 
-    async def _process_utterance(
-        self,
-        source_text: str,
-        is_final: bool,
-        raw: Dict[str, Any],
-        generation: int,
-    ) -> None:
-        if generation != self._session_generation or not self._running:
+    async def _process_utterance(self, source_text, is_final, raw, generation, *, group=None, last=True):
+        if not self._active(generation):
             return
-
-        if self._current_utterance_id is None:
+        if not self._current_utterance_id:
             self._current_utterance_id = f"spk-{uuid.uuid4().hex[:10]}"
-        utterance_id = self._current_utterance_id
-
+        uid = self._current_utterance_id
         self._last_speech_ts = time.time()
         self._state = "listening" if is_final else "speaking"
-
-        detected_lang = (
-            str(raw.get("language") or "").strip()
-            or (self.config.source_language if self.config.source_language != "auto" else "")
-            or detect_simple_language(source_text)
-        )
-
-        # Debounce rapid partial translations to avoid flooding the LLM / GPU.
-        now = time.monotonic()
-        if not is_final:
-            if source_text == self._last_partial_source:
-                return
-            if now - self._last_partial_translate_time < 0.35 and len(source_text) - len(self._last_partial_source) < 4:
-                # Signal typing in VRChat without prematurely pushing untranslated source.
-                if self.config.mode != "asr_only" and self.config.send_partial_to_chatbox:
-                    try:
-                        self._osc_manager.set_typing_sync(True)
-                    except Exception:
-                        pass
-                await self._emit_update(
-                    utterance_id=utterance_id,
-                    source=source_text,
-                    source_language=detected_lang,
-                    translation=self._last_partial_translation,
-                    translated_source=self._last_translated_source,
-                    target_language=self.config.target_language,
-                    secondary_translation=self._last_partial_secondary,
-                    secondary_target_language=self.config.secondary_target_language,
-                    is_final=False,
-                    expect_translation=self.config.mode != "asr_only",
-                    send_osc=False,
-                )
-                return
-            self._last_partial_translate_time = now
-
-        self._translate_seq += 1
-        seq = self._translate_seq
-
-        primary_target: Optional[str] = None
-        secondary_target: Optional[str] = None
-        translation_text = ""
-        secondary_text = ""
-        expect_translation = False
-
-        if self.config.mode != "asr_only" and self._translator is not None:
-            primary_target, secondary_target = resolve_effective_targets(
-                source_language=detected_lang,
-                target_language=self.config.target_language,
-                secondary_target_language=self.config.secondary_target_language,
-                fallback_language=self.config.fallback_language,
-                smart_primary=self.config.smart_target_primary,
-                smart_secondary=self.config.smart_target_secondary,
+        c = self.config
+        detected = str(raw.get("language") or "").strip()
+        if not detected or detected == "auto":
+            detected = c.source_language if c.source_language != "auto" else detect_simple_language(source_text)
+        targets = (None, None)
+        if c.mode != "asr_only" and self._translator is not None:
+            targets = resolve_effective_targets(
+                source_language=detected, target_language=c.target_language,
+                secondary_target_language=c.secondary_target_language, fallback_language=c.fallback_language,
+                smart_primary=c.smart_target_primary, smart_secondary=c.smart_target_secondary,
                 smart_selector=self._smart_selector,
             )
-            expect_translation = bool(primary_target)
+        primary, secondary = targets
+        native = raw.get("native_target")
+        native_text = raw.get("native_translation") or ""
+        self._latest_source = source_text
+        segment = source_text
+        if not is_final and primary:
+            # A source update is cheap. Translation is only triggered by a new
+            # stable clause, or by a provider returning its own translated row.
+            segment = streaming_segment(source_text)
+            if native is not None:
+                segment = source_text if (native == primary or self._remote_bundled) and native_text else ""
+            pending = (native_text if native is not None else segment, targets, detected) if segment else None
+            changed = self._pending_segment != pending
+            if changed:
+                self._preview_revision += 1
+                self._pending_segment = pending
+            revision = self._preview_revision
+            previous = self._matching_draft(source_text, targets)
+            if previous is None:
+                self._osc_manager.set_typing_sync(True)
+            await self._emit_update(
+                utterance_id=uid, source=source_text, source_language=detected,
+                translated_source=previous.source if previous else "",
+                translation=previous.translations[0] if previous else "",
+                secondary_translation=previous.translations[1] if previous else "",
+                target_language=primary, secondary_target_language=secondary or "",
+                is_final=False, expect_translation=True, send_osc=False,
+            )
+            if not changed or not segment:
+                return
+            if previous and previous.source == segment and native is None:
+                return
+            if native is None:
+                await asyncio.sleep(0.020)
+            if revision != self._preview_revision or not self._active(generation):
+                return
+        else:
+            self._preview_revision += 1
+            revision = self._preview_revision
+            self._pending_segment = None
 
-            # While translating a partial utterance with no translation yet, show typing indicator.
-            if expect_translation and not is_final and not self._last_partial_translation:
-                try:
-                    self._osc_manager.set_typing_sync(True)
-                except Exception:
-                    pass
+        draft = self._matching_draft(segment, targets)
 
-            tasks = []
-            if primary_target:
-                tasks.append(
-                    self._translator.translate(
-                        source_text,
-                        source_language=detected_lang,
-                        target_language=primary_target,
-                        is_partial=not is_final,
-                        previous_source=self._last_partial_source or None,
-                        previous_translation=self._last_partial_translation or None,
-                        context_pairs=list(self._context_pairs),
-                        formality=self.config.formality,
-                    )
-                )
-            if secondary_target and self._secondary_translator is not None:
-                tasks.append(
-                    self._secondary_translator.translate(
-                        source_text,
-                        source_language=detected_lang,
-                        target_language=secondary_target,
-                        is_partial=not is_final,
-                        previous_source=self._last_partial_source or None,
-                        previous_translation=self._last_partial_secondary or None,
-                        context_pairs=list(self._context_pairs),
-                        formality=self.config.formality,
-                    )
-                )
+        async def translate(index, target, translator, history):
+            if not target or translator is None:
+                return None
+            if native is not None:
+                if native == target or self._remote_bundled:
+                    return SpeakTranslationResult(native_text, not is_final, c.asr_provider)
+                if not is_final:
+                    return None
+            return await translator.translate(
+                segment, source_language=detected, target_language=target, is_partial=not is_final,
+                previous_source=draft.source if draft else None,
+                previous_translation=draft.translations[index] if draft else None,
+                context_pairs=list(history), formality=c.formality,
+            )
 
-            if tasks:
-                results = await asyncio.gather(*tasks, return_exceptions=True)
-                if generation != self._session_generation:
-                    return
-                if seq < self._applied_seq and not is_final:
-                    return
-
-                res0 = results[0]
-                if isinstance(res0, Exception):
-                    self._emit_translation_error(str(res0))
-                elif res0.error:
-                    self._emit_translation_error(res0.error)
+        results = await asyncio.gather(
+            translate(0, primary, self._translator, self._context_pairs),
+            translate(1, secondary, self._secondary_translator, self._secondary_context),
+            return_exceptions=True,
+        )
+        if (not self._active(generation) or self._current_utterance_id != uid
+                or (not is_final and revision != self._preview_revision)):
+            return
+        texts = ["", ""]
+        filler = False
+        for i, result in enumerate(results):
+            if isinstance(result, BaseException):
+                self._emit_translation_error(str(result))
+            elif result is not None:
+                if result.error:
+                    self._emit_translation_error(result.error)
                 else:
-                    translation_text = res0.text
-
-                if len(results) > 1:
-                    res1 = results[1]
-                    if isinstance(res1, Exception):
-                        self._emit_translation_error(str(res1))
-                    elif res1.error:
-                        self._emit_translation_error(res1.error)
-                    else:
-                        secondary_text = res1.text
-
-        if generation != self._session_generation:
-            return
-        if seq < self._applied_seq and not is_final:
-            return
-        self._applied_seq = seq
-
-        translated_source = source_text if translation_text else self._last_translated_source
-
+                    texts[i] = result.text
+                    filler |= result.filler_only
+        translation, second = texts
         if is_final:
             self._asr_context_lines.append((time.monotonic(), f"自己：{source_text[:380]}"))
-            if translation_text:
-                self._context_pairs.append((source_text, translation_text))
-            self._current_utterance_id = None
-            self._last_partial_source = ""
-            self._last_translated_source = ""
-            self._last_partial_translation = ""
-            self._last_partial_secondary = ""
-            if self._translator is not None:
-                self._translator.reset_sentence()
-            if self._secondary_translator is not None:
-                self._secondary_translator.reset_sentence()
-        else:
-            self._last_partial_source = source_text
-            if translation_text:
-                self._last_translated_source = source_text
-                self._last_partial_translation = translation_text
-            if secondary_text:
-                self._last_partial_secondary = secondary_text
+            if translation:
+                self._context_pairs.append((source_text, translation))
+            if second:
+                self._secondary_context.append((source_text, second))
+            self._reset_utterance()
+            for translator in (self._translator, self._secondary_translator):
+                if translator is not None:
+                    translator.reset_sentence()
+        elif translation or second:
+            self._drafts.append(_Draft(segment, targets, (translation, second)))
 
+        if filler and not any(texts):
+            self._osc_manager.set_typing_sync(False)
         await self._emit_update(
-            utterance_id=utterance_id,
-            source=source_text,
-            source_language=detected_lang,
-            translation=translation_text,
-            translated_source=translated_source,
-            target_language=primary_target or "",
-            secondary_translation=secondary_text,
-            secondary_target_language=secondary_target or "",
-            is_final=is_final,
-            expect_translation=expect_translation,
-            send_osc=is_final or self.config.send_partial_to_chatbox,
+            utterance_id=uid, source=source_text if is_final else self._latest_source,
+            source_language=detected, translated_source=segment, translation=translation,
+            target_language=primary or "", secondary_translation=second,
+            secondary_target_language=secondary or "", is_final=is_final,
+            expect_translation=bool(primary), send_osc=(is_final or c.send_partial_to_chatbox)
+            and not (filler and not any(texts)), group=group, last=last,
         )
 
     def _emit_translation_error(self, message: str) -> None:
@@ -869,6 +927,8 @@ class SpeakSession:
         is_final: bool,
         expect_translation: bool = False,
         send_osc: bool,
+        group: Optional[dict] = None,
+        last: bool = True,
     ) -> None:
         sent_to_osc = False
         if send_osc:
@@ -924,7 +984,15 @@ class SpeakSession:
             "sent_to_osc": sent_to_osc,
             "timestamp": time.time(),
         }
-        if is_final:
+        # Keep OSC sentence-based, but share one row across the web, Qt and
+        # VR overlays for a multi-sentence utterance (one line per output).
+        if group is not None:
+            payload["utterance_id"] = group.setdefault("id", utterance_id)
+            for key in ("source", "translated_source", "translation", "secondary_translation"):
+                group[key] = _join_fragment(group.get(key, ""), payload[key])
+                payload[key] = group[key]
+            payload["is_final"] = last
+        if payload["is_final"]:
             self._recent_utterances.append(payload)
         await self._broadcast(payload)
         await self._broadcast(self.get_status_payload())

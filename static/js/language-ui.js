@@ -165,6 +165,12 @@
             menu.style.maxHeight = `${Math.round(menuHeight)}px`;
         }
 
+        // Both pickers share the same simplified Chinese favorite.
+        function favoriteCode(code) {
+            const key = String(code).toLowerCase();
+            return key === 'zh-hans' ? 'zh' : key;
+        }
+
         function getFavoriteLanguages() {
             try {
                 const stored = storage.getItem('favoriteLanguages');
@@ -174,34 +180,14 @@
                         if (!parsed.every((code) => typeof code === 'string')) {
                             throw new TypeError('Favorite language codes must be strings');
                         }
-                        return parsed.map((code) => code.toLowerCase());
+                        return [...new Set(parsed.map(favoriteCode))];
                     }
                 }
             } catch (error) {
                 if (root.console) root.console.warn('Failed to parse favorite languages:', error);
             }
-            const state = getState();
-            const favorites = [];
-            const current = [
-                state.currentTranslationTargetLang,
-                state.backendTargetLang1,
-                state.backendTargetLang2,
-            ].filter(Boolean).map((code) => String(code).toLowerCase());
-            for (const code of current) if (!favorites.includes(code)) favorites.push(code);
-            const list = languages();
-            const hasChinese = favorites.some((code) => code === 'zh' || code === 'zh-hans');
-            if (!hasChinese) {
-                const zhSeed = list.some((lang) => String(lang.code).toLowerCase() === 'zh')
-                    ? 'zh'
-                    : (list.some((lang) => String(lang.code).toLowerCase() === 'zh-hans') ? 'zh-hans' : null);
-                if (zhSeed) favorites.push(zhSeed);
-            }
-            for (const seed of ['en', 'ja', 'ko']) {
-                if (!favorites.includes(seed) && list.some((lang) => String(lang.code).toLowerCase() === seed)) {
-                    favorites.push(seed);
-                }
-            }
-            return favorites;
+            const available = new Set(languages().map((lang) => favoriteCode(lang.code)));
+            return ['en', 'zh', 'ja', 'ko'].filter((code) => available.has(code));
         }
 
         function saveFavoriteLanguages(favorites) {
@@ -225,9 +211,9 @@
         function toggleFavoriteLanguage(code, anchorRow = null) {
             const normalized = String(code).toLowerCase();
             const favorites = getFavoriteLanguages();
-            const index = favorites.indexOf(normalized);
+            const index = favorites.indexOf(favoriteCode(normalized));
             if (index >= 0) favorites.splice(index, 1);
-            else favorites.push(normalized);
+            else favorites.push(favoriteCode(normalized));
             saveFavoriteLanguages(favorites);
             if (selectMenu && !selectMenu.hidden && activePicker) {
                 const section = anchorRow ? anchorRow.dataset.section : null;
@@ -242,7 +228,7 @@
 
         function createOptionRow(lang, picker, section = 'all') {
             const selected = String(lang.code).toLowerCase() === String(picker.value || '').toLowerCase();
-            const favorited = getFavoriteLanguages().includes(String(lang.code).toLowerCase());
+            const favorited = getFavoriteLanguages().includes(favoriteCode(lang.code));
             const option = documentRef.createElement('div');
             option.className = 'custom-select-option';
             option.dataset.code = lang.code;
@@ -253,9 +239,7 @@
             selectButton.classList.toggle('selected', selected);
             selectButton.setAttribute('role', 'option');
             selectButton.setAttribute('aria-selected', selected ? 'true' : 'false');
-            selectButton.textContent = picker._customLanguages
-                ? formatLangOptionLabel(lang)
-                : `${lang.en} - ${lang.native}`;
+            selectButton.textContent = formatLangOptionLabel(lang);
             selectButton.addEventListener('click', () => {
                 setPickerValue(picker, lang.code);
                 closeSelectMenu();
@@ -316,9 +300,9 @@
                 menu.appendChild(sep);
             }
             const favoriteCodes = getFavoriteLanguages();
-            const favoriteLanguages = list.filter(
-                (lang) => favoriteCodes.includes(String(lang.code).toLowerCase()),
-            );
+            const favoriteLanguages = favoriteCodes.map((code) =>
+                list.find((lang) => favoriteCode(lang.code) === code),
+            ).filter(Boolean);
             if (favoriteLanguages.length) {
                 const header = documentRef.createElement('div');
                 header.className = 'custom-select-section-title';
@@ -336,6 +320,12 @@
             list.forEach((lang) => menu.appendChild(createOptionRow(lang, picker, 'all')));
         }
 
+        // The menu is attached to the body, outside the scrollable settings
+        // page or popover. Scrolling the menu itself must keep it open.
+        function onPickerScroll(event) {
+            if (activePicker && event.target?.contains?.(activePicker)) closeSelectMenu();
+        }
+
         function openSelectMenu(picker) {
             const menu = ensureSelectMenu();
             activePicker = picker;
@@ -345,12 +335,16 @@
             if (trigger) trigger.setAttribute('aria-expanded', 'true');
             menu.hidden = false;
             positionSelectMenu(picker, menu);
+            windowRef.addEventListener('scroll', onPickerScroll, true);
+            windowRef.addEventListener('resize', closeSelectMenu);
             const selected = menu.querySelector('.custom-select-option-btn.selected');
             if (selected && typeof selected.scrollIntoView === 'function') selected.scrollIntoView({ block: 'nearest' });
         }
 
         function closeSelectMenu() {
             if (activePicker) {
+                windowRef.removeEventListener('scroll', onPickerScroll, true);
+                windowRef.removeEventListener('resize', closeSelectMenu);
                 activePicker.classList.remove('open');
                 const trigger = activePicker.querySelector('.custom-select-button');
                 if (trigger) trigger.setAttribute('aria-expanded', 'false');

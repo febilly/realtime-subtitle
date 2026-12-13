@@ -168,9 +168,9 @@
                     throw new Error(`Restart failed with status ${response.status}`);
                 }
 
-                await response.json().catch(() => ({}));
+                const result = await response.json().catch(() => ({}));
                 if (!auto) {
-                    writeState({ isPaused: false });
+                    writeState({ isPaused: !!result?.paused });
                     updatePauseButtonUi();
                 }
                 logger.log(auto

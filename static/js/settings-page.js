@@ -31,7 +31,22 @@
     let baseline = null;
     let draft = null;
     let saving = false;
-    let lastSelfHostedProvider = null;
+    const isSelfHosted = (value) => value === 'local' || value === 'remote';
+    function deployment() {
+        if (state.uiConfig?.offline_mode) return 'local';
+        return draft.listen.local_config?.backend || settingsStore.loadProviderSettings().localConfig?.backend
+            || (draft.speak.asr_provider === 'remote' ? 'remote' : 'local');
+    }
+
+    function renderDeploymentTag() {
+        if (!draft) return;
+        const used = (draft.listen.enabled && draft.listen.provider === 'local')
+            || (draft.packs.vrchat && draft.speak.enabled && isSelfHosted(draft.speak.asr_provider));
+        const tag = $('deploymentTag');
+        tag.textContent = t(used ? 'deployment_' + deployment() : 'deployment_idle');
+        tag.classList.toggle('active', used);
+    }
+
     const settingsStore = SettingsStore.create({
         storage: localStorage,
         getRelayServerUrl: () => state.uiConfig?.server_url || window.__INITIAL_UI_CONFIG__?.server_url || '',
@@ -64,6 +79,7 @@
             onLocalDraftChange: () => {
                 if (!draft) return;
                 draft.listen.local_config = localInference.getDraft().localConfig;
+                if (isSelfHosted(draft.speak.asr_provider)) draft.speak.asr_provider = deployment();
                 renderListenLocalStatus();
                 renderSpeakSection();
                 syncDirtyState();
@@ -303,11 +319,17 @@
     function renderListenLocalStatus() {
         const banner = $('listenLocalStatusBanner');
         if (!banner || !draft) return;
-        const show = draft.listen.provider === 'local';
+        renderModelStatus(banner, draft.listen.provider === 'local', draft.listen.translation_mode === 'off');
+    }
+
+    function renderModelStatus(banner, show, asrOnly = false) {
         banner.hidden = !show;
         if (!show) return;
         const env = state.speak?.env || {};
-        const isRemote = draft.listen.local_config?.backend === 'remote';
+        const offline = state.uiConfig?.offline_mode && state.uiConfig.offline_models;
+        const asrReady = offline ? offline.asr : env.local_asr_ready;
+        const mtReady = offline ? offline.translation : env.local_mt_ready;
+        const isRemote = deployment() === 'remote';
         const remoteHost = resolveRemoteAsrHost();
         banner.replaceChildren();
         if (isRemote) {
@@ -318,15 +340,17 @@
                 remoteHost ? 'info' : 'missing',
                 { icon: remoteHost ? 'server' : 'alert', title: remoteHost },
             ));
+            return;
         } else {
             banner.appendChild(createStatusPill(
-                `${t('local_asr_label')} · ${env.local_asr_ready ? t('status_ready') : t('status_not_ready')}`,
-                env.local_asr_ready ? 'ok' : 'missing',
+                `${t('local_asr_label')} · ${asrReady ? t('status_ready') : t('status_not_ready')}`,
+                asrReady ? 'ok' : 'missing',
             ));
         }
+        if (asrOnly) return;
         banner.appendChild(createStatusPill(
-            `${t('local_translation_label')} · ${env.local_mt_ready ? t('status_ready') : t('status_not_ready')}`,
-            env.local_mt_ready ? 'ok' : 'missing',
+            `${t('local_translation_label')} · ${mtReady ? t('status_ready') : t('status_not_ready')}`,
+            mtReady ? 'ok' : 'missing',
         ));
     }
 
@@ -346,6 +370,7 @@
     }) {
         const host = $(hostId);
         if (!host) return null;
+        if (host.querySelector('.custom-select.open')) languageUi?.closeSelectMenu();
         host.replaceChildren();
         if (languageUi && typeof languageUi.buildPicker === 'function') {
             const picker = languageUi.buildPicker(currentValue, fallback, {
@@ -395,6 +420,7 @@
         const sp = state.speak?.config || {};
 
         return {
+            geminiKey: settingsStore.loadProviderSettings().keys.gemini || '',
             listen: {
                 enabled: cfg.listen_enabled !== false,
                 desktop_mode: audio.desktop_mode === 'window' ? 'window' : 'output',
@@ -419,7 +445,7 @@
             speak: {
                 enabled: !!sp.enabled,
                 microphone_device_id: sp.microphone_device_id || '',
-                asr_provider: sp.asr_provider || 'qwen',
+                asr_provider: cfg.offline_mode ? 'local' : (sp.asr_provider || 'qwen'),
                 mode: sp.mode || 'translate',
                 source_language: sp.source_language || 'auto',
                 target_language: sp.target_language || 'ja',
@@ -470,6 +496,7 @@
     }
 
     function syncDirtyState() {
+        renderDeploymentTag();
         const dirty = isDirty();
         const bar = $('unsavedBar');
         if (bar) bar.hidden = !dirty;
@@ -504,29 +531,38 @@
         const errors = [];
         const b = baseline;
         const d = draft;
-        const setupChanged = (
+        let localChanged = JSON.stringify(d.listen.local_config) !== JSON.stringify(b.listen.local_config);
+        const connectionChanged = d.account.mode !== b.account.mode;
+        const geminiChanged = d.geminiKey !== b.geminiKey;
+        let setupChanged = (
             d.listen.provider !== b.listen.provider
             || d.listen.model !== b.listen.model
             || (d.listen.provider === 'soniox' && d.listen.soniox_region !== b.listen.soniox_region)
             || d.listen.api_key.trim() !== b.listen.api_key.trim()
             || d.account.mode !== b.account.mode
-            || JSON.stringify(d.listen.local_config) !== JSON.stringify(b.listen.local_config)
+            || (d.listen.provider === 'local' && localChanged)
         );
         if (setupChanged && d.account.mode === 'relay' && !settingsStore.loadServerSettings().token) {
             setSavingUi(false);
             await openHostedLogin();
             return false;
         }
-        if (d.listen.provider === 'local' && (setupChanged || d.listen.translation_mode !== b.listen.translation_mode)
-            && d.listen.local_config?.backend !== 'remote') {
+        const localMic = d.packs.vrchat && d.speak.enabled && isSelfHosted(d.speak.asr_provider);
+        const checkMicModels = localMic && (!b.speak.enabled || !isSelfHosted(b.speak.asr_provider)
+            || d.speak.mode !== b.speak.mode || localChanged);
+        const checkListenModels = d.listen.provider === 'local'
+            && (setupChanged || d.listen.translation_mode !== b.listen.translation_mode);
+        if ((checkListenModels || checkMicModels)
+            && deployment() !== 'remote') {
             const llmAvailable = !!state.uiConfig?.llm_refine_available;
             const result = await localModelDialog.confirmLocalProvider({
                 llmAvailable,
-                needsTranslation: LocalModelDialog.needsMachineTranslation({
-                    uiTranslationMode: 'one_way',
-                    translationUiMode: d.listen.translation_mode,
-                    llmAvailable,
-                }),
+                needsTranslation: (localMic && d.speak.mode !== 'asr_only')
+                    || (checkListenModels && LocalModelDialog.needsMachineTranslation({
+                        uiTranslationMode: 'one_way',
+                        translationUiMode: d.listen.translation_mode,
+                        llmAvailable,
+                    })),
                 modelId: d.listen.local_config?.translation_model,
                 allowRemote: !state.uiConfig?.offline_mode,
                 initialServerUrl: d.listen.local_config?.server_url,
@@ -536,10 +572,15 @@
                 return false;
             }
             if (result.remoteServerUrl) {
-                localInference.applyRemoteServerSelection(result);
+                localInference.applyRemoteServerSelection({
+                    serverUrl: result.remoteServerUrl, remoteStatus: result.remoteStatus,
+                });
                 d.listen.local_config = localInference.getDraft().localConfig;
+                localChanged = true;
+                if (d.listen.provider === 'local') setupChanged = true;
             }
-            if (result.skippedTranslation) d.listen.translation_mode = llmAvailable ? 'accurate' : 'off';
+            if (result.skippedTranslation && localMic) d.speak.mode = 'asr_only';
+            if (result.skippedTranslation && checkListenModels) d.listen.translation_mode = llmAvailable ? 'accurate' : 'off';
         }
 
         const runStep = async (fn) => {
@@ -569,17 +610,17 @@
             });
         }
 
-        // 2. Listen master switch
-        if (d.listen.enabled !== b.listen.enabled) {
-            await runStep(async () => {
-                const res = await apiJson('/listen/enabled', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ enabled: d.listen.enabled }),
-                });
-                localStorage.setItem('listenEnabled', res.enabled ? 'true' : 'false');
+        // Stop before applying changes. Start only after the new provider,
+        // device and language are ready, so the old input never opens briefly.
+        const applyListenSwitch = () => runStep(async () => {
+            const res = await apiJson('/listen/enabled', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ enabled: d.listen.enabled }),
             });
-        }
+            localStorage.setItem('listenEnabled', res.enabled ? 'true' : 'false');
+        });
+        if (!d.listen.enabled && b.listen.enabled) await applyListenSwitch();
 
         // 3. Listen audio source
         const sourceChanged = (
@@ -610,7 +651,18 @@
         }
 
         // 4. Listen provider / model / api key / account mode
-        if (setupChanged || JSON.stringify(d.listen.local_config) !== JSON.stringify(b.listen.local_config)) {
+        if (localChanged && d.listen.provider !== 'local') {
+            await runStep(async () => {
+                await apiJson('/local-inference/config', {
+                    method: 'POST', headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(d.listen.local_config),
+                });
+                settingsStore.saveProviderSettings({
+                    ...settingsStore.loadProviderSettings(), localConfig: d.listen.local_config,
+                });
+            });
+        }
+        if (setupChanged) {
             await runStep(async () => {
                 const provider = d.listen.provider;
                 const saved = settingsStore.loadProviderSettings();
@@ -694,7 +746,7 @@
                 }
             });
         }
-        if (d.listen.speaker_labels !== b.listen.speaker_labels) {
+        if (d.listen.provider === 'soniox' && d.listen.speaker_labels !== b.listen.speaker_labels) {
             await runStep(() => apiJson('/speaker-labels', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
@@ -704,14 +756,14 @@
         if (d.listen.flow_dir !== b.listen.flow_dir) {
             localStorage.setItem('subtitleFlowDirection', d.listen.flow_dir);
         }
-        if (d.listen.osc_enabled !== b.listen.osc_enabled) {
+        if (d.packs.vrchat && d.listen.osc_enabled !== b.listen.osc_enabled) {
             await runStep(() => apiJson('/osc-translation', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ enabled: d.listen.osc_enabled }),
             }));
         }
-        if (d.listen.segment_mode !== b.listen.segment_mode) {
+        if (d.listen.provider === 'soniox' && d.listen.segment_mode !== b.listen.segment_mode) {
             await runStep(async () => {
                 await apiJson('/segment-mode', {
                     method: 'POST',
@@ -721,7 +773,7 @@
                 localStorage.setItem('segmentMode', d.listen.segment_mode);
             });
         }
-        if (d.listen.interrupt_repair !== b.listen.interrupt_repair) {
+        if (d.listen.provider === 'soniox' && d.listen.interrupt_repair !== b.listen.interrupt_repair) {
             await runStep(async () => {
                 await apiJson('/interrupt-repair', {
                     method: 'POST',
@@ -731,7 +783,7 @@
                 localStorage.setItem('interruptRepairEnabled', String(d.listen.interrupt_repair));
             });
         }
-        if (d.listen.sleep_on_silence !== b.listen.sleep_on_silence) {
+        if (d.listen.provider !== 'local' && d.listen.sleep_on_silence !== b.listen.sleep_on_silence) {
             await runStep(async () => {
                 await apiJson('/sleep-on-silence', {
                     method: 'POST',
@@ -745,14 +797,32 @@
             localStorage.setItem('autoRestartEnabled', String(d.listen.auto_restart));
         }
 
+        if (d.listen.enabled && !b.listen.enabled && !errors.length) await applyListenSwitch();
+
         // 6. Speak config (batched into one POST /speak/config with changed keys)
         const speakPatch = {};
+        if (isSelfHosted(d.speak.asr_provider)) {
+            d.speak.asr_provider = deployment();
+            if (localChanged && d.speak.enabled) speakPatch.restart_stream = true;
+        }
+        if (d.speak.asr_provider === 'gemini') {
+            if (connectionChanged || geminiChanged) speakPatch.restart_stream = true;
+            if (geminiChanged && d.account.mode === 'direct' && d.listen.provider !== 'gemini') {
+                speakPatch.gemini_api_key = d.geminiKey.trim();
+            }
+        }
         Object.keys(d.speak).forEach((key) => {
             if (d.speak[key] !== b.speak[key]) {
                 speakPatch[key] = d.speak[key];
             }
         });
-        if (Object.keys(speakPatch).length > 0) {
+        // A draft may have enabled Speak before the user turned off its pack.
+        // The pack change itself stops an existing session on the server.
+        if (!d.packs.vrchat) {
+            delete speakPatch.enabled;
+            delete speakPatch.restart_stream;
+        }
+        if (!errors.length && Object.keys(speakPatch).length > 0) {
             await runStep(async () => {
                 const res = await apiJson('/speak/config', {
                     method: 'POST',
@@ -760,8 +830,21 @@
                     body: JSON.stringify(speakPatch),
                 });
                 state.speak = res;
+                if (res.status?.state === 'error' && !res.config?.enabled && d.speak.enabled) {
+                    throw new Error(res.status.error || t('speak_update_failed'));
+                }
+                if ('gemini_api_key' in speakPatch) {
+                    const saved = settingsStore.loadProviderSettings();
+                    if (speakPatch.gemini_api_key) saved.keys.gemini = speakPatch.gemini_api_key;
+                    else delete saved.keys.gemini;
+                    settingsStore.saveProviderSettings(saved);
+                }
                 try {
-                    localStorage.setItem('speakSettings.v1', JSON.stringify(res.config || {}));
+                    const saved = { ...res.config };
+                    if (state.uiConfig?.offline_mode) {
+                        saved.asr_provider = JSON.parse(localStorage.getItem('speakSettings.v1') || '{}').asr_provider || 'qwen';
+                    }
+                    localStorage.setItem('speakSettings.v1', JSON.stringify(saved));
                 } catch (_) {}
             });
         }
@@ -816,14 +899,14 @@
                 body: JSON.stringify({ action: d.output.listen_overlay ? 'open' : 'close' }),
             }));
         }
-        if (d.output.vr_overlay !== b.output.vr_overlay) {
+        if (d.packs.vrchat && state.vrOverlayAvailable && d.output.vr_overlay !== b.output.vr_overlay) {
             await runStep(() => apiJson('/vr-overlay', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ action: d.output.vr_overlay ? 'open' : 'close' }),
             }));
         }
-        if (d.output.vr_attach_mode !== b.output.vr_attach_mode) {
+        if (d.packs.vrchat && state.vrOverlayAvailable && d.output.vr_attach_mode !== b.output.vr_attach_mode) {
             await runStep(() => apiJson('/vr-overlay', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
@@ -857,6 +940,11 @@
             return false;
         }
 
+        if (!d.packs.vrchat) {
+            d.speak.enabled = false;
+            d.listen.osc_enabled = false;
+            d.output.vr_overlay = false;
+        }
         baseline = deepClone(d);
         draft = deepClone(d);
         syncDirtyState();
@@ -894,7 +982,8 @@
 
     function selectSection(section) {
         const vrchatOn = draft ? !!draft.packs.vrchat : !!state.packs.vrchat;
-        const valid = vrchatOn ? ['listen', 'speak', 'output', 'account', 'about'] : ['listen', 'output', 'account', 'about'];
+        const valid = ['listen', 'output', 'models', 'packs', 'account', 'about'];
+        if (vrchatOn) valid.push('speak');
         const target = valid.includes(section) ? section : 'listen';
         if (languageUi) languageUi.closeSelectMenu();
         document.querySelectorAll('.nav-item').forEach((btn) => {
@@ -905,14 +994,20 @@
         document.querySelectorAll('.settings-page').forEach((page) => {
             page.classList.toggle('active', page.dataset.page === target);
         });
-        if (target === 'account' && hostedAccount.isSignedIn()) {
-            void hostedBalance.fetchBalance({ force: true });
-        }
+        document.querySelector('.settings-content').scrollTop = 0;
+        if (target === 'account') refreshVisibleBalance();
     }
 
     function applyStaticI18n() {
         const map = {
             navAppTitle: 'settings',
+            navModelsLabel: 'settings_nav_models',
+            modelsPageTitle: 'settings_nav_models',
+            navPacksLabel: 'feature_packs_section',
+            packsPageTitle: 'feature_packs_section',
+            speakGeminiDesc: 'listen_engine_gemini_desc',
+            speakGeminiHint: 'speak_gemini_extra',
+            speakGeminiKeyLabel: 'api_key',
             navListenLabel: 'settings_nav_listen',
             navSpeakLabel: 'settings_nav_speak',
             navOutputLabel: 'settings_nav_output',
@@ -926,10 +1021,10 @@
             listenModeWindowBtn: 'audio_window_mode',
             listenRefreshSourcesBtn: 'audio_refresh_sources',
             listenEngineCardTitle: 'settings_card_recognition_engine',
-            listenProviderLocalTitle: 'provider_local',
+            listenProviderLocalTitle: 'speak_asr_self_hosted',
             listenSonioxDesc: 'listen_engine_soniox_desc',
             listenGeminiDesc: 'listen_engine_gemini_desc',
-            listenLocalDesc: 'listen_engine_local_desc',
+            listenLocalDesc: 'speak_engine_self_hosted_desc',
             listenModelSelectLabel: 'provider_model',
             listenApiKeyLabel: 'api_key',
             listenSonioxRegionLabel: 'soniox_region',
@@ -949,10 +1044,10 @@
             listenFlowUpBtn: 'subtitle_flow_option_up',
             listenFlowDownBtn: 'subtitle_flow_option_down',
             listenOscLabel: 'listen_send_to_chatbox',
-            listenMoreSummary: 'settings_more',
+
             listenSegmentModeLabel: 'segment_mode_setting',
             listenInterruptRepairLabel: 'interrupt_repair_setting',
-            listenSleepSilenceLabel: 'sleep_on_silence_setting',
+            listenSleepSilenceLabel: 'auto_sleep_setting',
             listenAutoRestartLabel: 'auto_restart_setting',
 
             speakPageTitle: 'settings_nav_speak',
@@ -964,9 +1059,6 @@
             speakAsrSelfHostedTitle: 'speak_asr_self_hosted',
             speakQwenDesc: 'speak_engine_qwen_desc',
             speakSelfHostedDesc: 'speak_engine_self_hosted_desc',
-            speakDeployLocationLabel: 'speak_deploy_location',
-            speakDeployLocalBtn: 'local_inference_local',
-            speakDeployRemoteBtn: 'local_inference_remote',
             speakModelLangCardTitle: 'settings_card_translation_flow',
             speakModeTranslateBtn: 'speak_mode_translate',
             speakModeAsrOnlyBtn: 'speak_mode_asr_only',
@@ -1038,7 +1130,7 @@
 
             aboutPageTitle: 'settings_nav_about',
             aboutPageDesc: 'settings_about_desc',
-            aboutPacksCardTitle: 'feature_packs_section',
+
             aboutInfoCardTitle: 'settings_card_application',
             aboutVersionLabel: 'settings_version_label',
             aboutResetLabel: 'reset_all',
@@ -1183,10 +1275,11 @@
         $('listenApiKeyRow').hidden = !showApiKey;
         $('listenSonioxRegionRow').hidden = !showRegion;
         $('listenSonioxRegion').value = dl.soniox_region;
-        $('localInferenceSection').hidden = provider !== 'local';
+        renderDeploymentTag();
         renderListenLocalStatus();
 
-        const keySource = cfg.key_source || 'none';
+        const keySource = provider === cfg.provider ? cfg.key_source
+            : dl.api_key ? 'localstorage' : cfg.env_key_present?.[provider] ? 'env' : 'none';
         $('listenApiKeyHint').textContent = keySource === 'env'
             ? t('api_key_source_env')
             : (keySource === 'localstorage' ? t('api_key_source_local') : t('api_key_source_env_missing'));
@@ -1218,9 +1311,8 @@
             );
         }
 
-        if (langCatalog && Array.isArray(cfg.languages) && cfg.languages.length) {
-            langCatalog.setCodes(cfg.languages);
-        }
+        const languages = cfg.provider_languages?.[provider] || cfg.languages;
+        if (langCatalog) langCatalog.setCodes(languages);
         mountStarredLangPicker('listenTargetLangHost', dl.target_lang || 'zh', {
             fallback: 'zh',
             onChange: (lang) => {
@@ -1236,19 +1328,40 @@
             option.disabled = option.hidden;
         }
         translationMode.value = dl.translation_mode || 'hybrid';
-        $('listenSpeakerLabelsToggle').checked = !!dl.speaker_labels;
+        const labelsSupported = provider === 'soniox' && (cfg.provider === provider
+            ? cfg.speaker_diarization_enabled !== false : cfg.soniox_diarization_available !== false);
+        $('listenSpeakerLabelsToggle').disabled = !labelsSupported;
+        $('listenSpeakerLabelsToggle').checked = labelsSupported && !!dl.speaker_labels;
         setSegActive('listenFlowDirSeg', dl.flow_dir || 'up');
 
-        $('listenSegmentModeRow').hidden = !cfg.capabilities?.segment_mode;
+        $('listenSegmentModeRow').hidden = provider !== 'soniox'
+            || (provider === cfg.provider && cfg.capabilities?.segment_mode === false);
         $('listenSegmentModeSelect').value = dl.segment_mode || 'punctuation';
-        $('listenInterruptRepairRow').hidden = !cfg.interrupt_repair_supported;
+        $('listenInterruptRepairRow').hidden = !labelsSupported
+            || (provider === cfg.provider && !cfg.interrupt_repair_supported);
         $('listenInterruptRepairToggle').checked = !!dl.interrupt_repair;
-        $('listenSleepSilenceToggle').checked = !!dl.sleep_on_silence;
+        $('listenSleepSilenceToggle').disabled = provider === 'local';
+        $('listenSleepSilenceToggle').checked = provider !== 'local' && !!dl.sleep_on_silence;
         $('listenAutoRestartToggle').checked = !!dl.auto_restart;
         $('listenOscToggle').checked = !!dl.osc_enabled;
         $('listenOscRow').hidden = !draft.packs.vrchat;
 
         renderListenSourcePicker();
+    }
+
+    function syncVadControls() {
+        $('speakVadThresholdRange').disabled = !draft.speak.vad_enabled;
+        $('speakTailProtectionRange').disabled = !draft.speak.vad_enabled;
+    }
+
+    function renderSpeakStatus() {
+        const c = draft.speak;
+        const st = state.speak?.status || {};
+        let dotClass = '';
+        if (st.state === 'error' && st.error) dotClass = 'error';
+        else if (c.enabled && st.muted_by_vrchat) dotClass = 'muted';
+        else if (c.enabled && !st.paused) dotClass = 'on';
+        $('navSpeakDot').className = `nav-status-dot ${dotClass}`;
     }
 
     function renderSpeakSection() {
@@ -1260,16 +1373,11 @@
         }
 
         const c = draft.speak;
-        const st = state.speak?.status || {};
         const env = state.speak?.env || {};
 
         $('speakEnabledToggle').checked = !!c.enabled;
         $('speakMasterLabel').textContent = c.enabled ? t('settings_enabled') : t('settings_disabled');
-        let dotClass = '';
-        if (st.state === 'error' && st.error) dotClass = 'error';
-        else if (c.enabled && st.muted_by_vrchat) dotClass = 'muted';
-        else if (c.enabled && !st.paused) dotClass = 'on';
-        $('navSpeakDot').className = `nav-status-dot ${dotClass}`;
+        renderSpeakStatus();
 
         const micEntries = [
             {
@@ -1283,21 +1391,25 @@
         populateSelect($('speakMicSelect'), micEntries, c.microphone_device_id || '');
 
         const provider = c.asr_provider || 'qwen';
-        const isSelfHosted = provider === 'local' || provider === 'remote';
         const isAsrOnly = c.mode === 'asr_only';
-        const remoteHost = resolveRemoteAsrHost();
-        if (isSelfHosted) {
-            lastSelfHostedProvider = provider;
-        }
-        const effectiveDeploy = isSelfHosted
-            ? provider
-            : (lastSelfHostedProvider || (draft.listen.local_config?.backend === 'remote' ? 'remote' : 'local'));
-
-        setSegActive('speakAsrProviderSeg', isSelfHosted ? 'self_hosted' : 'qwen');
+        const isRelay = draft.account.mode === 'relay';
+        $('speakAsrProviderSeg').querySelectorAll('button').forEach((button) => {
+            button.disabled = !!state.uiConfig?.offline_mode;
+        });
+        setSegActive('speakAsrProviderSeg', isSelfHosted(provider) ? 'self_hosted' : provider);
+        renderDeploymentTag();
         $('speakIntlRow').hidden = provider !== 'qwen';
+        $('speakGeminiHint').hidden = provider !== 'gemini' || isRelay || isAsrOnly
+            || !(c.smart_target_primary || c.smart_target_secondary || c.secondary_target_language || c.fallback_language);
+        $('speakGeminiKeyRow').hidden = provider !== 'gemini' || isRelay || draft.listen.provider === 'gemini';
+        $('speakGeminiKey').value = draft.geminiKey;
+        $('speakGeminiKey').placeholder = t(state.uiConfig?.env_key_present?.gemini
+            ? 'api_key_placeholder_env_configured' : 'api_key_placeholder_env_missing', { provider: 'Gemini' });
+        $('speakMoreDetails').hidden = provider === 'gemini';
 
         const qwenPills = $('speakQwenPills');
-        if (qwenPills) {
+        qwenPills.hidden = provider !== 'qwen' || isRelay;
+        if (!qwenPills.hidden) {
             qwenPills.replaceChildren();
             qwenPills.appendChild(createStatusPill('DASHSCOPE_API_KEY', env.dashscope_env_present ? 'ok' : 'missing'));
             const llmLabel = env.llm_model ? `LLM (${env.llm_model})` : 'LLM_API_KEY';
@@ -1307,64 +1419,7 @@
             ));
         }
 
-        const selfHostedPills = $('speakSelfHostedPills');
-        if (selfHostedPills) {
-            selfHostedPills.replaceChildren();
-            if (effectiveDeploy === 'remote') {
-                selfHostedPills.appendChild(createStatusPill(
-                    remoteHost ? `${t('local_inference_remote')}` : t('speak_remote_not_configured'),
-                    remoteHost ? 'info' : 'missing',
-                    { icon: remoteHost ? 'server' : 'alert', title: remoteHost },
-                ));
-            } else {
-                selfHostedPills.appendChild(createStatusPill(
-                    'Qwen3-ASR',
-                    env.local_asr_ready ? 'ok' : 'missing',
-                ));
-            }
-            selfHostedPills.appendChild(createStatusPill(
-                'Hy-MT',
-                isAsrOnly ? 'muted' : (env.local_mt_ready ? 'ok' : 'missing'),
-            ));
-        }
-
-        const selfHostedSub = $('speakSelfHostedSub');
-        if (selfHostedSub) {
-            selfHostedSub.hidden = !isSelfHosted;
-            if (isSelfHosted) {
-                setSegActive('speakDeployLocationSeg', provider === 'remote' ? 'remote' : 'local');
-                const detailLeft = $('speakDeployDetailLeft');
-                const actionBtn = $('speakDeployActionBtn');
-                if (detailLeft) {
-                    detailLeft.replaceChildren();
-                    if (provider === 'remote') {
-                        detailLeft.appendChild(createStatusPill(
-                            remoteHost || t('speak_remote_not_configured'),
-                            remoteHost ? 'info' : 'missing',
-                            { icon: remoteHost ? 'server' : 'alert', title: remoteHost },
-                        ));
-                        detailLeft.appendChild(createStatusPill(
-                            `${t('local_translation_label')} · Hy-MT`,
-                            isAsrOnly ? 'muted' : (env.local_mt_ready ? 'ok' : 'missing'),
-                        ));
-                    } else {
-                        detailLeft.appendChild(createStatusPill(
-                            `Qwen3-ASR · ${env.local_asr_ready ? t('status_ready') : t('status_not_ready')}`,
-                            env.local_asr_ready ? 'ok' : 'missing',
-                        ));
-                        detailLeft.appendChild(createStatusPill(
-                            `Hy-MT · ${env.local_mt_ready ? t('status_ready') : t('status_not_ready')}`,
-                            isAsrOnly ? 'muted' : (env.local_mt_ready ? 'ok' : 'missing'),
-                        ));
-                    }
-                }
-                if (actionBtn) {
-                    actionBtn.textContent = provider === 'remote'
-                        ? t('speak_remote_configure_btn')
-                        : t('local_manage_models');
-                }
-            }
-        }
+        renderModelStatus($('speakSelfHostedPills'), isSelfHosted(provider), isAsrOnly);
 
         setSegActive('speakModeSeg', c.mode || 'translate');
 
@@ -1405,12 +1460,13 @@
             }
         }
 
+        $('speakFallbackLangLabel').textContent = LanguageCatalog.fallbackLabel(c, t);
         // Fallback language
         mountStarredLangPicker('speakFallbackLangHost', c.fallback_language || '', {
             customLanguages: speakLangList,
             fallback: '',
             specialOptions: [{ value: '', label: t('speak_fallback_none') }],
-            onChange: (val) => { draft.speak.fallback_language = val; syncDirtyState(); },
+            onChange: (val) => { draft.speak.fallback_language = val; renderSpeakSection(); syncDirtyState(); },
         });
 
         // Secondary output language with fused Smart mode option
@@ -1451,6 +1507,7 @@
         $('sharedSensitiveNoticeToggle').checked = !!draft.shared.sensitive_notice_disabled;
 
         $('speakVadEnabledToggle').checked = !!c.vad_enabled;
+        syncVadControls();
         $('speakVadThresholdRange').value = String(c.vad_threshold ?? 0.5);
         $('speakVadThresholdOut').textContent = Number(c.vad_threshold ?? 0.5).toFixed(2);
         $('speakVadSilenceRange').value = String(c.vad_silence_duration ?? 0.8);
@@ -1471,6 +1528,9 @@
                 ctrl.disabled = isAsrOnly;
             });
         });
+        document.querySelectorAll('#speakMoreDetails .qwen-only').forEach((el) => {
+            el.hidden = provider !== 'qwen';
+        });
     }
 
     function renderOutputSection() {
@@ -1488,6 +1548,8 @@
         $('outputListenVrToggle').checked = !!out.vr_overlay;
         $('outputListenVrToggle').disabled = !state.vrOverlayAvailable;
         $('outputVrAttachSelect').value = out.vr_attach_mode || 'body';
+        $('outputVrAttachSelect').disabled = !state.vrOverlayAvailable;
+        $('outputVrResetBtn').disabled = !state.vrOverlayAvailable;
 
         const vrchatOn = !!draft.packs.vrchat;
         $('outputVrRow').hidden = !vrchatOn;
@@ -1520,10 +1582,17 @@
         }
     }
 
+    function refreshVisibleBalance() {
+        if (!state.uiConfig?.offline_mode && draft?.account.mode === 'relay' && hostedAccount.isSignedIn()) {
+            void hostedBalance.fetchBalance({ force: true });
+        }
+    }
+
     function renderAccountSection() {
         if (!draft) return;
         const cfg = state.uiConfig || {};
         const relayAvail = !!cfg.relay_available;
+        $('accountPageDesc').textContent = t(cfg.offline_mode ? 'offline_api_locked_hint' : 'settings_account_desc');
         $('accountModeCard').hidden = !relayAvail || !!cfg.offline_mode;
         setSegActive('accountModeSeg', draft.account.mode || 'direct');
         $('accountHostedCard').hidden = !relayAvail || draft.account.mode !== 'relay' || !!cfg.offline_mode;
@@ -1531,8 +1600,11 @@
         for (const id of ['accountRedeemRow', 'copyInviteButton', 'openUserWebButton', 'logoutButton']) {
             $(id).hidden = !signedIn;
         }
+        document.querySelector('.account-usage').hidden = !signedIn;
         hostedAccount.updateSection();
 
+        $('accountMoreDetails').hidden = !!cfg.offline_mode || draft.account.mode === 'relay';
+        if ($('accountMoreDetails').hidden) return;
         const env = state.speak?.env || {};
         const listenEnv = cfg.env_key_present || {};
         const items = [
@@ -1610,14 +1682,16 @@
     // ── Data loading ─────────────────────────────────────────────────
 
     async function loadLocalConfig() {
-        if (!draft || draft.listen.provider !== 'local') return;
+        if (!draft) return;
         const before = draft.listen.local_config;
-        if (await localInference.refreshLocalInferenceStatus() && draft?.listen.provider === 'local') {
+        if (await localInference.refreshLocalInferenceStatus() && draft) {
             const config = localInference.getDraft().localConfig;
             if (draft.listen.local_config !== before) return;
             if (before && JSON.stringify(before) !== JSON.stringify(baseline.listen.local_config)) return;
             draft.listen.local_config = config;
             baseline.listen.local_config = deepClone(config);
+            renderListenLocalStatus();
+            renderSpeakSection();
             syncDirtyState();
         }
     }
@@ -1666,6 +1740,7 @@
 
         renderAllSections();
         syncDirtyState();
+        if ($('pageAccount').classList.contains('active')) refreshVisibleBalance();
         if (!draft.listen.local_config) void loadLocalConfig();
     }
 
@@ -1754,11 +1829,22 @@
         bindSeg('listenProviderSeg', (provider) => {
             if (!draft || draft.listen.provider === provider) return;
             draft.listen.provider = provider;
-            draft.listen.api_key = provider === 'local' ? '' : (settingsStore.loadProviderSettings().keys[provider] || '');
+            const codes = state.uiConfig?.provider_languages?.[provider];
+            if (codes?.length) {
+                // Keep variants when possible, e.g. zh-hans → zh → zh-hans.
+                const current = draft.listen.target_lang;
+                const base = current.split('-')[0];
+                const original = baseline.listen.target_lang;
+                draft.listen.target_lang = [current, original.split('-')[0] === base && original,
+                    base, codes.find(code => code.startsWith(base + '-')), 'en'].find(code => codes.includes(code)) || codes[0];
+            }
+            draft.listen.api_key = provider === 'gemini' ? draft.geminiKey
+                : (provider === 'local' ? '' : (settingsStore.loadProviderSettings().keys[provider] || ''));
             const modelInfo = (state.uiConfig?.provider_models || {})[provider];
             const opts = modelInfo && Array.isArray(modelInfo.options) ? modelInfo.options : [];
             draft.listen.model = opts.length > 0 ? (modelInfo.current || opts[0].id) : '';
             renderListenSection();
+            renderSpeakSection();
             syncDirtyState();
             if (provider === 'local' && !draft.listen.local_config) void loadLocalConfig();
         });
@@ -1772,6 +1858,7 @@
         $('listenApiKeyInput').addEventListener('input', (e) => {
             if (!draft) return;
             draft.listen.api_key = e.target.value;
+            if (draft.listen.provider === 'gemini') draft.geminiKey = e.target.value;
             syncDirtyState();
         });
         $('listenSonioxRegion').addEventListener('change', (e) => {
@@ -1783,6 +1870,7 @@
         $('listenTranslationModeSelect').addEventListener('change', (e) => {
             if (!draft) return;
             draft.listen.translation_mode = e.target.value;
+            renderListenLocalStatus();
             syncDirtyState();
         });
 
@@ -1849,44 +1937,14 @@
 
         bindSeg('speakAsrProviderSeg', (val) => {
             if (!draft) return;
-            if (val === 'self_hosted') {
-                const nextDeploy = lastSelfHostedProvider
-                    || (draft.listen.local_config?.backend === 'remote' ? 'remote' : 'local');
-                lastSelfHostedProvider = nextDeploy;
-                draft.speak.asr_provider = nextDeploy;
-            } else {
-                draft.speak.asr_provider = 'qwen';
-            }
+            draft.speak.asr_provider = val === 'self_hosted' ? deployment() : val;
             renderSpeakSection();
             syncDirtyState();
         });
 
-        bindSeg('speakDeployLocationSeg', (loc) => {
-            if (!draft) return;
-            const next = loc === 'remote' ? 'remote' : 'local';
-            lastSelfHostedProvider = next;
-            draft.speak.asr_provider = next;
-            renderSpeakSection();
+        $('speakGeminiKey').addEventListener('input', (event) => {
+            draft.geminiKey = event.target.value;
             syncDirtyState();
-        });
-
-        $('speakDeployActionBtn').addEventListener('click', () => {
-            if (!draft) return;
-            if (draft.speak.asr_provider === 'remote') {
-                selectSection('listen');
-                if (draft.listen.provider === 'local') {
-                    const input = $('localRemoteServerUrl');
-                    if (input) {
-                        input.scrollIntoView({ behavior: 'smooth', block: 'center' });
-                        input.focus();
-                    }
-                } else {
-                    const localBtn = $('listenProviderLocalBtn');
-                    if (localBtn) localBtn.scrollIntoView({ behavior: 'smooth', block: 'center' });
-                }
-            } else {
-                void localModelDialog.openManager();
-            }
         });
 
         bindSeg('speakModeSeg', (val) => {
@@ -1908,6 +1966,7 @@
         $('speakVadEnabledToggle').addEventListener('change', (e) => {
             if (!draft) return;
             draft.speak.vad_enabled = e.target.checked;
+            syncVadControls();
             syncDirtyState();
         });
         $('speakVadThresholdRange').addEventListener('input', (e) => {
@@ -1992,12 +2051,14 @@
             syncDirtyState();
         });
         $('outputVrResetBtn').addEventListener('click', async () => {
-            await fetch('/vr-overlay', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ action: 'reset_position' }),
-            }).catch(() => {});
-            showToast(t('vr_reset_position'));
+            try {
+                await apiJson('/vr-overlay', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ action: 'reset_position' }),
+                });
+                showToast(t('vr_reset_position'));
+            } catch (error) { showToast(error.message, true); }
         });
 
         $('outputCopyObsUrlBtn').addEventListener('click', async () => {
@@ -2050,7 +2111,9 @@
                 draft.listen.api_key = settingsStore.loadProviderSettings().keys[draft.listen.provider] || '';
             }
             renderListenSection();
+            renderSpeakSection();
             renderAccountSection();
+            refreshVisibleBalance();
             syncDirtyState();
         });
 
@@ -2105,25 +2168,36 @@
                         selectSection(frame.section);
                         return;
                     }
+                    // Meter, mute, pause and speech events must not replace a
+                    // focused language picker or discard a pending edit.
+                    if (frame.type === 'speak_status' && state.speak && draft) {
+                        state.speak.status = { ...state.speak.status, ...frame };
+                        if (typeof frame.enabled === 'boolean' && frame.enabled !== baseline.speak.enabled && !isDirty()) {
+                            state.speak.config = { ...state.speak.config, enabled: frame.enabled };
+                            baseline.speak.enabled = draft.speak.enabled = frame.enabled;
+                            $('speakEnabledToggle').checked = frame.enabled;
+                            $('speakMasterLabel').textContent = t(frame.enabled ? 'settings_enabled' : 'settings_disabled');
+                            renderDeploymentTag();
+                        }
+                        renderSpeakStatus();
+                        return;
+                    }
+                    if (frame.type === 'recognition_paused' && state.uiConfig && draft) {
+                        state.uiConfig.recognition_paused = !!frame.paused;
+                        $('navListenDot').classList.toggle('on', draft.listen.enabled && !frame.paused);
+                        return;
+                    }
                     if (isDirty()) return;
                     if (frame.type === 'speak_config' && state.speak) {
                         state.speak.config = { ...state.speak.config, ...frame.config };
                         baseline = buildSnapshotFromState();
                         draft = deepClone(baseline);
                         renderSpeakSection();
-                    } else if (frame.type === 'speak_status' && state.speak) {
-                        state.speak.status = { ...state.speak.status, ...frame };
-                        if (typeof frame.enabled === 'boolean') state.speak.config.enabled = frame.enabled;
-                        baseline = buildSnapshotFromState();
-                        draft = deepClone(baseline);
-                        renderSpeakSection();
                     } else if (frame.type === 'listen_enabled' && state.uiConfig) {
                         state.uiConfig.listen_enabled = !!frame.enabled;
+                        if (typeof frame.paused === 'boolean') state.uiConfig.recognition_paused = frame.paused;
                         baseline = buildSnapshotFromState();
                         draft = deepClone(baseline);
-                        renderListenSection();
-                    } else if (frame.type === 'recognition_paused' && state.uiConfig) {
-                        state.uiConfig.recognition_paused = !!frame.paused;
                         renderListenSection();
                     } else if (frame.type === 'overlay_visibility') {
                         state.overlayOpen = !!frame.visible;

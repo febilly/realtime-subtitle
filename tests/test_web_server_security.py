@@ -36,7 +36,10 @@ def async_test(coro):
 
 class TestWebServerSecurity:
     @pytest.fixture(autouse=True)
-    def restore_sys_modules(self):
+    def restore_sys_modules(self, monkeypatch):
+        from realtime_subtitle.core import local_store
+        monkeypatch.setattr(local_store, "load", lambda: {})
+        monkeypatch.setattr(local_store, "merge", lambda **kwargs: {})
         orig_config = sys.modules.get("realtime_subtitle.core.config")
         # These tests patch aiohttp in sys.modules and expect web_server to bind
         # the mock, so a copy cached by an earlier test module must not be reused.
