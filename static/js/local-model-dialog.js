@@ -7,6 +7,7 @@
     // Management dialog opened from Settings.
 
     const PROGRESS_POLL_MS = 500;
+    const DEFAULT_ASR_MODEL = 'qwen3-asr';
     const DEFAULT_TRANSLATION_MODEL = 'hymt3-1.8b';
     const HYMT3_UPGRADE_PROMPT_KEY = 'hymt3UpgradePromptShown';
     // VRAM thresholds in GiB (what drivers report), each a little under the
@@ -108,9 +109,23 @@
             return data;
         }
 
-        function modelInfo(status, preferredModelId = null) {
+        function modelInfo(status, preferredModelId = null, preferredAsrId = null) {
             const models = (status && status.models) || {};
-            const asr = (models.asr && models.asr['qwen3-asr']) || {};
+            const asrMap = models.asr || {};
+            const fallbackAsrDefault = models.default_asr_model
+                || (asrMap[DEFAULT_ASR_MODEL] ? DEFAULT_ASR_MODEL : null)
+                || Object.keys(asrMap)[0]
+                || DEFAULT_ASR_MODEL;
+            const selectedAsrId = preferredAsrId
+                || (status && status.config && status.config.asr_model)
+                || (models.asr_selected && models.asr_selected.engine)
+                || fallbackAsrDefault;
+            const asr = asrMap[selectedAsrId]
+                || models.asr_selected
+                || asrMap[fallbackAsrDefault]
+                || asrMap['qwen3-asr']
+                || {};
+            const asrId = asr.engine || selectedAsrId || fallbackAsrDefault;
             const translationMap = models.translation || {};
             const fallbackDefault = models.default_translation_model
                 || (translationMap[DEFAULT_TRANSLATION_MODEL] ? DEFAULT_TRANSLATION_MODEL : null)
@@ -126,14 +141,16 @@
                 || {};
             const mtId = mt.engine || selectedId || fallbackDefault;
             const mtDownloadable = mt.downloadable !== undefined ? !!mt.downloadable : (mtId === 'hymt2');
-            return { asr, mt, mtId, mtDownloadable };
+            return { asr, asrId, mt, mtId, mtDownloadable };
         }
 
         function hasAnyInstalledModels(status) {
             const models = (status && status.models) || {};
             if (typeof models.has_any_models === 'boolean') return models.has_any_models;
-            const asr = (models.asr && models.asr['qwen3-asr']) || {};
-            if (asr.ready || asr.model_ready) return true;
+            const asrMap = models.asr || {};
+            if (Object.values(asrMap).some((entry) => entry && (entry.ready || entry.model_ready))) {
+                return true;
+            }
             const translationMap = models.translation || {};
             if (Object.values(translationMap).some((entry) => entry && (entry.ready || entry.model_ready))) {
                 return true;
@@ -390,6 +407,13 @@
             return promptDirectoryPath({ title, initialValue: currentDir });
         }
 
+        function formatAsrDialogName(asr, asrId) {
+            if (asrId && asrId !== DEFAULT_ASR_MODEL && asr && asr.display_name) {
+                return t('local_dialog_asr_named', { name: asr.display_name });
+            }
+            return t('local_dialog_asr_name');
+        }
+
         function formatMtDialogName(mt, mtId) {
             if (mt && mt.display_name) {
                 return t('local_dialog_mt_named', { name: mt.display_name });
@@ -484,6 +508,10 @@
             const key = `local_download_stage_${normalized}`;
             const translated = t(key);
             if (translated !== key) return translated;
+            const asrMap = (status && status.models && status.models.asr) || {};
+            if (asrMap[stage] && asrMap[stage].display_name) {
+                return asrMap[stage].display_name;
+            }
             const translationMap = (status && status.models && status.models.translation) || {};
             if (translationMap[stage] && translationMap[stage].display_name) {
                 return translationMap[stage].display_name;
@@ -594,7 +622,7 @@
         //   { ok: true, skippedTranslation: false, remoteServerUrl, remoteStatus }
         //                                          switch to verified remote inference server
         async function confirmLocalProvider({
-            llmAvailable, needsTranslation, startup = false, modelId = null, allowRemote = true, initialServerUrl = '',
+            llmAvailable, needsTranslation, startup = false, modelId = null, asrId = null, allowRemote = true, initialServerUrl = '',
         } = {}) {
             let status;
             try {
@@ -604,12 +632,12 @@
             }
 
             const computeMissing = (currentStatus) => {
-                const info = modelInfo(currentStatus, modelId);
+                const info = modelInfo(currentStatus, modelId, asrId);
                 const asrMissing = !info.asr.ready;
                 const mtMissing = startup
                     ? needsTranslation !== false && !info.mt.ready
                     : !info.mt.model_ready && needsTranslation !== false;
-                const missing = asrMissing && mtMissing ? 'both' : (asrMissing ? 'qwen3-asr' : info.mtId);
+                const missing = asrMissing && mtMissing ? 'both' : (asrMissing ? info.asrId : info.mtId);
                 return { ...info, asrMissing, mtMissing, missing };
             };
 
@@ -645,9 +673,10 @@
 
                 const renderPrompt = () => {
                     const models = (status && status.models) || {};
+                    const asrLabel = formatAsrDialogName(state.asr, state.asrId);
                     const mtLabel = formatMtDialogName(state.mt, state.mtId);
                     const intro = [];
-                    if (state.asrMissing) intro.push(modelRow(t('local_dialog_asr_name'), state.asr));
+                    if (state.asrMissing) intro.push(modelRow(asrLabel, state.asr));
                     if (state.mtMissing) intro.push(modelRow(mtLabel, state.mt, { downloadable: state.mtDownloadable }));
                     if (models.models_dir && !hasAnyInstalledModels(status) && !models.models_dir_env_override) {
                         intro.push(directoryPickerRow(status, async (btn) => {
@@ -701,15 +730,15 @@
                     if (state.asrMissing && state.mtMissing) {
                         if (state.mtDownloadable) {
                             buttons.push(button(t('local_dialog_download_asr'), 'secondary-button',
-                                () => resolve(['qwen3-asr'])));
+                                () => resolve([state.asrId])));
                             buttons.push(button(t('local_dialog_download_both'), 'primary-button',
-                                () => resolve(['qwen3-asr', state.mtId])));
+                                () => resolve([state.asrId, state.mtId])));
                         } else {
                             buttons.push(button(t('local_dialog_download_asr'), 'primary-button',
-                                () => resolve(['qwen3-asr'])));
+                                () => resolve([state.asrId])));
                         }
                     } else if (state.asrMissing) {
-                        buttons.push(button(t('local_dialog_download'), 'primary-button', () => resolve(['qwen3-asr'])));
+                        buttons.push(button(t('local_dialog_download'), 'primary-button', () => resolve([state.asrId])));
                     } else {
                         // Without local MT the LLM translates (准确), or translation turns off.
                         buttons.push(button(t(
@@ -855,7 +884,7 @@
             }
 
             const models = (status && status.models) || {};
-            const asr = (models.asr && models.asr['qwen3-asr']) || {};
+            const { asr } = modelInfo(status);
             const translationMap = models.translation || {};
             const hymt2 = translationMap.hymt2 || {};
             const hymt3 = translationMap[DEFAULT_TRANSLATION_MODEL] || {};
@@ -1034,6 +1063,33 @@
                     downloadingComponent = null;
                     busy = false;
                     onDownloadsEnded();
+                    if (dialog) render();
+                }
+            }
+
+            async function selectAsrModel(modelId) {
+                if (busy) return;
+                busy = true;
+                errorMessage = '';
+                render();
+                try {
+                    const response = await fetchRef('/local-inference/models/select', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ asr_model: modelId }),
+                    });
+                    const data = await response.json().catch(() => ({}));
+                    if (!response.ok) throw new Error(data.message || 'select failed');
+                    status = {
+                        ...status,
+                        models: data.models || status.models,
+                        config: data.config || status.config,
+                    };
+                    onModelsChanged(data);
+                } catch (error) {
+                    errorMessage = String(error && error.message ? error.message : error);
+                } finally {
+                    busy = false;
                     if (dialog) render();
                 }
             }
@@ -1233,7 +1289,14 @@
 
             function render() {
                 const models = (status && status.models) || {};
-                const asr = (models.asr && models.asr['qwen3-asr']) || {};
+                const asrMap = models.asr || {};
+                const asrOrder = Array.isArray(models.asr_order) && models.asr_order.length
+                    ? models.asr_order
+                    : (Object.keys(asrMap).length ? Object.keys(asrMap) : [DEFAULT_ASR_MODEL]);
+                const selectedAsrId = (status && status.config && status.config.asr_model)
+                    || (models.asr_selected && models.asr_selected.engine)
+                    || models.default_asr_model
+                    || DEFAULT_ASR_MODEL;
                 const translationMap = models.translation || {};
                 const translationOrder = Array.isArray(models.translation_order) && models.translation_order.length
                     ? models.translation_order
@@ -1316,47 +1379,73 @@
                 // Section 1: ASR
                 const asrSection = element('div', 'local-model-manager-section');
                 asrSection.appendChild(element('h3', 'local-model-manager-section-title', t('local_manager_section_asr')));
-                const asrItem = element('div', `local-model-manager-item${asr.ready ? ' is-active' : ''}`);
-                const asrHead = element('div', 'local-model-manager-item-head');
-                asrHead.appendChild(element('span', 'local-model-manager-item-name', asr.display_name || 'Qwen3-ASR 1.7B'));
-                const asrBadges = element('div', 'local-model-manager-item-badges');
-                if (asr.ready) {
-                    asrBadges.appendChild(badge(t('local_manager_in_use'), 'is-active'));
-                } else if (asr.model_ready) {
-                    asrBadges.appendChild(badge(t('local_manager_downloaded'), 'is-ready'));
-                } else {
-                    asrBadges.appendChild(badge(t('local_manager_not_downloaded')));
-                }
-                asrHead.appendChild(asrBadges);
-                asrItem.appendChild(asrHead);
+                for (const id of asrOrder) {
+                    const entry = asrMap[id] || (id === DEFAULT_ASR_MODEL ? {} : null);
+                    if (!entry) continue;
+                    const isSelected = id === selectedAsrId;
+                    const isDownloaded = !!entry.model_ready;
+                    const isReady = !!entry.ready;
+                    const isDownloadable = entry.downloadable !== undefined ? !!entry.downloadable : true;
+                    const displayName = entry.display_name || (id === DEFAULT_ASR_MODEL ? 'Qwen3-ASR 1.7B' : id);
 
-                const asrFoot = element('div', 'local-model-manager-item-foot');
-                const asrMetaText = t('local_manager_model_meta', {
-                    disk: asr.model_ready
-                        ? formatDiskSize(asr.disk_bytes || asr.estimated_bytes)
-                        : formatGb(asr.estimated_bytes),
-                    vram: formatGb(asr.estimated_vram_bytes),
-                });
-                asrFoot.appendChild(element('div', 'field-hint', asrMetaText));
+                    const asrItem = element('div', `local-model-manager-item${isSelected && isReady ? ' is-active' : (isSelected && asrOrder.length > 1 ? ' is-active' : '')}`);
+                    asrItem.dataset.modelId = id;
+                    const asrHead = element('div', 'local-model-manager-item-head');
+                    asrHead.appendChild(element('span', 'local-model-manager-item-name', displayName));
+                    const asrBadges = element('div', 'local-model-manager-item-badges');
+                    if (isSelected && (isReady || asrOrder.length > 1)) {
+                        asrBadges.appendChild(badge(t('local_manager_in_use'), 'is-active'));
+                    }
+                    if (entry.default && asrOrder.length > 1) {
+                        asrBadges.appendChild(badge(t('local_manager_default_badge')));
+                    }
+                    if (isReady || isDownloaded) {
+                        if (!(isSelected && asrOrder.length === 1 && isReady)) {
+                            asrBadges.appendChild(badge(t('local_manager_downloaded'), 'is-ready'));
+                        }
+                    } else {
+                        asrBadges.appendChild(badge(t('local_manager_not_downloaded')));
+                    }
+                    asrHead.appendChild(asrBadges);
+                    asrItem.appendChild(asrHead);
 
-                const asrActions = element('div', 'local-model-manager-item-actions');
-                if (!asr.ready) {
-                    const dlBtn = button(t('local_dialog_download'), 'primary-button', () => {
-                        void startDownload('qwen3-asr');
+                    const asrFoot = element('div', 'local-model-manager-item-foot');
+                    const asrMetaText = t('local_manager_model_meta', {
+                        disk: isDownloaded
+                            ? formatDiskSize(entry.disk_bytes || entry.estimated_bytes)
+                            : formatGb(entry.estimated_bytes),
+                        vram: formatGb(entry.estimated_vram_bytes),
                     });
-                    dlBtn.disabled = busy;
-                    asrActions.appendChild(dlBtn);
+                    asrFoot.appendChild(element('div', 'field-hint', asrMetaText));
+
+                    const asrActions = element('div', 'local-model-manager-item-actions');
+                    if (isDownloaded && !isSelected) {
+                        const useBtn = button(t('local_manager_use'), 'primary-button', () => {
+                            void selectAsrModel(id);
+                        });
+                        useBtn.disabled = busy;
+                        asrActions.appendChild(useBtn);
+                    }
+                    if (!isReady && isDownloadable) {
+                        const dlBtn = button(
+                            t('local_dialog_download'),
+                            isDownloaded ? 'secondary-button' : 'primary-button',
+                            () => { void startDownload(id); },
+                        );
+                        dlBtn.disabled = busy;
+                        asrActions.appendChild(dlBtn);
+                    }
+                    if (isDownloaded || Number(entry.disk_bytes) > 0) {
+                        const delBtn = button(t('local_manager_delete'), 'danger-button', () => {
+                            void deleteModel(id, displayName, entry.disk_bytes || entry.estimated_bytes);
+                        });
+                        delBtn.disabled = busy;
+                        asrActions.appendChild(delBtn);
+                    }
+                    if (asrActions.childElementCount) asrFoot.appendChild(asrActions);
+                    asrItem.appendChild(asrFoot);
+                    asrSection.appendChild(asrItem);
                 }
-                if (asr.model_ready || Number(asr.disk_bytes) > 0) {
-                    const delBtn = button(t('local_manager_delete'), 'danger-button', () => {
-                        void deleteModel('qwen3-asr', asr.display_name || 'Qwen3-ASR 1.7B', asr.disk_bytes || asr.estimated_bytes);
-                    });
-                    delBtn.disabled = busy;
-                    asrActions.appendChild(delBtn);
-                }
-                if (asrActions.childElementCount) asrFoot.appendChild(asrActions);
-                asrItem.appendChild(asrFoot);
-                asrSection.appendChild(asrItem);
                 nodes.push(asrSection);
 
                 // Section 2: Translation models

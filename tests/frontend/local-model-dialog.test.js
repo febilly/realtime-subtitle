@@ -883,4 +883,149 @@ describe('LocalModelDialog', () => {
         expect(page.calls.some((call) => call.url === '/local-inference/download')).toBe(false);
         page.dom.window.close();
     });
+
+    it('lists, downloads, switches, and deletes Cohere Transcribe 2.0 in the local model manager', async () => {
+        let selectedAsr = 'qwen3-asr';
+        let cohereReady = false;
+        const makeStatus = () => ({
+            status: 'ok',
+            config: { asr_model: selectedAsr, translation_model: 'hymt3-1.8b' },
+            models: {
+                models_dir: 'D:/models',
+                disk_free_bytes: 200e9,
+                default_asr_model: 'qwen3-asr',
+                asr_order: ['qwen3-asr', 'cohere-transcribe-2'],
+                asr: {
+                    'qwen3-asr': {
+                        engine: 'qwen3-asr',
+                        display_name: 'Qwen3-ASR 1.7B',
+                        ready: true,
+                        model_ready: true,
+                        downloadable: true,
+                        default: true,
+                        disk_bytes: 2.0e9,
+                        estimated_bytes: 2.03e9,
+                        estimated_vram_bytes: 2.1e9,
+                    },
+                    'cohere-transcribe-2': {
+                        engine: 'cohere-transcribe-2',
+                        display_name: 'Cohere Transcribe 2.0 (Q5_K_M)',
+                        ready: cohereReady,
+                        model_ready: cohereReady,
+                        downloadable: true,
+                        default: false,
+                        disk_bytes: cohereReady ? 1.66e9 : 0,
+                        estimated_bytes: 1.66e9,
+                        estimated_vram_bytes: 1.9e9,
+                    },
+                },
+                asr_selected: { engine: selectedAsr },
+                default_translation_model: 'hymt3-1.8b',
+                translation_order: ['hymt3-1.8b'],
+                translation: {
+                    'hymt3-1.8b': {
+                        engine: 'hymt3-1.8b',
+                        display_name: 'Hy-MT3 1.8B (StreamRevise)',
+                        ready: true,
+                        model_ready: true,
+                        downloadable: true,
+                        default: true,
+                        disk_bytes: 1.13e9,
+                        estimated_bytes: 1.13e9,
+                        estimated_vram_bytes: 1.35e9,
+                    },
+                },
+                translation_selected: { engine: 'hymt3-1.8b' },
+            },
+            devices: [],
+            selected_device: null,
+        });
+        const onModelsChanged = vi.fn();
+        const showConfirm = vi.fn().mockResolvedValue(true);
+        const page = setup({
+            '/local-inference/status': () => response(makeStatus()),
+            '/local-inference/download': (body) => {
+                if (body.component === 'cohere-transcribe-2') cohereReady = true;
+                return response({ status: 'ok', models: makeStatus().models, config: makeStatus().config });
+            },
+            '/local-inference/models/select': (body) => {
+                if (body.asr_model) selectedAsr = body.asr_model;
+                return response({ status: 'ok', models: makeStatus().models, config: makeStatus().config });
+            },
+            '/local-inference/models/delete': (body) => {
+                if (body.component === 'cohere-transcribe-2') {
+                    cohereReady = false;
+                    if (selectedAsr === 'cohere-transcribe-2') selectedAsr = 'qwen3-asr';
+                }
+                return response({ status: 'ok', models: makeStatus().models, config: makeStatus().config });
+            },
+        }, { onModelsChanged, showConfirm });
+
+        const managerPromise = page.dialog.openManager();
+        const cohereItem = () => page.document.querySelector('[data-model-id="cohere-transcribe-2"]');
+        await vi.waitFor(() => expect(cohereItem()).not.toBeNull());
+        expect(cohereItem().textContent).toContain('Cohere Transcribe 2.0 (Q5_K_M)');
+
+        // Download Cohere Transcribe 2.0
+        [...cohereItem().querySelectorAll('button')].find((b) => b.textContent === 'local_dialog_download').click();
+        await vi.waitFor(() => {
+            expect([...cohereItem().querySelectorAll('button')].some((b) => b.textContent === 'local_manager_use')).toBe(true);
+        });
+
+        // Switch active ASR to Cohere Transcribe 2.0
+        [...cohereItem().querySelectorAll('button')].find((b) => b.textContent === 'local_manager_use').click();
+        await vi.waitFor(() => {
+            expect(cohereItem().classList.contains('is-active')).toBe(true);
+        });
+        expect(page.calls.some((c) => c.url === '/local-inference/models/select' && c.body.asr_model === 'cohere-transcribe-2')).toBe(true);
+
+        // Delete Cohere Transcribe 2.0
+        [...cohereItem().querySelectorAll('button')].find((b) => b.textContent === 'local_manager_delete').click();
+        await vi.waitFor(() => {
+            expect([...cohereItem().querySelectorAll('button')].some((b) => b.textContent === 'local_dialog_download')).toBe(true);
+        });
+
+        await clickButton(page.document, 'close');
+        await expect(managerPromise).resolves.toBe(true);
+        page.dom.window.close();
+    });
+
+    it('downloads selected Cohere Transcribe 2.0 when missing in confirmLocalProvider', async () => {
+        const page = setup({
+            '/local-inference/status': response({
+                status: 'ok',
+                config: { asr_model: 'cohere-transcribe-2', translation_model: 'hymt2' },
+                models: {
+                    models_dir: 'D:/models',
+                    disk_free_bytes: 500e9,
+                    default_asr_model: 'qwen3-asr',
+                    asr: {
+                        'qwen3-asr': { engine: 'qwen3-asr', display_name: 'Qwen3-ASR 1.7B', ready: false, estimated_bytes: 2e9, estimated_vram_bytes: 2.1e9 },
+                        'cohere-transcribe-2': {
+                            engine: 'cohere-transcribe-2',
+                            display_name: 'Cohere Transcribe 2.0 (Q5_K_M)',
+                            ready: false,
+                            estimated_bytes: 1.66e9,
+                            estimated_vram_bytes: 1.9e9,
+                        },
+                    },
+                    asr_selected: { engine: 'cohere-transcribe-2' },
+                    translation: { hymt2: { engine: 'hymt2', ready: true, model_ready: true, estimated_bytes: 1.1e9, estimated_vram_bytes: 1.3e9 } },
+                },
+                devices: [],
+                selected_device: null,
+            }),
+            '/local-inference/download': response({ status: 'ok' }),
+        });
+
+        const pending = page.dialog.confirmLocalProvider({ llmAvailable: true, asrId: 'cohere-transcribe-2' });
+        await vi.waitFor(() => expect(page.dialog.isOpen()).toBe(true));
+        expect(page.document.querySelector('.local-model-dialog').textContent)
+            .toContain('local_dialog_asr_named|name=Cohere Transcribe 2.0 (Q5_K_M)');
+        await clickButton(page.document, 'local_dialog_download');
+        await expect(pending).resolves.toEqual({ ok: true, skippedTranslation: false });
+        expect(page.calls.filter((c) => c.url === '/local-inference/download').map((c) => c.body))
+            .toEqual([{ component: 'cohere-transcribe-2' }]);
+        page.dom.window.close();
+    });
 });

@@ -20,17 +20,20 @@ import numpy as np
 
 import realtime_subtitle.core.config as config
 import realtime_subtitle.text.sentence_segmentation as sentence_segmentation
-from . import get_engine_runtime_issues
+from . import LOCAL_INFERENCE_DISPLAY_NAMES, get_engine_runtime_issues
+from .asr_cohere import CohereTranscribe2ASREngine
 from .asr_qwen3 import Qwen3ASREngine
 from .boundary_scout import (
     NemotronBoundaryScout,
     align_confirmed_prefix_to_scout,
 )
 from .model_manager import (
+    get_selected_asr_model,
     get_semantic_boundary_model_path,
     is_asr_cached,
     is_asr_models_ready,
     is_firered_vad_cached,
+    normalize_asr_model,
 )
 from .semantic_boundary import (
     BoundaryCommit,
@@ -71,6 +74,7 @@ class LocalQwenRecognizer:
         *,
         source_language: str = "auto",
         corpus_text: str | None = None,
+        asr_model: str | None = None,
         engine_factory: Callable[[], Any] | None = None,
         enable_boundary_scout: bool = True,
     ) -> None:
@@ -78,6 +82,7 @@ class LocalQwenRecognizer:
         self._on_error = on_error
         self._source_language = source_language or "auto"
         self._corpus_text = (corpus_text or "").strip()
+        self._asr_model = normalize_asr_model(asr_model)
         self._engine_factory = engine_factory
         self._enable_boundary_scout = bool(enable_boundary_scout)
         self._audio_queue: queue.Queue[bytes] = queue.Queue(maxsize=128)
@@ -206,19 +211,54 @@ class LocalQwenRecognizer:
                 engine.set_corpus_text(self._corpus_text or None)
             self._engine = engine
             return engine
-        if not is_asr_cached("qwen3-asr"):
+        engine_id = self._asr_model or get_selected_asr_model()
+        display_name = LOCAL_INFERENCE_DISPLAY_NAMES.get(engine_id, engine_id)
+        if not is_asr_cached(engine_id):
             if not is_firered_vad_cached():
                 raise RuntimeError("FireRed VAD 文件缺失，安装可能不完整，请重新安装。")
-            issues = get_engine_runtime_issues("qwen3-asr")
-            if is_asr_models_ready("qwen3-asr") and issues:
+            issues = get_engine_runtime_issues(engine_id)
+            if is_asr_models_ready(engine_id) and issues:
                 raise RuntimeError(
-                    "Qwen3-ASR 模型已找到，但缺少本地推理依赖: " + ", ".join(issues)
+                    f"{display_name} 模型已找到，但缺少本地推理依赖: " + ", ".join(issues)
                 )
-            raise RuntimeError("Qwen3-ASR 模型或 llama.cpp 运行时尚未就绪。")
-        engine = Qwen3ASREngine(corpus_text=self._corpus_text or None)
+            runtime_label = "transcribe.cpp" if engine_id == "cohere-transcribe-2" else "llama.cpp"
+            raise RuntimeError(f"{display_name} 模型或 {runtime_label} 运行时尚未就绪。")
+        if engine_id == "cohere-transcribe-2":
+            engine: Any = CohereTranscribe2ASREngine(corpus_text=self._corpus_text or None)
+        else:
+            engine = Qwen3ASREngine(corpus_text=self._corpus_text or None)
         engine.set_language(self._source_language)
         self._engine = engine
         return engine
+
+    def switch_asr_model(self, asr_model: str | None) -> None:
+        """Switch to another local ASR model safely on the inference thread."""
+        target = normalize_asr_model(asr_model)
+        with self._lock:
+            self._asr_model = target
+            executor = self._executor
+            if executor is None:
+                old, self._engine = self._engine, None
+                if old is not None:
+                    old.unload()
+                return
+
+        def _swap() -> None:
+            try:
+                old = None
+                with self._lock:
+                    old, self._engine = self._engine, None
+                if old is not None:
+                    try:
+                        old.unload()
+                    except Exception:
+                        logger.debug("Failed to unload previous ASR engine", exc_info=True)
+                self._ensure_engine()
+            except Exception as error:
+                logger.exception("Failed to reload local ASR engine")
+                self._on_error(error)
+
+        executor.submit(_swap)
 
     @staticmethod
     def _semantic_boundary_enabled() -> bool:

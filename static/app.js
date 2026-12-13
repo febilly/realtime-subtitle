@@ -99,11 +99,12 @@ const localModelDialog = LocalModelDialog.create({
     // Refresh settings & persist model selection whenever models change.
     onDownloadsEnded: () => { void settingsPanelController.refreshLocalInferenceStatus(); },
     onModelsChanged: (data = {}) => {
-        if (data && data.config && data.config.translation_model) {
+        if (data && data.config && (data.config.asr_model || data.config.translation_model)) {
             const saved = settingsPorts.loadProviderSettings();
             saved.localConfig = {
                 ...(saved.localConfig || {}),
-                translation_model: data.config.translation_model,
+                ...(data.config.asr_model ? { asr_model: data.config.asr_model } : {}),
+                ...(data.config.translation_model ? { translation_model: data.config.translation_model } : {}),
             };
             settingsPorts.saveProviderSettings(saved);
         }
@@ -1735,6 +1736,7 @@ async function confirmLocalProviderSwitch() {
         llmAvailable,
         needsTranslation,
         modelId: localConfig.translation_model,
+        asrId: localConfig.asr_model,
         allowRemote: !offlineMode,
         initialServerUrl: localConfig.server_url || '',
     });

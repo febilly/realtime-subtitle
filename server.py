@@ -856,6 +856,9 @@ def main():
     if "--run-vr-overlay" in sys.argv:
         from realtime_subtitle.outputs.vr_overlay import main as vr_overlay_main
         sys.exit(vr_overlay_main())
+    if "--run-cohere-asr-worker" in sys.argv:
+        from realtime_subtitle.local_inference.cohere_asr_worker import main as cohere_worker_main
+        sys.exit(cohere_worker_main())
 
     # Existing desktop shortcuts follow the currently running downloaded version.
     # This never creates a shortcut; creation remains an explicit post-login choice.

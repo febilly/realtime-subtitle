@@ -168,6 +168,15 @@ class LocalInferenceSession(SonioxSession):
             name="LocalTranslationLoad", daemon=True,
         ).start()
 
+    def reload_asr(self) -> None:
+        """Reload the local ASR model in place when the selected model changes."""
+        if self._inference_backend == "remote":
+            return
+        recognizer = self._recognizer
+        if recognizer is None or self._local_stop_event is None:
+            return
+        recognizer.switch_asr_model(config.get_local_asr_model())
+
     def reload_machine_translation(self) -> None:
         """Reload the local translation model in place when the selected model changes."""
         if self._inference_backend == "remote":
@@ -384,10 +393,15 @@ class LocalInferenceSession(SonioxSession):
                     raise RuntimeError(error)
             return
         status = get_all_local_models_status()
-        asr_status = status["asr"]["qwen3-asr"]
-        if not asr_status["ready"]:
+        asr_status = (
+            status.get("asr_selected")
+            or (status.get("asr") or {}).get("qwen3-asr")
+            or {}
+        )
+        if not asr_status.get("ready"):
+            asr_name = asr_status.get("display_name") or "Qwen3-ASR"
             issues = ", ".join(asr_status.get("runtime_issues") or [])
-            raise RuntimeError("Qwen3-ASR 未就绪" + (f"（缺少: {issues}）" if issues else ""))
+            raise RuntimeError(f"{asr_name} 未就绪" + (f"（缺少: {issues}）" if issues else ""))
         if translation_enabled:
             mt = (
                 status.get("translation_selected")
@@ -576,16 +590,18 @@ class LocalInferenceSession(SonioxSession):
             self._subtitle_pipeline = pipeline
             # Also catches a mode switch that landed while the models loaded.
             self._apply_machine_translation()
+            selected_asr = config.get_local_asr_model()
             recognizer = LocalQwenRecognizer(
                 self._on_recognition_result,
                 self._broadcast_local_error,
                 source_language="auto",
+                asr_model=selected_asr,
             )
             recognizer.start()
             self._recognizer = recognizer
             self.ws = recognizer
             self._start_audio_streamer(recognizer)
-            logger.info("Qwen3-ASR session started (inference=local)")
+            logger.info("Local ASR session started (asr=%s, inference=local)", selected_asr)
 
             stop_event = self._local_stop_event
             while stop_event is not None and not stop_event.wait(0.2):
