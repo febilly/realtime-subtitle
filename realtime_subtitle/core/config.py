@@ -433,9 +433,9 @@ VAD_PRE_SPEECH_DURATION = max(0.0, _env_float("LOCAL_VAD_PRE_SPEECH_DURATION", 0
 LOCAL_INFERENCE_DEVICE = _env_str("LOCAL_INFERENCE_DEVICE", "auto").strip().lower() or "auto"
 LOCAL_ASR_MODEL = _env_str("LOCAL_ASR_MODEL", "").strip().lower()
 LOCAL_COHERE_TRANSCRIPT_STYLE = (
-    "verbatim"
-    if _env_str("LOCAL_COHERE_TRANSCRIPT_STYLE", "clean").strip().lower() == "verbatim"
-    else "clean"
+    "clean"
+    if _env_str("LOCAL_COHERE_TRANSCRIPT_STYLE", "verbatim").strip().lower() == "clean"
+    else "verbatim"
 )
 LOCAL_QWEN_ENCODER_DEVICE = (
     _env_str("LOCAL_QWEN_ENCODER_DEVICE", "auto").strip().lower() or "auto"

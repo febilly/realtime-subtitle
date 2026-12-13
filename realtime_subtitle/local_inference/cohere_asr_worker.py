@@ -414,25 +414,25 @@ class TranscribeCppRuntime:
         audio: np.ndarray,
         *,
         language: str | None = None,
-        transcript_style: str = "clean",
+        transcript_style: str = "verbatim",
     ) -> dict[str, Any]:
         if not self._session.value:
             raise RuntimeError("Cohere Transcribe 2.0 session is not loaded")
 
         samples = np.ascontiguousarray(audio, dtype=np.float32)
         if samples.ndim != 1 or samples.size < COHERE_MIN_SAMPLES:
-            return {"text": "", "language": "", "timings": {}}
+            return {"text": "", "language": "", "timings": {}, "truncated": False}
 
         params = TranscribeRunParams()
         self._lib.transcribe_run_params_init(ctypes.byref(params))
         params.task = TRANSCRIBE_TASK_TRANSCRIBE
         params.timestamps = TRANSCRIBE_TIMESTAMPS_NONE
         params.pnc = TRANSCRIBE_PNC_MODE_ON
-        style = str(transcript_style or "clean").strip().lower()
-        if style == "verbatim":
-            params.transcript_style = TRANSCRIBE_TRANSCRIPT_STYLE_VERBATIM
-        else:
+        style = str(transcript_style or "verbatim").strip().lower()
+        if style == "clean":
             params.transcript_style = TRANSCRIBE_TRANSCRIPT_STYLE_CLEAN
+        else:
+            params.transcript_style = TRANSCRIBE_TRANSCRIPT_STYLE_VERBATIM
 
         lang_bytes = language.encode("utf-8") if language else None
         params.language = lang_bytes
@@ -442,7 +442,8 @@ class TranscribeCppRuntime:
         if rc not in (TRANSCRIBE_OK, TRANSCRIBE_ERR_OUTPUT_TRUNCATED):
             status_text = (self._lib.transcribe_status_string(rc) or b"unknown").decode("utf-8", "replace")
             raise RuntimeError(f"transcribe_run failed ({rc}: {status_text})")
-        if rc == TRANSCRIBE_ERR_OUTPUT_TRUNCATED:
+        truncated = rc == TRANSCRIBE_ERR_OUTPUT_TRUNCATED
+        if truncated:
             logger.warning("Cohere Transcribe 2.0 hit 512-token output cap; returning partial transcript")
 
         raw_text = self._lib.transcribe_full_text(self._session) or b""
@@ -459,7 +460,12 @@ class TranscribeCppRuntime:
                 "encode_ms": float(timings.encode_ms),
                 "decode_ms": float(timings.decode_ms),
             }
-        return {"text": text, "language": detected, "timings": timing_dict}
+        return {
+            "text": text,
+            "language": detected,
+            "timings": timing_dict,
+            "truncated": truncated,
+        }
 
     def close_model(self) -> None:
         if getattr(self, "_session", None) and self._session.value:
@@ -517,7 +523,7 @@ def _serve_streams(stdin_stream: BinaryIO, stdout_stream: BinaryIO) -> int:
                     result = runtime.transcribe(
                         audio,
                         language=header.get("language") or None,
-                        transcript_style=str(header.get("transcript_style") or "clean"),
+                        transcript_style=str(header.get("transcript_style") or "verbatim"),
                     )
                     write_frame(stdout_stream, {"ok": True, **result})
                 elif cmd == "shutdown":

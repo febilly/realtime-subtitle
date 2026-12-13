@@ -445,3 +445,219 @@ async def test_web_server_select_and_delete_asr_model(isolated_models_dir, monke
     resp_del_ok = await server.local_inference_delete_model_handler(_Req({"component": "cohere-transcribe-2"}))
     assert resp_del_ok.status == 200
     assert config.LOCAL_ASR_MODEL == ""
+
+
+def test_cohere_default_transcript_style_is_verbatim():
+    assert config.LOCAL_COHERE_TRANSCRIPT_STYLE == "verbatim"
+
+
+@pytest.mark.parametrize(
+    "text,truncated,expected",
+    [
+        ("normal sentence with no loop.", False, False),
+        ("いやいやいやいや。", False, False),  # short natural interjection (4x)
+        ("おい" * 10 + "お" * 40, True, True),
+        ("ああああああああ", False, True),  # 8x tail single-char loop
+        ("no no no no no no no", False, True),  # 7x tail word loop
+        ("abc" * 9 + " end.", False, True),  # 9x mid-utterance loop
+        ("hello " * 5, True, True),  # truncated + 5x repeat
+    ],
+)
+def test_is_asr_repetition_runaway(text, truncated, expected):
+    assert asr_cohere.is_asr_repetition_runaway(text, truncated=truncated, audio_seconds=2.0) is expected
+
+
+def test_collapse_asr_repetitions():
+    looped = "いや" * 20 + "おかしい" + "お" * 60
+    collapsed = asr_cohere.collapse_asr_repetitions(looped, max_repeats=3)
+    assert collapsed == "いやいやいやおかしいおおお"
+
+    spaced = "wait, " * 12 + "stop."
+    collapsed_spaced = asr_cohere.collapse_asr_repetitions(spaced, max_repeats=3)
+    assert collapsed_spaced.count("wait") == 3
+    assert collapsed_spaced.endswith("stop.")
+
+
+def test_cohere_engine_filters_runaway_partial_and_marks_runaway_final():
+    engine = object.__new__(asr_cohere.CohereTranscribe2ASREngine)
+    engine._lock = __import__("threading").RLock()
+    engine._proc = object()
+    engine.language = None
+    engine._request = Mock(
+        return_value={
+            "ok": True,
+            "text": "お" * 80,
+            "language": "",
+            "timings": {},
+            "truncated": True,
+        }
+    )
+
+    audio = np.zeros(16000, dtype=np.float32)
+    # Runaway partial is suppressed so clean live caption stays intact
+    assert engine.transcribe(audio, update_context=False) is None
+    # Runaway final is collapsed and flagged for recognizer fallback
+    final = engine.transcribe(audio, update_context=True)
+    assert final is not None
+    assert final["text"] == "おおお"
+    assert final["repetition_runaway"] is True
+
+
+def test_recognizer_preserves_dropped_sentence_and_trims_vad_for_cohere():
+    from concurrent.futures import Future
+    from realtime_subtitle.local_inference import recognizer as recognizer_mod
+
+    emitted: list[tuple[str, bool]] = []
+
+    class _FakeCohereEngine:
+        REQUIRES_DROPPED_PREFIX_GUARD = True
+
+        def set_language(self, lang):
+            pass
+
+        def set_corpus_text(self, text):
+            pass
+
+        def reset_draft(self):
+            pass
+
+        def unload(self):
+            pass
+
+    rec = recognizer_mod.LocalQwenRecognizer(
+        lambda text, is_final, _raw: emitted.append((text, is_final)),
+        lambda err: (_ for _ in ()).throw(err),
+        engine_factory=_FakeCohereEngine,
+        enable_boundary_scout=False,
+    )
+    rec._ensure_engine()
+
+    # Simulate a contiguous VAD speech buffer of 3.0s
+    vad_buf = np.zeros(48000, dtype=np.float32)
+    trimmed: list[int] = []
+    rec._vad = Mock()
+    rec._vad.is_speaking = True
+    rec._vad.peek_buffer.side_effect = lambda: (vad_buf, vad_buf.size / 16000.0)
+    rec._vad.quietest_offset.side_effect = lambda lo, hi: (lo + hi) // 2
+
+    def _fake_trim(n: int) -> int:
+        nonlocal vad_buf
+        cut = min(n, vad_buf.size)
+        vad_buf = vad_buf[cut:]
+        trimmed.append(cut)
+        return cut
+
+    rec._vad.trim_prefix.side_effect = _fake_trim
+
+    # Pass 1 (1.5s): Speaker A says a complete sentence
+    req1 = recognizer_mod._TranscriptionRequest(
+        audio=np.zeros(24000, dtype=np.float32),
+        is_final=False,
+        present=True,
+        voiced_seq=1,
+        stream_id=rec._stream_id,
+    )
+    rec._apply_partial(req1, "Let us begin now.", {"language": "en"}, "Let us begin now.")
+    assert emitted == [("Let us begin now.", False)]
+
+    # Pass 2 (2.5s): Speaker B starts immediately and Cohere drops Speaker A's sentence
+    req2 = recognizer_mod._TranscriptionRequest(
+        audio=np.zeros(40000, dtype=np.float32),
+        is_final=False,
+        present=True,
+        voiced_seq=2,
+        stream_id=rec._stream_id,
+    )
+    rec._apply_partial(req2, "Wait, hold on!", {"language": "en"}, "Wait, hold on!")
+
+    # Speaker A's sentence was finalized instead of disappearing, VAD was trimmed,
+    # and Speaker B appears as a fresh live partial.
+    assert emitted == [
+        ("Let us begin now.", False),
+        ("Let us begin now.", True),
+        ("Wait, hold on!", False),
+    ]
+    assert len(trimmed) == 1 and 18000 <= trimmed[0] <= 26400
+    assert rec._semantic_stats["dropped_prefix_commits"] == 1
+
+    # Pass 3 (3.5s): Normal refinement of Speaker B's sentence does NOT falsely split
+    req3 = recognizer_mod._TranscriptionRequest(
+        audio=np.zeros(32000, dtype=np.float32),
+        is_final=False,
+        present=True,
+        voiced_seq=3,
+        stream_id=rec._stream_id,
+    )
+    rec._apply_partial(
+        req3,
+        "Wait, hold on a moment!",
+        {"language": "en"},
+        "Wait, hold on a moment!",
+    )
+    assert emitted[-1] == ("Wait, hold on a moment!", False)
+    assert rec._semantic_stats["dropped_prefix_commits"] == 1
+
+    # Final pass: runaway repetition falls back to the last clean partial
+    fut: Future = Future()
+    fut.set_result(("おおお", {"language": "ja", "repetition_runaway": True}))
+    final_req = recognizer_mod._TranscriptionRequest(
+        audio=np.zeros(40000, dtype=np.float32),
+        is_final=True,
+        present=True,
+        voiced_seq=4,
+        stream_id=rec._stream_id,
+        last_partial="Wait, hold on a moment!",
+        last_partial_raw={"language": "en"},
+        last_partial_audio_samples=32000,
+    )
+    rec._on_transcription_done(fut, request=final_req)
+    assert emitted[-1] == ("Wait, hold on a moment!", True)
+
+
+def test_recognizer_final_preserves_dropped_previous_sentence_for_cohere():
+    from concurrent.futures import Future
+    from realtime_subtitle.local_inference import recognizer as recognizer_mod
+
+    emitted: list[tuple[str, bool]] = []
+
+    class _FakeCohereEngine:
+        REQUIRES_DROPPED_PREFIX_GUARD = True
+
+        def set_language(self, lang):
+            pass
+
+        def set_corpus_text(self, text):
+            pass
+
+        def reset_draft(self):
+            pass
+
+        def unload(self):
+            pass
+
+    rec = recognizer_mod.LocalQwenRecognizer(
+        lambda text, is_final, _raw: emitted.append((text, is_final)),
+        lambda err: (_ for _ in ()).throw(err),
+        engine_factory=_FakeCohereEngine,
+        enable_boundary_scout=False,
+    )
+    rec._ensure_engine()
+
+    fut: Future = Future()
+    fut.set_result(("Short reply.", {"language": "en"}))
+    final_req = recognizer_mod._TranscriptionRequest(
+        audio=np.zeros(40000, dtype=np.float32),
+        is_final=True,
+        present=True,
+        voiced_seq=2,
+        stream_id=0,
+        last_partial="Earlier complete sentence.",
+        last_partial_raw={"language": "en"},
+        last_partial_audio_samples=20000,
+    )
+    rec._on_transcription_done(fut, request=final_req)
+    assert emitted == [
+        ("Earlier complete sentence.", True),
+        ("Short reply.", True),
+    ]
+

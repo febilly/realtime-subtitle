@@ -5,6 +5,7 @@ from collections import deque
 import logging
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import threading
@@ -22,6 +23,7 @@ from .model_manager import (
     transcribe_bin_dir,
     warn_if_weights_not_resident,
 )
+from .repetition_guard import has_repeated_block, tail_repeats, text_units
 
 logger = logging.getLogger(__name__)
 COHERE_SAMPLE_RATE = 16000
@@ -109,6 +111,55 @@ def infer_cohere_language(text: str) -> str:
     return ""
 
 
+_CHAR_LOOP_RE = re.compile(r"(.{1,12}?)\1{4,}", re.DOTALL)
+_CHAR_RUNAWAY_RE = re.compile(r"([^\s]{1,12}?)\1{5,}", re.DOTALL)
+_WORD_LOOP_RE = re.compile(
+    r"(\b[^\W_]+(?:\s+[^\W_]+){0,3}\b)(?:[\s,、。!?！？;；:：]+\1){4,}",
+    re.IGNORECASE,
+)
+
+
+def is_asr_repetition_runaway(
+    text: str, *, truncated: bool = False, audio_seconds: float = 0.0
+) -> bool:
+    """Detect Cohere greedy-decode repetition loops (which run to the 512-token cap)."""
+    cleaned = str(text or "").strip()
+    if not cleaned:
+        return False
+    units = text_units(cleaned)
+    if truncated:
+        if len(units) >= 4 and (
+            tail_repeats(units, min_count=4) or has_repeated_block(units, min_count=4)
+        ):
+            return True
+        if audio_seconds > 0 and len(units) > max(40, int(audio_seconds * 25)):
+            return True
+    if _CHAR_RUNAWAY_RE.search(cleaned):
+        return True
+    if len(units) < 6:
+        return False
+    if tail_repeats(units, min_count=6):
+        return True
+    if has_repeated_block(units, min_count=8):
+        return True
+    return False
+
+
+def collapse_asr_repetitions(text: str, *, max_repeats: int = 3) -> str:
+    """Fold runaway consecutive character/word loops down to a bounded count."""
+    cleaned = str(text or "").strip()
+    if not cleaned:
+        return ""
+    limit = max(1, int(max_repeats))
+    for _ in range(5):
+        updated = _WORD_LOOP_RE.sub(lambda m: " ".join([m.group(1)] * limit), cleaned)
+        updated = _CHAR_LOOP_RE.sub(lambda m: m.group(1) * limit, updated)
+        if updated == cleaned:
+            break
+        cleaned = updated
+    return cleaned.strip()
+
+
 def _worker_command() -> list[str]:
     if getattr(sys, "frozen", False):
         return [sys.executable, "--run-cohere-asr-worker"]
@@ -117,6 +168,11 @@ def _worker_command() -> list[str]:
 
 class CohereTranscribe2ASREngine:
     """Speech-to-text using Cohere Transcribe 2.0 (Q5_K_M GGUF) via transcribe.cpp."""
+
+    # Cohere re-decodes the full window from scratch with no speculative draft
+    # bias; tell the recognizer to finalize & trim when a second speaker causes
+    # a previously complete live sentence to be dropped on the next pass.
+    REQUIRES_DROPPED_PREFIX_GUARD = True
 
     def __init__(
         self,
@@ -265,9 +321,11 @@ class CohereTranscribe2ASREngine:
                 return None
 
             samples = np.ascontiguousarray(audio, dtype=np.float32)
-            style = str(getattr(config, "LOCAL_COHERE_TRANSCRIPT_STYLE", "clean") or "clean").strip().lower()
+            style = str(
+                getattr(config, "LOCAL_COHERE_TRANSCRIPT_STYLE", "verbatim") or "verbatim"
+            ).strip().lower()
             if style not in ("clean", "verbatim"):
-                style = "clean"
+                style = "verbatim"
 
             started = time.monotonic()
             resp = self._request(
@@ -280,10 +338,11 @@ class CohereTranscribe2ASREngine:
             )
             elapsed_ms = (time.monotonic() - started) * 1000.0
             timings = resp.get("timings") or {}
+            audio_sec = samples.size / COHERE_SAMPLE_RATE
             if getattr(config, "LOCAL_QWEN_LOG_PIPELINE_TIMING", False):
                 logger.info(
                     "[cohere-transcribe-2] timing audio=%.2fs total=%.0fms mel=%.0fms encode=%.0fms decode=%.0fms",
-                    samples.size / COHERE_SAMPLE_RATE,
+                    audio_sec,
                     elapsed_ms,
                     float(timings.get("mel_ms") or 0.0),
                     float(timings.get("encode_ms") or 0.0),
@@ -294,12 +353,34 @@ class CohereTranscribe2ASREngine:
             if not text:
                 return None
 
+            truncated = bool(resp.get("truncated"))
+            runaway = is_asr_repetition_runaway(
+                text, truncated=truncated, audio_seconds=audio_sec
+            )
+            if runaway:
+                logger.warning(
+                    "[cohere-transcribe-2] runaway repetition detected "
+                    "(final=%s truncated=%s chars=%d audio=%.2fs)",
+                    update_context,
+                    truncated,
+                    len(text),
+                    audio_sec,
+                )
+                if not update_context:
+                    return None
+                text = collapse_asr_repetitions(text)
+                if not text:
+                    return None
+
             detected = normalize_cohere_language(resp.get("language")) or self.language or infer_cohere_language(text)
-            return {
+            result: dict[str, Any] = {
                 "text": text,
                 "language": detected,
                 "language_name": COHERE_LANG_MAP.get(detected, ""),
             }
+            if runaway:
+                result["repetition_runaway"] = True
+            return result
 
     def unload(self) -> None:
         with self._lock:
