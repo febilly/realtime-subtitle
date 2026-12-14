@@ -848,6 +848,79 @@ def _linux_webview_window_size(base_width: int, base_height: int) -> tuple[int, 
         return base_width, base_height
 
 
+def _get_win32_zorder_api():
+    """Return a private ctypes WinDLL('user32') configured with 64-bit-safe HWND signatures."""
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.GetForegroundWindow.argtypes = []
+    user32.GetForegroundWindow.restype = wintypes.HWND
+    user32.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
+    user32.GetWindow.restype = wintypes.HWND
+    user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.GetWindowLongW.restype = wintypes.LONG
+    user32.SetWindowPos.argtypes = [
+        wintypes.HWND,
+        wintypes.HWND,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        wintypes.UINT,
+    ]
+    user32.SetWindowPos.restype = wintypes.BOOL
+    return user32
+
+
+def _sync_settings_form_topmost(cf, active: bool, main_on_top: bool, user32=None) -> None:
+    """Keep Settings above a topmost main window only while active; drop behind other apps on blur."""
+    if cf is None or getattr(cf, "IsDisposed", False):
+        return
+    try:
+        if user32 is None:
+            if os.name != "nt":
+                return
+            user32 = _get_win32_zorder_api()
+
+        handle_obj = getattr(cf, "Handle", None)
+        cf_hwnd = int(handle_obj.ToInt64()) if hasattr(handle_obj, "ToInt64") else int(handle_obj or 0)
+        HWND_TOPMOST = -1
+        SWP_NOSIZE = 0x0001
+        SWP_NOMOVE = 0x0002
+        SWP_NOACTIVATE = 0x0010
+        GWL_EXSTYLE = -20
+        WS_EX_TOPMOST = 0x00000008
+        GW_OWNER = 4
+
+        if active:
+            want_top = bool(main_on_top)
+            if bool(cf.TopMost) != want_top:
+                cf.TopMost = want_top
+            if want_top and cf_hwnd:
+                user32.SetWindowPos(
+                    cf_hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                )
+        else:
+            fg = int(user32.GetForegroundWindow() or 0)
+            if fg and cf_hwnd and int(user32.GetWindow(fg, GW_OWNER) or 0) == cf_hwnd:
+                # Keep Settings topmost while its own modal dialog (e.g. confirm / picker) is active.
+                return
+            if bool(cf.TopMost):
+                cf.TopMost = False
+            if fg and cf_hwnd and fg != cf_hwnd:
+                fg_ex = int(user32.GetWindowLongW(fg, GWL_EXSTYLE) or 0)
+                if (fg_ex & WS_EX_TOPMOST) == 0:
+                    # Place Settings directly behind the newly active normal window.
+                    user32.SetWindowPos(
+                        cf_hwnd, fg, 0, 0, 0, 0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    )
+    except Exception:
+        pass
+
+
 def main():
     # PyInstaller's executable cannot be launched with ``python -m``.  Local
     # GPU probing uses this private child-process entry so Vulkan enumeration
@@ -1360,7 +1433,15 @@ def main():
                 "host_form": None,
                 "env": None,
                 "section": "listen",
+                "main_on_top": bool(initial_on_top),
             }
+
+            _win32_zorder = _get_win32_zorder_api() if os.name == "nt" else None
+
+            def _sync_settings_topmost_on_sta(cf, active: bool) -> None:
+                _sync_settings_form_topmost(
+                    cf, active=active, main_on_top=bool(direct_settings["main_on_top"]), user32=_win32_zorder
+                )
 
             def _apply_dwm_dark_titlebar(hwnd: int, is_dark: bool) -> None:
                 if os.name != "nt" or not hwnd:
@@ -1393,6 +1474,7 @@ def main():
                             import System.Windows.Forms as WinForms
 
                             existing.WindowState = WinForms.FormWindowState.Normal
+                        _sync_settings_topmost_on_sta(existing, True)
                         existing.Show()
                         existing.Activate()
                         if existing_wv is not None and existing_wv.CoreWebView2 is not None:
@@ -1426,7 +1508,7 @@ def main():
                 cf.MinimumSize = Size(int(680 * scale), int(480 * scale))
                 bg_color = Color.FromArgb(22, 24, 36) if is_dark else Color.FromArgb(244, 246, 251)
                 cf.BackColor = bg_color
-                cf.TopMost = False
+                cf.TopMost = bool(direct_settings["main_on_top"])
                 try:
                     if getattr(host_form, "Icon", None) is not None:
                         cf.Icon = host_form.Icon
@@ -1549,15 +1631,26 @@ def main():
                         direct_settings["dirty"] = False
                         direct_settings["force_close"] = False
 
+                def _on_activated(_sender, _ev_args):
+                    _sync_settings_topmost_on_sta(cf, True)
+
+                def _on_deactivate(_sender, _ev_args):
+                    _sync_settings_topmost_on_sta(cf, False)
+
                 cwv.CoreWebView2InitializationCompleted += _on_ready
                 cf.FormClosing += _on_closing
                 cf.FormClosed += _on_closed
+                cf.Activated += _on_activated
+                cf.Deactivate += _on_deactivate
                 cf._on_ready = _on_ready
                 cf._on_closing = _on_closing
                 cf._on_closed = _on_closed
+                cf._on_activated = _on_activated
+                cf._on_deactivate = _on_deactivate
 
                 cf.Show()
                 cf.Activate()
+                _sync_settings_topmost_on_sta(cf, True)
                 cwv.EnsureCoreWebView2Async(env)
 
             def _install_direct_settings_bridge() -> None:
@@ -1634,17 +1727,27 @@ def main():
                     # On Windows, schedule Form.TopMost asynchronously on the WinForms
                     # STA thread (BeginInvoke never deadlocks like cross-thread Invoke
                     # and properly updates both WinForms state and WS_EX_TOPMOST).
-                    # Only the main window is kept always-on-top; Settings stays normal.
+                    # Settings only temporarily floats above the main window while focused.
                     if os.name == "nt":
+                        direct_settings["main_on_top"] = requested
                         host_form = direct_settings["host_form"]
                         applied = False
                         if host_form is not None and not host_form.IsDisposed:
                             try:
                                 from System import Action
 
-                                host_form.BeginInvoke(
-                                    Action(lambda v=requested, f=host_form: setattr(f, "TopMost", v))
-                                )
+                                def _apply_main_on_top_on_sta(v=requested, f=host_form):
+                                    f.TopMost = v
+                                    cf_open = direct_settings["form"]
+                                    if cf_open is not None and not cf_open.IsDisposed:
+                                        try:
+                                            fg = int(_win32_zorder.GetForegroundWindow() or 0) if _win32_zorder else 0
+                                            cf_hwnd = int(cf_open.Handle.ToInt64())
+                                            _sync_settings_topmost_on_sta(cf_open, fg == cf_hwnd)
+                                        except Exception:
+                                            pass
+
+                                host_form.BeginInvoke(Action(_apply_main_on_top_on_sta))
                                 applied = True
                             except Exception:
                                 applied = False

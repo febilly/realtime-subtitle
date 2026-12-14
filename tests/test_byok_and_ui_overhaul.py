@@ -230,3 +230,75 @@ async def test_announcements_returns_empty_list_when_relay_unavailable(monkeypat
     assert resp.status == 200
     assert resp.text == '{"announcements": []}'
     ws_srv._server_request.assert_not_awaited()
+
+
+def test_settings_form_topmost_follows_focus_only_when_main_is_topmost():
+    import server as server_mod
+
+    class FakeHandle:
+        def __init__(self, val):
+            self._val = val
+
+        def ToInt64(self):
+            return self._val
+
+    class FakeForm:
+        def __init__(self, hwnd, top_most=False):
+            self.Handle = FakeHandle(hwnd)
+            self.TopMost = top_most
+            self.IsDisposed = False
+
+    class FakeUser32:
+        def __init__(self, fg=0, owner=0, fg_ex=0):
+            self.fg = fg
+            self.owner = owner
+            self.fg_ex = fg_ex
+            self.pos_calls = []
+
+        def GetForegroundWindow(self):
+            return self.fg
+
+        def GetWindow(self, hwnd, cmd):
+            return self.owner
+
+        def GetWindowLongW(self, hwnd, idx):
+            return self.fg_ex
+
+        def SetWindowPos(self, hwnd, insert_after, x, y, cx, cy, flags):
+            self.pos_calls.append((hwnd, insert_after, flags))
+            return 1
+
+    cf = FakeForm(hwnd=1001, top_most=False)
+
+    # 1. Activated while main is topmost -> temporarily TopMost above main
+    u32 = FakeUser32()
+    server_mod._sync_settings_form_topmost(cf, active=True, main_on_top=True, user32=u32)
+    assert cf.TopMost is True
+    assert u32.pos_calls == [(1001, -1, 0x0013)]
+
+    # 2. Deactivated to an owned modal dialog -> stays TopMost
+    u32_modal = FakeUser32(fg=2002, owner=1001, fg_ex=0)
+    server_mod._sync_settings_form_topmost(cf, active=False, main_on_top=True, user32=u32_modal)
+    assert cf.TopMost is True
+    assert u32_modal.pos_calls == []
+
+    # 3. Deactivated to another normal app (Chrome) -> drops TopMost and sits behind Chrome
+    u32_chrome = FakeUser32(fg=3003, owner=0, fg_ex=0)
+    server_mod._sync_settings_form_topmost(cf, active=False, main_on_top=True, user32=u32_chrome)
+    assert cf.TopMost is False
+    assert u32_chrome.pos_calls == [(1001, 3003, 0x0013)]
+
+    # 4. Re-activated then deactivated to topmost main window -> drops TopMost without reordering
+    server_mod._sync_settings_form_topmost(cf, active=True, main_on_top=True, user32=FakeUser32())
+    assert cf.TopMost is True
+    u32_main = FakeUser32(fg=4004, owner=0, fg_ex=0x00000008)
+    server_mod._sync_settings_form_topmost(cf, active=False, main_on_top=True, user32=u32_main)
+    assert cf.TopMost is False
+    assert u32_main.pos_calls == []
+
+    # 5. Activated when main is NOT topmost -> stays normal (not TopMost)
+    u32_normal = FakeUser32()
+    server_mod._sync_settings_form_topmost(cf, active=True, main_on_top=False, user32=u32_normal)
+    assert cf.TopMost is False
+    assert u32_normal.pos_calls == []
+
