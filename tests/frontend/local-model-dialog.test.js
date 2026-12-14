@@ -1022,10 +1022,174 @@ describe('LocalModelDialog', () => {
         await vi.waitFor(() => expect(page.dialog.isOpen()).toBe(true));
         expect(page.document.querySelector('.local-model-dialog').textContent)
             .toContain('local_dialog_asr_named|name=Cohere Transcribe 2.0 (Q5_K_M)');
+        expect(page.document.querySelector('.local-model-dialog').textContent)
+            .toContain('local_asr_badge_ja_strong');
         await clickButton(page.document, 'local_dialog_download');
         await expect(pending).resolves.toEqual({ ok: true, skippedTranslation: false });
         expect(page.calls.filter((c) => c.url === '/local-inference/download').map((c) => c.body))
             .toEqual([{ component: 'cohere-transcribe-2' }]);
         page.dom.window.close();
+    });
+
+    it('lets the user switch both ASR and MT models inside the two-model download prompt with language tags', async () => {
+        const makeMultiStatus = () => ({
+            status: 'ok',
+            config: { asr_model: 'qwen3-asr', translation_model: 'hymt3-1.8b' },
+            models: {
+                models_dir: 'D:/models',
+                disk_free_bytes: 500e9,
+                default_asr_model: 'qwen3-asr',
+                asr_order: ['qwen3-asr', 'cohere-transcribe-2'],
+                asr: {
+                    'qwen3-asr': {
+                        engine: 'qwen3-asr',
+                        display_name: 'Qwen3-ASR 1.7B',
+                        ready: false,
+                        model_ready: false,
+                        downloadable: true,
+                        default: true,
+                        estimated_bytes: 2.0e9,
+                        estimated_vram_bytes: 2.1e9,
+                    },
+                    'cohere-transcribe-2': {
+                        engine: 'cohere-transcribe-2',
+                        display_name: 'Cohere Transcribe 2.0 (Q5_K_M)',
+                        ready: false,
+                        model_ready: false,
+                        downloadable: true,
+                        default: false,
+                        estimated_bytes: 1.66e9,
+                        estimated_vram_bytes: 1.9e9,
+                    },
+                },
+                default_translation_model: 'hymt3-1.8b',
+                translation_order: ['hymt3-1.8b', 'hymt2'],
+                translation: {
+                    'hymt3-1.8b': {
+                        engine: 'hymt3-1.8b',
+                        display_name: 'Hy-MT3 1.8B (StreamRevise)',
+                        ready: false,
+                        model_ready: false,
+                        downloadable: true,
+                        default: true,
+                        estimated_bytes: 1.13e9,
+                        estimated_vram_bytes: 1.35e9,
+                    },
+                    hymt2: {
+                        engine: 'hymt2',
+                        display_name: 'Hy-MT2 1.8B',
+                        ready: false,
+                        model_ready: false,
+                        downloadable: true,
+                        default: false,
+                        estimated_bytes: 1.1e9,
+                        estimated_vram_bytes: 1.3e9,
+                    },
+                },
+            },
+            devices: [],
+            selected_device: null,
+        });
+        const onModelsChanged = vi.fn();
+        const page = setup({
+            '/local-inference/status': () => response(makeMultiStatus()),
+            '/local-inference/download': () => response({ status: 'ok' }),
+            '/local-inference/models/select': (body) => response({ status: 'ok', config: body }),
+        }, { onModelsChanged });
+
+        const pending = page.dialog.confirmLocalProvider({ llmAvailable: true });
+        await vi.waitFor(() => expect(page.dialog.isOpen()).toBe(true));
+
+        // Initial ASR row shows Qwen with Chinese-accuracy badge and both rows have a Switch button
+        const asrRow = () => page.document.querySelector('[data-model-kind="asr"]');
+        const mtRow = () => page.document.querySelector('[data-model-kind="translation"]');
+        expect(asrRow().textContent).toContain('local_asr_badge_zh_strong');
+        expect(asrRow().querySelector('.local-model-switch-btn').textContent).toBe('local_dialog_change_model');
+        expect(mtRow().querySelector('.local-model-switch-btn').textContent).toBe('local_dialog_change_model');
+
+        // Open ASR switcher, verify both accuracy tags, and choose Cohere
+        asrRow().querySelector('.local-model-switch-btn').click();
+        const cohereOpt = page.document.querySelector('[data-option-model-id="cohere-transcribe-2"]');
+        const qwenOpt = page.document.querySelector('[data-option-model-id="qwen3-asr"]');
+        expect(qwenOpt.textContent).toContain('local_asr_badge_zh_strong');
+        expect(cohereOpt.textContent).toContain('local_asr_badge_ja_strong');
+        cohereOpt.click();
+
+        expect(asrRow().dataset.modelId).toBe('cohere-transcribe-2');
+        expect(asrRow().textContent).toContain('local_asr_badge_ja_strong');
+
+        // Switch MT to Hy-MT2
+        mtRow().querySelector('.local-model-switch-btn').click();
+        page.document.querySelector('[data-option-model-id="hymt2"]').click();
+        expect(mtRow().dataset.modelId).toBe('hymt2');
+
+        // Download both downloads the newly chosen models and persists selection
+        await clickButton(page.document, 'local_dialog_download_both');
+        await expect(pending).resolves.toEqual({ ok: true, skippedTranslation: false });
+        expect(page.calls.filter((c) => c.url === '/local-inference/download').map((c) => c.body))
+            .toEqual([{ component: 'cohere-transcribe-2' }, { component: 'hymt2' }]);
+        expect(page.calls.filter((c) => c.url === '/local-inference/models/select').map((c) => c.body))
+            .toEqual([{ asr_model: 'cohere-transcribe-2', translation_model: 'hymt2' }]);
+        expect(onModelsChanged).toHaveBeenCalledOnce();
+        page.dom.window.close();
+    });
+
+    it('lets the user switch models in single-model prompts and skip download when switching to an installed model', async () => {
+        const singleMtStatus = {
+            status: 'ok',
+            config: { asr_model: 'qwen3-asr', translation_model: 'hymt3-1.8b' },
+            models: {
+                models_dir: 'D:/models',
+                disk_free_bytes: 500e9,
+                default_asr_model: 'qwen3-asr',
+                asr_order: ['qwen3-asr', 'cohere-transcribe-2'],
+                asr: {
+                    'qwen3-asr': { engine: 'qwen3-asr', display_name: 'Qwen3-ASR 1.7B', ready: false, downloadable: true, estimated_bytes: 2.0e9, estimated_vram_bytes: 2.1e9 },
+                    'cohere-transcribe-2': { engine: 'cohere-transcribe-2', display_name: 'Cohere Transcribe 2.0 (Q5_K_M)', ready: true, model_ready: true, downloadable: true, disk_bytes: 1.66e9, estimated_bytes: 1.66e9, estimated_vram_bytes: 1.9e9 },
+                },
+                default_translation_model: 'hymt3-1.8b',
+                translation_order: ['hymt3-1.8b', 'hymt2'],
+                translation: {
+                    'hymt3-1.8b': { engine: 'hymt3-1.8b', display_name: 'Hy-MT3 1.8B', ready: false, model_ready: false, downloadable: true, estimated_bytes: 1.13e9, estimated_vram_bytes: 1.35e9 },
+                    hymt2: { engine: 'hymt2', display_name: 'Hy-MT2 1.8B', ready: true, model_ready: true, downloadable: true, disk_bytes: 1.1e9, estimated_bytes: 1.1e9, estimated_vram_bytes: 1.3e9 },
+                },
+            },
+            devices: [],
+            selected_device: null,
+        };
+
+        // 1) confirmTranslationModel: switch from missing Hy-MT3 to already-downloaded Hy-MT2
+        const pageMt = setup({
+            '/local-inference/status': () => response(singleMtStatus),
+            '/local-inference/models/select': (body) => response({ status: 'ok', config: body }),
+        });
+        const pendingMt = pageMt.dialog.confirmTranslationModel();
+        await vi.waitFor(() => expect(pageMt.dialog.isOpen()).toBe(true));
+        pageMt.document.querySelector('[data-model-kind="translation"] .local-model-switch-btn').click();
+        pageMt.document.querySelector('[data-option-model-id="hymt2"]').click();
+        expect(pageMt.document.querySelector('[data-model-kind="translation"]').textContent)
+            .toContain('local_manager_downloaded');
+        await clickButton(pageMt.document, 'confirm');
+        await expect(pendingMt).resolves.toBe(true);
+        expect(pageMt.calls.some((c) => c.url === '/local-inference/download')).toBe(false);
+        expect(pageMt.calls.filter((c) => c.url === '/local-inference/models/select').map((c) => c.body))
+            .toEqual([{ translation_model: 'hymt2' }]);
+        pageMt.dom.window.close();
+
+        // 2) confirmLocalProvider (ASR only missing): switch missing Qwen to already-downloaded Cohere
+        const pageAsr = setup({
+            '/local-inference/status': () => response(singleMtStatus),
+            '/local-inference/models/select': (body) => response({ status: 'ok', config: body }),
+        });
+        const pendingAsr = pageAsr.dialog.confirmLocalProvider({ needsTranslation: false, llmAvailable: true });
+        await vi.waitFor(() => expect(pageAsr.dialog.isOpen()).toBe(true));
+        pageAsr.document.querySelector('[data-model-kind="asr"] .local-model-switch-btn').click();
+        pageAsr.document.querySelector('[data-option-model-id="cohere-transcribe-2"]').click();
+        await clickButton(pageAsr.document, 'confirm');
+        await expect(pendingAsr).resolves.toEqual({ ok: true, skippedTranslation: false });
+        expect(pageAsr.calls.some((c) => c.url === '/local-inference/download')).toBe(false);
+        expect(pageAsr.calls.filter((c) => c.url === '/local-inference/models/select').map((c) => c.body))
+            .toEqual([{ asr_model: 'cohere-transcribe-2' }]);
+        pageAsr.dom.window.close();
     });
 });

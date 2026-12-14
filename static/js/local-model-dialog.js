@@ -9,6 +9,10 @@
     const PROGRESS_POLL_MS = 500;
     const DEFAULT_ASR_MODEL = 'qwen3-asr';
     const DEFAULT_TRANSLATION_MODEL = 'hymt3-1.8b';
+    const ASR_STRENGTH_BADGE_KEYS = {
+        'qwen3-asr': 'local_asr_badge_zh_strong',
+        'cohere-transcribe-2': 'local_asr_badge_ja_strong',
+    };
     const HYMT3_UPGRADE_PROMPT_KEY = 'hymt3UpgradePromptShown';
     // VRAM thresholds in GiB (what drivers report), each a little under the
     // round number so a nominal 8 / 16 GB card still passes.
@@ -421,23 +425,164 @@
             return mtId === 'hymt2' ? t('local_dialog_mt_name') : t('local_dialog_mt_default_name');
         }
 
-        function modelRow(name, model, { downloadable = true } = {}) {
+        function modelStrengthBadge(kind, modelId) {
+            if (kind !== 'asr') return '';
+            const key = ASR_STRENGTH_BADGE_KEYS[modelId];
+            return key ? t(key) : '';
+        }
+
+        function selectableModels(status, kind, currentId = null) {
+            const models = (status && status.models) || {};
+            const isAsr = kind === 'asr';
+            const map = (isAsr ? models.asr : models.translation) || {};
+            const rawOrder = isAsr ? models.asr_order : models.translation_order;
+            const order = Array.isArray(rawOrder) && rawOrder.length ? rawOrder : Object.keys(map);
+            const seen = new Set();
+            const list = [];
+            for (const id of [...order, ...Object.keys(map)]) {
+                if (!id || seen.has(id)) continue;
+                seen.add(id);
+                const entry = map[id];
+                if (!entry) continue;
+                const ready = isAsr ? !!entry.ready : !!entry.model_ready;
+                const downloadable = entry.downloadable !== undefined
+                    ? !!entry.downloadable
+                    : (isAsr || id === 'hymt2');
+                if (!downloadable && !ready && id !== currentId) continue;
+                const displayName = entry.display_name
+                    || (id === DEFAULT_ASR_MODEL ? 'Qwen3-ASR 1.7B' : id);
+                list.push({ id, entry, displayName, ready, downloadable });
+            }
+            return list;
+        }
+
+        async function persistSelectedModels({ asrModel = null, translationModel = null } = {}) {
+            if (!fetchRef || (!asrModel && !translationModel)) return false;
+            const body = {};
+            if (asrModel) body.asr_model = asrModel;
+            if (translationModel) body.translation_model = translationModel;
+            try {
+                const response = await fetchRef('/local-inference/models/select', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(body),
+                });
+                const data = await response.json().catch(() => ({}));
+                if (response.ok) {
+                    onModelsChanged(data);
+                    return true;
+                }
+            } catch (error) {
+                // Keep download outcome even if optional model-select persistence fails.
+            }
+            return false;
+        }
+
+        function modelRow(name, model, {
+            downloadable = true,
+            kind = '',
+            modelId = '',
+            ready = false,
+            choices = null,
+            pickerOpen = false,
+            onTogglePicker = null,
+            onSelectModel = null,
+        } = {}) {
             const row = element('div', 'local-model-dialog-row');
+            if (kind) row.dataset.modelKind = kind;
+            if (modelId) row.dataset.modelId = modelId;
+
             const head = element('div', 'local-model-dialog-row-head');
-            head.appendChild(element('strong', '', name));
-            head.appendChild(element('span', 'field-hint', downloadable
-                ? t('local_dialog_model_meta', {
-                    download: formatGb(model.estimated_bytes),
+            const titleWrap = element('div', 'local-model-dialog-row-title');
+            titleWrap.appendChild(element('strong', '', name));
+            const strengthLabel = modelStrengthBadge(kind, modelId);
+            if (strengthLabel) {
+                titleWrap.appendChild(element('span', 'local-model-badge is-hint', strengthLabel));
+            }
+            if (ready) {
+                titleWrap.appendChild(element('span', 'local-model-badge is-ready', t('local_manager_downloaded')));
+            }
+            head.appendChild(titleWrap);
+
+            const canSwitch = Array.isArray(choices) && choices.length > 1 && typeof onTogglePicker === 'function';
+            if (canSwitch) {
+                const switchBtn = button(
+                    t('local_dialog_change_model'),
+                    `secondary-button local-model-switch-btn${pickerOpen ? ' is-open' : ''}`,
+                    onTogglePicker,
+                );
+                switchBtn.setAttribute('aria-expanded', pickerOpen ? 'true' : 'false');
+                head.appendChild(switchBtn);
+            }
+            row.appendChild(head);
+
+            row.appendChild(element('div', 'field-hint local-model-dialog-row-meta', ready
+                ? t('local_manager_model_meta', {
+                    disk: formatDiskSize(model.disk_bytes || model.estimated_bytes),
                     vram: formatGb(model.estimated_vram_bytes),
                 })
-                : t('local_dialog_local_only_meta', {
-                    vram: formatGb(model.estimated_vram_bytes),
-                })));
-            row.appendChild(head);
-            if (!downloadable && model.install_dir) {
+                : (downloadable
+                    ? t('local_dialog_model_meta', {
+                        download: formatGb(model.estimated_bytes),
+                        vram: formatGb(model.estimated_vram_bytes),
+                    })
+                    : t('local_dialog_local_only_meta', {
+                        vram: formatGb(model.estimated_vram_bytes),
+                    }))));
+
+            if (!ready && !downloadable && model.install_dir) {
                 row.appendChild(element('p', 'field-hint', t('local_translation_manual_path', {
                     path: model.install_dir,
                 })));
+            }
+
+            if (canSwitch && pickerOpen && typeof onSelectModel === 'function') {
+                const picker = element('div', 'local-model-switcher');
+                picker.setAttribute('role', 'listbox');
+                for (const option of choices) {
+                    const isSelected = option.id === modelId;
+                    const optBtn = button(
+                        '',
+                        `local-model-switcher-option${isSelected ? ' is-selected' : ''}`,
+                        () => onSelectModel(option.id),
+                    );
+                    optBtn.dataset.optionModelId = option.id;
+                    optBtn.setAttribute('role', 'option');
+                    optBtn.setAttribute('aria-selected', isSelected ? 'true' : 'false');
+
+                    const optHead = element('div', 'local-model-switcher-option-head');
+                    optHead.appendChild(element('span', 'local-model-switcher-option-name', option.displayName));
+                    const optBadges = element('div', 'local-model-switcher-option-badges');
+                    const optStrength = modelStrengthBadge(kind, option.id);
+                    if (optStrength) {
+                        optBadges.appendChild(element('span', 'local-model-badge is-hint', optStrength));
+                    }
+                    if (option.entry && option.entry.default) {
+                        optBadges.appendChild(element('span', 'local-model-badge', t('local_manager_default_badge')));
+                    }
+                    if (option.ready) {
+                        optBadges.appendChild(element('span', 'local-model-badge is-ready', t('local_manager_downloaded')));
+                    }
+                    if (optBadges.childElementCount) optHead.appendChild(optBadges);
+                    optBtn.appendChild(optHead);
+
+                    const optMeta = option.ready
+                        ? t('local_manager_model_meta', {
+                            disk: formatDiskSize(option.entry.disk_bytes || option.entry.estimated_bytes),
+                            vram: formatGb(option.entry.estimated_vram_bytes),
+                        })
+                        : (option.downloadable
+                            ? t('local_dialog_model_meta', {
+                                download: formatGb(option.entry.estimated_bytes),
+                                vram: formatGb(option.entry.estimated_vram_bytes),
+                            })
+                            : t('local_dialog_local_only_meta', {
+                                vram: formatGb(option.entry.estimated_vram_bytes),
+                            }));
+                    optBtn.appendChild(element('div', 'field-hint', optMeta));
+                    picker.appendChild(optBtn);
+                }
+                row.appendChild(picker);
             }
             return row;
         }
@@ -631,8 +776,11 @@
                 return { ok: true, skippedTranslation: false };
             }
 
+            let selectedAsrId = asrId;
+            let selectedMtId = modelId;
+
             const computeMissing = (currentStatus) => {
-                const info = modelInfo(currentStatus, modelId, asrId);
+                const info = modelInfo(currentStatus, selectedMtId, selectedAsrId);
                 const asrMissing = !info.asr.ready;
                 const mtMissing = startup
                     ? needsTranslation !== false && !info.mt.ready
@@ -644,9 +792,15 @@
             let state = computeMissing(status);
             if (!state.asrMissing && !state.mtMissing) return { ok: true, skippedTranslation: false };
 
+            const initialAsrId = state.asrId;
+            const initialMtId = state.mtId;
+            const showAsrRow = state.asrMissing;
+            const showMtRow = state.mtMissing;
+
             const view = open(state.asrMissing ? t('local_dialog_title') : t('local_dialog_mt_title'));
             let dirError = '';
             let remotePromptOpen = false;
+            let openPickerKind = null;
 
             const choice = await new Promise((resolve) => {
                 const openRemotePrompt = async () => {
@@ -675,9 +829,48 @@
                     const models = (status && status.models) || {};
                     const asrLabel = formatAsrDialogName(state.asr, state.asrId);
                     const mtLabel = formatMtDialogName(state.mt, state.mtId);
+                    const asrChoices = showAsrRow ? selectableModels(status, 'asr', state.asrId) : [];
+                    const mtChoices = showMtRow ? selectableModels(status, 'translation', state.mtId) : [];
                     const intro = [];
-                    if (state.asrMissing) intro.push(modelRow(asrLabel, state.asr));
-                    if (state.mtMissing) intro.push(modelRow(mtLabel, state.mt, { downloadable: state.mtDownloadable }));
+                    if (showAsrRow) {
+                        intro.push(modelRow(asrLabel, state.asr, {
+                            kind: 'asr',
+                            modelId: state.asrId,
+                            ready: !state.asrMissing,
+                            choices: asrChoices,
+                            pickerOpen: openPickerKind === 'asr',
+                            onTogglePicker: () => {
+                                openPickerKind = openPickerKind === 'asr' ? null : 'asr';
+                                renderPrompt();
+                            },
+                            onSelectModel: (nextId) => {
+                                selectedAsrId = nextId;
+                                openPickerKind = null;
+                                state = computeMissing(status);
+                                renderPrompt();
+                            },
+                        }));
+                    }
+                    if (showMtRow) {
+                        intro.push(modelRow(mtLabel, state.mt, {
+                            downloadable: state.mtDownloadable,
+                            kind: 'translation',
+                            modelId: state.mtId,
+                            ready: !state.mtMissing,
+                            choices: mtChoices,
+                            pickerOpen: openPickerKind === 'translation',
+                            onTogglePicker: () => {
+                                openPickerKind = openPickerKind === 'translation' ? null : 'translation';
+                                renderPrompt();
+                            },
+                            onSelectModel: (nextId) => {
+                                selectedMtId = nextId;
+                                openPickerKind = null;
+                                state = computeMissing(status);
+                                renderPrompt();
+                            },
+                        }));
+                    }
                     if (models.models_dir && !hasAnyInstalledModels(status) && !models.models_dir_env_override) {
                         intro.push(directoryPickerRow(status, async (btn) => {
                             btn.disabled = true;
@@ -739,7 +932,7 @@
                         }
                     } else if (state.asrMissing) {
                         buttons.push(button(t('local_dialog_download'), 'primary-button', () => resolve([state.asrId])));
-                    } else {
+                    } else if (state.mtMissing) {
                         // Without local MT the LLM translates (准确), or translation turns off.
                         buttons.push(button(t(
                             llmAvailable ? 'local_dialog_skip_mt_llm' : 'local_dialog_skip_mt_no_llm',
@@ -748,6 +941,8 @@
                             buttons.push(button(t('local_dialog_download'), 'primary-button',
                                 () => resolve([state.mtId])));
                         }
+                    } else {
+                        buttons.push(button(t('confirm'), 'primary-button', () => resolve([])));
                     }
                     view.actions.replaceChildren(...buttons);
                 };
@@ -769,6 +964,19 @@
                 };
             }
             const finished = choice.length ? await runDownloads(view, choice, status) : true;
+            if (finished) {
+                const nextAsr = state.asrId !== initialAsrId
+                    && (!state.asrMissing || choice.includes(state.asrId))
+                    ? state.asrId
+                    : null;
+                const nextMt = state.mtId !== initialMtId
+                    && (!state.mtMissing || choice.includes(state.mtId))
+                    ? state.mtId
+                    : null;
+                if (nextAsr || nextMt) {
+                    await persistSelectedModels({ asrModel: nextAsr, translationModel: nextMt });
+                }
+            }
             close();
             if (!finished) return startup ? { ok: false, missing: state.missing } : { ok: false };
             return { ok: true, skippedTranslation: state.mtMissing && !choice.includes(state.mtId) };
@@ -789,16 +997,38 @@
             } catch (error) {
                 return true;
             }
-            let info = modelInfo(status, modelId);
+            let selectedMtId = modelId;
+            let info = modelInfo(status, selectedMtId);
             if (info.mt.model_ready) return true;
+            const initialMtId = info.mtId;
             const view = open(t('local_dialog_mt_title'));
             let dirError = '';
+            let pickerOpen = false;
 
             const confirmed = await new Promise((resolve) => {
                 const renderPrompt = () => {
                     const models = (status && status.models) || {};
                     const mtLabel = formatMtDialogName(info.mt, info.mtId);
-                    const intro = [modelRow(mtLabel, info.mt, { downloadable: info.mtDownloadable })];
+                    const mtReady = !!info.mt.model_ready;
+                    const mtChoices = selectableModels(status, 'translation', info.mtId);
+                    const intro = [modelRow(mtLabel, info.mt, {
+                        downloadable: info.mtDownloadable,
+                        kind: 'translation',
+                        modelId: info.mtId,
+                        ready: mtReady,
+                        choices: mtChoices,
+                        pickerOpen,
+                        onTogglePicker: () => {
+                            pickerOpen = !pickerOpen;
+                            renderPrompt();
+                        },
+                        onSelectModel: (nextId) => {
+                            selectedMtId = nextId;
+                            pickerOpen = false;
+                            info = modelInfo(status, selectedMtId);
+                            renderPrompt();
+                        },
+                    })];
                     if (models.models_dir && !hasAnyInstalledModels(status) && !models.models_dir_env_override) {
                         intro.push(directoryPickerRow(status, async (btn) => {
                             btn.disabled = true;
@@ -821,7 +1051,7 @@
                                     config: data.config || status.config,
                                 }));
                                 onModelsChanged(data);
-                                info = modelInfo(status, modelId);
+                                info = modelInfo(status, selectedMtId);
                                 if (info.mt.model_ready) {
                                     resolve('already_ready');
                                     return;
@@ -837,10 +1067,17 @@
                     if (dirError) {
                         intro.push(element('p', 'local-model-dialog-error', dirError));
                     }
-                    if (info.mtDownloadable) {
+                    if (!mtReady && info.mtDownloadable) {
                         intro.push(...resourceWarnings(status, Number(info.mt.estimated_bytes) || 0));
                     }
                     view.body.replaceChildren(...intro);
+                    if (mtReady) {
+                        view.actions.replaceChildren(
+                            button(t('local_dialog_cancel'), 'secondary-button', () => resolve(false)),
+                            button(t('confirm'), 'primary-button', () => resolve('already_ready')),
+                        );
+                        return;
+                    }
                     if (!info.mtDownloadable) {
                         view.actions.replaceChildren(
                             button(t('local_dialog_close'), 'primary-button', () => resolve(false)),
@@ -857,10 +1094,16 @@
             });
 
             if (confirmed === 'already_ready') {
+                if (info.mtId !== initialMtId) {
+                    await persistSelectedModels({ translationModel: info.mtId });
+                }
                 close();
                 return true;
             }
             const finished = confirmed ? await runDownloads(view, [info.mtId], status) : false;
+            if (finished && info.mtId !== initialMtId) {
+                await persistSelectedModels({ translationModel: info.mtId });
+            }
             close();
             return finished;
         }
@@ -1398,6 +1641,10 @@
                     }
                     if (entry.default && asrOrder.length > 1) {
                         asrBadges.appendChild(badge(t('local_manager_default_badge')));
+                    }
+                    const strengthLabel = modelStrengthBadge('asr', id);
+                    if (strengthLabel) {
+                        asrBadges.appendChild(badge(strengthLabel, 'is-hint'));
                     }
                     if (isReady || isDownloaded) {
                         if (!(isSelected && asrOrder.length === 1 && isReady)) {
