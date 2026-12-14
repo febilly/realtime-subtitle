@@ -512,6 +512,13 @@ html, body {
     gap: 11px;
 }
 
+.compact-2col:has(> .compact-field) > .toggle-tile {
+    align-self: end;
+    height: 38px;
+    padding-top: 0;
+    padding-bottom: 0;
+}
+
 .compact-field {
     display: flex;
     flex-direction: column;
@@ -771,6 +778,7 @@ html, body {
 .overlay-cards-grid {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
+    align-items: start;
     gap: 10px;
 }
 
