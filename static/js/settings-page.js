@@ -11,6 +11,15 @@
     ];
 
     const SMART_VALUE = '__smart__';
+    const BYOK_STORAGE_KEY = 'byokConfig.v1';
+    const OBS_STORAGE_KEY = 'obsSettings.v1';
+    const OBS_PREVIEW_VIRTUAL_WIDTH = 1200;
+    const OBS_PREVIEW_VIRTUAL_HEIGHT = 224;
+    const OBS_MAX_SENTENCES_SLIDER_MAX = 11;
+
+    const customTooltip = typeof CustomTooltip !== 'undefined'
+        ? CustomTooltip.create({ document, window })
+        : null;
 
     const state = {
         uiConfig: null,
@@ -26,23 +35,32 @@
         vrOverlayOpen: false,
         vrOverlayAvailable: false,
         vrAttachMode: 'body',
+        learning: null,
+        byok: { overrides: {}, env: {}, ready: {} },
     };
 
     let baseline = null;
     let draft = null;
     let saving = false;
+    let listenTransModePicker = null;
+    let obsPreviewLoadedUrl = '';
+    let obsPreviewObserver = null;
+    let announcementsLoadedOnce = false;
+
     const isSelfHosted = (value) => value === 'local' || value === 'remote';
     function deployment() {
         if (state.uiConfig?.offline_mode) return 'local';
-        return draft.listen.local_config?.backend || settingsStore.loadProviderSettings().localConfig?.backend
-            || (draft.speak.asr_provider === 'remote' ? 'remote' : 'local');
+        return draft?.listen?.local_config?.backend || settingsStore.loadProviderSettings().localConfig?.backend
+            || (draft?.speak?.asr_provider === 'remote' ? 'remote' : 'local');
     }
 
     function renderDeploymentTag() {
         if (!draft) return;
-        const used = (draft.listen.enabled && draft.listen.provider === 'local')
+        const listenActive = !draft.packs.vrchat || draft.listen.enabled;
+        const used = (listenActive && draft.listen.provider === 'local')
             || (draft.packs.vrchat && draft.speak.enabled && isSelfHosted(draft.speak.asr_provider));
         const tag = $('deploymentTag');
+        if (!tag) return;
         tag.textContent = t(used ? 'deployment_' + deployment() : 'deployment_idle');
         tag.classList.toggle('active', used);
     }
@@ -118,7 +136,7 @@
         balance: hostedBalance,
         actions: {
             showToast,
-            setBackendLoggedIn: (value) => { state.uiConfig.logged_in = value; },
+            setBackendLoggedIn: (value) => { if (state.uiConfig) state.uiConfig.logged_in = value; },
             openLogin: () => { void openHostedLogin(); },
         },
         elements: {
@@ -140,6 +158,17 @@
             openUserWebButton: $('openUserWebButton'),
         },
     });
+    const announcements = typeof SubtitleAnnouncements !== 'undefined'
+        ? SubtitleAnnouncements.create({
+            endpoint: '/account/announcements',
+            getStorageKey: () => 'announcementReads:v1:' + (
+                window.__INITIAL_UI_CONFIG__?.server_official_url
+                || state.uiConfig?.server_official_url
+                || state.uiConfig?.server_url
+                || ''
+            ),
+        })
+        : null;
 
     const langCatalog = typeof LanguageCatalog !== 'undefined' ? LanguageCatalog.create() : null;
     const speakLangList = langCatalog
@@ -236,11 +265,29 @@
         });
     }
 
+    function setButtonDisabledState(btn, disabled, reason = '') {
+        if (!btn) return;
+        btn.classList.toggle('is-disabled', !!disabled);
+        btn.setAttribute('aria-disabled', String(!!disabled));
+        btn.title = disabled ? (reason || '') : '';
+    }
+
+    function setTileDisabledState(tileEl, inputEl, disabled, reason = '') {
+        if (inputEl) inputEl.disabled = !!disabled;
+        if (tileEl) {
+            tileEl.classList.toggle('is-disabled', !!disabled);
+            tileEl.title = disabled ? (reason || '') : '';
+        }
+    }
+
     function bindSeg(segId, onChange) {
         const seg = $(segId);
         if (!seg) return;
         seg.querySelectorAll('.seg-btn').forEach((btn) => {
             btn.addEventListener('click', () => {
+                if (btn.disabled || btn.classList.contains('is-disabled') || btn.getAttribute('aria-disabled') === 'true') {
+                    return;
+                }
                 const val = btn.dataset.val;
                 setSegActive(segId, val);
                 onChange(val);
@@ -325,6 +372,7 @@
     }
 
     function renderModelStatus(banner, show, asrOnly = false) {
+        if (!banner) return;
         banner.hidden = !show;
         if (!show) return;
         const env = state.speak?.env || {};
@@ -343,17 +391,36 @@
                 { icon: remoteHost ? 'server' : 'alert', title: remoteHost },
             ));
             return;
-        } else {
-            banner.appendChild(createStatusPill(
-                `${t('local_asr_label')} · ${asrReady ? t('status_ready') : t('status_not_ready')}`,
-                asrReady ? 'ok' : 'missing',
-            ));
         }
+        banner.appendChild(createStatusPill(
+            `${t('local_asr_label')} · ${asrReady ? t('status_ready') : t('status_not_ready')}`,
+            asrReady ? 'ok' : 'missing',
+        ));
         if (asrOnly) return;
         banner.appendChild(createStatusPill(
             `${t('local_translation_label')} · ${mtReady ? t('status_ready') : t('status_not_ready')}`,
             mtReady ? 'ok' : 'missing',
         ));
+    }
+
+    function computeByokReady() {
+        const byok = draft?.byok || {};
+        const env = state.byok?.env || {};
+        const cfgEnv = state.uiConfig?.env_key_present || {};
+        const speakEnv = state.speak?.env || {};
+        const sonioxReady = !!(String(byok.soniox_api_key || '').trim() || env.soniox_api_key_present || cfgEnv.soniox);
+        const geminiReady = !!(String(byok.gemini_api_key || '').trim() || env.gemini_api_key_present || cfgEnv.gemini);
+        const dashscopeReady = !!(String(byok.dashscope_api_key || '').trim() || env.dashscope_api_key_present || speakEnv.dashscope_env_present);
+        const llmHasKey = !!(String(byok.llm_api_key || '').trim() || env.llm_api_key_present);
+        const llmHasUrl = !!(String(byok.llm_base_url || '').trim() || env.llm_base_url);
+        const llmHasModel = !!(String(byok.llm_model || '').trim() || env.llm_model);
+        const llmReady = !!(llmHasKey && llmHasUrl && llmHasModel);
+        return {
+            soniox: sonioxReady,
+            gemini: geminiReady,
+            dashscope: dashscopeReady,
+            llm: llmReady,
+        };
     }
 
     function formatSpeakLangName(code) {
@@ -402,6 +469,31 @@
 
     // ── Baseline / Draft / Dirty tracking ────────────────────────────
 
+    function loadStoredByok() {
+        try {
+            const raw = localStorage.getItem(BYOK_STORAGE_KEY);
+            if (raw) {
+                const parsed = JSON.parse(raw);
+                if (parsed && typeof parsed === 'object') return parsed;
+            }
+        } catch (_) {}
+        return {};
+    }
+
+    function loadObsSettingsFromStorage() {
+        const fallback = state.uiConfig?.obs_settings || (typeof ObsSettings !== 'undefined' ? ObsSettings.DEFAULT_SETTINGS : {});
+        try {
+            const raw = localStorage.getItem(OBS_STORAGE_KEY);
+            if (raw) {
+                const parsed = JSON.parse(raw);
+                if (parsed && typeof parsed === 'object' && typeof ObsSettings !== 'undefined') {
+                    return ObsSettings.normalizeSettings(parsed);
+                }
+            }
+        } catch (_) {}
+        return typeof ObsSettings !== 'undefined' ? ObsSettings.normalizeSettings(fallback) : { ...fallback };
+    }
+
     function normalizeWindowRef(winObj) {
         if (!winObj || typeof winObj !== 'object') return null;
         return {
@@ -448,20 +540,38 @@
         const modelOptions = modelInfo && Array.isArray(modelInfo.options) ? modelInfo.options : [];
         const currentModel = modelOptions.length > 0 ? (modelInfo.current || modelOptions[0].id) : '';
         const sp = state.speak?.config || {};
+        const savedProvider = settingsStore.loadProviderSettings();
+        const savedByok = loadStoredByok();
+        const serverByok = state.byok?.overrides || {};
 
         return {
-            geminiKey: settingsStore.loadProviderSettings().keys.gemini || '',
+            byok: {
+                soniox_api_key: savedProvider.keys?.soniox || serverByok.soniox_api_key || '',
+                soniox_region: SettingsPolicy.normalizeSonioxRegion(
+                    savedProvider.sonioxRegion || serverByok.soniox_region || cfg.soniox_region,
+                ) || 'us',
+                gemini_api_key: savedProvider.keys?.gemini || serverByok.gemini_api_key || '',
+                dashscope_api_key: savedByok.dashscope_api_key ?? serverByok.dashscope_api_key ?? '',
+                dashscope_ws_url: savedByok.dashscope_ws_url ?? serverByok.dashscope_ws_url ?? '',
+                dashscope_model: savedByok.dashscope_model ?? serverByok.dashscope_model ?? '',
+                llm_api_key: savedByok.llm_api_key ?? serverByok.llm_api_key ?? '',
+                llm_base_url: savedByok.llm_base_url ?? serverByok.llm_base_url ?? '',
+                llm_model: savedByok.llm_model ?? serverByok.llm_model ?? '',
+                llm_prompt_suffix: savedByok.llm_prompt_suffix ?? serverByok.llm_prompt_suffix ?? '',
+                llm_temperature: savedByok.llm_temperature ?? serverByok.llm_temperature ?? '',
+                llm_extra_headers: savedByok.llm_extra_headers ?? serverByok.llm_extra_headers ?? '',
+                llm_extra_json: savedByok.llm_extra_json ?? serverByok.llm_extra_json ?? '',
+            },
             listen: {
                 enabled: cfg.listen_enabled !== false,
                 ...captureDraft(state.audioSource),
                 provider,
                 model: currentModel,
-                soniox_region: SettingsPolicy.normalizeSonioxRegion(cfg.soniox_region) || 'us',
-                api_key: cfg.mode === 'relay' || provider === 'local'
-                    ? '' : (settingsStore.loadProviderSettings().keys[provider] || ''),
                 local_config: baseline?.listen.local_config || null,
                 target_lang: cfg.translation_target_lang || 'zh',
-                translation_mode: cfg.translation_ui_mode || 'hybrid',
+                translation_mode: ['fast', 'hybrid', 'accurate', 'off'].includes(cfg.translation_ui_mode)
+                    ? cfg.translation_ui_mode
+                    : 'hybrid',
                 speaker_labels: !cfg.hide_speaker_labels,
                 flow_dir: localStorage.getItem('subtitleFlowDirection') === 'down' ? 'down' : 'up',
                 osc_enabled: !!state.oscEnabled,
@@ -476,7 +586,7 @@
                 asr_provider: cfg.offline_mode ? 'local' : (sp.asr_provider || 'qwen'),
                 mode: sp.mode || 'translate',
                 source_language: sp.source_language || 'auto',
-                target_language: sp.target_language || 'ja',
+                target_language: sp.target_language || 'en',
                 fallback_language: sp.fallback_language || '',
                 secondary_target_language: sp.secondary_target_language || '',
                 smart_target_primary: !!sp.smart_target_primary,
@@ -505,6 +615,7 @@
                 transcript_auto_save: !!(cfg.transcript_settings && cfg.transcript_settings.auto_save),
                 transcript_format: (cfg.transcript_settings && cfg.transcript_settings.format) || 'srt',
             },
+            obs: loadObsSettingsFromStorage(),
             account: {
                 mode: cfg.mode || 'direct',
             },
@@ -549,12 +660,27 @@
         });
     }
 
+    function validateByokJsonField(raw, label) {
+        const text = String(raw || '').trim();
+        if (!text) return true;
+        try {
+            const parsed = JSON.parse(text);
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return true;
+        } catch (_) {}
+        showToast(t('byok_invalid_json', { field: label }), true);
+        selectSection('account');
+        return false;
+    }
+
     async function saveAllChanges({ closeOnSuccess = true } = {}) {
         if (!baseline || !draft || saving) return false;
         if (!isDirty()) {
             if (closeOnSuccess) closeWindowNow();
             return true;
         }
+        if (!validateByokJsonField(draft.byok.llm_extra_headers, 'LLM_REQUEST_HEADERS')) return false;
+        if (!validateByokJsonField(draft.byok.llm_extra_json, 'LLM_REQUEST_JSON')) return false;
+
         setSavingUi(true);
         const errors = [];
         const b = baseline;
@@ -568,15 +694,36 @@
             $('listenSourceSelect').focus();
             return false;
         }
+
+        const byokChanged = JSON.stringify(d.byok) !== JSON.stringify(b.byok);
         let localChanged = JSON.stringify(d.listen.local_config) !== JSON.stringify(b.listen.local_config);
         const connectionChanged = d.account.mode !== b.account.mode;
-        const geminiChanged = d.geminiKey !== b.geminiKey;
+        const activeProviderKeyChanged = (
+            (d.listen.provider === 'soniox' && (
+                d.byok.soniox_api_key.trim() !== b.byok.soniox_api_key.trim()
+                || d.byok.soniox_region !== b.byok.soniox_region
+            ))
+            || (d.listen.provider === 'gemini' && d.byok.gemini_api_key.trim() !== b.byok.gemini_api_key.trim())
+        );
+        const geminiKeyChanged = d.byok.gemini_api_key.trim() !== b.byok.gemini_api_key.trim();
+        const dashscopeOrLlmChanged = (
+            d.byok.dashscope_api_key.trim() !== b.byok.dashscope_api_key.trim()
+            || d.byok.dashscope_ws_url.trim() !== b.byok.dashscope_ws_url.trim()
+            || d.byok.dashscope_model.trim() !== b.byok.dashscope_model.trim()
+            || d.byok.llm_api_key.trim() !== b.byok.llm_api_key.trim()
+            || d.byok.llm_base_url.trim() !== b.byok.llm_base_url.trim()
+            || d.byok.llm_model.trim() !== b.byok.llm_model.trim()
+            || d.byok.llm_prompt_suffix.trim() !== b.byok.llm_prompt_suffix.trim()
+            || String(d.byok.llm_temperature).trim() !== String(b.byok.llm_temperature).trim()
+            || d.byok.llm_extra_headers.trim() !== b.byok.llm_extra_headers.trim()
+            || d.byok.llm_extra_json.trim() !== b.byok.llm_extra_json.trim()
+        );
+
         let setupChanged = (
             d.listen.provider !== b.listen.provider
             || d.listen.model !== b.listen.model
-            || (d.listen.provider === 'soniox' && d.listen.soniox_region !== b.listen.soniox_region)
-            || d.listen.api_key.trim() !== b.listen.api_key.trim()
-            || d.account.mode !== b.account.mode
+            || activeProviderKeyChanged
+            || connectionChanged
             || (d.listen.provider === 'local' && localChanged)
         );
         if (setupChanged && d.account.mode === 'relay' && !settingsStore.loadServerSettings().token) {
@@ -589,9 +736,10 @@
             || d.speak.mode !== b.speak.mode || localChanged);
         const checkListenModels = d.listen.provider === 'local'
             && (setupChanged || d.listen.translation_mode !== b.listen.translation_mode);
-        if ((checkListenModels || checkMicModels)
-            && deployment() !== 'remote') {
-            const llmAvailable = !!state.uiConfig?.llm_refine_available;
+        if ((checkListenModels || checkMicModels) && deployment() !== 'remote') {
+            const llmAvailable = d.account.mode === 'relay'
+                ? !!state.uiConfig?.llm_refine_available
+                : computeByokReady().llm;
             const result = await localModelDialog.confirmLocalProvider({
                 llmAvailable,
                 needsTranslation: (localMic && d.speak.mode !== 'asr_only')
@@ -628,10 +776,60 @@
             }
         };
 
-        // Stop before applying changes. Start only after the new provider,
-        // device and language are ready, so the old input never opens briefly.
+        // 1. Push centralized BYOK config first so LLM/DashScope/Gemini/Soniox overrides are live
+        if (byokChanged && !state.uiConfig?.offline_mode) {
+            await runStep(async () => {
+                const payload = {
+                    soniox_api_key: d.byok.soniox_api_key.trim(),
+                    soniox_region: d.byok.soniox_region,
+                    gemini_api_key: d.byok.gemini_api_key.trim(),
+                    dashscope_api_key: d.byok.dashscope_api_key.trim(),
+                    dashscope_ws_url: d.byok.dashscope_ws_url.trim(),
+                    dashscope_model: d.byok.dashscope_model.trim(),
+                    llm_api_key: d.byok.llm_api_key.trim(),
+                    llm_base_url: d.byok.llm_base_url.trim(),
+                    llm_model: d.byok.llm_model.trim(),
+                    llm_prompt_suffix: d.byok.llm_prompt_suffix.trim(),
+                    llm_temperature: String(d.byok.llm_temperature ?? '').trim(),
+                    llm_extra_headers: d.byok.llm_extra_headers.trim(),
+                    llm_extra_json: d.byok.llm_extra_json.trim(),
+                };
+                const res = await apiJson('/byok-config', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload),
+                });
+                state.byok = res;
+                if (state.uiConfig && typeof res.llm_refine_available === 'boolean') {
+                    state.uiConfig.llm_refine_available = res.llm_refine_available;
+                }
+                const saved = settingsStore.loadProviderSettings();
+                if (payload.soniox_api_key) saved.keys.soniox = payload.soniox_api_key;
+                else delete saved.keys.soniox;
+                if (payload.gemini_api_key) saved.keys.gemini = payload.gemini_api_key;
+                else delete saved.keys.gemini;
+                saved.sonioxRegion = payload.soniox_region;
+                settingsStore.saveProviderSettings(saved);
+                try {
+                    localStorage.setItem(BYOK_STORAGE_KEY, JSON.stringify({
+                        dashscope_api_key: payload.dashscope_api_key,
+                        dashscope_ws_url: payload.dashscope_ws_url,
+                        dashscope_model: payload.dashscope_model,
+                        llm_api_key: payload.llm_api_key,
+                        llm_base_url: payload.llm_base_url,
+                        llm_model: payload.llm_model,
+                        llm_prompt_suffix: payload.llm_prompt_suffix,
+                        llm_temperature: payload.llm_temperature,
+                        llm_extra_headers: payload.llm_extra_headers,
+                        llm_extra_json: payload.llm_extra_json,
+                    }));
+                } catch (_) {}
+            });
+        }
+
+        // Stop before applying changes (only in VRChat split mode where Listen has a switch).
         const applyListenSwitch = (enabled) => runStep(async () => {
-            const res = await apiJson('/listen/enabled', {
+            await apiJson('/listen/enabled', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ enabled }),
@@ -640,13 +838,10 @@
             state.uiConfig.listen_enabled = enabled;
             localStorage.setItem('listenEnabled', enabled ? 'true' : 'false');
         });
-        // Never feed a newly selected input to the old provider during a switch.
-        if (b.listen.enabled && (!d.listen.enabled || (sourceChanged && setupChanged))) {
+        if (d.packs.vrchat && b.listen.enabled && (!d.listen.enabled || (sourceChanged && setupChanged))) {
             await applyListenSwitch(false);
         }
 
-        // Remove mixed mic capture before exposing an independent Speak stream.
-        // In the opposite direction, stop Speak before opening the shared mic.
         const applyCapture = () => runStep(async () => {
             state.audioSource = await apiJson('/audio-source', {
                 method: 'POST',
@@ -682,7 +877,7 @@
             return false;
         }
 
-        // 4. Listen provider / model / api key / account mode
+        // Listen provider / model / account mode
         if (localChanged && d.listen.provider !== 'local') {
             await runStep(async () => {
                 await apiJson('/local-inference/config', {
@@ -699,16 +894,18 @@
                 const provider = d.listen.provider;
                 const saved = settingsStore.loadProviderSettings();
                 const account = settingsStore.loadServerSettings();
-                const apiKey = provider === 'local' ? '' : d.listen.api_key.trim();
+                const apiKey = provider === 'soniox'
+                    ? d.byok.soniox_api_key.trim()
+                    : (provider === 'gemini' ? d.byok.gemini_api_key.trim() : '');
                 if (d.account.mode === 'direct' && provider !== 'local' && !apiKey
                     && !state.uiConfig?.env_key_present?.[provider]) {
-                    throw new Error(t('api_key_required'));
+                    throw new Error(t('disabled_reason_configure_key_in_account'));
                 }
                 const result = await apiJson('/setup', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify(SettingsPolicy.buildSetupBody(provider, apiKey, {
-                        region: state.uiConfig?.soniox_custom_url ? null : d.listen.soniox_region,
+                        region: state.uiConfig?.soniox_custom_url ? null : d.byok.soniox_region,
                         model: d.listen.model || null,
                         mode: d.account.mode,
                         token: account.token,
@@ -727,18 +924,15 @@
                         if (apiKey) saved.keys[provider] = apiKey;
                         else delete saved.keys[provider];
                     }
-                    if (provider === 'soniox') saved.sonioxRegion = d.listen.soniox_region;
+                    if (provider === 'soniox') saved.sonioxRegion = d.byok.soniox_region;
                     if (provider === 'local') saved.localConfig = d.listen.local_config || saved.localConfig;
                     settingsStore.saveProviderSettings({ ...saved, providerOverride: provider, models });
                     settingsStore.saveServerSettings({ ...account, mode: d.account.mode, modeChosen: true });
                 }
                 b.listen.provider = provider;
                 b.listen.model = d.listen.model;
-                b.listen.soniox_region = d.listen.soniox_region;
                 b.listen.local_config = deepClone(d.listen.local_config);
                 b.account.mode = d.account.mode;
-                d.listen.api_key = d.account.mode === 'direct' ? apiKey : '';
-                b.listen.api_key = d.listen.api_key;
             });
         }
 
@@ -753,7 +947,7 @@
             });
         }
 
-        // 5. Listen target language & display options
+        // Listen target language & display options
         if (d.listen.target_lang !== b.listen.target_lang) {
             await runStep(() => apiJson('/restart', {
                 method: 'POST',
@@ -829,27 +1023,27 @@
             localStorage.setItem('autoRestartEnabled', String(d.listen.auto_restart));
         }
 
-        if (d.listen.enabled && !b.listen.enabled && !errors.length) await applyListenSwitch(true);
+        if (d.packs.vrchat && d.listen.enabled && !b.listen.enabled && !errors.length) {
+            await applyListenSwitch(true);
+        }
 
-        // 6. Speak config (batched into one POST /speak/config with changed keys)
+        // Speak config
         const speakPatch = {};
         if (isSelfHosted(d.speak.asr_provider)) {
             d.speak.asr_provider = deployment();
             if (localChanged && d.speak.enabled) speakPatch.restart_stream = true;
         }
-        if (d.speak.asr_provider === 'gemini') {
-            if (connectionChanged || geminiChanged) speakPatch.restart_stream = true;
-            if (geminiChanged && d.account.mode === 'direct' && d.listen.provider !== 'gemini') {
-                speakPatch.gemini_api_key = d.geminiKey.trim();
-            }
+        if (d.speak.asr_provider === 'gemini' && (connectionChanged || geminiKeyChanged)) {
+            speakPatch.restart_stream = true;
+        }
+        if (d.speak.asr_provider === 'qwen' && d.speak.enabled && (connectionChanged || dashscopeOrLlmChanged)) {
+            speakPatch.restart_stream = true;
         }
         Object.keys(d.speak).forEach((key) => {
             if (d.speak[key] !== b.speak[key]) {
                 speakPatch[key] = d.speak[key];
             }
         });
-        // A draft may have enabled Speak before the user turned off its pack.
-        // The pack change itself stops an existing session on the server.
         if (!d.packs.vrchat) {
             delete speakPatch.enabled;
             delete speakPatch.restart_stream;
@@ -865,12 +1059,6 @@
                 if (res.status?.state === 'error' && !res.config?.enabled && d.speak.enabled) {
                     throw new Error(res.status.error || t('speak_update_failed'));
                 }
-                if ('gemini_api_key' in speakPatch) {
-                    const saved = settingsStore.loadProviderSettings();
-                    if (speakPatch.gemini_api_key) saved.keys.gemini = speakPatch.gemini_api_key;
-                    else delete saved.keys.gemini;
-                    settingsStore.saveProviderSettings(saved);
-                }
                 try {
                     const saved = { ...res.config };
                     if (state.uiConfig?.offline_mode) {
@@ -881,7 +1069,7 @@
             });
         }
 
-        // 7. Shared OSC sensitive filter
+        // Shared OSC sensitive filter
         if (d.shared.sensitive_filter !== b.shared.sensitive_filter) {
             await runStep(async () => {
                 await apiJson('/osc-sensitive-filter', {
@@ -903,7 +1091,7 @@
             });
         }
 
-        // 8. Output settings
+        // Output settings
         if (d.output.theme !== b.output.theme) {
             localStorage.setItem('theme', d.output.theme);
             applyThemeVisual(d.output.theme);
@@ -965,6 +1153,22 @@
             });
         }
 
+        // OBS style settings
+        if (typeof ObsSettings !== 'undefined' && JSON.stringify(d.obs) !== JSON.stringify(b.obs)) {
+            await runStep(async () => {
+                const normalized = ObsSettings.normalizeSettings(d.obs);
+                await apiJson('/obs-settings', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(ObsSettings.toBackendPayload(normalized)),
+                });
+                try {
+                    localStorage.setItem(OBS_STORAGE_KEY, JSON.stringify(normalized));
+                } catch (_) {}
+                d.obs = normalized;
+            });
+        }
+
         setSavingUi(false);
 
         if (errors.length > 0) {
@@ -973,7 +1177,6 @@
         }
 
         if (!d.packs.vrchat) {
-            d.speak.enabled = false;
             d.listen.osc_enabled = false;
             d.output.vr_overlay = false;
         }
@@ -1013,11 +1216,16 @@
     // ── Section Navigation ───────────────────────────────────────────
 
     function selectSection(section) {
-        const vrchatOn = draft ? !!draft.packs.vrchat : !!state.packs.vrchat;
-        const valid = ['listen', 'output', 'models', 'packs', 'account', 'about'];
-        if (vrchatOn) valid.push('speak');
+        const packs = draft ? draft.packs : state.packs;
+        const valid = ['listen', 'output', 'models', 'packs', 'account', 'announcements', 'about'];
+        if (packs.vrchat) valid.push('speak');
+        if (packs.obs) valid.push('obs');
+        if (packs.transcript) valid.push('transcript');
         const target = valid.includes(section) ? section : 'listen';
         if (languageUi) languageUi.closeSelectMenu();
+        if (listenTransModePicker && typeof listenTransModePicker.close === 'function') {
+            listenTransModePicker.close();
+        }
         document.querySelectorAll('.nav-item').forEach((btn) => {
             const active = btn.dataset.section === target;
             btn.classList.toggle('active', active);
@@ -1026,8 +1234,11 @@
         document.querySelectorAll('.settings-page').forEach((page) => {
             page.classList.toggle('active', page.dataset.page === target);
         });
-        document.querySelector('.settings-content').scrollTop = 0;
+        const contentEl = document.querySelector('.settings-content');
+        if (contentEl) contentEl.scrollTop = 0;
         if (target === 'account') refreshVisibleBalance();
+        if (target === 'obs') ensureObsPreviewLoaded();
+        if (target === 'announcements') void loadAnnouncementsTab({ force: !announcementsLoadedOnce });
     }
 
     function applyStaticI18n() {
@@ -1037,13 +1248,13 @@
             modelsPageTitle: 'settings_nav_models',
             navPacksLabel: 'feature_packs_section',
             packsPageTitle: 'feature_packs_section',
-            speakGeminiDesc: 'listen_engine_gemini_desc',
-            speakGeminiHint: 'speak_gemini_extra',
-            speakGeminiKeyLabel: 'api_key',
             navListenLabel: 'settings_nav_listen',
             navSpeakLabel: 'settings_nav_speak',
             navOutputLabel: 'settings_nav_output',
+            navObsLabel: 'obs_dialog_title',
+            navTranscriptLabel: 'transcript_settings_section',
             navAccountLabel: 'settings_nav_account',
+            navAnnouncementsLabel: 'settings_nav_announcements',
             navAboutLabel: 'settings_nav_about',
 
             listenPageTitle: 'settings_nav_listen',
@@ -1064,15 +1275,9 @@
             listenGeminiDesc: 'listen_engine_gemini_desc',
             listenLocalDesc: 'speak_engine_self_hosted_desc',
             listenModelSelectLabel: 'provider_model',
-            listenApiKeyLabel: 'api_key',
-            listenSonioxRegionLabel: 'soniox_region',
             listenLangCardTitle: 'settings_card_translation_flow',
             listenTargetLangLabel: 'target_language',
             listenTranslationModeLabel: 'translation_mode_setting',
-            optModeFast: 'translation_mode_fast',
-            optModeHybrid: 'translation_mode_hybrid',
-            optModeAccurate: 'translation_mode_accurate',
-            optModeOff: 'translation_mode_off',
             optSegPunct: 'segment_mode_punctuation',
             optSegEndpoint: 'segment_mode_endpoint',
             optSegTrans: 'segment_mode_translation',
@@ -1096,6 +1301,7 @@
             speakAsrQwenTitle: 'speak_asr_qwen',
             speakAsrSelfHostedTitle: 'speak_asr_self_hosted',
             speakQwenDesc: 'speak_engine_qwen_desc',
+            speakGeminiDesc: 'listen_engine_gemini_desc',
             speakSelfHostedDesc: 'speak_engine_self_hosted_desc',
             speakModelLangCardTitle: 'settings_card_translation_flow',
             speakModeTranslateBtn: 'speak_mode_translate',
@@ -1118,7 +1324,6 @@
             speakFormalityLowBtn: 'speak_formality_low',
             speakFormalityMediumBtn: 'speak_formality_medium',
             speakFormalityHighBtn: 'speak_formality_high',
-            speakIntlLabel: 'settings_speak_intl',
             speakHotwordsLabel: 'settings_speak_hotwords',
             speakHotwordsHint: 'settings_speak_hotwords_hint',
 
@@ -1138,15 +1343,58 @@
             optVrHead: 'vr_attach_head',
             optVrWorld: 'vr_attach_world',
             outputVrResetBtn: 'vr_reset_position',
-            outputObsCardTitle: 'obs_dialog_title',
-            outputCopyObsUrlBtn: 'obs_copy_link_btn',
+            outputLearningTitle: 'learning_settings_section',
+
+            obsPageTitle: 'obs_dialog_title',
+            obsResetDefaultsBtn: 'obs_reset_defaults',
+            obsSettingsPreviewLabel: 'obs_preview_label',
+            obsSettingsGroupText: 'obs_group_text',
+            obsSettingsDisplayContentLabel: 'obs_display_content',
+            obsOptDisplayBoth: 'obs_display_both',
+            obsOptDisplayOriginal: 'obs_display_original',
+            obsOptDisplayTranslation: 'obs_display_translation',
+            obsSettingsFontFamilyLabel: 'obs_font_family',
+            obsOptFontSystem: 'obs_font_system',
+            obsOptFontYahei: 'obs_font_microsoft_yahei',
+            obsOptFontSimhei: 'obs_font_simhei',
+            obsOptFontSimsun: 'obs_font_simsun',
+            obsOptFontKaiti: 'obs_font_kaiti',
+            obsOptFontNoto: 'obs_font_noto_sans_cjk',
+            obsSettingsFontSizeLabel: 'obs_font_size',
+            obsSettingsTransScaleLabel: 'obs_translation_scale',
+            obsSettingsBoldLabel: 'obs_bold',
+            obsSettingsLangTagLabel: 'obs_show_lang_tag',
+            obsSettingsGroupColor: 'obs_group_color',
+            obsSettingsOriginalColorLabel: 'obs_original_color',
+            obsSettingsTransColorLabel: 'obs_translation_color',
+            obsSettingsOutlineColorLabel: 'obs_outline_color',
+            obsSettingsShadowLabel: 'obs_drop_shadow',
+            obsSettingsOutlineWidthLabel: 'obs_outline_width',
+            obsSettingsGroupBg: 'obs_group_background',
+            obsSettingsBgModeLabel: 'obs_bg_mode',
+            obsOptBgNone: 'obs_bg_mode_none',
+            obsOptBgStrip: 'obs_bg_mode_strip',
+            obsOptBgBlock: 'obs_bg_mode_block',
+            obsSettingsBgColorLabel: 'obs_bg_color',
+            obsSettingsBgOpacityLabel: 'obs_bg_opacity',
+            obsSettingsGroupLayout: 'obs_group_layout',
+            obsSettingsFlowLabel: 'subtitle_flow_setting',
+            obsOptFlowDown: 'subtitle_flow_option_down',
+            obsOptFlowUp: 'subtitle_flow_option_up',
+            obsSettingsAlignLabel: 'obs_alignment',
+            obsOptAlignLeft: 'obs_alignment_left',
+            obsOptAlignCenter: 'obs_alignment_center',
+            obsOptAlignRight: 'obs_alignment_right',
+            obsSettingsMaxSentLabel: 'obs_max_sentences',
+            obsSettingsAutoHideLabel: 'obs_auto_hide',
+
+            transcriptPageTitle: 'transcript_settings_section',
             outputTranscriptCardTitle: 'transcript_settings_section',
             outputTranscriptAutoSaveLabel: 'transcript_auto_save',
             outputTranscriptFormatLabel: 'transcript_format',
             outputTranscriptFolderLabel: 'transcript_folder',
             outputTranscriptChangeFolder: 'transcript_change_folder',
             outputTranscriptOpenFolder: 'transcript_open_folder',
-            outputLearningTitle: 'learning_settings_section',
 
             accountPageTitle: 'settings_nav_account',
             accountPageDesc: 'settings_account_desc',
@@ -1163,12 +1411,33 @@
             accountModeRelayDesc: 'conn_mode_relay_desc',
             accountModeDirectTitle: 'conn_mode_direct',
             accountModeDirectDesc: 'conn_mode_direct_desc',
-            accountMoreSummary: 'settings_byok_env_summary',
-            accountEnvHint: 'settings_byok_env_hint',
+            accountByokEnvNote: 'byok_env_fallback_note',
+            byokSonioxKeyLabel: 'byok_soniox_key_label',
+            byokSonioxRegionLabel: 'soniox_region',
+            byokGeminiKeyLabel: 'byok_gemini_key_label',
+            byokDashscopeTitle: 'byok_dashscope_title',
+            byokDashscopeKeyLabel: 'byok_dashscope_key_label',
+            byokDashscopeModelLabel: 'byok_dashscope_model_label',
+            byokDashscopeWsUrlLabel: 'byok_dashscope_ws_url_label',
+            byokDashscopeIntlLabel: 'settings_speak_intl',
+            byokLlmTitle: 'byok_llm_title',
+            byokLlmBaseUrlLabel: 'byok_llm_base_url_label',
+            byokLlmKeyLabel: 'byok_llm_key_label',
+            byokLlmModelLabel: 'byok_llm_model_label',
+            byokLlmTemperatureLabel: 'byok_llm_temperature_label',
+            byokLlmPromptSuffixLabel: 'byok_llm_prompt_suffix_label',
+            byokLlmHeadersLabel: 'byok_llm_headers_label',
+            byokLlmExtraJsonLabel: 'byok_llm_extra_json_label',
+            byokSonioxTestBtn: 'byok_test_btn',
+            byokGeminiTestBtn: 'byok_test_btn',
+            byokDashscopeTestBtn: 'byok_test_btn',
+            byokLlmTestBtn: 'byok_test_btn',
+
+            announcementsPageTitle: 'settings_nav_announcements',
+            announcementsRefreshBtn: 'audio_refresh_sources',
 
             aboutPageTitle: 'settings_nav_about',
             aboutPageDesc: 'settings_about_desc',
-
             aboutInfoCardTitle: 'settings_card_application',
             aboutVersionLabel: 'settings_version_label',
             aboutResetLabel: 'reset_all',
@@ -1197,69 +1466,118 @@
         document.title = `${t('settings')} - Realtime Subtitle`;
     }
 
-    // ── Missing local model modal ────────────────────────────────────
+    // ── Announcements inline tab ─────────────────────────────────────
 
-    let downloadPollTimer = null;
-    function stopDownloadPoll() {
-        if (downloadPollTimer) {
-            clearInterval(downloadPollTimer);
-            downloadPollTimer = null;
-        }
+    function updateAnnouncementsUnreadDot() {
+        const dot = $('navAnnouncementsDot');
+        if (!dot || !announcements) return;
+        dot.hidden = !announcements.hasUnread();
     }
 
-    function openLocalMissingModal(missingNames, onDownloaded, onCancelled) {
-        const modal = $('localMissingModal');
-        if (!modal) return;
-        $('localMissingDesc').textContent = t('speak_local_missing_desc', { models: missingNames.join(' / ') });
-        $('localMissingProgress').hidden = true;
-        $('localMissingDownloadBtn').disabled = false;
-        modal.hidden = false;
+    async function loadAnnouncementsTab({ force = false } = {}) {
+        const list = $('announcementsList');
+        if (!announcements || !list) return;
+        announcements.renderInto(list, { loading: !announcementsLoadedOnce || force, markRead: false });
+        const refreshBtn = $('announcementsRefreshBtn');
+        if (refreshBtn) refreshBtn.disabled = true;
+        await announcements.check({ autoPopup: false, force });
+        announcementsLoadedOnce = true;
+        if (refreshBtn) refreshBtn.disabled = false;
+        announcements.renderInto(list, {
+            loading: false,
+            markRead: true,
+            onRetry: () => { void loadAnnouncementsTab({ force: true }); },
+        });
+        updateAnnouncementsUnreadDot();
+    }
 
-        const cancelBtn = $('localMissingCancelBtn');
-        const dlBtn = $('localMissingDownloadBtn');
-        const cleanup = () => {
-            stopDownloadPoll();
-            modal.hidden = true;
-            cancelBtn.onclick = null;
-            dlBtn.onclick = null;
-        };
-        cancelBtn.onclick = async () => {
-            try { await fetch('/local-inference/download/cancel', { method: 'POST' }); } catch (_) {}
-            cleanup();
-            if (onCancelled) onCancelled();
-        };
-        dlBtn.onclick = async () => {
-            dlBtn.disabled = true;
-            $('localMissingProgress').hidden = false;
-            $('localMissingProgressFill').style.width = '5%';
-            $('localMissingProgressText').textContent = t('local_model_downloading');
-            try {
-                await apiJson('/local-inference/download', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ targets: ['asr', 'translation'] }),
-                });
-                downloadPollTimer = setInterval(async () => {
-                    try {
-                        const prog = await apiJson('/local-inference/download/progress', { cache: 'no-store' });
-                        const pct = Math.max(0, Math.min(100, Math.round((prog.progress || 0) * 100)));
-                        $('localMissingProgressFill').style.width = `${pct}%`;
-                        $('localMissingProgressText').textContent = prog.message || `${pct}%`;
-                        if (prog.status === 'done' || prog.done) {
-                            cleanup();
-                            if (onDownloaded) onDownloaded();
-                        } else if (prog.status === 'error' || prog.error) {
-                            stopDownloadPoll();
-                            dlBtn.disabled = false;
-                            showToast(prog.error || t('local_dialog_failed', { error: '' }), true);
-                        }
-                    } catch (_) {}
-                }, 800);
-            } catch (err) {
-                dlBtn.disabled = false;
-                showToast(err.message, true);
-            }
-        };
+    // ── OBS Preview & Rendering ──────────────────────────────────────
+
+    function updateObsPreviewScale() {
+        const box = $('obsSettingsPreviewBox');
+        const frame = $('obsSettingsPreviewFrame');
+        if (!box || !frame) return;
+        const width = box.clientWidth || 560;
+        const scale = width / OBS_PREVIEW_VIRTUAL_WIDTH;
+        frame.style.width = `${OBS_PREVIEW_VIRTUAL_WIDTH}px`;
+        frame.style.height = `${OBS_PREVIEW_VIRTUAL_HEIGHT}px`;
+        frame.style.transform = `scale(${scale})`;
+    }
+
+    function postObsPreviewUpdate() {
+        const frame = $('obsSettingsPreviewFrame');
+        if (!frame || !frame.contentWindow || !draft?.obs) return;
+        try {
+            frame.contentWindow.postMessage({
+                type: 'obs_preview_update',
+                settings: { ...draft.obs },
+                lang: String((window.I18N && window.I18N.lang) || 'en'),
+            }, '*');
+        } catch (_) {}
+    }
+
+    function ensureObsPreviewLoaded() {
+        const frame = $('obsSettingsPreviewFrame');
+        if (!frame) return;
+        const lang = encodeURIComponent(String((window.I18N && window.I18N.lang) || 'en'));
+        const targetSrc = `/obs?preview=1&lang=${lang}`;
+        if (obsPreviewLoadedUrl !== targetSrc) {
+            obsPreviewLoadedUrl = targetSrc;
+            frame.setAttribute('src', targetSrc);
+        }
+        updateObsPreviewScale();
+        postObsPreviewUpdate();
+    }
+
+    function renderObsSection() {
+        if (!draft) return;
+        const obsOn = !!draft.packs.obs;
+        $('navObs').hidden = !obsOn;
+        if (!obsOn && $('pageObs').classList.contains('active')) {
+            selectSection('listen');
+        }
+        const o = draft.obs;
+        if (!o) return;
+        $('obsDisplayContentSelect').value = o.displayContent || 'both';
+        $('obsFontFamilySelect').value = o.fontFamily || 'system';
+        $('obsSettingsFontSize').value = String(o.fontSize);
+        $('obsSettingsFontSizeVal').textContent = t('obs_font_size_value', { value: o.fontSize });
+        $('obsSettingsTransScale').value = String(o.translationFontScale);
+        $('obsSettingsTransScaleVal').textContent = `${o.translationFontScale}%`;
+        $('obsSettingsBoldToggle').checked = !!o.bold;
+        $('obsSettingsLangTagToggle').checked = !!o.showLangTag;
+
+        $('obsSettingsOriginalColor').value = o.originalColor;
+        $('obsSettingsOriginalColorVal').textContent = o.originalColor;
+        $('obsSettingsTransColor').value = o.translationColor;
+        $('obsSettingsTransColorVal').textContent = o.translationColor;
+        $('obsSettingsOutlineColor').value = o.outlineColor;
+        $('obsSettingsOutlineColorVal').textContent = o.outlineColor;
+        $('obsSettingsShadowToggle').checked = !!o.dropShadow;
+        $('obsSettingsOutlineWidth').value = String(o.outlineWidth);
+        $('obsSettingsOutlineWidthVal').textContent = t('obs_font_size_value', { value: o.outlineWidth });
+
+        $('obsBgModeSelect').value = o.bgMode || 'strip';
+        $('obsSettingsBgColor').value = o.bgColor;
+        $('obsSettingsBgColorVal').textContent = o.bgColor;
+        $('obsSettingsBgOpacity').value = String(o.bgOpacity);
+        $('obsSettingsBgOpacityVal').textContent = `${o.bgOpacity}%`;
+
+        $('obsFlowDirSelect').value = o.flowDirection || 'down';
+        $('obsAlignmentSelect').value = o.alignment || 'left';
+        const maxSentSlider = o.maxSentences === 0 ? OBS_MAX_SENTENCES_SLIDER_MAX : o.maxSentences;
+        $('obsSettingsMaxSent').value = String(maxSentSlider);
+        $('obsSettingsMaxSentVal').textContent = o.maxSentences === 0
+            ? t('obs_max_sentences_unlimited')
+            : String(o.maxSentences);
+        $('obsSettingsAutoHide').value = String(o.autoHideSeconds);
+        $('obsSettingsAutoHideVal').textContent = o.autoHideSeconds === 0
+            ? t('obs_auto_hide_off')
+            : t('local_seconds_value', { value: o.autoHideSeconds });
+
+        if ($('pageObs').classList.contains('active')) {
+            postObsPreviewUpdate();
+        }
     }
 
     // ── Renderers (always render from `draft`) ───────────────────────
@@ -1274,12 +1592,12 @@
             },
             ...(data.devices || []).map((device) => ({ value: device.id, label: device.name })),
         ];
-        if (selected && !entries.some(item => item.value === selected)) {
+        if (selected && !entries.some((item) => item.value === selected)) {
             entries.push({ value: selected, label: t('audio_device_missing') });
         }
         populateSelect(el, entries, selected);
         el.disabled = data.available === false;
-        el.title = el.selectedOptions[0]?.textContent || '';
+        el.title = el.disabled ? t('audio_sources_load_failed') : (el.selectedOptions[0]?.textContent || '');
     }
 
     function renderListenSourcePicker() {
@@ -1292,7 +1610,7 @@
         $('listenPageTitle').textContent = title;
         const icon = { system: 'volume-2', microphone: 'mic', mix: 'blend' }[source];
         document.querySelectorAll('#navListen use, #pageListen .page-title-badge use')
-            .forEach(el => el.setAttribute('href', 'icons/lucide-sprite.svg#' + icon));
+            .forEach((el) => el.setAttribute('href', 'icons/lucide-sprite.svg#' + icon));
         $('listenInputSeg').hidden = split;
         setSegActive('listenInputSeg', source);
         $('listenDesktopField').hidden = source === 'microphone';
@@ -1305,8 +1623,11 @@
         const mode = dl.desktop_mode;
         setSegActive('listenSourceModeSeg', mode);
         $('listenSourceSelect').setAttribute('aria-labelledby', mode === 'output' ? 'listenModeOutputBtn' : 'listenModeWindowBtn');
-        $('listenModeWindowBtn').disabled = state.windows.available === false;
-        $('listenModeWindowBtn').title = state.windows.available === false ? t('audio_window_unsupported') : '';
+        setButtonDisabledState(
+            $('listenModeWindowBtn'),
+            state.windows.available === false,
+            t('audio_window_unsupported'),
+        );
         if (mode === 'output') {
             populateDevicePicker($('listenSourceSelect'), state.outputs, dl.output_device_id, 'output');
         } else {
@@ -1328,51 +1649,103 @@
         }
     }
 
+    function renderListenTranslationModePicker() {
+        const host = $('listenTranslationModeHost');
+        if (!host || !draft) return;
+        const cfg = state.uiConfig || {};
+        const isOffline = !!cfg.offline_mode;
+        const isDirect = draft.account.mode !== 'relay';
+        const ready = computeByokReady();
+        const llmReady = isOffline ? false : (isDirect ? ready.llm : !!cfg.llm_refine_available);
+        const keyReason = t('disabled_reason_configure_key_in_account');
+        const offlineReason = t('disabled_reason_offline_mode');
+        const modes = [
+            {
+                value: 'fast',
+                label: t('translation_mode_fast'),
+                hidden: isOffline && !cfg.offline_models?.translation,
+                disabled: false,
+            },
+            {
+                value: 'hybrid',
+                label: t('translation_mode_hybrid'),
+                hidden: isOffline,
+                disabled: isDirect && !llmReady,
+                disabledReason: isOffline ? offlineReason : keyReason,
+            },
+            {
+                value: 'accurate',
+                label: t('translation_mode_accurate'),
+                hidden: isOffline,
+                disabled: isDirect && !llmReady,
+                disabledReason: isOffline ? offlineReason : keyReason,
+            },
+            {
+                value: 'off',
+                label: t('translation_mode_off'),
+                hidden: false,
+                disabled: false,
+            },
+        ];
+        if (listenTransModePicker && typeof listenTransModePicker.close === 'function') {
+            listenTransModePicker.close();
+        }
+        host.replaceChildren();
+        listenTransModePicker = settingsUi.buildCustomSelect(modes, {
+            value: ['fast', 'hybrid', 'accurate', 'off'].includes(draft.listen.translation_mode)
+                ? draft.listen.translation_mode
+                : 'hybrid',
+            onChange: (val) => {
+                draft.listen.translation_mode = val;
+                renderListenLocalStatus();
+                syncDirtyState();
+            },
+        });
+        host.appendChild(listenTransModePicker);
+    }
+
     function renderListenSection() {
         if (!draft) return;
         const cfg = state.uiConfig || {};
         const dl = draft.listen;
+        const vrchatOn = !!draft.packs.vrchat;
+
+        // Unified mode (VRChat pack off) has no on/off switch — always active.
+        $('listenMasterPill').hidden = !vrchatOn;
         $('listenEnabledToggle').checked = !!dl.enabled;
         $('listenMasterLabel').textContent = dl.enabled ? t('settings_enabled') : t('settings_disabled');
-        $('navListenDot').className = `nav-status-dot ${dl.enabled && !cfg.recognition_paused ? 'on' : ''}`;
+        const listenEffectiveOn = !vrchatOn || dl.enabled;
+        $('navListenDot').className = `nav-status-dot ${listenEffectiveOn && !cfg.recognition_paused ? 'on' : ''}`;
 
         const provider = dl.provider || 'soniox';
         setSegActive('listenProviderSeg', provider);
 
         const isRelay = draft.account.mode === 'relay';
-        const showApiKey = !isRelay && provider !== 'local';
-        const showRegion = provider === 'soniox' && !cfg.soniox_custom_url;
-        $('listenProviderSeg').querySelectorAll('button').forEach((button) => {
-            button.disabled = !!cfg.offline_mode;
-        });
-        $('listenApiKeyRow').hidden = !showApiKey;
-        $('listenSonioxRegionRow').hidden = !showRegion;
-        $('listenSonioxRegion').value = dl.soniox_region;
+        const isOffline = !!cfg.offline_mode;
+        const ready = computeByokReady();
+        const keyReason = t('disabled_reason_configure_key_in_account');
+        const offlineReason = t('disabled_reason_offline_mode');
+
+        setButtonDisabledState(
+            $('listenProviderSonioxBtn'),
+            isOffline || (!isRelay && !ready.soniox),
+            isOffline ? offlineReason : keyReason,
+        );
+        setButtonDisabledState(
+            $('listenProviderGeminiBtn'),
+            isOffline || (!isRelay && !ready.gemini),
+            isOffline ? offlineReason : keyReason,
+        );
+        setButtonDisabledState($('listenProviderLocalBtn'), false, '');
+
         renderDeploymentTag();
         renderListenLocalStatus();
 
-        const keySource = provider === cfg.provider ? cfg.key_source
-            : dl.api_key ? 'localstorage' : cfg.env_key_present?.[provider] ? 'env' : 'none';
-        $('listenApiKeyHint').textContent = keySource === 'env'
-            ? t('api_key_source_env')
-            : (keySource === 'localstorage' ? t('api_key_source_local') : t('api_key_source_env_missing'));
-        const apiKeyInput = $('listenApiKeyInput');
-        if (apiKeyInput) {
-            const provName = provider === 'gemini' ? 'Gemini' : 'Soniox';
-            apiKeyInput.placeholder = t(
-                keySource === 'env' ? 'api_key_placeholder_env_configured' : 'api_key_placeholder_env_missing',
-                { provider: provName },
-            );
-            if (document.activeElement !== apiKeyInput) {
-                apiKeyInput.value = dl.api_key || '';
-            }
-        }
-
         const modelInfo = (cfg.provider_models || {})[provider];
         const modelOptions = modelInfo && Array.isArray(modelInfo.options) ? modelInfo.options : [];
-        const showModel = modelOptions.length > 0;
+        const showModel = modelOptions.length > 1;
         $('listenModelRow').hidden = !showModel;
-        $('listenCloudSubfields').hidden = !showModel && !showApiKey && !showRegion;
+        $('listenCloudSubfields').hidden = !showModel;
         if (showModel) {
             const selectedModel = modelOptions.some((m) => m.id === dl.model)
                 ? dl.model
@@ -1394,16 +1767,19 @@
             },
         });
 
-        const translationMode = $('listenTranslationModeSelect');
-        for (const option of translationMode.options) {
-            option.hidden = !!cfg.offline_mode && option.value !== 'off'
-                && !(option.value === 'fast' && cfg.offline_models?.translation);
-            option.disabled = option.hidden;
-        }
-        translationMode.value = dl.translation_mode || 'hybrid';
+        renderListenTranslationModePicker();
+
         const labelsSupported = provider === 'soniox' && (cfg.provider === provider
             ? cfg.speaker_diarization_enabled !== false : cfg.soniox_diarization_available !== false);
-        $('listenSpeakerLabelsToggle').disabled = !labelsSupported;
+        const speakerReason = provider !== 'soniox'
+            ? t('disabled_reason_speaker_labels_soniox')
+            : t('disabled_reason_speaker_labels_env');
+        setTileDisabledState(
+            $('listenSpeakerLabelsTile'),
+            $('listenSpeakerLabelsToggle'),
+            !labelsSupported,
+            speakerReason,
+        );
         $('listenSpeakerLabelsToggle').checked = labelsSupported && !!dl.speaker_labels;
         setSegActive('listenFlowDirSeg', dl.flow_dir || 'up');
 
@@ -1413,18 +1789,30 @@
         $('listenInterruptRepairRow').hidden = !labelsSupported
             || (provider === cfg.provider && !cfg.interrupt_repair_supported);
         $('listenInterruptRepairToggle').checked = !!dl.interrupt_repair;
-        $('listenSleepSilenceToggle').disabled = provider === 'local';
+
+        setTileDisabledState(
+            $('listenSleepSilenceTile'),
+            $('listenSleepSilenceToggle'),
+            provider === 'local',
+            t('disabled_reason_sleep_local'),
+        );
         $('listenSleepSilenceToggle').checked = provider !== 'local' && !!dl.sleep_on_silence;
         $('listenAutoRestartToggle').checked = !!dl.auto_restart;
         $('listenOscToggle').checked = !!dl.osc_enabled;
-        $('listenOscRow').hidden = !draft.packs.vrchat;
+        $('listenOscRow').hidden = !vrchatOn;
 
         renderListenSourcePicker();
     }
 
     function syncVadControls() {
-        $('speakVadThresholdRange').disabled = !draft.speak.vad_enabled;
-        $('speakTailProtectionRange').disabled = !draft.speak.vad_enabled;
+        const vadOff = !draft.speak.vad_enabled;
+        const reason = t('disabled_reason_vad_off');
+        $('speakVadThresholdRange').disabled = vadOff;
+        $('speakTailProtectionRange').disabled = vadOff;
+        const thresholdCard = $('speakVadThresholdCard');
+        const tailCard = $('speakTailProtectionCard');
+        if (thresholdCard) thresholdCard.title = vadOff ? reason : '';
+        if (tailCard) tailCard.title = vadOff ? reason : '';
     }
 
     function renderSpeakStatus() {
@@ -1446,8 +1834,6 @@
         }
 
         const c = draft.speak;
-        const env = state.speak?.env || {};
-
         $('speakEnabledToggle').checked = !!c.enabled;
         $('speakMasterLabel').textContent = c.enabled ? t('settings_enabled') : t('settings_disabled');
         renderSpeakStatus();
@@ -1457,37 +1843,26 @@
         const provider = c.asr_provider || 'qwen';
         const isAsrOnly = c.mode === 'asr_only';
         const isRelay = draft.account.mode === 'relay';
-        $('speakAsrProviderSeg').querySelectorAll('button').forEach((button) => {
-            button.disabled = !!state.uiConfig?.offline_mode;
-        });
+        const isOffline = !!state.uiConfig?.offline_mode;
+        const ready = computeByokReady();
+        const keyReason = t('disabled_reason_configure_key_in_account');
+        const offlineReason = t('disabled_reason_offline_mode');
+
+        const qwenNeedsLlm = !isAsrOnly;
+        const qwenDisabled = isOffline || (!isRelay && (!ready.dashscope || (qwenNeedsLlm && !ready.llm)));
+        const geminiDisabled = isOffline || (!isRelay && !ready.gemini);
+        setButtonDisabledState($('speakAsrQwenBtn'), qwenDisabled, isOffline ? offlineReason : keyReason);
+        setButtonDisabledState($('speakAsrGeminiBtn'), geminiDisabled, isOffline ? offlineReason : keyReason);
+        setButtonDisabledState($('speakAsrSelfHostedBtn'), false, '');
+
         setSegActive('speakAsrProviderSeg', isSelfHosted(provider) ? 'self_hosted' : provider);
         renderDeploymentTag();
-        $('speakIntlRow').hidden = provider !== 'qwen';
-        $('speakGeminiHint').hidden = provider !== 'gemini' || isRelay || isAsrOnly
-            || !(c.smart_target_primary || c.smart_target_secondary || c.secondary_target_language || c.fallback_language);
-        $('speakGeminiKeyRow').hidden = provider !== 'gemini' || isRelay || draft.listen.provider === 'gemini';
-        $('speakGeminiKey').value = draft.geminiKey;
-        $('speakGeminiKey').placeholder = t(state.uiConfig?.env_key_present?.gemini
-            ? 'api_key_placeholder_env_configured' : 'api_key_placeholder_env_missing', { provider: 'Gemini' });
         $('speakMoreDetails').hidden = provider === 'gemini';
-
-        const qwenPills = $('speakQwenPills');
-        qwenPills.hidden = provider !== 'qwen' || isRelay;
-        if (!qwenPills.hidden) {
-            qwenPills.replaceChildren();
-            qwenPills.appendChild(createStatusPill('DASHSCOPE_API_KEY', env.dashscope_env_present ? 'ok' : 'missing'));
-            const llmLabel = env.llm_model ? `LLM (${env.llm_model})` : 'LLM_API_KEY';
-            qwenPills.appendChild(createStatusPill(
-                llmLabel,
-                isAsrOnly ? 'muted' : (env.llm_env_present ? 'ok' : 'missing'),
-            ));
-        }
 
         renderModelStatus($('speakSelfHostedPills'), isSelfHosted(provider), isAsrOnly);
 
         setSegActive('speakModeSeg', c.mode || 'translate');
 
-        // Spoken language
         mountStarredLangPicker('speakSourceLangHost', c.source_language || 'auto', {
             customLanguages: speakLangList,
             fallback: 'auto',
@@ -1495,11 +1870,10 @@
             onChange: (val) => { draft.speak.source_language = val; syncDirtyState(); },
         });
 
-        // Target language with fused Smart mode option
-        const primaryVal = c.smart_target_primary ? SMART_VALUE : (c.target_language || 'ja');
+        const primaryVal = c.smart_target_primary ? SMART_VALUE : (c.target_language || 'en');
         mountStarredLangPicker('speakTargetLangHost', primaryVal, {
             customLanguages: speakLangList,
-            fallback: 'ja',
+            fallback: 'en',
             specialOptions: [{
                 value: SMART_VALUE,
                 label: `✨ ${t('speak_lang_smart_primary')}`,
@@ -1520,12 +1894,11 @@
         if (primaryNote) {
             primaryNote.hidden = !c.smart_target_primary;
             if (c.smart_target_primary) {
-                primaryNote.textContent = t('speak_lang_smart_hint', { lang: formatSpeakLangName(c.target_language || 'ja') });
+                primaryNote.textContent = t('speak_lang_smart_hint', { lang: formatSpeakLangName('en') });
             }
         }
 
         $('speakFallbackLangLabel').textContent = LanguageCatalog.fallbackLabel(c, t);
-        // Fallback language
         mountStarredLangPicker('speakFallbackLangHost', c.fallback_language || '', {
             customLanguages: speakLangList,
             fallback: '',
@@ -1533,7 +1906,6 @@
             onChange: (val) => { draft.speak.fallback_language = val; renderSpeakSection(); syncDirtyState(); },
         });
 
-        // Secondary output language with fused Smart mode option
         const secondaryVal = c.smart_target_secondary ? SMART_VALUE : (c.secondary_target_language || '');
         mountStarredLangPicker('speakSecondaryLangHost', secondaryVal, {
             customLanguages: speakLangList,
@@ -1579,15 +1951,16 @@
         $('speakTailProtectionRange').value = String(c.tail_protection_ms ?? 200);
         $('speakTailProtectionOut').textContent = `${Number(c.tail_protection_ms ?? 200)} ms`;
         setSegActive('speakFormalitySeg', c.formality || 'medium');
-        $('speakIntlToggle').checked = !!c.use_international_endpoint;
         if (document.activeElement !== $('speakHotwordsInput')) {
             $('speakHotwordsInput').value = c.hotwords || '';
         }
 
+        const asrOnlyReason = t('disabled_reason_asr_only');
         document.querySelectorAll('.speak-translate-only').forEach((el) => {
             el.hidden = false;
             el.classList.toggle('is-mode-disabled', isAsrOnly);
             el.setAttribute('aria-disabled', String(isAsrOnly));
+            el.title = isAsrOnly ? asrOnlyReason : '';
             el.querySelectorAll('button, input, select, textarea').forEach((ctrl) => {
                 ctrl.disabled = isAsrOnly;
             });
@@ -1605,25 +1978,35 @@
         applyThemeVisual(out.theme);
         $('outputAlwaysOnTopToggle').checked = !!out.always_on_top;
         $('outputCjkFontToggle').checked = !!out.cjk_font;
-        $('outputCjkFontToggle').disabled = !cfg.custom_font_available;
+        setTileDisabledState(
+            $('outputCjkFontTile'),
+            $('outputCjkFontToggle'),
+            !cfg.custom_font_available,
+            t('disabled_reason_cjk_font_missing'),
+        );
 
         $('outputListenOverlayToggle').checked = !!out.listen_overlay;
-        $('outputListenOverlayToggle').disabled = !state.overlayAvailable;
+        setTileDisabledState(
+            $('outputDesktopOverlayCard'),
+            $('outputListenOverlayToggle'),
+            !state.overlayAvailable,
+            t('disabled_reason_overlay_unavailable'),
+        );
+
         $('outputListenVrToggle').checked = !!out.vr_overlay;
-        $('outputListenVrToggle').disabled = !state.vrOverlayAvailable;
+        setTileDisabledState(
+            $('outputVrRow'),
+            $('outputListenVrToggle'),
+            !state.vrOverlayAvailable,
+            t('disabled_reason_vr_overlay_unavailable'),
+        );
         $('outputVrAttachSelect').value = out.vr_attach_mode || 'body';
         $('outputVrAttachSelect').disabled = !state.vrOverlayAvailable;
         $('outputVrResetBtn').disabled = !state.vrOverlayAvailable;
 
         const vrchatOn = !!draft.packs.vrchat;
         $('outputVrRow').hidden = !vrchatOn;
-        $('outputObsCard').hidden = !draft.packs.obs;
-        $('outputObsUrlValue').textContent = cfg.obs_url || '';
-        $('outputTranscriptCard').hidden = !draft.packs.transcript;
-        $('outputTranscriptAutoSaveToggle').checked = !!out.transcript_auto_save;
-        $('outputTranscriptFormatSelect').value = out.transcript_format || 'srt';
-        $('outputTranscriptFolder').textContent = cfg.transcript_settings?.directory || '';
-        $('outputTranscriptFolderActions').hidden = !cfg.transcript_desktop_available;
+
         $('outputLearningCard').hidden = !draft.packs.learning;
         const languageList = $('outputLearningLanguages');
         languageList.replaceChildren();
@@ -1631,7 +2014,11 @@
             const label = document.createElement('label');
             label.className = 'toggle-tile';
             const title = document.createElement('span');
-            title.textContent = t(labelKey);
+            title.className = 'tile-text';
+            const titleInner = document.createElement('span');
+            titleInner.className = 'tile-label';
+            titleInner.textContent = t(labelKey);
+            title.appendChild(titleInner);
             const input = document.createElement('input');
             input.type = 'checkbox';
             input.className = 'switch-input';
@@ -1646,9 +2033,48 @@
         }
     }
 
+    function renderTranscriptSection() {
+        if (!draft) return;
+        const cfg = state.uiConfig || {};
+        const out = draft.output;
+        const transcriptOn = !!draft.packs.transcript;
+        $('navTranscript').hidden = !transcriptOn;
+        if (!transcriptOn && $('pageTranscript').classList.contains('active')) {
+            selectSection('listen');
+        }
+        $('outputTranscriptAutoSaveToggle').checked = !!out.transcript_auto_save;
+        $('outputTranscriptFormatSelect').value = out.transcript_format || 'srt';
+        $('outputTranscriptFolder').textContent = cfg.transcript_settings?.directory || '';
+        $('outputTranscriptFolderActions').hidden = !cfg.transcript_desktop_available;
+    }
+
     function refreshVisibleBalance() {
         if (!state.uiConfig?.offline_mode && draft?.account.mode === 'relay' && hostedAccount.isSignedIn()) {
             void hostedBalance.fetchBalance({ force: true });
+        }
+    }
+
+    function renderByokStatusBadge(hostId, ready, hasUiOverride, hasEnv) {
+        const host = $(hostId);
+        if (!host) return;
+        host.replaceChildren();
+        let labelKey = 'status_not_configured';
+        let variant = 'missing';
+        if (ready) {
+            variant = 'ok';
+            labelKey = hasUiOverride ? 'api_key_source_local' : (hasEnv ? 'api_key_source_env' : 'status_ready');
+        }
+        host.appendChild(createStatusPill(t(labelKey), variant));
+    }
+
+    function setInputIfIdle(id, value, placeholder = null) {
+        const el = $(id);
+        if (!el) return;
+        if (document.activeElement !== el) {
+            el.value = value == null ? '' : String(value);
+        }
+        if (placeholder !== null) {
+            el.placeholder = placeholder;
         }
     }
 
@@ -1667,31 +2093,142 @@
         document.querySelector('.account-usage').hidden = !signedIn;
         hostedAccount.updateSection();
 
-        $('accountMoreDetails').hidden = !!cfg.offline_mode || draft.account.mode === 'relay';
-        if ($('accountMoreDetails').hidden) return;
-        const env = state.speak?.env || {};
-        const listenEnv = cfg.env_key_present || {};
-        const items = [
-            ['SONIOX_API_KEY', !!listenEnv.soniox],
-            ['GEMINI_API_KEY', !!listenEnv.gemini],
-            ['DASHSCOPE_API_KEY', !!env.dashscope_env_present],
-            ['LLM_API_KEY', !!env.llm_env_present],
-        ];
-        const grid = $('accountEnvDiagGrid');
-        grid.replaceChildren();
-        items.forEach(([name, ok]) => {
-            const box = document.createElement('div');
-            box.className = 'env-diag-item';
-            const label = document.createElement('span');
-            label.className = 'mono-text';
-            label.textContent = name;
-            const badge = createStatusPill(
-                ok ? t('settings_env_detected') : t('settings_env_missing'),
-                ok ? 'ok' : 'missing',
-            );
-            box.append(label, badge);
-            grid.appendChild(box);
-        });
+        const byokSection = $('accountByokSection');
+        byokSection.hidden = !!cfg.offline_mode || draft.account.mode === 'relay';
+        if (byokSection.hidden) return;
+
+        const b = draft.byok;
+        const env = state.byok?.env || {};
+        const ready = computeByokReady();
+
+        renderByokStatusBadge('byokSonioxStatus', ready.soniox, !!b.soniox_api_key.trim(), !!env.soniox_api_key_present);
+        renderByokStatusBadge('byokGeminiStatus', ready.gemini, !!b.gemini_api_key.trim(), !!env.gemini_api_key_present);
+        renderByokStatusBadge('byokDashscopeStatus', ready.dashscope, !!b.dashscope_api_key.trim(), !!env.dashscope_api_key_present);
+        renderByokStatusBadge('byokLlmStatus', ready.llm, !!(b.llm_api_key.trim() || b.llm_base_url.trim() || b.llm_model.trim()), !!(env.llm_api_key_present && env.llm_base_url && env.llm_model));
+
+        setInputIfIdle(
+            'byokSonioxKey',
+            b.soniox_api_key,
+            t(env.soniox_api_key_present ? 'api_key_placeholder_env_configured' : 'api_key_placeholder_env_missing', { provider: 'Soniox' }),
+        );
+        $('byokSonioxRegionField').hidden = !!cfg.soniox_custom_url;
+        $('byokSonioxRegion').value = b.soniox_region || 'us';
+
+        setInputIfIdle(
+            'byokGeminiKey',
+            b.gemini_api_key,
+            t(env.gemini_api_key_present ? 'api_key_placeholder_env_configured' : 'api_key_placeholder_env_missing', { provider: 'Gemini' }),
+        );
+
+        setInputIfIdle(
+            'byokDashscopeKey',
+            b.dashscope_api_key,
+            t(env.dashscope_api_key_present ? 'api_key_placeholder_env_configured' : 'api_key_placeholder_env_missing', { provider: 'DashScope' }),
+        );
+        setInputIfIdle(
+            'byokDashscopeModel',
+            b.dashscope_model,
+            env.dashscope_model || 'qwen-audio-3.1-asr-flash-streaming',
+        );
+        setInputIfIdle(
+            'byokDashscopeWsUrl',
+            b.dashscope_ws_url,
+            env.dashscope_ws_url || t('byok_optional_env_placeholder'),
+        );
+        $('byokDashscopeIntlToggle').checked = !!draft.speak.use_international_endpoint;
+
+        setInputIfIdle(
+            'byokLlmBaseUrl',
+            b.llm_base_url,
+            env.llm_base_url || 'https://openrouter.ai/api/v1',
+        );
+        setInputIfIdle(
+            'byokLlmKey',
+            b.llm_api_key,
+            t(env.llm_api_key_present ? 'api_key_placeholder_env_configured' : 'api_key_placeholder_env_missing', { provider: 'LLM' }),
+        );
+        setInputIfIdle(
+            'byokLlmModel',
+            b.llm_model,
+            env.llm_model || 'openai/gpt-oss-120b:google-vertex',
+        );
+        setInputIfIdle(
+            'byokLlmTemperature',
+            b.llm_temperature,
+            env.llm_temperature || '0.2',
+        );
+        setInputIfIdle(
+            'byokLlmPromptSuffix',
+            b.llm_prompt_suffix,
+            env.llm_prompt_suffix || '/no_think',
+        );
+        setInputIfIdle(
+            'byokLlmHeaders',
+            b.llm_extra_headers,
+            env.llm_extra_headers || '{"X-Custom-Header": "value"}',
+        );
+        setInputIfIdle(
+            'byokLlmExtraJson',
+            b.llm_extra_json,
+            env.llm_extra_json || '{"provider": {"order": ["google-vertex"]}}',
+        );
+    }
+
+    async function runByokTest(service) {
+        const resultIds = {
+            soniox: 'byokSonioxTestResult',
+            gemini: 'byokGeminiTestResult',
+            dashscope: 'byokDashscopeTestResult',
+            llm: 'byokLlmTestResult',
+        };
+        const btnIds = {
+            soniox: 'byokSonioxTestBtn',
+            gemini: 'byokGeminiTestBtn',
+            dashscope: 'byokDashscopeTestBtn',
+            llm: 'byokLlmTestBtn',
+        };
+        const resultEl = $(resultIds[service]);
+        const btn = $(btnIds[service]);
+        if (!resultEl || !btn || !draft) return;
+
+        const b = draft.byok;
+        const payload = { service };
+        if (service === 'soniox') {
+            payload.api_key = b.soniox_api_key.trim();
+            payload.soniox_region = b.soniox_region;
+        } else if (service === 'gemini') {
+            payload.api_key = b.gemini_api_key.trim();
+        } else if (service === 'dashscope') {
+            payload.api_key = b.dashscope_api_key.trim();
+            payload.use_international = !!draft.speak.use_international_endpoint;
+            payload.ws_url = b.dashscope_ws_url.trim();
+            payload.model = b.dashscope_model.trim();
+        } else if (service === 'llm') {
+            payload.api_key = b.llm_api_key.trim();
+            payload.base_url = b.llm_base_url.trim();
+            payload.model = b.llm_model.trim();
+            payload.extra_headers = b.llm_extra_headers.trim();
+            payload.extra_json = b.llm_extra_json.trim();
+        }
+
+        btn.disabled = true;
+        resultEl.hidden = false;
+        resultEl.className = 'byok-test-result testing';
+        resultEl.textContent = t('byok_testing');
+        try {
+            const res = await apiJson('/api/test-key', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload),
+            });
+            resultEl.className = 'byok-test-result ok';
+            resultEl.textContent = t('byok_test_ok', { ms: res.latency_ms ?? 0 });
+        } catch (err) {
+            resultEl.className = 'byok-test-result error';
+            resultEl.textContent = t('byok_test_failed', { error: err.message || String(err) });
+        } finally {
+            btn.disabled = false;
+        }
     }
 
     function renderAboutSection() {
@@ -1707,7 +2244,6 @@
         ];
         const host = $('aboutPacksList');
         host.replaceChildren();
-        let micOnlyEnabled = null;
         packDefs.forEach((p) => {
             const tile = document.createElement('label');
             tile.className = 'toggle-tile';
@@ -1726,19 +2262,11 @@
             toggle.checked = !!draft.packs[p.id];
             toggle.addEventListener('change', () => {
                 draft.packs[p.id] = toggle.checked;
-                if (p.id === 'vrchat' && draft.listen.input === 'microphone') {
-                    // Switching to separate streams must not start capturing
-                    // desktop audio the user wasn't already sharing.
-                    if (toggle.checked) {
-                        micOnlyEnabled = draft.listen.enabled;
-                        draft.listen.enabled = false;
-                    } else if (micOnlyEnabled !== null) {
-                        draft.listen.enabled = micOnlyEnabled;
-                    }
-                }
                 renderListenSection();
                 renderSpeakSection();
                 renderOutputSection();
+                renderObsSection();
+                renderTranscriptSection();
                 syncDirtyState();
             });
             tile.append(textWrap, toggle);
@@ -1750,11 +2278,42 @@
         renderListenSection();
         renderSpeakSection();
         renderOutputSection();
+        renderObsSection();
+        renderTranscriptSection();
         renderAccountSection();
         renderAboutSection();
     }
 
-    // ── Data loading ─────────────────────────────────────────────────
+    // ── Data loading & synchronous initial hydration ─────────────────
+
+    function hydrateFromInitialData() {
+        const init = window.__INITIAL_SETTINGS_DATA__;
+        if (!init || typeof init !== 'object') return false;
+        if (init.uiConfig) state.uiConfig = init.uiConfig;
+        if (init.audioSource) state.audioSource = init.audioSource;
+        if (init.speak) state.speak = init.speak;
+        if (init.packs) state.packs = init.packs;
+        if (typeof init.oscEnabled === 'boolean') state.oscEnabled = init.oscEnabled;
+        if (init.overlay) {
+            state.overlayOpen = !!init.overlay.open;
+            state.overlayAvailable = !!init.overlay.available;
+        }
+        if (init.vrOverlay) {
+            state.vrOverlayOpen = !!init.vrOverlay.open;
+            state.vrOverlayAvailable = !!init.vrOverlay.available;
+            if (init.vrOverlay.attach_mode) state.vrAttachMode = init.vrOverlay.attach_mode;
+        }
+        if (init.learning && init.learning.initialized) {
+            state.learning = init.learning.languages;
+        }
+        if (init.byok) state.byok = init.byok;
+
+        baseline = buildSnapshotFromState();
+        draft = deepClone(baseline);
+        renderAllSections();
+        syncDirtyState();
+        return true;
+    }
 
     async function loadLocalConfig() {
         if (!draft) return;
@@ -1784,6 +2343,7 @@
             apiJson('/overlay', { cache: 'no-store' }),
             apiJson('/vr-overlay', { cache: 'no-store' }),
             apiJson('/learning-languages', { cache: 'no-store' }),
+            apiJson('/byok-config', { cache: 'no-store' }),
         ]);
 
         if (results[0].status === 'fulfilled') state.uiConfig = results[0].value;
@@ -1806,6 +2366,9 @@
         if (results[10].status === 'fulfilled' && results[10].value.initialized) {
             state.learning = results[10].value.languages;
         }
+        if (results[11].status === 'fulfilled') {
+            state.byok = results[11].value;
+        }
 
         const wasDirty = isDirty();
         baseline = buildSnapshotFromState();
@@ -1815,8 +2378,15 @@
 
         renderAllSections();
         syncDirtyState();
+        revealShell();
         if ($('pageAccount').classList.contains('active')) refreshVisibleBalance();
         if (!draft.listen.local_config) void loadLocalConfig();
+    }
+
+    function revealShell() {
+        const shell = $('settingsShell');
+        if (shell) shell.classList.remove('settings-loading');
+        postHostMessage('ready');
     }
 
     // ── Event wiring (draft-only mutations; save happens on Confirm) ─
@@ -1852,7 +2422,7 @@
         $('unsavedDiscardBtn').addEventListener('click', () => discardChanges());
         $('unsavedConfirmBtn').addEventListener('click', () => { void saveAllChanges({ closeOnSuccess: true }); });
 
-        // Unsaved close modal (Return / Discard / Save)
+        // Unsaved close modal
         $('unsavedCloseBackBtn').addEventListener('click', () => closeUnsavedCloseModal());
         $('unsavedCloseDiscardBtn').addEventListener('click', () => {
             closeUnsavedCloseModal();
@@ -1864,7 +2434,7 @@
             if (!ok) closeUnsavedCloseModal();
         });
 
-        // Listen (all drafted)
+        // Listen
         $('listenEnabledToggle').addEventListener('change', (e) => {
             if (!draft) return;
             draft.listen.enabled = e.target.checked;
@@ -1924,7 +2494,7 @@
                 state.microphones = m.value;
                 populateDevicePicker($('speakMicSelect'), state.microphones, draft.speak.microphone_device_id, 'microphone');
             }
-            if ([o, w, m].some(r => r.status === 'rejected')) showToast(t('audio_sources_load_failed'), true);
+            if ([o, w, m].some((r) => r.status === 'rejected')) showToast(t('audio_sources_load_failed'), true);
             if (o.status === 'fulfilled') state.outputs = o.value;
             if (w.status === 'fulfilled') state.windows = w.value;
             renderListenSourcePicker();
@@ -1935,15 +2505,12 @@
             draft.listen.provider = provider;
             const codes = state.uiConfig?.provider_languages?.[provider];
             if (codes?.length) {
-                // Keep variants when possible, e.g. zh-hans → zh → zh-hans.
                 const current = draft.listen.target_lang;
                 const base = current.split('-')[0];
                 const original = baseline.listen.target_lang;
                 draft.listen.target_lang = [current, original.split('-')[0] === base && original,
-                    base, codes.find(code => code.startsWith(base + '-')), 'en'].find(code => codes.includes(code)) || codes[0];
+                    base, codes.find((code) => code.startsWith(base + '-')), 'en'].find((code) => codes.includes(code)) || codes[0];
             }
-            draft.listen.api_key = provider === 'gemini' ? draft.geminiKey
-                : (provider === 'local' ? '' : (settingsStore.loadProviderSettings().keys[provider] || ''));
             const modelInfo = (state.uiConfig?.provider_models || {})[provider];
             const opts = modelInfo && Array.isArray(modelInfo.options) ? modelInfo.options : [];
             draft.listen.model = opts.length > 0 ? (modelInfo.current || opts[0].id) : '';
@@ -1956,25 +2523,6 @@
         $('listenModelSelect').addEventListener('change', (e) => {
             if (!draft) return;
             draft.listen.model = e.target.value;
-            syncDirtyState();
-        });
-
-        $('listenApiKeyInput').addEventListener('input', (e) => {
-            if (!draft) return;
-            draft.listen.api_key = e.target.value;
-            if (draft.listen.provider === 'gemini') draft.geminiKey = e.target.value;
-            syncDirtyState();
-        });
-        $('listenSonioxRegion').addEventListener('change', (e) => {
-            if (!draft) return;
-            draft.listen.soniox_region = e.target.value;
-            syncDirtyState();
-        });
-
-        $('listenTranslationModeSelect').addEventListener('change', (e) => {
-            if (!draft) return;
-            draft.listen.translation_mode = e.target.value;
-            renderListenLocalStatus();
             syncDirtyState();
         });
 
@@ -2020,7 +2568,7 @@
             syncDirtyState();
         });
 
-        // Speak (all drafted)
+        // Speak
         $('speakEnabledToggle').addEventListener('change', (e) => {
             if (!draft) return;
             draft.speak.enabled = e.target.checked;
@@ -2044,11 +2592,6 @@
             if (!draft) return;
             draft.speak.asr_provider = val === 'self_hosted' ? deployment() : val;
             renderSpeakSection();
-            syncDirtyState();
-        });
-
-        $('speakGeminiKey').addEventListener('input', (event) => {
-            draft.geminiKey = event.target.value;
             syncDirtyState();
         });
 
@@ -2100,11 +2643,6 @@
             draft.speak.formality = val;
             syncDirtyState();
         });
-        $('speakIntlToggle').addEventListener('change', (e) => {
-            if (!draft) return;
-            draft.speak.use_international_endpoint = e.target.checked;
-            syncDirtyState();
-        });
         $('speakHotwordsInput').addEventListener('input', (e) => {
             if (!draft) return;
             draft.speak.hotwords = e.target.value;
@@ -2123,7 +2661,7 @@
             syncDirtyState();
         });
 
-        // Output (all drafted)
+        // Display & Appearance
         bindSeg('outputThemeSeg', (theme) => {
             if (!draft) return;
             draft.output.theme = theme;
@@ -2166,23 +2704,54 @@
             } catch (error) { showToast(error.message, true); }
         });
 
-        $('outputCopyObsUrlBtn').addEventListener('click', async () => {
-            const url = $('outputObsUrlValue').textContent;
-            if (!url) return;
-            try {
-                if (navigator.clipboard && navigator.clipboard.writeText) {
-                    await navigator.clipboard.writeText(url);
-                } else {
-                    await apiJson('/clipboard', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ text: url }),
-                    });
-                }
-                showToast(t('obs_link_copied'));
-            } catch (_) {}
+        // OBS Settings tab
+        const mutateObs = (key, val) => {
+            if (!draft?.obs) return;
+            draft.obs = ObsSettings.normalizeSettings({ ...draft.obs, [key]: val });
+            renderObsSection();
+            syncDirtyState();
+        };
+        $('obsDisplayContentSelect').addEventListener('change', (e) => mutateObs('displayContent', e.target.value));
+        $('obsFontFamilySelect').addEventListener('change', (e) => mutateObs('fontFamily', e.target.value));
+        $('obsSettingsFontSize').addEventListener('input', (e) => mutateObs('fontSize', Number(e.target.value)));
+        $('obsSettingsTransScale').addEventListener('input', (e) => mutateObs('translationFontScale', Number(e.target.value)));
+        $('obsSettingsBoldToggle').addEventListener('change', (e) => mutateObs('bold', e.target.checked));
+        $('obsSettingsLangTagToggle').addEventListener('change', (e) => mutateObs('showLangTag', e.target.checked));
+        $('obsSettingsOriginalColor').addEventListener('input', (e) => mutateObs('originalColor', e.target.value));
+        $('obsSettingsTransColor').addEventListener('input', (e) => mutateObs('translationColor', e.target.value));
+        $('obsSettingsOutlineColor').addEventListener('input', (e) => mutateObs('outlineColor', e.target.value));
+        $('obsSettingsShadowToggle').addEventListener('change', (e) => mutateObs('dropShadow', e.target.checked));
+        $('obsSettingsOutlineWidth').addEventListener('input', (e) => mutateObs('outlineWidth', Number(e.target.value)));
+        $('obsBgModeSelect').addEventListener('change', (e) => mutateObs('bgMode', e.target.value));
+        $('obsSettingsBgColor').addEventListener('input', (e) => mutateObs('bgColor', e.target.value));
+        $('obsSettingsBgOpacity').addEventListener('input', (e) => mutateObs('bgOpacity', Number(e.target.value)));
+        $('obsFlowDirSelect').addEventListener('change', (e) => mutateObs('flowDirection', e.target.value));
+        $('obsAlignmentSelect').addEventListener('change', (e) => mutateObs('alignment', e.target.value));
+        $('obsSettingsMaxSent').addEventListener('input', (e) => {
+            const raw = Number(e.target.value);
+            mutateObs('maxSentences', raw >= OBS_MAX_SENTENCES_SLIDER_MAX ? 0 : raw);
         });
+        $('obsSettingsAutoHide').addEventListener('input', (e) => mutateObs('autoHideSeconds', Number(e.target.value)));
+        $('obsResetDefaultsBtn').addEventListener('click', () => {
+            if (!draft || typeof ObsSettings === 'undefined') return;
+            draft.obs = { ...ObsSettings.DEFAULT_SETTINGS };
+            renderObsSection();
+            syncDirtyState();
+        });
+        const obsPreviewFrame = $('obsSettingsPreviewFrame');
+        if (obsPreviewFrame) {
+            obsPreviewFrame.addEventListener('load', () => {
+                updateObsPreviewScale();
+                postObsPreviewUpdate();
+            });
+        }
+        const obsPreviewBox = $('obsSettingsPreviewBox');
+        if (obsPreviewBox && typeof ResizeObserver === 'function') {
+            obsPreviewObserver = new ResizeObserver(() => updateObsPreviewScale());
+            obsPreviewObserver.observe(obsPreviewBox);
+        }
 
+        // Transcript Settings tab
         $('outputTranscriptAutoSaveToggle').addEventListener('change', (e) => {
             if (!draft) return;
             draft.output.transcript_auto_save = e.target.checked;
@@ -2208,18 +2777,57 @@
             } catch (error) { showToast(error.message, true); }
         });
 
-        // Account mode (drafted)
+        // Account mode & centralized BYOK fields
         bindSeg('accountModeSeg', (mode) => {
             if (!draft) return;
             draft.account.mode = mode;
-            if (mode === 'direct' && baseline.account.mode === 'relay' && !draft.listen.api_key) {
-                draft.listen.api_key = settingsStore.loadProviderSettings().keys[draft.listen.provider] || '';
-            }
             renderListenSection();
             renderSpeakSection();
             renderAccountSection();
             refreshVisibleBalance();
             syncDirtyState();
+        });
+
+        const bindByokField = (id, key, eventName = 'input') => {
+            const el = $(id);
+            if (!el) return;
+            el.addEventListener(eventName, (e) => {
+                if (!draft) return;
+                draft.byok[key] = e.target.value;
+                renderAccountSection();
+                renderListenSection();
+                renderSpeakSection();
+                syncDirtyState();
+            });
+        };
+        bindByokField('byokSonioxKey', 'soniox_api_key');
+        bindByokField('byokSonioxRegion', 'soniox_region', 'change');
+        bindByokField('byokGeminiKey', 'gemini_api_key');
+        bindByokField('byokDashscopeKey', 'dashscope_api_key');
+        bindByokField('byokDashscopeModel', 'dashscope_model');
+        bindByokField('byokDashscopeWsUrl', 'dashscope_ws_url');
+        bindByokField('byokLlmBaseUrl', 'llm_base_url');
+        bindByokField('byokLlmKey', 'llm_api_key');
+        bindByokField('byokLlmModel', 'llm_model');
+        bindByokField('byokLlmTemperature', 'llm_temperature');
+        bindByokField('byokLlmPromptSuffix', 'llm_prompt_suffix');
+        bindByokField('byokLlmHeaders', 'llm_extra_headers');
+        bindByokField('byokLlmExtraJson', 'llm_extra_json');
+
+        $('byokDashscopeIntlToggle').addEventListener('change', (e) => {
+            if (!draft) return;
+            draft.speak.use_international_endpoint = e.target.checked;
+            syncDirtyState();
+        });
+
+        $('byokSonioxTestBtn').addEventListener('click', () => { void runByokTest('soniox'); });
+        $('byokGeminiTestBtn').addEventListener('click', () => { void runByokTest('gemini'); });
+        $('byokDashscopeTestBtn').addEventListener('click', () => { void runByokTest('dashscope'); });
+        $('byokLlmTestBtn').addEventListener('click', () => { void runByokTest('llm'); });
+
+        // Announcements tab
+        $('announcementsRefreshBtn').addEventListener('click', () => {
+            void loadAnnouncementsTab({ force: true });
         });
 
         // About reset
@@ -2291,8 +2899,6 @@
                         void syncCaptureFromBackend().catch(() => showToast(t('audio_sources_load_failed'), true));
                         return;
                     }
-                    // Meter, mute, pause and speech events must not replace a
-                    // focused language picker or discard a pending edit.
                     if (frame.type === 'speak_status' && state.speak && draft) {
                         state.speak.status = { ...state.speak.status, ...frame };
                         if (typeof frame.enabled === 'boolean' && frame.enabled !== baseline.speak.enabled && !isDirty()) {
@@ -2307,7 +2913,8 @@
                     }
                     if (frame.type === 'recognition_paused' && state.uiConfig && draft) {
                         state.uiConfig.recognition_paused = !!frame.paused;
-                        $('navListenDot').classList.toggle('on', draft.listen.enabled && !frame.paused);
+                        const listenActive = !draft.packs.vrchat || draft.listen.enabled;
+                        $('navListenDot').classList.toggle('on', listenActive && !frame.paused);
                         return;
                     }
                     if (isDirty()) return;
@@ -2352,15 +2959,32 @@
     };
 
     document.addEventListener('DOMContentLoaded', () => {
+        if (customTooltip) customTooltip.init();
         hostedAccount.init();
         localInference.init();
         localInference.applyI18n();
         applyThemeVisual(localStorage.getItem('theme') || 'dark');
         applyStaticI18n();
         bindEvents();
+        const hydrated = hydrateFromInitialData();
         const initialHash = window.location.hash.replace(/^#/, '');
         selectSection(initialHash || 'listen');
+        if (hydrated) revealShell();
         void loadAll();
+        if (announcements) {
+            void announcements.check({ autoPopup: false }).then(() => {
+                announcementsLoadedOnce = true;
+                updateAnnouncementsUnreadDot();
+                if ($('pageAnnouncements').classList.contains('active')) {
+                    announcements.renderInto($('announcementsList'), {
+                        loading: false,
+                        markRead: true,
+                        onRetry: () => { void loadAnnouncementsTab({ force: true }); },
+                    });
+                    updateAnnouncementsUnreadDot();
+                }
+            });
+        }
         connectWs();
     });
 })();

@@ -4,17 +4,22 @@ describe('standalone settings controls', () => {
     it('discards unsaved connection mode and provider changes', async () => {
         const page = await createPageHarness({
             page: 'settings',
-            uiConfig: { relay_available: true, provider: 'soniox', mode: 'direct' },
+            uiConfig: {
+                relay_available: true,
+                provider: 'soniox',
+                mode: 'direct',
+                env_key_present: { soniox: true, gemini: true },
+            },
         });
         try {
             const doc = page.document;
             doc.querySelector('#accountModeSeg [data-val="relay"]').click();
             doc.querySelector('#listenProviderSeg [data-val="gemini"]').click();
-            expect(doc.getElementById('listenApiKeyRow').hidden).toBe(true);
+            expect(doc.getElementById('accountByokSection').hidden).toBe(true);
             doc.getElementById('unsavedDiscardBtn').click();
             expect(doc.querySelector('#accountModeSeg .active').dataset.val).toBe('direct');
             expect(doc.querySelector('#listenProviderSeg .active').dataset.val).toBe('soniox');
-            expect(doc.getElementById('listenApiKeyRow').hidden).toBe(false);
+            expect(doc.getElementById('accountByokSection').hidden).toBe(false);
         } finally {
             page.close();
         }

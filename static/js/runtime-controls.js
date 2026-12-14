@@ -52,9 +52,10 @@
         const consoleRef = options.console || root.console || { log() {}, warn() {}, error() {} };
         let initialized = false;
         let handlers = null;
-        let vrOverlayAvailable = false;
-        let vrOverlayOpen = false;
-        let vrOverlayConnected = false;
+        let overlayAvailable = options.overlayAvailable !== undefined ? !!options.overlayAvailable : true;
+        let vrOverlayAvailable = !!options.vrOverlayAvailable;
+        let vrOverlayOpen = !!options.vrOverlayOpen;
+        let vrOverlayConnected = !!options.vrOverlayConnected;
 
         function state() {
             const current = getState();
@@ -105,13 +106,21 @@
                 currentKey = 'audio_source_system';
             }
             const currentName = t(currentKey);
-            audioSourceButton.title = state().vrchatPackEnabled
-                ? t('listen_button_tooltip', { current: currentName })
-                : t('audio_capture_tooltip', { current: currentName });
+            const current = state();
+            if (current.vrchatPackEnabled) {
+                audioSourceButton.title = current.listenEnabled === false
+                    ? t('listen_button_off')
+                    : t('listen_button_tooltip', { current: currentName });
+            } else {
+                audioSourceButton.title = t('audio_capture_tooltip', { current: currentName });
+            }
         }
 
         function updateOverlayButton() {
             if (!overlayButton) return;
+            if (!overlayAvailable) {
+                overlayButton.style.display = 'none';
+            }
             const overlayOpen = !!state().overlayOpen;
             overlayButton.title = overlayOpen ? t('overlay_close') : t('overlay_open');
             overlayButton.classList.toggle('active', overlayOpen);
@@ -327,9 +336,11 @@
                 const response = await fetchRef('/overlay');
                 const result = await response.json();
                 if (!result || result.available === false) {
+                    overlayAvailable = false;
                     overlayButton.style.display = 'none';
                     return false;
                 }
+                overlayAvailable = true;
                 updateState({ overlayOpen: !!result.open });
                 updateOverlayButton();
                 return true;

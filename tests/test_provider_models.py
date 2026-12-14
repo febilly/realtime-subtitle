@@ -42,9 +42,10 @@ def test_newest_models_are_the_default(fresh_config):
 def test_switching_models_accepts_only_offered_ones(fresh_config):
     config = fresh_config()
 
-    assert config.set_provider_model("soniox", "stt-rt-v5") == "stt-rt-v5"
-    assert config.SONIOX_MODEL == "stt-rt-v5"
-    assert config.set_provider_model("soniox", "stt-rt-v99") == "stt-rt-v5"
+    assert [o["id"] for o in config.provider_model_options("soniox")] == ["stt-rt-v6"]
+    assert config.set_provider_model("soniox", "stt-rt-v5") == "stt-rt-v6"
+    assert config.SONIOX_MODEL == "stt-rt-v6"
+    assert config.set_provider_model("soniox", "stt-rt-v99") == "stt-rt-v6"
     assert config.set_provider_model("gemini", "models/gemini-3.5-live-translate-preview") == (
         "gemini-3.5-live-translate-preview"
     )

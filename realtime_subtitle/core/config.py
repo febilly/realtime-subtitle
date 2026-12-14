@@ -749,7 +749,6 @@ SONIOX_CUSTOM_URL = bool(os.environ.get("SONIOX_WEBSOCKET_URL", "").strip())
 # Labels are product names and are not translated.
 SONIOX_MODEL_OPTIONS = (
     ("stt-rt-v6", "Soniox STT v6"),
-    ("stt-rt-v5", "Soniox STT v5"),
 )
 GEMINI_MODEL_OPTIONS = (
     ("gemini-4-live-translate", "Gemini 4 Live Translate"),
@@ -1122,6 +1121,155 @@ def _parse_llm_api_keys(raw: str) -> list[str]:
 _LLM_API_KEYS: list[str] = _parse_llm_api_keys(LLM_API_KEY)
 _LLM_API_KEY_LOCK = threading.Lock()
 _LLM_API_KEY_INDEX = 0
+
+_ENV_LLM_BASE_URL = LLM_BASE_URL
+_ENV_LLM_API_KEY = LLM_API_KEY
+_ENV_LLM_MODEL = LLM_MODEL
+_ENV_LLM_PROMPT_SUFFIX = LLM_PROMPT_SUFFIX
+_ENV_LLM_TEMPERATURE = LLM_TEMPERATURE
+_ENV_LLM_REQUEST_HEADERS = dict(LLM_REQUEST_HEADERS)
+_ENV_LLM_REQUEST_JSON = dict(LLM_REQUEST_JSON)
+
+_LLM_RUNTIME_OVERRIDES: dict = {
+    "api_key": "",
+    "base_url": "",
+    "model": "",
+    "prompt_suffix": "",
+    "temperature": None,
+    "extra_headers": None,
+    "extra_json": None,
+}
+
+
+def _coerce_optional_json_dict(value, field_name: str) -> dict | None:
+    if value is None:
+        return None
+    if isinstance(value, dict):
+        return dict(value) if value else None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"{field_name} must be a valid JSON object") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError(f"{field_name} must be a JSON object")
+    return dict(parsed) if parsed else None
+
+
+def set_llm_runtime_config(
+    *,
+    api_key=None,
+    base_url=None,
+    model=None,
+    prompt_suffix=None,
+    temperature=None,
+    extra_headers=None,
+    extra_json=None,
+) -> dict:
+    """Apply runtime UI overrides for OpenAI-compatible LLM settings.
+
+    Empty/None values fall back to environment variables (.env).
+    """
+    global LLM_API_KEY, _LLM_API_KEYS, _LLM_API_KEY_INDEX
+    global LLM_BASE_URL, LLM_MODEL, LLM_PROMPT_SUFFIX, LLM_TEMPERATURE
+    global LLM_REQUEST_HEADERS, LLM_REQUEST_JSON
+
+    if api_key is not None:
+        _LLM_RUNTIME_OVERRIDES["api_key"] = str(api_key).strip()
+    if base_url is not None:
+        _LLM_RUNTIME_OVERRIDES["base_url"] = str(base_url).strip()
+    if model is not None:
+        _LLM_RUNTIME_OVERRIDES["model"] = str(model).strip()
+    if prompt_suffix is not None:
+        _LLM_RUNTIME_OVERRIDES["prompt_suffix"] = str(prompt_suffix).strip()
+    if temperature is not None:
+        raw_temp = str(temperature).strip()
+        if not raw_temp:
+            _LLM_RUNTIME_OVERRIDES["temperature"] = None
+        else:
+            val = float(raw_temp)
+            if val != val or not (0.0 <= val <= 2.0):
+                raise ValueError("LLM temperature must be between 0.0 and 2.0")
+            _LLM_RUNTIME_OVERRIDES["temperature"] = round(val, 3)
+    if extra_headers is not None:
+        _LLM_RUNTIME_OVERRIDES["extra_headers"] = _coerce_optional_json_dict(
+            extra_headers, "LLM_REQUEST_HEADERS"
+        )
+    if extra_json is not None:
+        _LLM_RUNTIME_OVERRIDES["extra_json"] = _coerce_optional_json_dict(
+            extra_json, "LLM_REQUEST_JSON"
+        )
+
+    effective_key = _LLM_RUNTIME_OVERRIDES["api_key"] or os.environ.get("LLM_API_KEY", _ENV_LLM_API_KEY)
+    LLM_API_KEY = str(effective_key or "")
+    with _LLM_API_KEY_LOCK:
+        _LLM_API_KEYS = _parse_llm_api_keys(LLM_API_KEY)
+        _LLM_API_KEY_INDEX = 0
+
+    LLM_BASE_URL = _LLM_RUNTIME_OVERRIDES["base_url"] or os.environ.get("LLM_BASE_URL", _ENV_LLM_BASE_URL).strip()
+    LLM_MODEL = _LLM_RUNTIME_OVERRIDES["model"] or os.environ.get("LLM_MODEL", _ENV_LLM_MODEL).strip()
+    LLM_PROMPT_SUFFIX = (
+        _LLM_RUNTIME_OVERRIDES["prompt_suffix"]
+        if _LLM_RUNTIME_OVERRIDES["prompt_suffix"]
+        else os.environ.get("LLM_PROMPT_SUFFIX", _ENV_LLM_PROMPT_SUFFIX)
+    )
+    if _LLM_RUNTIME_OVERRIDES["temperature"] is not None:
+        LLM_TEMPERATURE = float(_LLM_RUNTIME_OVERRIDES["temperature"])
+    else:
+        LLM_TEMPERATURE = min(2.0, max(0.0, _env_float("LLM_TEMPERATURE", _ENV_LLM_TEMPERATURE)))
+    LLM_REQUEST_HEADERS = (
+        dict(_LLM_RUNTIME_OVERRIDES["extra_headers"])
+        if _LLM_RUNTIME_OVERRIDES["extra_headers"] is not None
+        else _env_json("LLM_REQUEST_HEADERS", dict(_ENV_LLM_REQUEST_HEADERS))
+    )
+    LLM_REQUEST_JSON = (
+        dict(_LLM_RUNTIME_OVERRIDES["extra_json"])
+        if _LLM_RUNTIME_OVERRIDES["extra_json"] is not None
+        else _env_json("LLM_REQUEST_JSON", dict(_ENV_LLM_REQUEST_JSON))
+    )
+    return get_llm_runtime_overrides()
+
+
+def get_llm_runtime_overrides() -> dict:
+    return {
+        "api_key": _LLM_RUNTIME_OVERRIDES["api_key"],
+        "base_url": _LLM_RUNTIME_OVERRIDES["base_url"],
+        "model": _LLM_RUNTIME_OVERRIDES["model"],
+        "prompt_suffix": _LLM_RUNTIME_OVERRIDES["prompt_suffix"],
+        "temperature": _LLM_RUNTIME_OVERRIDES["temperature"],
+        "extra_headers": (
+            dict(_LLM_RUNTIME_OVERRIDES["extra_headers"])
+            if _LLM_RUNTIME_OVERRIDES["extra_headers"] is not None
+            else None
+        ),
+        "extra_json": (
+            dict(_LLM_RUNTIME_OVERRIDES["extra_json"])
+            if _LLM_RUNTIME_OVERRIDES["extra_json"] is not None
+            else None
+        ),
+    }
+
+
+def get_llm_env_status() -> dict:
+    """Return non-secret environment fallback info for LLM settings."""
+    env_keys = _parse_llm_api_keys(os.environ.get("LLM_API_KEY", ""))
+    env_base_url = os.environ.get("LLM_BASE_URL", "").strip()
+    env_model = os.environ.get("LLM_MODEL", "").strip()
+    env_prompt_suffix = os.environ.get("LLM_PROMPT_SUFFIX", "").strip()
+    env_temp = _env_optional_float("LLM_TEMPERATURE")
+    env_headers = _env_json("LLM_REQUEST_HEADERS")
+    env_json = _env_json("LLM_REQUEST_JSON")
+    return {
+        "api_key_present": bool(env_keys),
+        "base_url": env_base_url,
+        "model": env_model,
+        "prompt_suffix": env_prompt_suffix,
+        "temperature": env_temp,
+        "extra_headers": env_headers or None,
+        "extra_json": env_json or None,
+    }
 
 
 def get_llm_api_key() -> str:

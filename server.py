@@ -583,8 +583,13 @@ class ProviderManager:
 
         # A paused restore must not start any provider. For local mode this also
         # avoids loading weights until the user starts it.
+        listen_active = (
+            self.web_server.effective_listen_enabled()
+            if self.web_server is not None and hasattr(self.web_server, "effective_listen_enabled")
+            else getattr(self.web_server, "listen_enabled", True)
+        )
         start_paused = not self.lock_manual_controls and (
-            start_paused or not getattr(self.web_server, "listen_enabled", True)
+            start_paused or not listen_active
             or getattr(self.web_server, "_global_paused", False) is True
         )
         new_session.is_paused = start_paused
@@ -1036,7 +1041,7 @@ def main():
             return False
         return mgr.open(
             section=str(section or "listen"),
-            on_top=bool(getattr(web_server, "window_on_top_state", False)),
+            on_top=False,
             debug=bool(args.debug),
         )
 
@@ -1419,8 +1424,9 @@ def main():
                 cf.StartPosition = WinForms.FormStartPosition.CenterScreen
                 cf.Size = Size(int(860 * scale), int(620 * scale))
                 cf.MinimumSize = Size(int(680 * scale), int(480 * scale))
-                cf.BackColor = Color.Black
-                cf.TopMost = bool(last_applied)
+                bg_color = Color.FromArgb(22, 24, 36) if is_dark else Color.FromArgb(244, 246, 251)
+                cf.BackColor = bg_color
+                cf.TopMost = False
                 try:
                     if getattr(host_form, "Icon", None) is not None:
                         cf.Icon = host_form.Icon
@@ -1434,7 +1440,7 @@ def main():
 
                 cwv = WebView2()
                 cwv.Dock = WinForms.DockStyle.Fill
-                cwv.DefaultBackgroundColor = Color.Black
+                cwv.DefaultBackgroundColor = bg_color
                 cwv.Visible = False
                 cf.Controls.Add(cwv)
 
@@ -1452,7 +1458,7 @@ def main():
                         cf.Close()
                         web_server.settings_popup_mode = "subprocess"
                         web_server.settings_window_manager.open(
-                            section=direct_settings["section"], on_top=last_applied, debug=debug
+                            section=direct_settings["section"], on_top=False, debug=debug
                         )
                         return
                     core2 = cwv.CoreWebView2
@@ -1479,7 +1485,16 @@ def main():
                         elif msg.startswith("theme:"):
                             dark_now = msg == "theme:dark"
                             try:
+                                next_bg = Color.FromArgb(22, 24, 36) if dark_now else Color.FromArgb(244, 246, 251)
+                                cf.BackColor = next_bg
+                                cwv.DefaultBackgroundColor = next_bg
                                 _apply_dwm_dark_titlebar(int(cf.Handle.ToInt64()), dark_now)
+                            except Exception:
+                                pass
+                        elif msg == "ready":
+                            try:
+                                if not cwv.Visible:
+                                    cwv.Visible = True
                             except Exception:
                                 pass
                         elif msg == "close_now":
@@ -1615,15 +1630,29 @@ def main():
                     continue
                 if kind == "on_top":
                     requested = bool(payload)
-                    if requested == last_applied:
-                        continue
 
-                    # On Windows, prefer asynchronous Win32 SetWindowPos over
-                    # pywebview's direct cross-thread Form.TopMost assignment,
-                    # which can deadlock the WinForms + WebView2 STA thread.
+                    # On Windows, schedule Form.TopMost asynchronously on the WinForms
+                    # STA thread (BeginInvoke never deadlocks like cross-thread Invoke
+                    # and properly updates both WinForms state and WS_EX_TOPMOST).
+                    # Only the main window is kept always-on-top; Settings stays normal.
                     if os.name == "nt":
-                        applied = apply_window_on_top_fallback(requested)
+                        host_form = direct_settings["host_form"]
+                        applied = False
+                        if host_form is not None and not host_form.IsDisposed:
+                            try:
+                                from System import Action
+
+                                host_form.BeginInvoke(
+                                    Action(lambda v=requested, f=host_form: setattr(f, "TopMost", v))
+                                )
+                                applied = True
+                            except Exception:
+                                applied = False
+                        if not applied:
+                            applied = apply_window_on_top_fallback(requested)
                     else:
+                        if requested == last_applied:
+                            continue
                         try:
                             window_instance.on_top = requested
                             applied = True
@@ -1632,17 +1661,6 @@ def main():
 
                     if applied:
                         last_applied = requested
-                        cf = direct_settings["form"]
-                        if cf is not None and not cf.IsDisposed:
-                            try:
-                                from System import Action
-
-                                cf.BeginInvoke(Action(lambda v=requested, f=cf: setattr(f, "TopMost", v)))
-                            except Exception:
-                                pass
-                        sw_mgr = getattr(web_server, "settings_window_manager", None)
-                        if sw_mgr is not None:
-                            sw_mgr.set_on_top(requested)
 
         try:
             start_kwargs = {"debug": debug, "private_mode": False}

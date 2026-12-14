@@ -114,31 +114,33 @@ describe('Shared audio input without VRChat', () => {
         } finally { p.close(); }
     });
 
-    it('switches providers without sending the new mic to the old engine', async () => {
+    it('switches providers and updates shared audio without touching listen switch when VRChat is off', async () => {
         const p = await openSettings();
         try {
+            expect(p.get('listenMasterPill').hidden).toBe(true);
             p.choose('mix');
             p.document.querySelector('#listenProviderSeg [data-val="gemini"]').click();
             await p.confirm();
-            expect(p.writes()).toEqual(['/listen/enabled', '/audio-source', '/setup', '/listen/enabled']);
-            expect(p.fetchCalls.filter(([url]) => url === '/listen/enabled')
-                .map(([, req]) => JSON.parse(req.body).enabled)).toEqual([false, true]);
+            expect(p.writes()).toEqual(['/audio-source', '/setup']);
+            expect(p.fetchCalls.filter(([url]) => url === '/listen/enabled')).toHaveLength(0);
         } finally { p.close(); }
     });
 
-    it('removes the shared mic before enabling split streams, without starting desktop capture', async () => {
+    it('removes the shared mic before enabling split streams while preserving saved Listen switch state', async () => {
         const p = await openSettings({ source: 'microphone' });
         try {
             const pack = p.document.querySelector('#aboutPacksList input');
+            expect(p.get('listenMasterPill').hidden).toBe(true);
             pack.click();
             expect(p.get('listenInputSeg').hidden).toBe(true);
-            expect(p.get('listenEnabledToggle').checked).toBe(false);
-            pack.click();
+            expect(p.get('listenMasterPill').hidden).toBe(false);
             expect(p.get('listenEnabledToggle').checked).toBe(true);
+            pack.click();
+            expect(p.get('listenMasterPill').hidden).toBe(true);
             expect(p.writes()).toEqual([]);
             pack.click();
             await p.confirm();
-            expect(p.writes()).toEqual(['/listen/enabled', '/audio-source', '/feature-packs']);
+            expect(p.writes()).toEqual(['/audio-source', '/feature-packs']);
             expect(p.settings().microphone_enabled).toBe(false);
         } finally { p.close(); }
     });

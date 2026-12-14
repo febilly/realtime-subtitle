@@ -71,10 +71,10 @@ DASHSCOPE_LANGUAGE_HINTS = {
 def normalize_speak_lang(code: Optional[str], *, allow_empty: bool = False, allow_auto: bool = False) -> str:
     raw = str(code or "").strip()
     if not raw:
-        return "" if allow_empty else "ja"
+        return "" if allow_empty else "en"
     low = raw.lower().replace("_", "-")
     if low == "auto":
-        return "auto" if allow_auto else "ja"
+        return "auto" if allow_auto else "en"
     if low in ("zh-cn", "zh-hans", "zh-sg"):
         return "zh"
     if low in ("zh-tw", "zh-hk", "zh-mo", "zh-hant"):
@@ -120,16 +120,68 @@ def parse_hotwords_entries(hotwords_text: str) -> List[Dict[str, Any]]:
     return entries
 
 
+_DASHSCOPE_RUNTIME_OVERRIDES: Dict[str, str] = {
+    "api_key": "",
+    "ws_url": "",
+    "model": "",
+}
+
+
+def set_dashscope_runtime_config(
+    *,
+    api_key: Optional[str] = None,
+    ws_url: Optional[str] = None,
+    model: Optional[str] = None,
+) -> Dict[str, str]:
+    """Apply runtime UI overrides for DashScope / Qwen ASR credentials.
+
+    Empty strings fall back to environment variables (.env).
+    """
+    if api_key is not None:
+        _DASHSCOPE_RUNTIME_OVERRIDES["api_key"] = str(api_key).strip()
+    if ws_url is not None:
+        _DASHSCOPE_RUNTIME_OVERRIDES["ws_url"] = str(ws_url).strip()
+    if model is not None:
+        _DASHSCOPE_RUNTIME_OVERRIDES["model"] = str(model).strip()
+    return dict(_DASHSCOPE_RUNTIME_OVERRIDES)
+
+
+def get_dashscope_runtime_overrides() -> Dict[str, str]:
+    return dict(_DASHSCOPE_RUNTIME_OVERRIDES)
+
+
+def get_dashscope_env_status() -> Dict[str, Any]:
+    env_key = (
+        os.environ.get("DASHSCOPE_API_KEY", "").strip()
+        or os.environ.get("QWEN_API_KEY", "").strip()
+    )
+    env_ws_url = (
+        os.environ.get("SPEAK_DASHSCOPE_WS_URL", "").strip()
+        or os.environ.get("DASHSCOPE_RECOGNITION_URL", "").strip()
+    )
+    env_model = (
+        os.environ.get("SPEAK_QWEN_ASR_MODEL", "").strip()
+        or os.environ.get("QWEN_AUDIO3_ASR_MODEL", "").strip()
+    )
+    return {
+        "api_key_present": bool(env_key),
+        "ws_url": env_ws_url,
+        "model": env_model,
+    }
+
+
 def resolve_dashscope_api_key() -> str:
     return (
-        os.environ.get("DASHSCOPE_API_KEY", "").strip()
+        _DASHSCOPE_RUNTIME_OVERRIDES["api_key"]
+        or os.environ.get("DASHSCOPE_API_KEY", "").strip()
         or os.environ.get("QWEN_API_KEY", "").strip()
     )
 
 
 def resolve_dashscope_ws_url(use_international: bool = False) -> str:
     custom = (
-        os.environ.get("SPEAK_DASHSCOPE_WS_URL", "").strip()
+        _DASHSCOPE_RUNTIME_OVERRIDES["ws_url"]
+        or os.environ.get("SPEAK_DASHSCOPE_WS_URL", "").strip()
         or os.environ.get("DASHSCOPE_RECOGNITION_URL", "").strip()
     )
     if custom:
@@ -144,7 +196,8 @@ def resolve_dashscope_ws_url(use_international: bool = False) -> str:
 
 def resolve_dashscope_model() -> str:
     return (
-        os.environ.get("SPEAK_QWEN_ASR_MODEL", "").strip()
+        _DASHSCOPE_RUNTIME_OVERRIDES["model"]
+        or os.environ.get("SPEAK_QWEN_ASR_MODEL", "").strip()
         or os.environ.get("QWEN_AUDIO3_ASR_MODEL", "").strip()
         or QWEN_AUDIO3_MODEL
     )
@@ -164,18 +217,29 @@ def _parse_json_dict_env(name: str) -> Optional[Dict[str, Any]]:
 
 
 def resolve_speak_cloud_llm_config() -> Dict[str, Any]:
-    """Resolve cloud translation config directly from existing LLM_* settings."""
-    raw_keys = os.environ.get("LLM_API_KEY", "")
+    """Resolve cloud translation config from UI overrides or LLM_* env vars."""
+    import realtime_subtitle.core.config as core_config
+
+    overrides = core_config.get_llm_runtime_overrides()
+    raw_keys = overrides["api_key"] or os.environ.get("LLM_API_KEY", "")
     keys = [
         p.strip()
         for p in raw_keys.split(",")
         if p.strip() and p.strip() != "LLM_API_KEY"
     ]
     api_key = keys[0] if keys else ""
-    base_url = os.environ.get("LLM_BASE_URL", "").strip()
-    model = os.environ.get("LLM_MODEL", "").strip()
-    extra_headers = _parse_json_dict_env("LLM_REQUEST_HEADERS")
-    extra_json = _parse_json_dict_env("LLM_REQUEST_JSON")
+    base_url = overrides["base_url"] or os.environ.get("LLM_BASE_URL", "").strip()
+    model = overrides["model"] or os.environ.get("LLM_MODEL", "").strip()
+    extra_headers = (
+        overrides["extra_headers"]
+        if overrides["extra_headers"] is not None
+        else _parse_json_dict_env("LLM_REQUEST_HEADERS")
+    )
+    extra_json = (
+        overrides["extra_json"]
+        if overrides["extra_json"] is not None
+        else _parse_json_dict_env("LLM_REQUEST_JSON")
+    )
     ready = bool(api_key and base_url and model)
     return {
         "api_key": api_key,
@@ -184,7 +248,7 @@ def resolve_speak_cloud_llm_config() -> Dict[str, Any]:
         "extra_headers": extra_headers,
         "extra_json": extra_json,
         "ready": ready,
-        "source": "LLM_API_KEY" if api_key else "",
+        "source": "ui" if overrides["api_key"] else ("LLM_API_KEY" if api_key else ""),
     }
 
 
@@ -232,7 +296,7 @@ class SpeakConfig:
     mode: str = "translate"                 # "translate" | "asr_only"
     microphone_device_id: str = ""
     source_language: str = "auto"
-    target_language: str = "ja"
+    target_language: str = "en"
     secondary_target_language: str = ""
     fallback_language: str = ""             # "" = do not translate when speaking target language
     smart_target_primary: bool = False

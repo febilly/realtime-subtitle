@@ -5,7 +5,8 @@ describe('full-page app shell controller wiring', () => {
         const page = await createPageHarness();
         try {
             expect(page.document.documentElement.lang).toBe('en');
-            expect(page.document.getElementById('themeToggle').title).toBe('Toggle theme');
+            expect(page.document.getElementById('themeToggle')).toBeNull();
+            expect(page.document.getElementById('announcementsButton')).toBeNull();
             expect(page.document.getElementById('restartButton').title).toBe('Restart recognition');
             expect(page.document.getElementById('translationLangButton').title)
                 .toBe('Translation language');

@@ -1,3 +1,7 @@
+const INITIAL_UI_CONFIG = (window.__INITIAL_UI_CONFIG__ && typeof window.__INITIAL_UI_CONFIG__ === 'object')
+    ? window.__INITIAL_UI_CONFIG__
+    : {};
+
 const customTooltip = CustomTooltip.create({ document, window });
 customTooltip.init();
 
@@ -19,7 +23,7 @@ const speakBar = document.getElementById('speakBar');
 const overlayButton = document.getElementById('overlayButton');
 const overlayIcon = document.getElementById('overlayIcon');
 const vrOverlayButton = document.getElementById('vrOverlayButton');
-let overlayOpen = false;  // 原生字幕悬浮窗当前是否打开
+let overlayOpen = !!INITIAL_UI_CONFIG.overlay_open;  // 原生字幕悬浮窗当前是否打开
 const segmentModeButton = document.getElementById('segmentModeButton');
 const segmentModeText = document.getElementById('segmentModeText');
 const displayModeButton = document.getElementById('displayModeButton');
@@ -47,10 +51,6 @@ const escapeHtml = RenderHtml.createEscapeHtml(document);
 
 const baseBackendLocalizer = BackendMessage.createLocalizer({ t });
 const localizeBackendMessage = (message) => window.ContentI18n.serverMessage(baseBackendLocalizer(message), I18N.lang);
-
-const INITIAL_UI_CONFIG = (window.__INITIAL_UI_CONFIG__ && typeof window.__INITIAL_UI_CONFIG__ === 'object')
-    ? window.__INITIAL_UI_CONFIG__
-    : {};
 
 // 由后端下发：锁定“手动控制”相关 UI
 let lockManualControls = !!INITIAL_UI_CONFIG.lock_manual_controls;
@@ -794,7 +794,9 @@ const subtitleFrameController = SubtitleFrameController.create({
 let shouldReconnect = true;  // 是否应该自动重连
 let isRestarting = false;    // 是否正在重启中
 let isPaused = false;        // 是否暂停中
-let listenEnabled = localStorage.getItem('listenEnabled') !== 'false';
+let listenEnabled = typeof INITIAL_UI_CONFIG.listen_enabled === 'boolean'
+    ? INITIAL_UI_CONFIG.listen_enabled
+    : localStorage.getItem('listenEnabled') !== 'false';
 let audioSource = 'system';  // 音频输入来源
 
 function isVrchatPackOn() {
@@ -802,14 +804,17 @@ function isVrchatPackOn() {
 }
 
 function isBothSwitchesOff() {
-    const speakOn = !!(isVrchatPackOn() && speakUi && speakUi.getConfig().enabled);
+    if (!isVrchatPackOn()) return false;
+    const speakOn = !!(speakUi && speakUi.getConfig().enabled);
     return !listenEnabled && !speakOn;
 }
 
 function syncSwitchIndicators() {
+    const vrchatOn = isVrchatPackOn();
     if (audioSourceButton) {
-        audioSourceButton.classList.toggle('listen-active', listenEnabled && !isPaused);
+        audioSourceButton.classList.toggle('listen-active', vrchatOn && listenEnabled);
     }
+    runtimeControls.updateAudioSourceButton();
     const bothOff = isBothSwitchesOff();
     if (pauseButton) {
         pauseButton.disabled = bothOff || lockManualControls;
@@ -847,6 +852,10 @@ const webSocketController = WebSocketController.create({
 
 const runtimeControls = RuntimeControls.create({
     showAudioSource: () => audioSourceUi.show(),
+    overlayAvailable: INITIAL_UI_CONFIG.overlay_available,
+    vrOverlayAvailable: INITIAL_UI_CONFIG.vr_overlay_available,
+    vrOverlayOpen: INITIAL_UI_CONFIG.vr_overlay_open,
+    vrOverlayConnected: INITIAL_UI_CONFIG.vr_overlay_connected,
     elements: {
         displayModeButton,
         pauseButton,
@@ -868,6 +877,7 @@ const runtimeControls = RuntimeControls.create({
         isPaused,
         audioSource,
         overlayOpen,
+        listenEnabled,
         lockManualControls,
         vrchatPackEnabled: featurePacks ? featurePacks.isEnabled('vrchat') : true,
     }),
@@ -937,7 +947,13 @@ const speakUi = (typeof SpeakUI !== 'undefined' && speakButton)
         onToast: (msg, type) => showToast(msg, type === 'error'),
     })
     : null;
-if (speakUi) speakUi.init();
+if (speakUi) {
+    speakUi.init();
+    speakUi.setVrchatPackEnabled(isVrchatPackOn());
+    if (INITIAL_UI_CONFIG.speak_enabled) {
+        speakUi.applyFullState({ config: { enabled: true } });
+    }
+}
 
 const recognitionControls = RecognitionControls.create({
     elements: {
@@ -1353,6 +1369,7 @@ transcriptController = TranscriptController.create({
     fetch,
     t,
     showToast,
+    desktopAvailable: !!INITIAL_UI_CONFIG.transcript_desktop_available,
     userAgent: navigator.userAgent,
     buildToggleSwitch: settingsPorts.buildToggleSwitch,
     buildCustomSelect: settingsPorts.buildCustomSelect,
@@ -1368,6 +1385,7 @@ obsController = ObsController.create({
     t,
     getLang: () => (window.I18N && window.I18N.lang) || 'en',
     showToast,
+    desktopAvailable: !!INITIAL_UI_CONFIG.obs_desktop_available,
     userAgent: navigator.userAgent,
     buildCustomSelect: settingsPorts.buildCustomSelect,
     buildToggleSwitch: settingsPorts.buildToggleSwitch,
@@ -1467,6 +1485,9 @@ const themeController = ThemeController.create({
     setControlIcon: ControlIcon.set,
 });
 themeController.init();
+syncSwitchIndicators();
+const buttonBarEl = document.getElementById('buttonBar');
+if (buttonBarEl) buttonBarEl.classList.remove('button-bar-pending');
 
 function updateUiConfigState(patch) {
     if (Object.prototype.hasOwnProperty.call(patch, 'offlineMode')) offlineMode = patch.offlineMode;
@@ -1767,15 +1788,8 @@ const clientUpdateNoUrl = document.getElementById('clientUpdateNoUrl');
 const clientUpdateDirectButton = document.getElementById('clientUpdateDirectButton');
 const clientUpdateLaterButton = document.getElementById('clientUpdateLaterButton');
 const clientUpdateButton = document.getElementById('clientUpdateButton');
-const announcements = SubtitleAnnouncements.create({
-    endpoint: '/account/announcements',
-    // Keyed by the official site so read state survives switching to a relay mirror.
-    getStorageKey: () => 'announcementReads:v1:' + (INITIAL_UI_CONFIG.server_official_url || relayServerUrl),
-});
-announcements.bind(document);
 const hostedUpdate = HostedUpdate.create({
     timedNotifications,
-    onChecked: () => announcements.check({ autoPopup: true }),
     // After "later" (or leaving for direct mode) the held-back reminders get their turn.
     onDismissed: () => {
         void timedNotifications.tick();

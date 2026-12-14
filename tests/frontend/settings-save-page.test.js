@@ -22,10 +22,10 @@ describe('full-page settings save orchestration', () => {
         });
         const close = vi.spyOn(page.window, 'close').mockImplementation(() => {});
         try {
-            selectOption(page, 'listenProviderSeg', 'gemini');
-            const keyInput = page.document.getElementById('listenApiKeyInput');
+            const keyInput = page.document.getElementById('byokGeminiKey');
             keyInput.value = '  gemini-key  ';
             keyInput.dispatchEvent(new page.window.Event('input'));
+            selectOption(page, 'listenProviderSeg', 'gemini');
             const beforeSave = page.fetchCalls.length;
             page.document.getElementById('unsavedConfirmBtn').click();
             await page.flush(12);
@@ -48,7 +48,7 @@ describe('full-page settings save orchestration', () => {
         }
     });
 
-    it('keeps direct settings open when neither override nor env key exists', async () => {
+    it('disables unconfigured direct providers with Account tooltip and blocks saving missing key', async () => {
         const initialProvider = { providerOverride: null, keys: {} };
         const page = await createPageHarness({
             page: 'settings',
@@ -65,7 +65,16 @@ describe('full-page settings save orchestration', () => {
         });
         const close = vi.spyOn(page.window, 'close').mockImplementation(() => {});
         try {
-            selectOption(page, 'listenProviderSeg', 'gemini');
+            const geminiBtn = page.document.querySelector('#listenProviderSeg [data-val="gemini"]');
+            expect(geminiBtn.getAttribute('aria-disabled')).toBe('true');
+            expect(geminiBtn.title).toContain('Account');
+            geminiBtn.click();
+            expect(page.document.querySelector('#listenProviderSeg .active').dataset.val).toBe('soniox');
+
+            // Changing Soniox region forces /setup while Soniox key is missing -> rejected without closing
+            const region = page.document.getElementById('byokSonioxRegion');
+            region.value = 'eu';
+            region.dispatchEvent(new page.window.Event('change'));
             const beforeSave = page.fetchCalls.length;
             page.document.getElementById('unsavedConfirmBtn').click();
             await page.flush(12);
@@ -73,9 +82,7 @@ describe('full-page settings save orchestration', () => {
             expect(page.fetchCalls.slice(beforeSave).some(([url]) => pathOf(url) === '/setup')).toBe(false);
             expect(close).not.toHaveBeenCalled();
             expect(page.document.getElementById('settingsPageToast').textContent)
-                .toBe('Please enter an API key.');
-            expect(JSON.parse(page.window.localStorage.getItem('providerSettings.v1')))
-                .toEqual(initialProvider);
+                .toContain('Account');
         } finally {
             close.mockRestore();
             page.close();

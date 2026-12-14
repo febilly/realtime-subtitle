@@ -23,9 +23,8 @@ describe('full-page settings and controls smoke', () => {
             expect(languagePopover.style.display).toBe('none');
 
             expect(page.document.body.classList.contains('dark-theme')).toBe(true);
-            page.document.getElementById('themeToggle').click();
-            expect(page.document.body.classList.contains('dark-theme')).toBe(false);
-            expect(page.window.localStorage.getItem('theme')).toBe('light');
+            expect(page.document.getElementById('themeToggle')).toBeNull();
+            expect(page.document.getElementById('announcementsButton')).toBeNull();
 
             page.document.getElementById('displayModeButton').click();
             expect(page.window.localStorage.getItem('displayMode')).toBe('original');

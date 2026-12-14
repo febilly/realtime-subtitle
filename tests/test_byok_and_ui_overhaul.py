@@ -1,0 +1,232 @@
+"""Tests for BYOK config endpoints, key testing, Soniox v5 removal, and VRChat switch preservation."""
+
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+from aiohttp.test_utils import TestClient, TestServer
+
+from realtime_subtitle.core import config
+from realtime_subtitle.speak import config as speak_config
+from realtime_subtitle.web import web_server as web_server_mod
+from realtime_subtitle.web.web_server import WebServer
+
+
+def _make_dummy_session():
+    session = MagicMock()
+    session.is_paused = False
+    session.get_translation_target_lang.return_value = "zh"
+    session.get_llm_refine_mode.return_value = "off"
+    session.get_translation_mode.return_value = "hybrid"
+    session.get_target_langs.return_value = ("en", "ja")
+    session.get_segment_mode.return_value = "punctuation"
+    session.get_audio_source.return_value = "system"
+    session.get_osc_translation_enabled.return_value = False
+    session.get_audio_capture_settings.return_value = {
+        "desktop_enabled": True,
+        "microphone_enabled": False,
+        "desktop_mode": "output",
+        "output_device_id": "",
+        "microphone_device_id": "",
+        "window": None,
+        "remember": False,
+    }
+    return session
+
+
+def test_soniox_v5_removed_from_selectable_models():
+    ids = [m["id"] for m in config.provider_model_options("soniox")]
+    assert "stt-rt-v5" not in ids
+    assert "stt-rt-v6" in ids
+
+
+def test_smart_target_defaults_fallback_to_english():
+    from realtime_subtitle.speak.config import SpeakConfig, normalize_speak_lang
+    from realtime_subtitle.speak.translator import SmartLanguageSelector, resolve_effective_targets
+
+    assert SpeakConfig().target_language == "en"
+    assert normalize_speak_lang("") == "en"
+    assert normalize_speak_lang("auto") == "en"
+
+    empty_selector = SmartLanguageSelector(window_size=5, min_samples=2)
+    primary, secondary = resolve_effective_targets(
+        source_language="zh",
+        target_language="ja",
+        secondary_target_language="",
+        fallback_language="",
+        smart_primary=True,
+        smart_secondary=False,
+        smart_selector=empty_selector,
+    )
+    assert primary == "en"
+    assert secondary is None
+
+
+@pytest.mark.asyncio
+async def test_byok_config_roundtrip_env_fallback_and_validation(monkeypatch):
+    monkeypatch.setattr(web_server_mod.local_store, "load", lambda: {})
+    monkeypatch.setattr(web_server_mod.local_store, "merge", lambda updates=None, removals=None: {})
+    monkeypatch.setenv("LLM_BASE_URL", "https://env-llm.example/v1")
+    monkeypatch.setenv("LLM_API_KEY", "env-llm-key")
+    monkeypatch.setenv("LLM_MODEL", "env-model")
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "env-dash-key")
+
+    try:
+        config.set_llm_runtime_config(
+            api_key="", base_url="", model="", prompt_suffix="",
+            temperature="", extra_headers="", extra_json="",
+        )
+        speak_config.set_dashscope_runtime_config(api_key="", ws_url="", model="")
+
+        ws_srv = WebServer(_make_dummy_session(), MagicMock())
+        app = ws_srv.create_app()
+
+        async with TestClient(TestServer(app)) as client:
+            r_get = await client.get("/byok-config")
+            assert r_get.status == 200
+            initial = await r_get.json()
+            assert initial["ready"]["llm"] is True
+            assert initial["env"]["llm_api_key_present"] is True
+            assert initial["env"]["dashscope_api_key_present"] is True
+
+            # Invalid JSON rejected with 400
+            r_bad = await client.post("/byok-config", json={"llm_extra_headers": "not-json"})
+            assert r_bad.status == 400
+
+            # Valid overrides applied dynamically
+            r_post = await client.post(
+                "/byok-config",
+                json={
+                    "dashscope_api_key": "ui-dash-key",
+                    "dashscope_model": "qwen-custom-asr",
+                    "dashscope_ws_url": "wss://custom.dashscope.example/ws",
+                    "llm_base_url": "https://ui-llm.example/v1",
+                    "llm_api_key": "ui-llm-key",
+                    "llm_model": "ui-model",
+                    "llm_temperature": "0.4",
+                    "llm_prompt_suffix": "/no_think",
+                    "llm_extra_headers": '{"X-Test": "1"}',
+                    "llm_extra_json": '{"seed": 42}',
+                },
+            )
+            assert r_post.status == 200
+            assert speak_config.resolve_dashscope_api_key() == "ui-dash-key"
+            assert speak_config.resolve_dashscope_model() == "qwen-custom-asr"
+            assert speak_config.resolve_dashscope_ws_url(False) == "wss://custom.dashscope.example/ws"
+            assert config.LLM_BASE_URL == "https://ui-llm.example/v1"
+            assert config.get_llm_api_key() == "ui-llm-key"
+            assert config.LLM_MODEL == "ui-model"
+            assert config.LLM_TEMPERATURE == pytest.approx(0.4)
+            assert config.LLM_PROMPT_SUFFIX == "/no_think"
+            assert config.LLM_REQUEST_HEADERS == {"X-Test": "1"}
+            assert config.LLM_REQUEST_JSON == {"seed": 42}
+
+            # Clearing UI overrides falls back to env vars
+            r_clear = await client.post(
+                "/byok-config",
+                json={
+                    "dashscope_api_key": "",
+                    "dashscope_model": "",
+                    "dashscope_ws_url": "",
+                    "llm_base_url": "",
+                    "llm_api_key": "",
+                    "llm_model": "",
+                    "llm_temperature": "",
+                    "llm_prompt_suffix": "",
+                    "llm_extra_headers": "",
+                    "llm_extra_json": "",
+                },
+            )
+            assert r_clear.status == 200
+            assert speak_config.resolve_dashscope_api_key() == "env-dash-key"
+            assert config.LLM_BASE_URL == "https://env-llm.example/v1"
+            assert config.LLM_MODEL == "env-model"
+    finally:
+        config.set_llm_runtime_config(
+            api_key="", base_url="", model="", prompt_suffix="",
+            temperature="", extra_headers="", extra_json="",
+        )
+        speak_config.set_dashscope_runtime_config(api_key="", ws_url="", model="")
+
+
+@pytest.mark.asyncio
+async def test_api_test_key_dispatches_all_services(monkeypatch):
+    from realtime_subtitle.llm import llm_client
+
+    monkeypatch.setattr(web_server_mod.local_store, "load", lambda: {})
+    monkeypatch.setattr(web_server_mod.local_store, "merge", lambda updates=None, removals=None: {})
+
+    ws_srv = WebServer(_make_dummy_session(), MagicMock())
+    monkeypatch.setattr(ws_srv, "_validate_provider_key", MagicMock(return_value=(True, "")))
+    monkeypatch.setattr(ws_srv, "_test_dashscope_key", AsyncMock(return_value=(True, "")))
+    monkeypatch.setattr(llm_client, "chat_completion", AsyncMock(return_value="OK"))
+
+    app = ws_srv.create_app()
+    async with TestClient(TestServer(app)) as client:
+        for service, payload in (
+            ("soniox", {"service": "soniox", "api_key": "sk-s", "soniox_region": "us"}),
+            ("gemini", {"service": "gemini", "api_key": "gk-1"}),
+            ("dashscope", {"service": "dashscope", "api_key": "dk-1"}),
+            ("llm", {"service": "llm", "base_url": "https://x.test/v1", "api_key": "lk-1", "model": "m"}),
+        ):
+            r = await client.post("/api/test-key", json=payload)
+            assert r.status == 200, f"failed for {service}"
+            body = await r.json()
+            assert body["status"] == "ok"
+
+        r_bad = await client.post("/api/test-key", json={"service": "unknown"})
+        assert r_bad.status == 400
+
+
+@pytest.mark.asyncio
+async def test_vrchat_pack_toggle_preserves_listen_and_speak_states(monkeypatch):
+    monkeypatch.setattr(web_server_mod.local_store, "load", lambda: {})
+    monkeypatch.setattr(web_server_mod.local_store, "merge", lambda updates=None, removals=None: {})
+
+    session = _make_dummy_session()
+    session.is_paused = True
+    session.resume.return_value = True
+
+    ws_srv = WebServer(session, MagicMock())
+    ws_srv.get_api_key = MagicMock(return_value="test-key")
+    ws_srv.feature_packs["vrchat"] = True
+    ws_srv.listen_enabled = False
+    ws_srv.speak_session.config.enabled = True
+
+    async def _fake_apply_config(patch):
+        if "enabled" in patch:
+            ws_srv.speak_session.config.enabled = bool(patch["enabled"])
+        return {}
+
+    ws_srv.speak_session.apply_config = AsyncMock(side_effect=_fake_apply_config)
+    app = ws_srv.create_app()
+
+    async with TestClient(TestServer(app)) as client:
+        # Turning VRChat pack OFF -> unified recognition is active (effective_listen_enabled=True),
+        # while saved listen_enabled=False and saved speak=True are preserved.
+        r_off = await client.post("/feature-packs", json={"packs": {"vrchat": False}})
+        assert r_off.status == 200
+        assert ws_srv.listen_enabled is False
+        assert ws_srv.effective_listen_enabled() is True
+        assert ws_srv.speak_session.config.enabled is False
+
+        # Turning VRChat pack back ON -> restores saved listen_enabled=False and speak=True.
+        r_on = await client.post("/feature-packs", json={"packs": {"vrchat": True}})
+        assert r_on.status == 200
+        assert ws_srv.listen_enabled is False
+        assert ws_srv.effective_listen_enabled() is False
+        assert ws_srv.speak_session.config.enabled is True
+
+
+@pytest.mark.asyncio
+async def test_announcements_returns_empty_list_when_relay_unavailable(monkeypatch):
+    monkeypatch.setattr(web_server_mod.local_store, "load", lambda: {})
+    monkeypatch.setattr(web_server_mod.local_store, "merge", lambda updates=None, removals=None: {})
+    monkeypatch.setattr(config, "RELAY_AVAILABLE", False)
+
+    ws_srv = WebServer(_make_dummy_session(), MagicMock())
+    ws_srv._server_request = AsyncMock()
+    resp = await ws_srv.account_announcements_handler(SimpleNamespace(remote="127.0.0.1"))
+    assert resp.status == 200
+    assert resp.text == '{"announcements": []}'
+    ws_srv._server_request.assert_not_awaited()

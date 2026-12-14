@@ -566,8 +566,8 @@ def resolve_effective_targets(
         picks = smart_selector.pick_targets(source_language, count=2 if smart_secondary else 1)
         if smart_secondary:
             secondary = None
-        if smart_primary and picks:
-            primary = picks[0]
+        if smart_primary:
+            primary = picks[0] if picks else "en"
             if smart_secondary and len(picks) > 1:
                 secondary = picks[1]
         elif smart_secondary and picks:

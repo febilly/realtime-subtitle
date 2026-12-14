@@ -1211,11 +1211,11 @@ class RealtimeSessionBase:
                 timeout_seconds=config.llm_timeout_seconds(),
             )
         llm_config = LlmConfig(
-            base_url=(LLM_BASE_URL or "").strip(),
-            api_key=get_llm_api_key(),
-            model=(LLM_MODEL or "").strip(),
-            extra_headers=LLM_REQUEST_HEADERS or None,
-            extra_json=LLM_REQUEST_JSON or None,
+            base_url=(config.LLM_BASE_URL or "").strip(),
+            api_key=config.get_llm_api_key(),
+            model=(config.LLM_MODEL or "").strip(),
+            extra_headers=config.LLM_REQUEST_HEADERS or None,
+            extra_json=config.LLM_REQUEST_JSON or None,
         )
         return await chat_completion(
             llm_config,

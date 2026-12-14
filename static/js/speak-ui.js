@@ -15,7 +15,7 @@
         mode: 'translate',
         microphone_device_id: '',
         source_language: 'auto',
-        target_language: 'ja',
+        target_language: 'en',
         secondary_target_language: '',
         fallback_language: '',
         smart_target_primary: false,
@@ -193,7 +193,7 @@
             const state = status.state || 'idle';
             const isPaused = !!status.paused || state === 'paused';
             const isMuted = !!status.muted_by_vrchat || state === 'muted';
-            button.classList.toggle('speak-active', enabled && state !== 'error' && !isPaused);
+            button.classList.toggle('speak-active', enabled && state !== 'error');
             button.classList.toggle('speak-speaking', enabled && state === 'speaking' && !isPaused);
             button.classList.toggle('speak-muted', enabled && isMuted && !isPaused);
             button.classList.toggle('speak-error', state === 'error' && !!status.error);
@@ -346,17 +346,6 @@
 
             const scrollBody = node('div', 'popover-scroll-body');
 
-            // Env warning only if cloud mode is missing required env vars
-            if (config.asr_provider === 'qwen' && !options.isHosted?.() && !options.isOffline?.()) {
-                const missing = [];
-                if (!envStatus.dashscope_env_present) missing.push('DASHSCOPE_API_KEY');
-                if (draft.mode !== 'asr_only' && !envStatus.llm_env_present) missing.push('LLM_API_KEY / LLM_BASE_URL');
-                if (missing.length > 0) {
-                    const warn = node('div', 'speak-env-warning', t('speak_env_missing_hint', { vars: missing.join(', ') }));
-                    scrollBody.appendChild(warn);
-                }
-            }
-
             // Card 1: Microphone device
             const micCard = node('section', 'settings-card speak-popover-card');
             micCard.appendChild(node('div', 'speak-field-label', t('speak_mic_device_label')));
@@ -490,7 +479,7 @@
                 enabled: !!config.enabled,
                 microphone_device_id: config.microphone_device_id || '',
                 mode: config.mode || 'translate',
-                target_language: config.target_language || 'ja',
+                target_language: config.target_language || 'en',
                 fallback_language: config.fallback_language || '',
                 smart_target_primary: !!config.smart_target_primary,
             };
@@ -515,7 +504,7 @@
                     enabled: !!c.enabled,
                     microphone_device_id: c.microphone_device_id || '',
                     mode: c.mode || 'translate',
-                    target_language: c.target_language || 'ja',
+                    target_language: c.target_language || 'en',
                     fallback_language: c.fallback_language || '',
                     smart_target_primary: !!c.smart_target_primary,
                 };

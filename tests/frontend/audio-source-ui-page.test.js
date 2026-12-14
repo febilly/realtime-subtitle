@@ -35,7 +35,7 @@ describe('full-page audio window startup recovery', () => {
         }
     });
 
-    it('can re-enable capture from the mixed audio panel without the VRChat pack', async () => {
+    it('hides the master toggle without the VRChat pack so unified capture stays enabled', async () => {
         const page = await createPageHarness({
             localStorage: {
                 listenEnabled: 'false',
@@ -51,14 +51,11 @@ describe('full-page audio window startup recovery', () => {
             const doc = page.document;
             doc.getElementById('audioSourceButton').click();
             await page.flush(6);
-            const toggle = doc.getElementById('listenMasterToggle');
-            expect(toggle.getAttribute('aria-checked')).toBe('false');
+            expect(doc.getElementById('listenMasterToggle')).toBeNull();
             expect(doc.getElementById('audio-microphone_enabled')).not.toBeNull();
-            toggle.click();
-            expect(page.fetchCalls.some(([url]) => url === '/listen/enabled')).toBe(false);
             doc.getElementById('applyAudioSettings').click();
             await page.flush();
-            expect(page.fetchCalls.some(([url]) => url === '/listen/enabled')).toBe(true);
+            expect(page.fetchCalls.some(([url]) => url === '/listen/enabled')).toBe(false);
         } finally {
             page.close();
         }

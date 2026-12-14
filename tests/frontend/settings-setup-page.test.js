@@ -13,7 +13,7 @@ describe('full-page setup wiring', () => {
             },
         });
         try {
-            const region = page.document.getElementById('listenSonioxRegion');
+            const region = page.document.getElementById('byokSonioxRegion');
             region.value = 'eu';
             region.dispatchEvent(new page.window.Event('change'));
             const close = vi.spyOn(page.window, 'close').mockImplementation(() => {});

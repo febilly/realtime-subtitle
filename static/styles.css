@@ -94,6 +94,10 @@ body.chroma-theme {
     transition: background 0.3s ease, border-color 0.3s ease;
 }
 
+.button-bar.button-bar-pending {
+    visibility: hidden;
+}
+
 body.dark-theme .button-bar {
     background: rgba(30, 30, 46, 0.95);
     border-left-color: rgba(255, 255, 255, 0.1);
@@ -2585,7 +2589,6 @@ button.custom-select-option,
     transition: background-color 0.12s ease, color 0.12s ease;
 }
 
-body.dark-theme button.custom-select-option,
 .custom-select-option-btn.has-desc {
     display: flex;
     flex-direction: column;
@@ -2606,8 +2609,26 @@ body.dark-theme button.custom-select-option,
     white-space: normal;
 }
 
+body.dark-theme button.custom-select-option,
 body.dark-theme .custom-select-option-btn {
     color: #e5e7eb;
+}
+
+button.custom-select-option.is-disabled,
+.custom-select-option-btn.is-disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+}
+
+button.custom-select-option.is-disabled:hover,
+.custom-select-option-btn.is-disabled:hover {
+    background: transparent;
+}
+
+body.dark-theme select option,
+body.dark-theme select optgroup {
+    background-color: #26293d;
+    color: #f1f5f9;
 }
 
 button.custom-select-option:hover,
@@ -3998,28 +4019,27 @@ body.chroma-theme .custom-tooltip {
     transition: background 0.18s ease, transform 0.18s ease;
 }
 
-#audioSourceButton.listen-active .source-status-dot {
-    background: #10b981;
-    border-color: rgba(255, 255, 255, 0.9);
-}
-
-body.dark-theme #audioSourceButton.listen-active .source-status-dot {
-    border-color: #1e1e2e;
-}
-
+#audioSourceButton.listen-active,
 #speakButton.speak-active {
-    background: rgba(79, 70, 229, 0.15);
-    color: #4f46e5;
+    background: rgba(59, 130, 246, 0.2);
+    color: #3b82f6;
 }
 
+body.dark-theme #audioSourceButton.listen-active,
 body.dark-theme #speakButton.speak-active {
-    background: rgba(124, 131, 255, 0.2);
-    color: #a5b4fc;
+    background: rgba(96, 165, 250, 0.38);
+    color: #bfdbfe;
+    box-shadow: inset 0 0 0 1px rgba(147, 197, 253, 0.55);
 }
 
-#speakButton.speak-active .source-status-dot {
-    background: #10b981;
-    border-color: rgba(255, 255, 255, 0.9);
+#audioSourceButton.listen-active:hover,
+#speakButton.speak-active:hover {
+    background: rgba(59, 130, 246, 0.28);
+}
+
+body.dark-theme #audioSourceButton.listen-active:hover,
+body.dark-theme #speakButton.speak-active:hover {
+    background: rgba(96, 165, 250, 0.48);
 }
 
 #speakButton.speak-speaking .source-status-dot {
@@ -4036,7 +4056,9 @@ body.dark-theme #speakButton.speak-active {
     background: #ef4444;
 }
 
-body.dark-theme #speakButton .source-status-dot {
+body.dark-theme #speakButton.speak-speaking .source-status-dot,
+body.dark-theme #speakButton.speak-muted .source-status-dot,
+body.dark-theme #speakButton.speak-error .source-status-dot {
     border-color: #1e1e2e;
 }
 

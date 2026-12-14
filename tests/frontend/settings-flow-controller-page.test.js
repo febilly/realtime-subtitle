@@ -130,8 +130,8 @@ describe('Listen and Speak preferences', () => {
             expect(labels.disabled).toBe(true);
             expect(labels.closest('[hidden]')).toBeNull();
             expect(doc.getElementById('listenSleepSilenceToggle').closest('details')).toBeNull();
-            expect(doc.getElementById('accountMoreDetails').hidden).toBe(true);
-            expect(doc.getElementById('speakQwenPills').hidden).toBe(true);
+            expect(doc.getElementById('accountByokSection').hidden).toBe(true);
+            expect(doc.getElementById('speakQwenPills')).toBeNull();
             doc.querySelector('#listenProviderSeg [data-val="soniox"]').click();
             expect(labels.disabled).toBe(false);
             doc.getElementById('listenProviderLocalBtn').click();
@@ -183,6 +183,7 @@ describe('Listen and Speak preferences', () => {
             page: 'settings',
             uiConfig: {
                 provider: 'gemini', translation_target_lang: 'zh-hant',
+                env_key_present: { soniox: true, gemini: true },
                 provider_languages: { gemini: ['zh-hans', 'zh-hant', 'en'], soniox: ['en', 'zh'] },
                 capabilities: { segment_mode: false }, interrupt_repair_supported: false,
             },
@@ -234,11 +235,11 @@ describe('Listen and Speak preferences', () => {
         });
         try {
             const doc = page.document;
-            expect(doc.querySelectorAll('#speakAsrProviderSeg button:disabled')).toHaveLength(3);
+            expect(doc.querySelectorAll('#speakAsrProviderSeg button[aria-disabled="true"]')).toHaveLength(2);
             expect(doc.getElementById('listenSleepSilenceToggle').disabled).toBe(true);
             expect(doc.querySelector('#speakAsrProviderSeg .active').dataset.val).toBe('self_hosted');
-            expect(doc.getElementById('speakQwenPills').hidden).toBe(true);
-            expect(doc.getElementById('accountMoreDetails').hidden).toBe(true);
+            expect(doc.getElementById('speakQwenPills')).toBeNull();
+            expect(doc.getElementById('accountByokSection').hidden).toBe(true);
         } finally {
             page.close();
         }

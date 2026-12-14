@@ -361,7 +361,9 @@ describe('full-page transcript wiring', () => {
         const close = vi.spyOn(page.window, 'close').mockImplementation(() => {});
         try {
             const doc = page.document;
-            expect(doc.getElementById('outputTranscriptCard').hidden).toBe(false);
+            expect(doc.getElementById('navTranscript').hidden).toBe(false);
+            doc.getElementById('navTranscript').click();
+            expect(doc.getElementById('pageTranscript').classList.contains('active')).toBe(true);
             expect(doc.getElementById('outputTranscriptFolder').textContent).toContain('Transcripts');
             const editTranscript = () => {
                 doc.getElementById('outputTranscriptAutoSaveToggle').click();

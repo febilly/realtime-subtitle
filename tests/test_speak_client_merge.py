@@ -558,6 +558,11 @@ async def test_web_server_speak_and_settings_routes(monkeypatch):
         assert (await r_so.json())["available"] is False
 
         ws_srv.speak_session.config.enabled = True
+        async def _fake_apply_config(patch):
+            if "enabled" in patch:
+                ws_srv.speak_session.config.enabled = bool(patch["enabled"])
+            return {}
+        ws_srv.speak_session.apply_config = AsyncMock(side_effect=_fake_apply_config)
         disabled = await client.post("/feature-packs", json={"packs": {"vrchat": False}})
         assert disabled.status == 200
         assert not ws_srv.speak_session.config.enabled
@@ -566,7 +571,7 @@ async def test_web_server_speak_and_settings_routes(monkeypatch):
             assert stale.status == 409
             assert (await stale.json())["code"] == "vrchat_pack_disabled"
         await client.post("/feature-packs", json={"packs": {"vrchat": True}})
-        assert not ws_srv.speak_session.config.enabled
+        assert ws_srv.speak_session.config.enabled
 
         ws_srv.offline_mode = True
         for provider in ("gemini", "qwen", "remote"):
@@ -587,9 +592,9 @@ async def test_speak_stream_only_translates_stable_prefix_and_final():
     session._translator = _FakeTranslator()
     for text in ("价格", "价格3.5", "价格3.5元，", "价格3.5元，我", "价格3.5元，我要"):
         await session._process_asr_result(text, False, {"language": "zh"}, 0)
-    assert session._translator.calls == [("价格3.5元，", "ja", True)]
+    assert session._translator.calls == [("价格3.5元，", "en", True)]
     await session._process_asr_result("价格3.5元，我要两份。", True, {"language": "zh"}, 0)
-    assert session._translator.calls[-1] == ("价格3.5元，我要两份。", "ja", False)
+    assert session._translator.calls[-1] == ("价格3.5元，我要两份。", "en", False)
     assert session._osc_manager.add_speak_lines_and_send.call_count == 2
 
 
@@ -800,11 +805,11 @@ async def test_speak_revising_back_to_a_draft_invalidates_replacement():
 
     await partial("去东京，明")
     await asyncio.gather(partial("去京都，明天"), partial("去东京，明天"))
-    assert session._translator.calls == [("去东京，", "ja", True)]
+    assert session._translator.calls == [("去东京，", "en", True)]
     assert session._osc_manager.add_speak_lines_and_send.call_count == 1
     latest = [call.args[0] for call in session._broadcast_callback.await_args_list
               if call.args[0]["type"] == "speak_update"][-1]
-    assert latest["translation"] == "[ja]去东京，"
+    assert latest["translation"] == "[en]去东京，"
     assert latest["source"] == "去东京，明天"
 
 

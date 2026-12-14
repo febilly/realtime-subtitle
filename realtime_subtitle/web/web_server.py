@@ -300,6 +300,9 @@ class WebServer:
         self.listen_enabled = bool(LOCK_MANUAL_CONTROLS) or str(
             (stored_settings or {}).get("listenEnabled", "true")
         ).strip().lower() != "false"
+        self._saved_vrchat_speak_enabled = str(
+            (stored_settings or {}).get("vrchatSpeakEnabled", "false")
+        ).strip().lower() == "true"
         self._global_paused = False
         # A cloud Listen provider never submits local_config at startup.
         # Restore the shared deployment before Speak can open its microphone.
@@ -310,6 +313,15 @@ class WebServer:
                 self._apply_local_config(local)
         except (ValueError, TypeError, AttributeError):
             logger.warning("Ignoring invalid saved inference settings")
+        # Restore saved BYOK overrides (DashScope + LLM) before sessions start.
+        try:
+            raw_byok = stored_settings.get("byokConfig.v1") if isinstance(stored_settings, dict) else None
+            if isinstance(raw_byok, str) and raw_byok.strip() and not LOCK_MANUAL_CONTROLS:
+                parsed_byok = json.loads(raw_byok)
+                if isinstance(parsed_byok, dict):
+                    self._apply_byok_config(parsed_byok)
+        except Exception:
+            logger.warning("Ignoring invalid saved BYOK settings")
         self.speak_session = SpeakSession(
             self.broadcast_to_clients,
             osc_mgr=osc_manager,
@@ -343,9 +355,20 @@ class WebServer:
                 pass
         return key or get_api_key()
 
+    def effective_listen_enabled(self) -> bool:
+        """Whether the Listen/unified recognition stream should be active.
+
+        When the VRChat feature pack is off, there is only a single unified
+        audio stream which is always enabled without mutating the saved
+        VRChat-mode ``self.listen_enabled`` preference.
+        """
+        if not self.is_pack_enabled("vrchat"):
+            return True
+        return bool(self.listen_enabled)
+
     def _recognition_paused(self):
         return self._global_paused or (
-            self.listen_enabled and bool(getattr(self.session, "is_paused", False))
+            self.effective_listen_enabled() and bool(getattr(self.session, "is_paused", False))
             and not (self.speak_session and self.speak_session.config.enabled)
         )
 
@@ -2057,6 +2080,9 @@ class WebServer:
     async def account_announcements_handler(self, request):
         if not self._is_loopback_request(request):
             return web.json_response({"detail": "localhost only"}, status=403)
+        cfg = globals().get("config")
+        if cfg is not None and not getattr(cfg, "RELAY_AVAILABLE", True):
+            return web.json_response({"announcements": []}, status=200, headers={"Cache-Control": "no-store"})
         # Announcement format version 2 (size, color); the server rewrites anything newer.
         status, data = await self._server_request("GET", "/public/announcements?format=2")
         return web.json_response(data, status=status, headers={"Cache-Control": "no-store"})
@@ -2733,7 +2759,7 @@ class WebServer:
 
             # Save the new targets even while stopped. Reconnects and manual
             # restarts must never turn an explicitly disabled input back on.
-            if not self.listen_enabled or self._global_paused:
+            if not self.effective_listen_enabled() or self._global_paused:
                 self.session.translation = translation_mode
                 return web.json_response({"status": "ok", "paused": self._recognition_paused()})
 
@@ -2945,7 +2971,8 @@ class WebServer:
             )
 
         speak_on = bool(getattr(self, "speak_session", None) and self.speak_session.config.enabled)
-        if not self.listen_enabled and not speak_on:
+        listen_active = self.effective_listen_enabled()
+        if not listen_active and not speak_on:
             return web.json_response(
                 {"status": "error", "code": "both_disabled", "message": "Both Listen and Speak switches are off"},
                 status=409,
@@ -2959,7 +2986,7 @@ class WebServer:
 
             # When the Listen switch is off, keep Listen stopped
             # and only resume Speak.
-            if not self.listen_enabled:
+            if not listen_active:
                 await self.broadcast_to_clients({
                     "type": "recognition_paused",
                     "paused": False,
@@ -3321,7 +3348,7 @@ class WebServer:
         except Exception:
             payload = {}
         section = str((payload.get("section") if isinstance(payload, dict) else "") or "listen").strip().lower()
-        if section not in ("listen", "speak", "output", "models", "packs", "account", "about"):
+        if section not in ("listen", "speak", "output", "obs", "transcript", "models", "packs", "account", "announcements", "about"):
             section = "listen"
         cb = getattr(self, "open_settings_callback", None)
         if callable(cb):
@@ -3548,7 +3575,8 @@ class WebServer:
         return dict(self.feature_packs)
 
     def is_pack_enabled(self, pack_id):
-        return bool(self.feature_packs.get(pack_id, False))
+        packs = getattr(self, "feature_packs", None)
+        return bool(packs.get(pack_id, False)) if isinstance(packs, dict) else False
 
     async def feature_packs_get_handler(self, request):
         """Return the current enabled state of feature packs."""
@@ -3574,14 +3602,74 @@ class WebServer:
         if not isinstance(raw_packs, dict):
             return web.json_response({"status": "error", "message": "Invalid packs payload"}, status=400)
 
+        was_vrchat = self.is_pack_enabled("vrchat")
         for pack_id in FEATURE_PACK_IDS:
             if pack_id in raw_packs and isinstance(raw_packs[pack_id], bool):
                 self.feature_packs[pack_id] = raw_packs[pack_id]
 
         packs_state = self.get_feature_packs_state()
+        now_vrchat = bool(packs_state.get("vrchat"))
         # The dedicated Speak stream is only available with the VRChat pack.
+        # Turning VRChat pack off/on must preserve the saved Listen and Speak
+        # toggle states for when VRChat pack is re-enabled.
         speak = getattr(self, "speak_session", None)
-        if not packs_state.get("vrchat") and speak is not None and speak.config.enabled:
+        if was_vrchat and not now_vrchat:
+            if speak is not None:
+                self._saved_vrchat_speak_enabled = bool(speak.config.enabled)
+                try:
+                    local_store.merge(updates={
+                        "vrchatSpeakEnabled": "true" if self._saved_vrchat_speak_enabled else "false"
+                    })
+                except Exception:
+                    pass
+                if speak.config.enabled:
+                    await speak.toggle(False)
+            # In unified mode (VRChat pack off), recognition is always enabled
+            # unless globally paused — resume without touching saved listen_enabled.
+            if (
+                not self.listen_enabled
+                and not self._global_paused
+                and self.session is not None
+                and getattr(self.session, "is_paused", False)
+            ):
+                async with self._session_lifecycle_lock():
+                    try:
+                        resumed = self.session.resume(
+                            api_key=self.get_api_key(),
+                            audio_format="pcm_s16le",
+                            translation=(
+                                self.provider_manager.translation_mode
+                                if self.provider_manager is not None
+                                else getattr(self.session, "translation", None) or TRANSLATION_MODE
+                            ),
+                            loop=asyncio.get_running_loop(),
+                        )
+                        if resumed and self.provider_manager is not None:
+                            await self.provider_manager._sync_ipc(True)
+                    except Exception as err:
+                        logger.warning("Could not auto-resume unified stream on VRChat pack off: %s", err)
+        elif not was_vrchat and now_vrchat:
+            # Re-entering VRChat split mode: restore saved Listen & Speak states.
+            if (
+                not self.listen_enabled
+                and self.session is not None
+                and not getattr(self.session, "is_paused", True)
+            ):
+                async with self._session_lifecycle_lock():
+                    await asyncio.to_thread(self.session.pause)
+                    if self.provider_manager is not None:
+                        await self.provider_manager._sync_ipc(False)
+            if (
+                self._saved_vrchat_speak_enabled
+                and speak is not None
+                and not speak.config.enabled
+                and not LOCK_MANUAL_CONTROLS
+            ):
+                try:
+                    await speak.toggle(True)
+                except Exception as err:
+                    logger.warning("Could not restore Speak state on VRChat pack on: %s", err)
+        elif not now_vrchat and speak is not None and speak.config.enabled:
             await speak.toggle(False)
         self.transcript_recorder.set_pack_enabled(packs_state.get("transcript", False))
         if self.session is not None and hasattr(self.session, "set_vrchat_pack_enabled"):
@@ -4580,6 +4668,440 @@ class WebServer:
         asyncio.get_event_loop().call_later(0.3, self.shutdown_callback)
         return web.json_response({"status": "ok"})
 
+    def _apply_byok_config(self, payload: dict) -> dict:
+        """Apply runtime UI overrides for BYOK credentials and endpoints."""
+        if not isinstance(payload, dict):
+            return self._build_byok_config_payload()
+        from realtime_subtitle.speak.config import set_dashscope_runtime_config
+
+        manager = self.provider_manager
+        if manager is not None:
+            if "soniox_api_key" in payload:
+                val = str(payload.get("soniox_api_key") or "").strip()
+                manager.runtime_keys["soniox"] = val or None
+            if "gemini_api_key" in payload:
+                val = str(payload.get("gemini_api_key") or "").strip()
+                manager.runtime_keys["gemini"] = val or None
+        if "soniox_region" in payload and not config.SONIOX_CUSTOM_URL:
+            region = str(payload.get("soniox_region") or "").strip().lower()
+            if region in config.SONIOX_REGION_URLS:
+                config.set_soniox_region(region)
+
+        ds_kwargs = {}
+        if "dashscope_api_key" in payload:
+            ds_kwargs["api_key"] = str(payload.get("dashscope_api_key") or "").strip()
+        if "dashscope_ws_url" in payload:
+            ds_kwargs["ws_url"] = str(payload.get("dashscope_ws_url") or "").strip()
+        if "dashscope_model" in payload:
+            ds_kwargs["model"] = str(payload.get("dashscope_model") or "").strip()
+        if ds_kwargs:
+            set_dashscope_runtime_config(**ds_kwargs)
+
+        llm_kwargs = {}
+        if "llm_api_key" in payload:
+            llm_kwargs["api_key"] = str(payload.get("llm_api_key") or "").strip()
+        if "llm_base_url" in payload:
+            llm_kwargs["base_url"] = str(payload.get("llm_base_url") or "").strip()
+        if "llm_model" in payload:
+            llm_kwargs["model"] = str(payload.get("llm_model") or "").strip()
+        if "llm_prompt_suffix" in payload:
+            llm_kwargs["prompt_suffix"] = str(payload.get("llm_prompt_suffix") or "").strip()
+        if "llm_temperature" in payload:
+            llm_kwargs["temperature"] = payload.get("llm_temperature")
+        if "llm_extra_headers" in payload:
+            llm_kwargs["extra_headers"] = payload.get("llm_extra_headers")
+        if "llm_extra_json" in payload:
+            llm_kwargs["extra_json"] = payload.get("llm_extra_json")
+        if llm_kwargs:
+            config.set_llm_runtime_config(**llm_kwargs)
+
+        return self._build_byok_config_payload()
+
+    def _build_byok_config_payload(self) -> dict:
+        """Return BYOK overrides, non-secret env fallbacks, and service readiness."""
+        from realtime_subtitle.core.provider_setup import provider_has_env_key
+        from realtime_subtitle.speak.config import (
+            get_dashscope_env_status,
+            get_dashscope_runtime_overrides,
+            resolve_dashscope_api_key,
+            resolve_speak_cloud_llm_config,
+        )
+
+        manager = self.provider_manager
+        soniox_override = (manager.runtime_keys.get("soniox") or "") if manager is not None else ""
+        gemini_override = (manager.runtime_keys.get("gemini") or "") if manager is not None else ""
+        ds_overrides = get_dashscope_runtime_overrides()
+        ds_env = get_dashscope_env_status()
+        llm_overrides = config.get_llm_runtime_overrides()
+        llm_env = config.get_llm_env_status()
+        soniox_env_present = provider_has_env_key("soniox")
+        gemini_env_present = provider_has_env_key("gemini")
+        llm_effective = resolve_speak_cloud_llm_config()
+        llm_ready = bool(
+            (llm_overrides["api_key"] or llm_env["api_key_present"])
+            and (llm_overrides["base_url"] or llm_env["base_url"])
+            and (llm_overrides["model"] or llm_env["model"] or (config.LLM_MODEL or "").strip())
+        )
+        return {
+            "overrides": {
+                "soniox_api_key": soniox_override,
+                "soniox_region": config.SONIOX_REGION,
+                "gemini_api_key": gemini_override,
+                "dashscope_api_key": ds_overrides["api_key"],
+                "dashscope_ws_url": ds_overrides["ws_url"],
+                "dashscope_model": ds_overrides["model"],
+                "llm_api_key": llm_overrides["api_key"],
+                "llm_base_url": llm_overrides["base_url"],
+                "llm_model": llm_overrides["model"],
+                "llm_prompt_suffix": llm_overrides["prompt_suffix"],
+                "llm_temperature": (
+                    "" if llm_overrides["temperature"] is None else str(llm_overrides["temperature"])
+                ),
+                "llm_extra_headers": (
+                    json.dumps(llm_overrides["extra_headers"], ensure_ascii=False)
+                    if llm_overrides["extra_headers"]
+                    else ""
+                ),
+                "llm_extra_json": (
+                    json.dumps(llm_overrides["extra_json"], ensure_ascii=False)
+                    if llm_overrides["extra_json"]
+                    else ""
+                ),
+            },
+            "env": {
+                "soniox_api_key_present": soniox_env_present,
+                "soniox_custom_url": bool(config.SONIOX_CUSTOM_URL),
+                "soniox_websocket_url": config.SONIOX_WEBSOCKET_URL if config.SONIOX_CUSTOM_URL else "",
+                "gemini_api_key_present": gemini_env_present,
+                "dashscope_api_key_present": bool(ds_env["api_key_present"]),
+                "dashscope_ws_url": ds_env["ws_url"],
+                "dashscope_model": ds_env["model"],
+                "llm_api_key_present": bool(llm_env["api_key_present"]),
+                "llm_base_url": llm_env["base_url"],
+                "llm_model": llm_env["model"],
+                "llm_prompt_suffix": llm_env["prompt_suffix"],
+                "llm_temperature": "" if llm_env["temperature"] is None else str(llm_env["temperature"]),
+                "llm_extra_headers": (
+                    json.dumps(llm_env["extra_headers"], ensure_ascii=False)
+                    if llm_env["extra_headers"]
+                    else ""
+                ),
+                "llm_extra_json": (
+                    json.dumps(llm_env["extra_json"], ensure_ascii=False)
+                    if llm_env["extra_json"]
+                    else ""
+                ),
+            },
+            "ready": {
+                "soniox": bool(soniox_override or soniox_env_present),
+                "gemini": bool(gemini_override or gemini_env_present),
+                "dashscope": bool(resolve_dashscope_api_key()),
+                "llm": bool(llm_ready or llm_effective["ready"]),
+            },
+        }
+
+    async def byok_config_get_handler(self, request):
+        if not self._is_loopback_request(request):
+            return web.json_response({"status": "error", "message": "localhost only"}, status=403)
+        return web.json_response({"status": "ok", **self._build_byok_config_payload()})
+
+    async def byok_config_post_handler(self, request):
+        if not self._is_loopback_request(request):
+            return web.json_response({"status": "error", "message": "localhost only"}, status=403)
+        if LOCK_MANUAL_CONTROLS:
+            return web.json_response({"status": "error", "message": "Manual controls are locked"}, status=403)
+        try:
+            payload = await request.json()
+        except Exception:
+            return web.json_response({"status": "error", "message": "Invalid JSON payload"}, status=400)
+        if not isinstance(payload, dict):
+            return web.json_response({"status": "error", "message": "Invalid JSON payload"}, status=400)
+        try:
+            result = self._apply_byok_config(payload)
+        except (ValueError, TypeError) as err:
+            return web.json_response({"status": "error", "message": str(err)}, status=400)
+        return web.json_response({
+            "status": "ok",
+            **result,
+            "llm_refine_available": bool(config.is_llm_refine_available()),
+        })
+
+    async def _test_dashscope_key(
+        self,
+        api_key: str,
+        *,
+        use_international: bool = False,
+        ws_url: str = "",
+        model: str = "",
+    ) -> tuple[bool, str | None]:
+        import uuid as _uuid
+        import websockets
+        from realtime_subtitle.speak.config import (
+            resolve_dashscope_model,
+            resolve_dashscope_ws_url,
+        )
+
+        url = ws_url.strip() or resolve_dashscope_ws_url(use_international=use_international)
+        selected_model = model.strip() or resolve_dashscope_model()
+        task_id = _uuid.uuid4().hex
+        run_task = {
+            "header": {
+                "action": "run-task",
+                "task_id": task_id,
+                "streaming": "duplex",
+            },
+            "payload": {
+                "task_group": "audio",
+                "task": "asr",
+                "function": "recognition",
+                "model": selected_model,
+                "parameters": {
+                    "format": "pcm",
+                    "sample_rate": 16000,
+                },
+                "input": {},
+            },
+        }
+        finish_task = {
+            "header": {
+                "action": "finish-task",
+                "task_id": task_id,
+                "streaming": "duplex",
+            },
+            "payload": {"input": {}},
+        }
+        try:
+            async with websockets.connect(
+                url,
+                additional_headers={"Authorization": f"Bearer {api_key}"},
+                open_timeout=10,
+                close_timeout=3,
+            ) as ws:
+                await ws.send(json.dumps(run_task))
+                raw = await asyncio.wait_for(ws.recv(), timeout=10.0)
+                data = json.loads(raw) if isinstance(raw, str) else {}
+                header = data.get("header") if isinstance(data, dict) else {}
+                event = str((header or {}).get("event") or "").strip().lower()
+                if event == "task-failed":
+                    msg = (header or {}).get("error_message") or (header or {}).get("error_code") or "DashScope authentication failed"
+                    return False, str(msg)
+                try:
+                    await ws.send(json.dumps(finish_task))
+                except Exception:
+                    pass
+                return True, None
+        except Exception as exc:
+            return False, str(exc)
+
+    async def test_api_key_handler(self, request):
+        if not self._is_loopback_request(request):
+            return web.json_response({"status": "error", "message": "localhost only"}, status=403)
+        try:
+            payload = await request.json()
+        except Exception:
+            return web.json_response({"status": "error", "message": "Invalid JSON payload"}, status=400)
+        if not isinstance(payload, dict):
+            return web.json_response({"status": "error", "message": "Invalid JSON payload"}, status=400)
+
+        service = str(payload.get("service") or "").strip().lower()
+        t0 = time.perf_counter()
+
+        if service == "soniox":
+            key = str(payload.get("api_key") or "").strip()
+            if not key and self.provider_manager is not None:
+                key = str(self.provider_manager.runtime_keys.get("soniox") or "").strip()
+            if not key:
+                key = os.environ.get("SONIOX_API_KEY", "").strip()
+            if not key:
+                return web.json_response({"status": "error", "service": service, "message": "Soniox API key is not configured"}, status=400)
+            region = str(payload.get("soniox_region") or "").strip().lower() or config.SONIOX_REGION
+            ok, err = await asyncio.to_thread(self._validate_provider_key, "soniox", key, soniox_region=region)
+            latency_ms = int((time.perf_counter() - t0) * 1000)
+            if not ok:
+                return web.json_response({"status": "error", "service": service, "message": err or "Validation failed"}, status=400)
+            return web.json_response({"status": "ok", "service": service, "latency_ms": latency_ms})
+
+        if service == "gemini":
+            key = str(payload.get("api_key") or "").strip()
+            if not key and self.provider_manager is not None:
+                key = str(self.provider_manager.runtime_keys.get("gemini") or "").strip()
+            if not key:
+                key = os.environ.get("GEMINI_API_KEY", "").strip()
+            if not key:
+                return web.json_response({"status": "error", "service": service, "message": "Gemini API key is not configured"}, status=400)
+            ok, err = await asyncio.to_thread(self._validate_provider_key, "gemini", key)
+            latency_ms = int((time.perf_counter() - t0) * 1000)
+            if not ok:
+                return web.json_response({"status": "error", "service": service, "message": err or "Validation failed"}, status=400)
+            return web.json_response({"status": "ok", "service": service, "latency_ms": latency_ms})
+
+        if service == "dashscope":
+            from realtime_subtitle.speak.config import resolve_dashscope_api_key
+
+            key = str(payload.get("api_key") or "").strip() or resolve_dashscope_api_key()
+            if not key:
+                return web.json_response({"status": "error", "service": service, "message": "DashScope API key is not configured"}, status=400)
+            use_intl = bool(
+                payload.get("use_international")
+                if "use_international" in payload
+                else (self.speak_session.config.use_international_endpoint if getattr(self, "speak_session", None) else False)
+            )
+            ws_url = str(payload.get("ws_url") or "").strip()
+            model = str(payload.get("model") or "").strip()
+            ok, err = await self._test_dashscope_key(
+                key, use_international=use_intl, ws_url=ws_url, model=model
+            )
+            latency_ms = int((time.perf_counter() - t0) * 1000)
+            if not ok:
+                return web.json_response({"status": "error", "service": service, "message": err or "Validation failed"}, status=400)
+            return web.json_response({"status": "ok", "service": service, "latency_ms": latency_ms})
+
+        if service == "llm":
+            from realtime_subtitle.llm.llm_client import LlmConfig, chat_completion
+
+            raw_key = str(payload.get("api_key") or "").strip()
+            keys = config._parse_llm_api_keys(raw_key) if raw_key else config.get_llm_api_keys()
+            api_key = keys[0] if keys else ""
+            base_url = str(payload.get("base_url") or "").strip() or (config.LLM_BASE_URL or "").strip()
+            model = str(payload.get("model") or "").strip() or (config.LLM_MODEL or "").strip()
+            if not api_key or not base_url or not model:
+                return web.json_response(
+                    {"status": "error", "service": service, "message": "LLM API key, Base URL, and Model are required"},
+                    status=400,
+                )
+            try:
+                extra_headers = (
+                    config._coerce_optional_json_dict(payload.get("extra_headers"), "LLM_REQUEST_HEADERS")
+                    if "extra_headers" in payload and str(payload.get("extra_headers") or "").strip()
+                    else (config.LLM_REQUEST_HEADERS or None)
+                )
+                extra_json = (
+                    config._coerce_optional_json_dict(payload.get("extra_json"), "LLM_REQUEST_JSON")
+                    if "extra_json" in payload and str(payload.get("extra_json") or "").strip()
+                    else (config.LLM_REQUEST_JSON or None)
+                )
+            except ValueError as err:
+                return web.json_response({"status": "error", "service": service, "message": str(err)}, status=400)
+            try:
+                await chat_completion(
+                    LlmConfig(
+                        base_url=base_url,
+                        api_key=api_key,
+                        model=model,
+                        extra_headers=extra_headers,
+                        extra_json=extra_json,
+                    ),
+                    [{"role": "user", "content": "Reply OK"}],
+                    temperature=0.0,
+                    max_tokens=8,
+                    timeout_seconds=15.0,
+                )
+            except Exception as err:
+                return web.json_response({"status": "error", "service": service, "message": str(err)}, status=400)
+            latency_ms = int((time.perf_counter() - t0) * 1000)
+            return web.json_response({"status": "ok", "service": service, "latency_ms": latency_ms})
+
+        return web.json_response({"status": "error", "message": "Unknown service"}, status=400)
+
+    def _build_fast_settings_initial_data(self, request) -> dict:
+        """Build an instantaneous in-memory snapshot for settings.html so the
+        first paint already renders the final tabs and controls with zero flicker."""
+        provider = config.TRANSLATION_PROVIDER
+        manager = self.provider_manager
+        ui_cfg = {
+            "offline_mode": bool(getattr(self, "offline_mode", False)),
+            "recognition_paused": self._recognition_paused(),
+            "listen_enabled": bool(self.listen_enabled),
+            "speak_enabled": bool(getattr(self, "speak_session", None) and self.speak_session.config.enabled),
+            "global_paused": bool(self._global_paused),
+            "provider": provider,
+            "providers": ["soniox", "gemini", "local"],
+            "capabilities": get_capabilities(provider),
+            "languages": get_language_codes_ordered(provider),
+            "provider_languages": {
+                name: get_language_codes_ordered(name) for name in config.PROVIDER_CAPABILITIES
+            },
+            "soniox_diarization_available": config._compute_enable_speaker_diarization("soniox"),
+            "lock_manual_controls": bool(LOCK_MANUAL_CONTROLS),
+            "enable_chroma_theme": bool(ENABLE_CHROMA_THEME),
+            "translation_target_lang": self.session.get_translation_target_lang(),
+            "llm_refine_available": bool(is_llm_refine_available()),
+            "translation_ui_mode": (
+                self.session.get_translation_mode() if hasattr(self.session, "get_translation_mode") else "fast"
+            ),
+            "speaker_diarization_enabled": bool(config.ENABLE_SPEAKER_DIARIZATION),
+            "hide_speaker_labels": bool(config.HIDE_SPEAKER_LABELS),
+            "interrupt_repair_supported": bool(provider == "soniox" and config.ENABLE_SPEAKER_DIARIZATION),
+            "interrupt_repair_enabled": bool(config.SONIOX_INTERRUPT_REPAIR_ENABLED),
+            "sleep_on_silence_enabled": config.get_sleep_on_silence_enabled(provider),
+            "osc_sensitive_filter_enabled": osc_manager.get_sensitive_filter_enabled(),
+            "osc_sensitive_filter_notice_disabled": not osc_manager.get_sensitive_filter_notice_enabled(),
+            "soniox_region": config.SONIOX_REGION,
+            "soniox_custom_url": bool(config.SONIOX_CUSTOM_URL),
+            "provider_models": self._provider_models_payload(),
+            "relay_available": bool(config.RELAY_AVAILABLE),
+            "server_url": config.SUBTITLE_SERVER_URL,
+            "server_official_url": config.SUBTITLE_SERVER_URL,
+            "client_version": config.CLIENT_VERSION,
+            "custom_font_available": self.check_custom_font_exists(),
+            "transcript_desktop_available": bool(self.transcript_dialogs_available()),
+            "transcript_settings": (
+                self.transcript_recorder.get_settings()
+                if getattr(self, "transcript_recorder", None) is not None
+                else {"auto_save": False, "format": "srt", "directory": ""}
+            ),
+            "obs_desktop_available": bool(self.desktop_window_available()),
+            "obs_settings": self.get_obs_settings(),
+            "obs_url": self._obs_url_for_request(request),
+            "window_on_top": bool(getattr(self, "window_on_top_state", True)),
+            "boot_id": manager.boot_id if manager is not None else "",
+            "setup_required": bool(manager.setup_required) if manager is not None else False,
+            "key_source": manager.key_source() if manager is not None else "env",
+            "env_key_present": {
+                "soniox": manager.env_key_present("soniox") if manager is not None else False,
+                "gemini": manager.env_key_present("gemini") if manager is not None else False,
+                "local": True,
+            },
+            "mode": manager.mode if manager is not None else "direct",
+            "logged_in": bool(manager.relay_token) if manager is not None else False,
+        }
+        if self._supports_segment_mode():
+            ui_cfg["segment_mode"] = self.session.get_segment_mode()
+
+        audio_source = {"status": "ok", "source": self.session.get_audio_source()}
+        if hasattr(self.session, "get_audio_capture_settings"):
+            audio_source["settings"] = self.session.get_audio_capture_settings()
+
+        ov_mgr = self.overlay_manager
+        vr_mgr = self.vr_overlay_manager
+        vr_frame = self._vr_overlay_state_frame() if vr_mgr is not None else {"visible": False, "connected": False}
+
+        return {
+            "uiConfig": ui_cfg,
+            "audioSource": audio_source,
+            "speak": self.speak_session.get_full_state() if getattr(self, "speak_session", None) is not None else None,
+            "packs": self.get_feature_packs_state(),
+            "oscEnabled": bool(
+                self.session.get_osc_translation_enabled()
+                if hasattr(self.session, "get_osc_translation_enabled")
+                else False
+            ),
+            "overlay": {
+                "available": ov_mgr is not None,
+                "open": bool(ov_mgr is not None and ov_mgr.is_open() and ov_mgr.is_visible),
+            },
+            "vrOverlay": {
+                "available": vr_mgr is not None,
+                "open": bool(vr_frame.get("visible")),
+                "attach_mode": getattr(vr_mgr, "attach_mode", "body") if vr_mgr is not None else "body",
+            },
+            "learning": {
+                "initialized": bool(getattr(self, "_learning_languages_initialized", False)),
+                "languages": self.get_learning_languages_state(),
+            },
+            "byok": self._build_byok_config_payload(),
+        }
+
     async def settings_page_handler(self, request):
         """Serve the dedicated desktop Settings window HTML (loopback only)."""
         if LOCK_MANUAL_CONTROLS or not self._is_loopback_request(request):
@@ -4594,9 +5116,12 @@ class WebServer:
             "lock_manual_controls": bool(LOCK_MANUAL_CONTROLS),
             "is_remote_client": False,
         }
+        initial_settings = self._build_fast_settings_initial_data(request)
         boot_script = (
             "<script>window.__INITIAL_UI_CONFIG__="
             + json.dumps(initial_config, ensure_ascii=False)
+            + ";window.__INITIAL_SETTINGS_DATA__="
+            + json.dumps(initial_settings, ensure_ascii=False)
             + ";</script>"
         )
         if "</head>" in html:
@@ -4616,15 +5141,29 @@ class WebServer:
         index_path = get_resource_path(os.path.join('static', 'index.html'))
         with open(index_path, 'r', encoding='utf-8') as f:
             html = f.read()
+            is_loopback = self._is_loopback_request(request)
+            ov_mgr = self.overlay_manager
+            vr_mgr = self.vr_overlay_manager
+            vr_frame = self._vr_overlay_state_frame() if vr_mgr is not None else {"visible": False, "connected": False}
             initial_config = {
                 "relay_available": bool(config.RELAY_AVAILABLE),
                 "server_url": config.SUBTITLE_SERVER_URL,
                 "server_official_url": config.SUBTITLE_SERVER_URL,
                 "lock_manual_controls": bool(LOCK_MANUAL_CONTROLS),
-                "is_remote_client": not self._is_loopback_request(request),
+                "is_remote_client": not is_loopback,
                 "settings_window_available": bool(
-                    self._is_loopback_request(request) and callable(getattr(self, "open_settings_callback", None))
+                    is_loopback and callable(getattr(self, "open_settings_callback", None))
                 ),
+                "overlay_available": bool(is_loopback and ov_mgr is not None),
+                "overlay_open": bool(ov_mgr is not None and ov_mgr.is_open() and ov_mgr.is_visible),
+                "vr_overlay_available": bool(is_loopback and vr_mgr is not None),
+                "vr_overlay_open": bool(vr_frame.get("visible")),
+                "vr_overlay_connected": bool(vr_frame.get("connected")),
+                "obs_desktop_available": bool(is_loopback and self.desktop_window_available()),
+                "transcript_desktop_available": bool(is_loopback and self.transcript_dialogs_available()),
+                "feature_packs": self.get_feature_packs_state(),
+                "listen_enabled": bool(self.listen_enabled),
+                "speak_enabled": bool(getattr(self, "speak_session", None) and self.speak_session.config.enabled),
             }
             boot_script = (
                 "<script>"
@@ -4701,6 +5240,9 @@ class WebServer:
         app.router.add_post('/timed-notifications', self.timed_notifications_handler)
         app.router.add_post('/local-store', self.local_store_post_handler)
         app.router.add_get('/ui-config', self.ui_config_handler)
+        app.router.add_get('/byok-config', self.byok_config_get_handler)
+        app.router.add_post('/byok-config', self.byok_config_post_handler)
+        app.router.add_post('/api/test-key', self.test_api_key_handler)
         app.router.add_get('/api/ipc_status', self.ipc_status_handler)
         app.router.add_get('/segment-mode', self.segment_mode_get_handler)
         app.router.add_post('/segment-mode', self.segment_mode_set_handler)

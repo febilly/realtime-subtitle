@@ -108,7 +108,7 @@ describe('SpeakUI single-line status bar and symmetric popover', () => {
         expect(speakUi.isOpen()).toBe(true);
         expect(document.getElementById('speakMasterToggle')).not.toBeNull();
         expect(document.getElementById('applySpeakSettings')).not.toBeNull();
-        expect(document.querySelector('.speak-env-warning')).not.toBeNull();
+        expect(document.querySelector('.speak-env-warning')).toBeNull();
 
         // Click master switch -> drafted only (does NOT apply immediately), popover stays open
         document.getElementById('speakMasterToggle').click();

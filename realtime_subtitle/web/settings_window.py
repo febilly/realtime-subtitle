@@ -216,7 +216,7 @@ def main(argv: list[str] | None = None) -> int:
     if os.name == "nt":
         # WebView2 reads this when creating the controller, before pywebview
         # can apply the control's background. This only affects our child.
-        os.environ["WEBVIEW2_DEFAULT_BACKGROUND_COLOR"] = "FF000000"
+        os.environ["WEBVIEW2_DEFAULT_BACKGROUND_COLOR"] = "FF161824"
 
     import webview
 
@@ -230,8 +230,8 @@ def main(argv: list[str] | None = None) -> int:
         height=620,
         min_size=(680, 480),
         resizable=True,
-        background_color="#000000",
-        on_top=bool(args.on_top),
+        background_color="#161824",
+        on_top=False,
         text_select=True,
     )
     api._window = win

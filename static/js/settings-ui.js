@@ -149,15 +149,23 @@
                 menu.className = 'custom-select-menu';
                 menu.setAttribute('role', 'listbox');
                 for (const entry of selectOptions) {
+                    if (entry.hidden) continue;
                     const option = documentRef.createElement('button');
                     option.type = 'button';
                     option.className = 'custom-select-option';
                     option.setAttribute('role', 'option');
+                    option.dataset.value = String(entry.value);
                     option.textContent = entry.label;
                     const selected = entry.value === currentValue;
                     option.classList.toggle('selected', selected);
                     option.setAttribute('aria-selected', selected ? 'true' : 'false');
+                    if (entry.disabled) {
+                        option.classList.add('is-disabled');
+                        option.setAttribute('aria-disabled', 'true');
+                        if (entry.disabledReason) option.title = entry.disabledReason;
+                    }
                     option.addEventListener('click', () => {
+                        if (entry.disabled) return;
                         const changed = currentValue !== entry.value;
                         currentValue = entry.value;
                         renderLabel();

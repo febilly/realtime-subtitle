@@ -5,7 +5,7 @@
         const settingsUi = options.settingsUi;
         const fetchImpl = options.fetch || root.fetch;
         const storage = options.storage || root.localStorage;
-        const toggle = options.toggle;
+        const toggle = options.toggle || null;
         const themeIcon = options.themeIcon || null;
         const setControlIcon = typeof options.setControlIcon === 'function'
             ? options.setControlIcon
@@ -24,8 +24,8 @@
         if (!storage || typeof storage.getItem !== 'function') {
             throw new TypeError('ThemeController.create requires storage');
         }
-        if (!toggle || typeof toggle.addEventListener !== 'function') {
-            throw new TypeError('ThemeController.create requires a theme toggle');
+        if (toggle && typeof toggle.addEventListener !== 'function') {
+            throw new TypeError('ThemeController.create requires a valid theme toggle');
         }
 
         let currentTheme = 'dark';
@@ -97,13 +97,13 @@
             if (initialized) return false;
             initialized = true;
             apply(storage.getItem('theme'));
-            toggle.addEventListener('click', onToggle);
+            if (toggle) toggle.addEventListener('click', onToggle);
             return true;
         }
 
         function destroy() {
             if (!initialized) return false;
-            toggle.removeEventListener('click', onToggle);
+            if (toggle) toggle.removeEventListener('click', onToggle);
             initialized = false;
             return true;
         }

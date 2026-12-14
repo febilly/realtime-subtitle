@@ -18,11 +18,13 @@ describe('standalone runtime settings', () => {
                 'sharedSensitiveNoticeToggle', 'listenInterruptRepairToggle']) {
                 doc.getElementById(id).click();
             }
-            for (const [id, value] of [['listenSegmentModeSelect', 'endpoint'], ['listenTranslationModeSelect', 'fast']]) {
-                const el = doc.getElementById(id);
-                el.value = value;
-                el.dispatchEvent(new page.window.Event('change'));
-            }
+            const segSelect = doc.getElementById('listenSegmentModeSelect');
+            segSelect.value = 'endpoint';
+            segSelect.dispatchEvent(new page.window.Event('change'));
+            doc.querySelector('#listenTranslationModeHost .custom-select-button').click();
+            const fastOpt = [...doc.querySelectorAll('body > .custom-select-menu .custom-select-option')]
+                .find((opt) => opt.dataset.value === 'fast');
+            fastOpt.click();
             const before = page.fetchCalls.length;
             doc.getElementById('unsavedConfirmBtn').click();
             await page.flush();

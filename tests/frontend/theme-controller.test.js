@@ -47,15 +47,18 @@ afterEach(() => {
 });
 
 describe('ThemeController lifecycle and theme cycling', () => {
-    it('validates its orchestration dependencies', () => {
+    it('validates its orchestration dependencies and allows an optional toggle', () => {
         expect(() => ThemeController.create()).toThrow(
             'ThemeController.create requires settingsUi',
         );
-        expect(() => ThemeController.create({
-            settingsUi: { getAvailableThemes() {}, applyTheme() {} },
+        const headless = ThemeController.create({
+            settingsUi: { getAvailableThemes: () => ['dark', 'light'], applyTheme: () => 'dark' },
             fetch: vi.fn(),
-            storage: { getItem() {} },
-        })).toThrow('ThemeController.create requires a theme toggle');
+            storage: { getItem: () => null, setItem() {} },
+        });
+        expect(headless.init()).toBe(true);
+        expect(headless.getCurrentTheme()).toBe('dark');
+        expect(headless.destroy()).toBe(true);
     });
 
     it('initializes once, cycles dark/light, and removes its listener on destroy', () => {

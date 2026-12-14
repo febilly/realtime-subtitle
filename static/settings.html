@@ -7,7 +7,11 @@
     <meta http-equiv="Pragma" content="no-cache">
     <meta http-equiv="Expires" content="0">
     <title>Settings - Realtime Subtitle</title>
-    <style>html { background: #000; color-scheme: dark; }</style>
+    <style>
+        html { background: #161824; color-scheme: dark; }
+        html.light-theme { background: #f4f6fb; color-scheme: light; }
+        .settings-shell.settings-loading { opacity: 0; }
+    </style>
     <script>
         try {
             if (localStorage.getItem('theme') === 'light') document.documentElement.classList.add('light-theme');
@@ -16,8 +20,13 @@
     <link rel="stylesheet" href="styles.css">
     <link rel="stylesheet" href="settings.css">
 </head>
-<body>
-    <div class="settings-shell">
+<body class="dark-theme">
+    <script>
+        try {
+            if (localStorage.getItem('theme') === 'light') document.body.classList.remove('dark-theme');
+        } catch (_) {}
+    </script>
+    <div class="settings-shell settings-loading" id="settingsShell">
         <nav class="settings-nav" aria-label="Settings sections">
             <div class="settings-nav-brand">
                 <div class="settings-nav-title" id="navAppTitle">Settings</div>
@@ -31,7 +40,7 @@
                     </span>
                     <span class="nav-status-dot" id="navListenDot"></span>
                 </button>
-                <button class="nav-item" type="button" role="tab" data-section="speak" id="navSpeak" aria-selected="false">
+                <button class="nav-item" type="button" role="tab" data-section="speak" id="navSpeak" aria-selected="false" hidden>
                     <svg class="nav-icon" aria-hidden="true"><use href="icons/lucide-sprite.svg#mic"></use></svg>
                     <span class="nav-item-text">
                         <span class="nav-item-label" id="navSpeakLabel">Translate my voice</span>
@@ -41,7 +50,19 @@
                 <button class="nav-item" type="button" role="tab" data-section="output" id="navOutput" aria-selected="false">
                     <svg class="nav-icon" aria-hidden="true"><use href="icons/lucide-sprite.svg#subtitles"></use></svg>
                     <span class="nav-item-text">
-                        <span class="nav-item-label" id="navOutputLabel">Output</span>
+                        <span class="nav-item-label" id="navOutputLabel">Display &amp; appearance</span>
+                    </span>
+                </button>
+                <button class="nav-item" type="button" role="tab" data-section="obs" id="navObs" aria-selected="false" hidden>
+                    <svg class="nav-icon" aria-hidden="true"><use href="icons/lucide-sprite.svg#radio"></use></svg>
+                    <span class="nav-item-text">
+                        <span class="nav-item-label" id="navObsLabel">OBS subtitles</span>
+                    </span>
+                </button>
+                <button class="nav-item" type="button" role="tab" data-section="transcript" id="navTranscript" aria-selected="false" hidden>
+                    <svg class="nav-icon" aria-hidden="true"><use href="icons/lucide-sprite.svg#download"></use></svg>
+                    <span class="nav-item-text">
+                        <span class="nav-item-label" id="navTranscriptLabel">Transcripts</span>
                     </span>
                 </button>
                 <button class="nav-item" type="button" role="tab" data-section="models" id="navModels" aria-selected="false">
@@ -59,6 +80,13 @@
                         <span class="nav-item-label" id="navAccountLabel">Account</span>
                     </span>
                 </button>
+                <button class="nav-item" type="button" role="tab" data-section="announcements" id="navAnnouncements" aria-selected="false">
+                    <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 21h4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                    <span class="nav-item-text">
+                        <span class="nav-item-label" id="navAnnouncementsLabel">Announcements</span>
+                    </span>
+                    <span class="nav-unread-dot" id="navAnnouncementsDot" hidden></span>
+                </button>
                 <button class="nav-item" type="button" role="tab" data-section="about" id="navAbout" aria-selected="false">
                     <svg class="nav-icon" aria-hidden="true"><use href="icons/lucide-sprite.svg#settings"></use></svg>
                     <span class="nav-item-text">
@@ -71,14 +99,14 @@
         <main class="settings-content">
             <div class="settings-toast" id="settingsPageToast" role="status" aria-live="polite" hidden></div>
 
-            <!-- ===================== 1. LISTEN (翻译他人声音) ===================== -->
+            <!-- ===================== 1. LISTEN (翻译他人声音 / 语音识别与翻译) ===================== -->
             <section class="settings-page active" data-page="listen" id="pageListen">
                 <header class="page-header">
                     <div class="page-title-group">
                         <span class="page-title-badge"><svg aria-hidden="true"><use href="icons/lucide-sprite.svg#volume-2"></use></svg></span>
                         <h1 id="listenPageTitle">Translate others</h1>
                     </div>
-                    <label class="master-switch-pill" for="listenEnabledToggle">
+                    <label class="master-switch-pill" id="listenMasterPill" for="listenEnabledToggle">
                         <span id="listenMasterLabel">Enabled</span>
                         <input type="checkbox" class="switch-input" id="listenEnabledToggle">
                     </label>
@@ -130,14 +158,14 @@
                 <div class="card">
                     <div class="card-title" id="listenEngineCardTitle">Recognition engine</div>
                     <div class="choice-grid choice-grid-3" id="listenProviderSeg">
-                        <button class="choice-card seg-btn" type="button" data-val="soniox">
+                        <button class="choice-card seg-btn" type="button" data-val="soniox" id="listenProviderSonioxBtn">
                             <div class="choice-card-top">
                                 <span class="choice-card-title">Soniox</span>
                                 <span class="choice-check" aria-hidden="true"></span>
                             </div>
                             <div class="choice-card-desc" id="listenSonioxDesc">Low latency and two-way translation, ideal for groups</div>
                         </button>
-                        <button class="choice-card seg-btn" type="button" data-val="gemini">
+                        <button class="choice-card seg-btn" type="button" data-val="gemini" id="listenProviderGeminiBtn">
                             <div class="choice-card-top">
                                 <span class="choice-card-title">Gemini</span>
                                 <span class="choice-check" aria-hidden="true"></span>
@@ -153,25 +181,10 @@
                         </button>
                     </div>
 
-                    <div class="compact-2col engine-subfields" id="listenCloudSubfields">
+                    <div class="engine-subfields" id="listenCloudSubfields" hidden>
                         <div class="compact-field" id="listenModelRow" hidden>
                             <label class="compact-label" id="listenModelSelectLabel" for="listenModelSelect">Model version</label>
                             <select class="select-input" id="listenModelSelect"></select>
-                        </div>
-                        <div class="compact-field" id="listenApiKeyRow">
-                            <div class="compact-label-row">
-                                <label class="compact-label" id="listenApiKeyLabel" for="listenApiKeyInput">API Key</label>
-                                <span class="compact-subhint" id="listenApiKeyHint"></span>
-                            </div>
-                            <input class="text-input text-input-full" id="listenApiKeyInput" type="password" autocomplete="off" spellcheck="false" placeholder="Leave blank to use env key">
-                        </div>
-                        <div class="compact-field" id="listenSonioxRegionRow" hidden>
-                            <label class="compact-label" id="listenSonioxRegionLabel" for="listenSonioxRegion">API region</label>
-                            <select class="select-input" id="listenSonioxRegion">
-                                <option value="us">US</option>
-                                <option value="eu">EU</option>
-                                <option value="jp">JP</option>
-                            </select>
                         </div>
                     </div>
 
@@ -187,18 +200,13 @@
                             <div class="lang-picker-host lang-picker-full" id="listenTargetLangHost"></div>
                         </div>
                         <div class="compact-field">
-                            <label class="compact-label" id="listenTranslationModeLabel" for="listenTranslationModeSelect">Translation mode</label>
-                            <select class="select-input" id="listenTranslationModeSelect">
-                                <option value="fast" id="optModeFast">Fast</option>
-                                <option value="hybrid" id="optModeHybrid">Hybrid</option>
-                                <option value="accurate" id="optModeAccurate">Accurate</option>
-                                <option value="off" id="optModeOff">Off</option>
-                            </select>
+                            <span class="compact-label" id="listenTranslationModeLabel">Translation mode</span>
+                            <div class="lang-picker-host lang-picker-full" id="listenTranslationModeHost"></div>
                         </div>
                     </div>
                 </div>
 
-                <!-- Display & Chatbox: Unified Flow Segmented Bar + Divider + 2-Col Toggle Tiles -->
+                <!-- Display & Chatbox -->
                 <div class="card">
                     <div class="card-title" id="listenDisplayCardTitle">Display &amp; chatbox</div>
                     <div class="compact-field">
@@ -218,7 +226,7 @@
                     <div class="card-divider"></div>
 
                     <div class="tile-grid">
-                        <label class="toggle-tile" for="listenSpeakerLabelsToggle">
+                        <label class="toggle-tile" id="listenSpeakerLabelsTile" for="listenSpeakerLabelsToggle">
                             <span class="tile-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg></span>
                             <span class="tile-text">
                                 <span class="tile-label" id="listenSpeakerLabelsLabel">Speaker labels</span>
@@ -251,7 +259,7 @@
                             </span>
                             <input type="checkbox" class="switch-input" id="listenInterruptRepairToggle">
                         </label>
-                        <label class="toggle-tile" for="listenSleepSilenceToggle">
+                        <label class="toggle-tile" id="listenSleepSilenceTile" for="listenSleepSilenceToggle">
                             <span class="tile-text">
                                 <span class="tile-label" id="listenSleepSilenceLabel">Sleep on silence</span>
                             </span>
@@ -289,7 +297,7 @@
                     </div>
                 </div>
 
-                <!-- 2-Column Visual Engine Selector: Qwen vs Self-hosted (+ Deployment location sub-panel) -->
+                <!-- 3-Column Visual Engine Selector -->
                 <div class="card">
                     <div class="card-title" id="speakEngineCardTitle">Recognition engine</div>
                     <div class="choice-grid choice-grid-3" id="speakAsrProviderSeg">
@@ -316,16 +324,10 @@
                         </button>
                     </div>
 
-                    <div class="status-pill-row" id="speakQwenPills" hidden></div>
                     <div class="status-pill-row" id="speakSelfHostedPills" hidden></div>
-                    <div class="compact-field engine-subfields" id="speakGeminiKeyRow" hidden>
-                        <label class="compact-label" id="speakGeminiKeyLabel" for="speakGeminiKey">API Key</label>
-                        <input class="text-input text-input-full" type="password" id="speakGeminiKey" autocomplete="off" spellcheck="false">
-                    </div>
-                    <p id="speakGeminiHint" class="field-hint" hidden></p>
                 </div>
 
-                <!-- Visual Translation Flow Card (Smart Target fused directly into language pickers) -->
+                <!-- Visual Translation Flow Card -->
                 <div class="card">
                     <div class="card-header-bar">
                         <div class="card-title" id="speakModelLangCardTitle">Languages &amp; translation</div>
@@ -365,7 +367,7 @@
                     </div>
                 </div>
 
-                <!-- VRChat Chatbox: Compact 2x2 Toggle Tiles (no send_partial toggle!) -->
+                <!-- VRChat Chatbox -->
                 <div class="card">
                     <div class="card-title" id="speakChatboxCardTitle">VRChat Chatbox</div>
                     <div class="tile-grid">
@@ -411,14 +413,14 @@
                                 </div>
                                 <input type="range" id="speakVadSilenceRange" min="0.3" max="3.0" step="0.1" value="0.8">
                             </div>
-                            <div class="slider-card">
+                            <div class="slider-card" id="speakVadThresholdCard">
                                 <div class="slider-card-top">
                                     <span class="compact-label" id="speakVadThresholdLabel">VAD sensitivity</span>
                                     <output class="slider-pill" id="speakVadThresholdOut">0.50</output>
                                 </div>
                                 <input type="range" id="speakVadThresholdRange" min="0.1" max="0.95" step="0.05" value="0.5">
                             </div>
-                            <div class="slider-card">
+                            <div class="slider-card" id="speakTailProtectionCard">
                                 <div class="slider-card-top">
                                     <span class="compact-label" id="speakTailProtectionLabel">Tail protection</span>
                                     <output class="slider-pill" id="speakTailProtectionOut">200 ms</output>
@@ -443,12 +445,6 @@
                                 </span>
                                 <input type="checkbox" class="switch-input" id="speakVadEnabledToggle">
                             </label>
-                            <label class="toggle-tile" id="speakIntlRow" for="speakIntlToggle">
-                                <span class="tile-text">
-                                    <span class="tile-label" id="speakIntlLabel">Use international DashScope endpoint</span>
-                                </span>
-                                <input type="checkbox" class="switch-input" id="speakIntlToggle">
-                            </label>
                         </div>
 
                         <div class="compact-field">
@@ -462,12 +458,12 @@
                 </details>
             </section>
 
-            <!-- ===================== 3. OUTPUT (输出) ===================== -->
+            <!-- ===================== 3. DISPLAY & APPEARANCE (显示与字幕外观) ===================== -->
             <section class="settings-page" data-page="output" id="pageOutput">
                 <header class="page-header">
                     <div class="page-title-group">
                         <span class="page-title-badge"><svg aria-hidden="true"><use href="icons/lucide-sprite.svg#subtitles"></use></svg></span>
-                        <h1 id="outputPageTitle">Output</h1>
+                        <h1 id="outputPageTitle">Display &amp; appearance</h1>
                     </div>
                 </header>
 
@@ -507,7 +503,7 @@
                             </span>
                             <input type="checkbox" class="switch-input" id="outputAlwaysOnTopToggle">
                         </label>
-                        <label class="toggle-tile" for="outputCjkFontToggle">
+                        <label class="toggle-tile" id="outputCjkFontTile" for="outputCjkFontToggle">
                             <span class="tile-text">
                                 <span class="tile-label" id="outputCjkFontLabel">Use bundled CJK font</span>
                             </span>
@@ -552,15 +548,194 @@
                     </div>
                 </div>
 
-                <div class="card" id="outputObsCard" hidden>
-                    <div class="card-title" id="outputObsCardTitle">OBS subtitles</div>
-                    <div class="source-strip">
-                        <div class="mono-box" id="outputObsUrlValue"></div>
-                        <button class="btn btn-secondary btn-sm" type="button" id="outputCopyObsUrlBtn">Copy link</button>
+                <div class="card" id="outputLearningCard" hidden>
+                    <div class="card-title" id="outputLearningTitle">Language learning</div>
+                    <div class="compact-2col" id="outputLearningLanguages"></div>
+                </div>
+            </section>
+
+            <!-- ===================== 4. OBS SUBTITLES (OBS 字幕) ===================== -->
+            <section class="settings-page" data-page="obs" id="pageObs">
+                <header class="page-header">
+                    <div class="page-title-group">
+                        <span class="page-title-badge"><svg aria-hidden="true"><use href="icons/lucide-sprite.svg#radio"></use></svg></span>
+                        <h1 id="obsPageTitle">OBS subtitles</h1>
+                    </div>
+                    <button class="btn btn-secondary btn-sm" type="button" id="obsResetDefaultsBtn">Reset style to defaults</button>
+                </header>
+
+                <div class="card">
+                    <div class="card-title" id="obsSettingsPreviewLabel">Preview</div>
+                    <div class="obs-preview-box" id="obsSettingsPreviewBox">
+                        <iframe class="obs-preview-iframe" id="obsSettingsPreviewFrame" title="OBS subtitle preview" tabindex="-1"></iframe>
                     </div>
                 </div>
 
-                <div class="card" id="outputTranscriptCard" hidden>
+                <div class="card">
+                    <div class="card-title" id="obsSettingsGroupText">Text</div>
+                    <div class="compact-2col">
+                        <div class="compact-field">
+                            <label class="compact-label" id="obsSettingsDisplayContentLabel" for="obsDisplayContentSelect">Display content</label>
+                            <select class="select-input" id="obsDisplayContentSelect">
+                                <option value="both" id="obsOptDisplayBoth">Original &amp; translation</option>
+                                <option value="original" id="obsOptDisplayOriginal">Original only</option>
+                                <option value="translation" id="obsOptDisplayTranslation">Translation only</option>
+                            </select>
+                        </div>
+                        <div class="compact-field">
+                            <label class="compact-label" id="obsSettingsFontFamilyLabel" for="obsFontFamilySelect">Font</label>
+                            <select class="select-input" id="obsFontFamilySelect">
+                                <option value="system" id="obsOptFontSystem">System default</option>
+                                <option value="microsoft_yahei" id="obsOptFontYahei">Microsoft YaHei</option>
+                                <option value="simhei" id="obsOptFontSimhei">SimHei</option>
+                                <option value="simsun" id="obsOptFontSimsun">SimSun</option>
+                                <option value="kaiti" id="obsOptFontKaiti">KaiTi</option>
+                                <option value="noto_sans_cjk" id="obsOptFontNoto">Noto Sans CJK</option>
+                            </select>
+                        </div>
+                    </div>
+                    <div class="compact-2col">
+                        <div class="slider-card">
+                            <div class="slider-card-top">
+                                <span class="compact-label" id="obsSettingsFontSizeLabel">Font size</span>
+                                <output class="slider-pill" id="obsSettingsFontSizeVal">32 px</output>
+                            </div>
+                            <input type="range" id="obsSettingsFontSize" min="16" max="120" step="1" value="32">
+                        </div>
+                        <div class="slider-card">
+                            <div class="slider-card-top">
+                                <span class="compact-label" id="obsSettingsTransScaleLabel">Translation size</span>
+                                <output class="slider-pill" id="obsSettingsTransScaleVal">100%</output>
+                            </div>
+                            <input type="range" id="obsSettingsTransScale" min="50" max="150" step="5" value="100">
+                        </div>
+                    </div>
+                    <div class="tile-grid">
+                        <label class="toggle-tile" for="obsSettingsBoldToggle">
+                            <span class="tile-text"><span class="tile-label" id="obsSettingsBoldLabel">Bold</span></span>
+                            <input type="checkbox" class="switch-input" id="obsSettingsBoldToggle">
+                        </label>
+                        <label class="toggle-tile" for="obsSettingsLangTagToggle">
+                            <span class="tile-text"><span class="tile-label" id="obsSettingsLangTagLabel">Language tag</span></span>
+                            <input type="checkbox" class="switch-input" id="obsSettingsLangTagToggle">
+                        </label>
+                    </div>
+                </div>
+
+                <div class="card">
+                    <div class="card-title" id="obsSettingsGroupColor">Color &amp; outline</div>
+                    <div class="tile-grid">
+                        <label class="toggle-tile color-tile" for="obsSettingsOriginalColor">
+                            <span class="tile-text"><span class="tile-label" id="obsSettingsOriginalColorLabel">Original color</span></span>
+                            <span class="obs-color-control">
+                                <span class="obs-color-hex" id="obsSettingsOriginalColorVal">#e5e7eb</span>
+                                <input class="obs-color-input" id="obsSettingsOriginalColor" type="color" value="#e5e7eb">
+                            </span>
+                        </label>
+                        <label class="toggle-tile color-tile" for="obsSettingsTransColor">
+                            <span class="tile-text"><span class="tile-label" id="obsSettingsTransColorLabel">Translation color</span></span>
+                            <span class="obs-color-control">
+                                <span class="obs-color-hex" id="obsSettingsTransColorVal">#e5e7eb</span>
+                                <input class="obs-color-input" id="obsSettingsTransColor" type="color" value="#e5e7eb">
+                            </span>
+                        </label>
+                        <label class="toggle-tile color-tile" for="obsSettingsOutlineColor">
+                            <span class="tile-text"><span class="tile-label" id="obsSettingsOutlineColorLabel">Outline color</span></span>
+                            <span class="obs-color-control">
+                                <span class="obs-color-hex" id="obsSettingsOutlineColorVal">#000000</span>
+                                <input class="obs-color-input" id="obsSettingsOutlineColor" type="color" value="#000000">
+                            </span>
+                        </label>
+                        <label class="toggle-tile" for="obsSettingsShadowToggle">
+                            <span class="tile-text"><span class="tile-label" id="obsSettingsShadowLabel">Drop shadow</span></span>
+                            <input type="checkbox" class="switch-input" id="obsSettingsShadowToggle">
+                        </label>
+                    </div>
+                    <div class="slider-card">
+                        <div class="slider-card-top">
+                            <span class="compact-label" id="obsSettingsOutlineWidthLabel">Outline width</span>
+                            <output class="slider-pill" id="obsSettingsOutlineWidthVal">0 px</output>
+                        </div>
+                        <input type="range" id="obsSettingsOutlineWidth" min="0" max="8" step="1" value="0">
+                    </div>
+                </div>
+
+                <div class="card">
+                    <div class="card-title" id="obsSettingsGroupBg">Background</div>
+                    <div class="compact-2col">
+                        <div class="compact-field">
+                            <label class="compact-label" id="obsSettingsBgModeLabel" for="obsBgModeSelect">Background style</label>
+                            <select class="select-input" id="obsBgModeSelect">
+                                <option value="none" id="obsOptBgNone">None</option>
+                                <option value="strip" id="obsOptBgStrip">Line strip</option>
+                                <option value="block" id="obsOptBgBlock">Full box</option>
+                            </select>
+                        </div>
+                        <label class="toggle-tile color-tile" style="align-self: end;" for="obsSettingsBgColor">
+                            <span class="tile-text"><span class="tile-label" id="obsSettingsBgColorLabel">Background color</span></span>
+                            <span class="obs-color-control">
+                                <span class="obs-color-hex" id="obsSettingsBgColorVal">#000000</span>
+                                <input class="obs-color-input" id="obsSettingsBgColor" type="color" value="#000000">
+                            </span>
+                        </label>
+                    </div>
+                    <div class="slider-card">
+                        <div class="slider-card-top">
+                            <span class="compact-label" id="obsSettingsBgOpacityLabel">Background opacity</span>
+                            <output class="slider-pill" id="obsSettingsBgOpacityVal">59%</output>
+                        </div>
+                        <input type="range" id="obsSettingsBgOpacity" min="0" max="100" step="1" value="59">
+                    </div>
+                </div>
+
+                <div class="card">
+                    <div class="card-title" id="obsSettingsGroupLayout">Layout</div>
+                    <div class="compact-2col">
+                        <div class="compact-field">
+                            <label class="compact-label" id="obsSettingsFlowLabel" for="obsFlowDirSelect">Subtitle flow direction</label>
+                            <select class="select-input" id="obsFlowDirSelect">
+                                <option value="down" id="obsOptFlowDown">Downward</option>
+                                <option value="up" id="obsOptFlowUp">Upward</option>
+                            </select>
+                        </div>
+                        <div class="compact-field">
+                            <label class="compact-label" id="obsSettingsAlignLabel" for="obsAlignmentSelect">Alignment</label>
+                            <select class="select-input" id="obsAlignmentSelect">
+                                <option value="left" id="obsOptAlignLeft">Left</option>
+                                <option value="center" id="obsOptAlignCenter">Center</option>
+                                <option value="right" id="obsOptAlignRight">Right</option>
+                            </select>
+                        </div>
+                    </div>
+                    <div class="compact-2col">
+                        <div class="slider-card">
+                            <div class="slider-card-top">
+                                <span class="compact-label" id="obsSettingsMaxSentLabel">Max sentences</span>
+                                <output class="slider-pill" id="obsSettingsMaxSentVal">Unlimited</output>
+                            </div>
+                            <input type="range" id="obsSettingsMaxSent" min="1" max="11" step="1" value="11">
+                        </div>
+                        <div class="slider-card">
+                            <div class="slider-card-top">
+                                <span class="compact-label" id="obsSettingsAutoHideLabel">Auto-hide when idle</span>
+                                <output class="slider-pill" id="obsSettingsAutoHideVal">Off</output>
+                            </div>
+                            <input type="range" id="obsSettingsAutoHide" min="0" max="30" step="1" value="0">
+                        </div>
+                    </div>
+                </div>
+            </section>
+
+            <!-- ===================== 5. TRANSCRIPTS (转写记录) ===================== -->
+            <section class="settings-page" data-page="transcript" id="pageTranscript">
+                <header class="page-header">
+                    <div class="page-title-group">
+                        <span class="page-title-badge"><svg aria-hidden="true"><use href="icons/lucide-sprite.svg#download"></use></svg></span>
+                        <h1 id="transcriptPageTitle">Transcripts</h1>
+                    </div>
+                </header>
+
+                <div class="card">
                     <div class="card-title" id="outputTranscriptCardTitle">Transcripts</div>
                     <div class="compact-2col">
                         <label class="toggle-tile" for="outputTranscriptAutoSaveToggle">
@@ -579,20 +754,16 @@
                     </div>
                     <div class="compact-field">
                         <span class="compact-label" id="outputTranscriptFolderLabel">Save folder</span>
-                        <p class="field-hint" id="outputTranscriptFolder"></p>
+                        <p class="field-hint mono-box" id="outputTranscriptFolder"></p>
                         <div class="settings-inline-actions" id="outputTranscriptFolderActions" hidden>
                             <button class="btn btn-secondary btn-sm" id="outputTranscriptChangeFolder" type="button">Change</button>
                             <button class="btn btn-secondary btn-sm" id="outputTranscriptOpenFolder" type="button">Open folder</button>
                         </div>
                     </div>
                 </div>
-                <div class="card" id="outputLearningCard" hidden>
-                    <div class="card-title" id="outputLearningTitle">Language learning</div>
-                    <div class="compact-2col" id="outputLearningLanguages"></div>
-                </div>
             </section>
 
-            <!-- ===================== 4. ACCOUNT (账户) ===================== -->
+            <!-- ===================== 6. SELF-HOSTED MODELS (自托管模型) ===================== -->
             <section class="settings-page" data-page="models" id="pageModels">
                 <header class="page-header">
                     <div class="page-title-group">
@@ -674,6 +845,7 @@
                 </section>
             </section>
 
+            <!-- ===================== 7. FEATURE PACKS (功能包) ===================== -->
             <section class="settings-page" data-page="packs" id="pagePacks">
                 <header class="page-header">
                     <div class="page-title-group">
@@ -686,13 +858,14 @@
                 </div>
             </section>
 
+            <!-- ===================== 8. ACCOUNT (账户 & 自带密钥集中配置) ===================== -->
             <section class="settings-page" data-page="account" id="pageAccount">
                 <header class="page-header">
                     <div class="page-title-group">
                         <span class="page-title-badge"><svg aria-hidden="true"><use href="icons/lucide-sprite.svg#bot"></use></svg></span>
                         <div>
                             <h1 id="accountPageTitle">Account</h1>
-                            <p class="page-desc" id="accountPageDesc">Manage hosted connection mode and own-key environment configuration.</p>
+                            <p class="page-desc" id="accountPageDesc">Manage hosted connection mode and own-key configuration.</p>
                         </div>
                     </div>
                 </header>
@@ -751,25 +924,154 @@
                     </div>
                 </div>
 
-                <details class="more-details" id="accountMoreDetails" open>
-                    <summary class="more-summary" id="accountMoreSummary">Own-key environment status</summary>
-                    <div class="card more-card">
-                        <div class="env-diag-grid" id="accountEnvDiagGrid"></div>
-                        <p class="field-hint" id="accountEnvHint">
-                            In own-key mode, Speak reads DASHSCOPE_API_KEY and LLM_API_KEY / LLM_BASE_URL from your environment or .env file.
-                        </p>
+                <!-- Centralized Own-Key Credentials & Endpoints -->
+                <div class="byok-groups" id="accountByokSection" hidden>
+                    <p class="field-hint byok-env-note" id="accountByokEnvNote">
+                        Leave any field blank to fall back to the corresponding environment variable (.env).
+                    </p>
+
+                    <!-- Group 1: Soniox -->
+                    <div class="card byok-group-card">
+                        <div class="byok-group-header">
+                            <div class="byok-group-title-wrap">
+                                <span class="card-title">Soniox</span>
+                                <span id="byokSonioxStatus"></span>
+                            </div>
+                            <button class="btn btn-secondary btn-xs" type="button" id="byokSonioxTestBtn">Test</button>
+                        </div>
+                        <p class="byok-test-result" id="byokSonioxTestResult" hidden></p>
+                        <div class="compact-2col">
+                            <div class="compact-field">
+                                <label class="compact-label" id="byokSonioxKeyLabel" for="byokSonioxKey">API Key (SONIOX_API_KEY)</label>
+                                <input class="text-input text-input-full" id="byokSonioxKey" type="password" autocomplete="off" spellcheck="false">
+                            </div>
+                            <div class="compact-field" id="byokSonioxRegionField">
+                                <label class="compact-label" id="byokSonioxRegionLabel" for="byokSonioxRegion">API region</label>
+                                <select class="select-input" id="byokSonioxRegion">
+                                    <option value="us">US</option>
+                                    <option value="eu">EU</option>
+                                    <option value="jp">JP</option>
+                                </select>
+                            </div>
+                        </div>
                     </div>
-                </details>
+
+                    <!-- Group 2: Gemini -->
+                    <div class="card byok-group-card">
+                        <div class="byok-group-header">
+                            <div class="byok-group-title-wrap">
+                                <span class="card-title">Gemini</span>
+                                <span id="byokGeminiStatus"></span>
+                            </div>
+                            <button class="btn btn-secondary btn-xs" type="button" id="byokGeminiTestBtn">Test</button>
+                        </div>
+                        <p class="byok-test-result" id="byokGeminiTestResult" hidden></p>
+                        <div class="compact-field">
+                            <label class="compact-label" id="byokGeminiKeyLabel" for="byokGeminiKey">API Key (GEMINI_API_KEY)</label>
+                            <input class="text-input text-input-full" id="byokGeminiKey" type="password" autocomplete="off" spellcheck="false">
+                        </div>
+                    </div>
+
+                    <!-- Group 3: DashScope / Qwen ASR -->
+                    <div class="card byok-group-card">
+                        <div class="byok-group-header">
+                            <div class="byok-group-title-wrap">
+                                <span class="card-title" id="byokDashscopeTitle">Qwen (DashScope)</span>
+                                <span id="byokDashscopeStatus"></span>
+                            </div>
+                            <button class="btn btn-secondary btn-xs" type="button" id="byokDashscopeTestBtn">Test</button>
+                        </div>
+                        <p class="byok-test-result" id="byokDashscopeTestResult" hidden></p>
+                        <div class="compact-field">
+                            <label class="compact-label" id="byokDashscopeKeyLabel" for="byokDashscopeKey">API Key (DASHSCOPE_API_KEY)</label>
+                            <input class="text-input text-input-full" id="byokDashscopeKey" type="password" autocomplete="off" spellcheck="false">
+                        </div>
+                        <div class="compact-2col">
+                            <div class="compact-field">
+                                <label class="compact-label" id="byokDashscopeModelLabel" for="byokDashscopeModel">ASR Model (SPEAK_QWEN_ASR_MODEL)</label>
+                                <input class="text-input text-input-full" id="byokDashscopeModel" type="text" autocomplete="off" spellcheck="false" placeholder="qwen-audio-3.1-asr-flash-streaming">
+                            </div>
+                            <div class="compact-field">
+                                <label class="compact-label" id="byokDashscopeWsUrlLabel" for="byokDashscopeWsUrl">Custom WebSocket URL (optional)</label>
+                                <input class="text-input text-input-full" id="byokDashscopeWsUrl" type="url" autocomplete="off" spellcheck="false">
+                            </div>
+                        </div>
+                        <label class="toggle-tile" for="byokDashscopeIntlToggle">
+                            <span class="tile-text">
+                                <span class="tile-label" id="byokDashscopeIntlLabel">Use international DashScope endpoint</span>
+                            </span>
+                            <input type="checkbox" class="switch-input" id="byokDashscopeIntlToggle">
+                        </label>
+                    </div>
+
+                    <!-- Group 4: OpenAI-compatible LLM -->
+                    <div class="card byok-group-card">
+                        <div class="byok-group-header">
+                            <div class="byok-group-title-wrap">
+                                <span class="card-title" id="byokLlmTitle">LLM (OpenAI-compatible)</span>
+                                <span id="byokLlmStatus"></span>
+                            </div>
+                            <button class="btn btn-secondary btn-xs" type="button" id="byokLlmTestBtn">Test</button>
+                        </div>
+                        <p class="byok-test-result" id="byokLlmTestResult" hidden></p>
+                        <div class="compact-2col">
+                            <div class="compact-field">
+                                <label class="compact-label" id="byokLlmBaseUrlLabel" for="byokLlmBaseUrl">Base URL (LLM_BASE_URL)</label>
+                                <input class="text-input text-input-full" id="byokLlmBaseUrl" type="url" autocomplete="off" spellcheck="false" placeholder="https://openrouter.ai/api/v1">
+                            </div>
+                            <div class="compact-field">
+                                <label class="compact-label" id="byokLlmKeyLabel" for="byokLlmKey">API Key (LLM_API_KEY)</label>
+                                <input class="text-input text-input-full" id="byokLlmKey" type="password" autocomplete="off" spellcheck="false">
+                            </div>
+                        </div>
+                        <div class="compact-2col">
+                            <div class="compact-field">
+                                <label class="compact-label" id="byokLlmModelLabel" for="byokLlmModel">Model (LLM_MODEL)</label>
+                                <input class="text-input text-input-full" id="byokLlmModel" type="text" autocomplete="off" spellcheck="false">
+                            </div>
+                            <div class="compact-field">
+                                <label class="compact-label" id="byokLlmTemperatureLabel" for="byokLlmTemperature">Temperature (LLM_TEMPERATURE)</label>
+                                <input class="text-input text-input-full" id="byokLlmTemperature" type="number" min="0" max="2" step="0.1" placeholder="0.2">
+                            </div>
+                        </div>
+                        <div class="compact-field">
+                            <label class="compact-label" id="byokLlmPromptSuffixLabel" for="byokLlmPromptSuffix">Prompt suffix (LLM_PROMPT_SUFFIX)</label>
+                            <input class="text-input text-input-full" id="byokLlmPromptSuffix" type="text" autocomplete="off" spellcheck="false" placeholder="/no_think">
+                        </div>
+                        <div class="compact-2col">
+                            <div class="compact-field">
+                                <label class="compact-label" id="byokLlmHeadersLabel" for="byokLlmHeaders">Extra headers JSON (LLM_REQUEST_HEADERS)</label>
+                                <textarea class="textarea-input mono-text" id="byokLlmHeaders" rows="2" spellcheck="false" placeholder='{"X-Custom-Header": "value"}'></textarea>
+                            </div>
+                            <div class="compact-field">
+                                <label class="compact-label" id="byokLlmExtraJsonLabel" for="byokLlmExtraJson">Extra body JSON (LLM_REQUEST_JSON)</label>
+                                <textarea class="textarea-input mono-text" id="byokLlmExtraJson" rows="2" spellcheck="false" placeholder='{"provider": {"order": ["google-vertex"]}}'></textarea>
+                            </div>
+                        </div>
+                    </div>
+                </div>
             </section>
 
-            <!-- ===================== 5. ABOUT (关于) ===================== -->
+            <!-- ===================== 9. ANNOUNCEMENTS (公告) ===================== -->
+            <section class="settings-page" data-page="announcements" id="pageAnnouncements">
+                <header class="page-header">
+                    <div class="page-title-group">
+                        <span class="page-title-badge"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 21h4"/></svg></span>
+                        <h1 id="announcementsPageTitle">Announcements</h1>
+                    </div>
+                    <button class="btn btn-secondary btn-sm" type="button" id="announcementsRefreshBtn">Refresh</button>
+                </header>
+                <div class="announcements-list" id="announcementsList"></div>
+            </section>
+
+            <!-- ===================== 10. ABOUT (关于) ===================== -->
             <section class="settings-page" data-page="about" id="pageAbout">
                 <header class="page-header">
                     <div class="page-title-group">
                         <span class="page-title-badge"><svg aria-hidden="true"><use href="icons/lucide-sprite.svg#settings"></use></svg></span>
                         <div>
                             <h1 id="aboutPageTitle">About</h1>
-                            <p class="page-desc" id="aboutPageDesc">Feature packs, client version, and reset options.</p>
+                            <p class="page-desc" id="aboutPageDesc">Client version and reset options.</p>
                         </div>
                     </div>
                 </header>
@@ -845,6 +1147,7 @@
     <script src="local-store-sync.js"></script>
     <script src="js/content-i18n.js"></script>
     <script src="i18n.js"></script>
+    <script src="js/custom-tooltip.js"></script>
     <script src="js/settings-ui.js"></script>
     <script src="js/language-catalog.js"></script>
     <script src="js/language-ui.js"></script>
@@ -856,6 +1159,8 @@
     <script src="js/settings-panel.js"></script>
     <script src="js/local-model-dialog.js"></script>
     <script src="js/learning-languages.js"></script>
+    <script src="js/obs-settings.js"></script>
+    <script src="js/announcements.js"></script>
     <script src="js/settings-page.js"></script>
 </body>
 </html>

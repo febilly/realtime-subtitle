@@ -363,8 +363,8 @@
             const stickyFooter = node('div', 'popover-sticky-footer');
 
             let listenMasterToggle = null;
-            if (isListenMode || typeof options.onToggleListen === 'function') {
-                const title = t(isListenMode ? 'listen_popover_title' : 'audio_capture_title');
+            if (isListenMode) {
+                const title = t('listen_popover_title');
                 const header = node('div', 'popover-header-row');
                 header.appendChild(node('h2', 'lang-popover-title', title));
                 if (typeof options.onToggleListen === 'function') {
@@ -613,7 +613,9 @@
             if (langDraft && draft.remember) langDraft.remember = true;
             oscInitial = typeof options.getOscEnabled === 'function' ? !!options.getOscEnabled() : false;
             oscDraft = oscInitial;
-            listenActiveInitial = typeof options.isListenActive === 'function' ? !!options.isListenActive() : true;
+            listenActiveInitial = listenOnly() && typeof options.isListenActive === 'function'
+                ? !!options.isListenActive()
+                : true;
             listenActiveDraft = listenActiveInitial;
             panel = node('div', 'lang-popover audio-source-popover popover-flex-dialog');
             panel.setAttribute('role', 'dialog');
@@ -651,9 +653,10 @@
             stateRequest += 1;
             syncControlsEnabled(true);
             try {
+                const isSplitListen = listenOnly();
                 // On Apply, stop first so a device or language change cannot
                 // restart the old input. Enabling waits until those changes finish.
-                if (options.onToggleListen && !listenActiveDraft && listenActiveInitial) {
+                if (isSplitListen && options.onToggleListen && !listenActiveDraft && listenActiveInitial) {
                     await options.onToggleListen(false);
                     listenActiveInitial = false;
                 }
@@ -680,7 +683,7 @@
                 if (typeof options.setOscEnabled === 'function' && oscDraft !== oscInitial) {
                     await options.setOscEnabled(oscDraft);
                 }
-                if (typeof options.onToggleListen === 'function' && listenActiveDraft !== listenActiveInitial) {
+                if (isSplitListen && typeof options.onToggleListen === 'function' && listenActiveDraft !== listenActiveInitial) {
                     await options.onToggleListen(listenActiveDraft);
                 }
                 busy = false;
