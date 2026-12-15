@@ -34,10 +34,11 @@ def _make_dummy_session():
     return session
 
 
-def test_soniox_v5_removed_from_selectable_models():
-    ids = [m["id"] for m in config.provider_model_options("soniox")]
-    assert "stt-rt-v5" not in ids
-    assert "stt-rt-v6" in ids
+def test_soniox_v5_present_with_sunset_notice():
+    options = {m["id"]: m for m in config.provider_model_options("soniox")}
+    assert "stt-rt-v6" in options
+    assert "stt-rt-v5" in options
+    assert options["stt-rt-v5"].get("sunset_date") == "2027-01-31"
 
 
 def test_smart_target_defaults_fallback_to_english():

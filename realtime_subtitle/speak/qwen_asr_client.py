@@ -20,6 +20,7 @@ import asyncio
 import json
 import logging
 import threading
+import time
 import uuid
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Iterable, List, Optional
@@ -41,6 +42,10 @@ SUPER_HOT_WORD_WEIGHT = 50
 DEFAULT_HOT_WORD_WEIGHT = 4
 MAX_CONTEXT_ROUNDS = 5
 MAX_CONTEXT_CHARS_PER_ROUND = 400
+# DashScope closes idle streaming ASR tasks after ~23s without audio. Park
+# cleanly at 15s (leaving 8s margin for network jitter) and wake seamlessly on
+# the next speech burst without dropping audio or re-calling the Worker.
+DEFAULT_IDLE_PARK_SECONDS = 15.0
 
 
 def build_vocabulary(hot_words: Optional[Iterable[Any]]) -> Dict[str, int]:
@@ -150,6 +155,7 @@ class QwenAudio3WsClient:
         context_provider: Optional[Callable[[], List[str]]] = None,
         use_international: bool = False,
         use_opus: bool = True,
+        idle_park_seconds: float = DEFAULT_IDLE_PARK_SECONDS,
     ) -> None:
         self._on_result = on_result
         self._on_error = on_error
@@ -165,6 +171,7 @@ class QwenAudio3WsClient:
         self._context_provider = context_provider
         self._use_international = bool(use_international)
         self._use_opus = bool(use_opus)
+        self._idle_park_seconds = max(0.0, float(idle_park_seconds))
 
         # Independent per-session relay state (never touches Listen globals)
         self.relay_session_id: Optional[str] = None
@@ -179,6 +186,7 @@ class QwenAudio3WsClient:
         self._ws = None
         self._applied_context: Optional[List[str]] = None
         self._audio_sent_in_task = False
+        self._pending_wake_audio: List[bytes] = []
 
     def set_hotwords(self, hot_words: Optional[Iterable[Any]]) -> None:
         self._vocabulary = build_vocabulary(hot_words)
@@ -379,8 +387,13 @@ class QwenAudio3WsClient:
                 return
 
             try:
-                await self._run_single_connection(endpoint)
+                outcome = await self._run_single_connection(endpoint)
                 backoff = 1.0
+                if outcome == "stopped" or self._stop_event.is_set():
+                    break
+                if outcome == "standby":
+                    await self._wait_until_audio_or_stopped()
+                    continue
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -423,7 +436,25 @@ class QwenAudio3WsClient:
             except asyncio.TimeoutError:
                 continue
 
-    async def _run_single_connection(self, endpoint: QwenEndpointInfo) -> None:
+    async def _wait_until_audio_or_stopped(self) -> None:
+        """Stay quietly ready after an idle park/timeout until the user speaks again."""
+        self._notify_state("listening")
+        q = self._send_queue
+        while not self._stop_event.is_set():
+            if q is None:
+                await asyncio.sleep(0.1)
+                continue
+            try:
+                kind, data = await asyncio.wait_for(q.get(), timeout=0.2)
+            except asyncio.TimeoutError:
+                continue
+            if kind == "__STOP__":
+                return
+            if kind == "audio" and data:
+                self._pending_wake_audio.append(data)
+                return
+
+    async def _run_single_connection(self, endpoint: QwenEndpointInfo) -> str:
         self._task_id = uuid.uuid4().hex
         self._audio_sent_in_task = False
         self._notify_state("connecting")
@@ -444,11 +475,66 @@ class QwenAudio3WsClient:
             await ws.send(json.dumps(run_msg, ensure_ascii=False))
 
             started = asyncio.Event()
-            finished = asyncio.Event()
+            socket_closed = asyncio.Event()
+            task_finished_event = asyncio.Event()
             terminal_error: List[tuple[str, str]] = []
             recv_error: List[BaseException] = []
+            idle_parked_by_server: List[bool] = [False]
+            task_active = True
+
+            def close_encoder() -> None:
+                nonlocal opus_encoder
+                if opus_encoder is not None:
+                    try:
+                        opus_encoder.close()
+                    except Exception:
+                        pass
+                    opus_encoder = None
+
+            async def park_active_task(*, send_finish: bool) -> None:
+                nonlocal opus_encoder, task_active
+                if not task_active:
+                    return
+                had_audio = self._audio_sent_in_task
+                try:
+                    if had_audio and opus_encoder is not None:
+                        eos = opus_encoder.finish()
+                        opus_encoder = None
+                        if eos:
+                            await ws.send(eos)
+                    else:
+                        close_encoder()
+                    if send_finish and (had_audio or endpoint.hosted):
+                        await ws.send(
+                            json.dumps(self.build_finish_task_message(self._task_id), ensure_ascii=False)
+                        )
+                except Exception:
+                    close_encoder()
+                task_active = False
+                self._audio_sent_in_task = False
+
+            async def start_new_task_pipelined() -> None:
+                nonlocal opus_encoder, task_active
+                close_encoder()
+                self._task_id = uuid.uuid4().hex
+                self._audio_sent_in_task = False
+                task_finished_event.clear()
+                opus_encoder = _create_ogg_opus_encoder(self._sample_rate) if self._use_opus else None
+                fmt = "opus" if opus_encoder is not None else "pcm"
+                next_run = self.build_run_task_message(self._task_id, audio_format=fmt)
+                await ws.send(json.dumps(next_run, ensure_ascii=False))
+                task_active = True
+
+            async def send_audio_pcm(pcm: bytes) -> None:
+                if opus_encoder is not None:
+                    for page in opus_encoder.encode_pages(pcm):
+                        await ws.send(page)
+                else:
+                    await ws.send(pcm)
+                self._audio_sent_in_task = True
 
             async def receiver() -> None:
+                nonlocal task_active
                 try:
                     async for raw in ws:
                         if isinstance(raw, bytes):
@@ -468,9 +554,17 @@ class QwenAudio3WsClient:
                                 except Exception:
                                     pass
                             continue
+                        if frame.get("type") == "qwen.parked":
+                            parked_tid = frame.get("task_id")
+                            if not parked_tid or parked_tid == self._task_id:
+                                close_encoder()
+                                task_active = False
+                                self._audio_sent_in_task = False
+                            continue
                         header = frame.get("header") or {}
                         payload = frame.get("payload") or {}
                         event = header.get("event")
+                        tid = header.get("task_id")
                         if event == "task-started":
                             started.set()
                             self._notify_state("listening")
@@ -488,14 +582,25 @@ class QwenAudio3WsClient:
                                     )
                                     self._on_result(text, is_final, sentence)
                         elif event == "task-finished":
-                            finished.set()
+                            if not tid or tid == self._task_id:
+                                task_finished_event.set()
+                            if endpoint.hosted:
+                                continue
+                            socket_closed.set()
                             return
                         elif event == "task-failed":
+                            if endpoint.hosted and tid and tid != self._task_id:
+                                continue
                             code = str(header.get("error_code") or "task_failed")
                             message = str(header.get("error_message") or code)
+                            if code == "CLIENT_ERROR" and "timeout" in message.lower():
+                                idle_parked_by_server[0] = True
+                                started.set()
+                                socket_closed.set()
+                                return
                             terminal_error.append((code, message))
                             started.set()
-                            finished.set()
+                            socket_closed.set()
                             return
                 except asyncio.CancelledError:
                     raise
@@ -503,7 +608,7 @@ class QwenAudio3WsClient:
                     recv_error.append(exc)
                 finally:
                     started.set()
-                    finished.set()
+                    socket_closed.set()
 
             recv_task = asyncio.create_task(receiver())
             try:
@@ -513,82 +618,119 @@ class QwenAudio3WsClient:
                 if terminal_error:
                     code, message = terminal_error[0]
                     raise RuntimeError(f"{code}: {message}")
-                if finished.is_set():
+                if idle_parked_by_server[0]:
+                    return "standby"
+                if socket_closed.is_set():
                     raise RuntimeError("WebSocket closed before task-started")
 
+                last_audio_at = time.monotonic()
+                if self._pending_wake_audio:
+                    queued_wake = list(self._pending_wake_audio)
+                    self._pending_wake_audio.clear()
+                    for chunk in queued_wake:
+                        await send_audio_pcm(chunk)
+                        last_audio_at = time.monotonic()
+
                 q = self._send_queue
-                while not self._stop_event.is_set() and not finished.is_set():
+                while not self._stop_event.is_set() and not socket_closed.is_set():
                     if q is None:
                         await asyncio.sleep(0.05)
                         continue
                     try:
                         kind, data = await asyncio.wait_for(q.get(), timeout=0.15)
                     except asyncio.TimeoutError:
+                        if (
+                            task_active
+                            and self._idle_park_seconds > 0
+                            and (time.monotonic() - last_audio_at) >= self._idle_park_seconds
+                        ):
+                            had_audio = self._audio_sent_in_task
+                            await park_active_task(send_finish=True)
+                            if not endpoint.hosted:
+                                if had_audio:
+                                    try:
+                                        await asyncio.wait_for(task_finished_event.wait(), timeout=2.0)
+                                    except asyncio.TimeoutError:
+                                        pass
+                                return "standby"
                         continue
 
-                    if kind == "__STOP__" or kind == "__FINISH_PAUSE__":
-                        # Send 100ms silence padding so DashScope never errors on empty finish.
-                        silence = b"\x00" * int(self._sample_rate * 0.1 * 2)
-                        try:
-                            if opus_encoder is not None:
-                                for page in opus_encoder.encode_pages(silence):
-                                    await ws.send(page)
-                                eos = opus_encoder.finish()
-                                if eos:
-                                    await ws.send(eos)
-                            else:
-                                await ws.send(silence)
-                            await ws.send(
-                                json.dumps(self.build_finish_task_message(self._task_id), ensure_ascii=False)
-                            )
-                        except Exception:
-                            pass
-                        try:
-                            await asyncio.wait_for(finished.wait(), timeout=2.0)
-                        except asyncio.TimeoutError:
-                            pass
-                        return
+                    if kind == "__STOP__":
+                        if task_active and self._audio_sent_in_task:
+                            task_finished_event.clear()
+                            await park_active_task(send_finish=True)
+                            try:
+                                await asyncio.wait_for(task_finished_event.wait(), timeout=2.0)
+                            except asyncio.TimeoutError:
+                                pass
+                        return "stopped"
+
+                    if kind == "__FINISH_PAUSE__":
+                        had_audio = self._audio_sent_in_task
+                        await park_active_task(send_finish=True)
+                        if endpoint.hosted:
+                            # Keep the hosted VPS WS open across VRChat mute/unmute
+                            # so unmuting wakes with zero Worker calls.
+                            continue
+                        if had_audio:
+                            try:
+                                await asyncio.wait_for(task_finished_event.wait(), timeout=2.0)
+                            except asyncio.TimeoutError:
+                                pass
+                        return "stopped" if self._stop_event.is_set() else "reconnect"
+
+                    if kind == "__RESUME__":
+                        continue
 
                     if kind == "text" and data:
                         await ws.send(data)
                         continue
 
                     if kind == "audio" and data:
-                        # Push dynamic context updates before the audio chunk if changed.
-                        ctx = self._build_context_payload()
-                        next_ctx_list = (
-                            [m["content"][0]["text"] for m in ctx["context"]]
-                            if ctx else []
-                        )
-                        if next_ctx_list != self._applied_context:
-                            self._applied_context = next_ctx_list
-                            await ws.send(
-                                json.dumps(
-                                    self.build_continue_context_message(
-                                        self._task_id,
-                                        ctx or {"context": []},
-                                    ),
-                                    ensure_ascii=False,
-                                )
+                        just_started = False
+                        if not task_active:
+                            await start_new_task_pipelined()
+                            just_started = True
+                        if not just_started:
+                            # Push dynamic context updates before the audio chunk if changed.
+                            ctx = self._build_context_payload()
+                            next_ctx_list = (
+                                [m["content"][0]["text"] for m in ctx["context"]]
+                                if ctx else []
                             )
-                        if opus_encoder is not None:
-                            for page in opus_encoder.encode_pages(data):
-                                await ws.send(page)
-                        else:
-                            await ws.send(data)
-                        self._audio_sent_in_task = True
+                            if next_ctx_list != self._applied_context:
+                                self._applied_context = next_ctx_list
+                                await ws.send(
+                                    json.dumps(
+                                        self.build_continue_context_message(
+                                            self._task_id,
+                                            ctx or {"context": []},
+                                        ),
+                                        ensure_ascii=False,
+                                    )
+                                )
+                        await send_audio_pcm(data)
+                        last_audio_at = time.monotonic()
+
+                if idle_parked_by_server[0]:
+                    return "standby"
                 if recv_error:
-                    raise recv_error[0]
+                    exc = recv_error[0]
+                    rcvd = getattr(exc, "rcvd", None)
+                    close_code = getattr(rcvd, "code", None) if rcvd is not None else getattr(exc, "code", None)
+                    close_reason = str(getattr(rcvd, "reason", "") if rcvd is not None else getattr(exc, "reason", ""))
+                    if close_code == 1000 and "idle" in close_reason.lower():
+                        return "standby"
+                    raise exc
                 if terminal_error:
                     code, message = terminal_error[0]
                     raise RuntimeError(f"{code}: {message}")
+                if self._stop_event.is_set():
+                    return "stopped"
+                return "standby" if not task_active else "reconnect"
             finally:
                 self._ws = None
-                if opus_encoder is not None:
-                    try:
-                        opus_encoder.close()
-                    except Exception:
-                        pass
+                close_encoder()
                 if not recv_task.done():
                     recv_task.cancel()
                     try:

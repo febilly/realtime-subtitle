@@ -249,3 +249,207 @@ def test_qwen_client_surfaces_close_before_task_started_without_timeout_or_leake
     assert errors[0][0] == "auth_or_balance"
     assert "4003" in errors[0][1]
     assert unhandled == []
+
+
+def test_qwen_hosted_idle_park_pipelined_wake_and_pause_reuse_single_ws(monkeypatch):
+    from realtime_subtitle.speak import qwen_asr_client as qmod
+
+    connect_count = 0
+    resolver_count = 0
+    sent_frames = []
+
+    class FakeRelayWs:
+        def __init__(self):
+            self._incoming: asyncio.Queue = asyncio.Queue()
+            self._closed = False
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            self._closed = True
+            return False
+
+        async def send(self, payload):
+            sent_frames.append(payload)
+            if isinstance(payload, str):
+                msg = json.loads(payload)
+                hdr = msg.get("header") or {}
+                action = hdr.get("action")
+                tid = hdr.get("task_id")
+                if action == "run-task":
+                    await self._incoming.put(json.dumps({"header": {"event": "task-started", "task_id": tid}, "payload": {}}))
+                elif action == "finish-task":
+                    await self._incoming.put(json.dumps({"header": {"event": "task-finished", "task_id": tid}, "payload": {}}))
+            elif isinstance(payload, (bytes, bytearray)) and b"OggS" in payload:
+                await self._incoming.put(json.dumps({
+                    "header": {"event": "result-generated"},
+                    "payload": {"output": {"sentence": {"text": "你好", "sentence_end": True}}},
+                }))
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            item = await self._incoming.get()
+            if item is None:
+                raise StopAsyncIteration
+            return item
+
+    def fake_connect(url, **kwargs):
+        nonlocal connect_count
+        connect_count += 1
+        return FakeRelayWs()
+
+    def fake_resolver(run_id):
+        nonlocal resolver_count
+        resolver_count += 1
+        return qmod.QwenEndpointInfo(
+            url="wss://relay.example/relay/qwen?ticket=t1",
+            headers={},
+            session_id="sess_park_1",
+            hosted=True,
+        )
+
+    monkeypatch.setattr(qmod.websockets, "connect", fake_connect)
+
+    results = []
+    errors = []
+
+    client = QwenAudio3WsClient(
+        on_result=lambda text, is_final, raw: results.append((text, is_final)),
+        on_error=lambda code, msg: errors.append((code, msg)),
+        endpoint_resolver=fake_resolver,
+        use_opus=True,
+        idle_park_seconds=0.2,
+    )
+
+    async def run_check():
+        client._loop = asyncio.get_running_loop()
+        client._send_queue = asyncio.Queue(maxsize=64)
+        loop_task = asyncio.create_task(client._run_loop())
+
+        # Wait past idle_park_seconds (0.2s) so Task 1 parks cleanly without closing WS
+        await asyncio.sleep(0.45)
+
+        # Multiplexed LLM frame while parked still goes over the open WS
+        client.send_text('{"type":"llm.ping"}')
+        await asyncio.sleep(0.05)
+
+        # User speaks after being parked: 80ms of PCM16 16kHz -> wakes with fresh run-task + Ogg OpusHead
+        pcm = b"\x01\x02" * 1280
+        client.send(pcm)
+        await asyncio.sleep(0.1)
+
+        # VRChat mute (pause) & unmute (resume) also reuse the same WS
+        client.pause()
+        await asyncio.sleep(0.08)
+        client.resume()
+        client.send(pcm)
+        await asyncio.sleep(0.1)
+
+        client._stop_event.set()
+        client._enqueue_nowait(("__STOP__", None))
+        await asyncio.wait_for(loop_task, timeout=2.0)
+
+    asyncio.run(run_check())
+    assert errors == []
+    assert resolver_count == 1
+    assert connect_count == 1
+
+    text_actions = [
+        json.loads(f).get("header", {}).get("action")
+        for f in sent_frames
+        if isinstance(f, str) and "header" in json.loads(f)
+    ]
+    assert text_actions.count("run-task") == 3
+    assert text_actions.count("finish-task") >= 2
+    assert '{"type":"llm.ping"}' in sent_frames
+    # Each wake emits a fresh Ogg Opus stream starting with OpusHead
+    opus_head_frames = [f for f in sent_frames if isinstance(f, (bytes, bytearray)) and b"OpusHead" in f]
+    assert len(opus_head_frames) == 2
+    assert len(results) >= 2
+
+
+def test_qwen_direct_byok_idle_park_enters_standby_and_preserves_wake_audio(monkeypatch):
+    from realtime_subtitle.speak import qwen_asr_client as qmod
+
+    connect_count = 0
+    audio_per_conn = []
+
+    class FakeDirectWs:
+        def __init__(self, idx):
+            self._idx = idx
+            self._incoming: asyncio.Queue = asyncio.Queue()
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def send(self, payload):
+            if isinstance(payload, str):
+                msg = json.loads(payload)
+                hdr = msg.get("header") or {}
+                if hdr.get("action") == "run-task":
+                    await self._incoming.put(json.dumps({"header": {"event": "task-started", "task_id": hdr.get("task_id")}, "payload": {}}))
+                elif hdr.get("action") == "finish-task":
+                    await self._incoming.put(json.dumps({"header": {"event": "task-finished", "task_id": hdr.get("task_id")}, "payload": {}}))
+            else:
+                audio_per_conn[self._idx].append(bytes(payload))
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            item = await self._incoming.get()
+            if item is None:
+                raise StopAsyncIteration
+            return item
+
+    def fake_connect(url, **kwargs):
+        nonlocal connect_count
+        idx = connect_count
+        connect_count += 1
+        audio_per_conn.append([])
+        return FakeDirectWs(idx)
+
+    monkeypatch.setattr(qmod.websockets, "connect", fake_connect)
+
+    errors = []
+    client = QwenAudio3WsClient(
+        on_result=lambda text, is_final, raw: None,
+        on_error=lambda code, msg: errors.append((code, msg)),
+        endpoint_resolver=lambda run_id: qmod.QwenEndpointInfo(
+            url="wss://dashscope.aliyuncs.com/api-ws/v1/inference",
+            headers={"Authorization": "Bearer sk-test"},
+            session_id=None,
+            hosted=False,
+        ),
+        use_opus=False,
+        idle_park_seconds=0.15,
+    )
+
+    async def run_check():
+        client._loop = asyncio.get_running_loop()
+        client._send_queue = asyncio.Queue(maxsize=64)
+        loop_task = asyncio.create_task(client._run_loop())
+
+        # Wait past idle_park_seconds -> connection 0 closes cleanly into standby
+        await asyncio.sleep(0.4)
+        assert connect_count == 1
+
+        # Speak while in standby -> reconnects (connection 1) and preserves waking audio
+        wake_pcm = b"\x05\x06" * 640
+        client.send(wake_pcm)
+        await asyncio.sleep(0.15)
+        assert connect_count == 2
+        assert wake_pcm in audio_per_conn[1]
+
+        client._stop_event.set()
+        client._enqueue_nowait(("__STOP__", None))
+        await asyncio.wait_for(loop_task, timeout=2.0)
+
+    asyncio.run(run_check())
+    assert errors == []
