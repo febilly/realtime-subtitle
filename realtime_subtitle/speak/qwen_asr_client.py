@@ -388,9 +388,12 @@ class QwenAudio3WsClient:
                     break
                 msg = str(exc) or type(exc).__name__
                 logger.warning("[Speak/Qwen] WebSocket error: %s", msg)
-                close_code = getattr(exc, "code", None)
-                if close_code is None and hasattr(exc, "rcvd") and exc.rcvd is not None:
-                    close_code = getattr(exc.rcvd, "code", None)
+                close_code = None
+                rcvd = getattr(exc, "rcvd", None)
+                if rcvd is not None:
+                    close_code = getattr(rcvd, "code", None)
+                if close_code is None:
+                    close_code = getattr(exc, "code", None)
                 low = msg.lower()
                 if close_code == 4001 or getattr(exc, "status_code", None) == 402 or any(
                     tok in low for tok in ("insufficient", "exhausted", "4001", "balance")
@@ -443,62 +446,75 @@ class QwenAudio3WsClient:
             started = asyncio.Event()
             finished = asyncio.Event()
             terminal_error: List[tuple[str, str]] = []
+            recv_error: List[BaseException] = []
 
             async def receiver() -> None:
-                async for raw in ws:
-                    if isinstance(raw, bytes):
-                        continue
-                    try:
-                        frame = json.loads(raw)
-                    except Exception:
-                        continue
-                    if not isinstance(frame, dict):
-                        continue
-                    if self._transport is not None and self._transport.handle_frame(frame):
-                        continue
-                    if frame.get("type") == "billing.state":
-                        if callable(self._on_billing_state):
-                            try:
-                                self._on_billing_state(frame)
-                            except Exception:
-                                pass
-                        continue
-                    header = frame.get("header") or {}
-                    payload = frame.get("payload") or {}
-                    event = header.get("event")
-                    if event == "task-started":
-                        started.set()
-                        self._notify_state("listening")
-                    elif event == "result-generated":
-                        output = payload.get("output") or {}
-                        sentence = output.get("sentence")
-                        if isinstance(sentence, dict):
-                            if sentence.get("heartbeat") is True:
-                                continue
-                            text = str(sentence.get("text") or "").strip()
-                            if text:
-                                is_final = bool(sentence.get("sentence_end")) or (
-                                    sentence.get("end_time") is not None
-                                    and sentence.get("sentence_end", True)
-                                )
-                                self._on_result(text, is_final, sentence)
-                    elif event == "task-finished":
-                        finished.set()
-                        return
-                    elif event == "task-failed":
-                        code = str(header.get("error_code") or "task_failed")
-                        message = str(header.get("error_message") or code)
-                        terminal_error.append((code, message))
-                        started.set()
-                        finished.set()
-                        return
+                try:
+                    async for raw in ws:
+                        if isinstance(raw, bytes):
+                            continue
+                        try:
+                            frame = json.loads(raw)
+                        except Exception:
+                            continue
+                        if not isinstance(frame, dict):
+                            continue
+                        if self._transport is not None and self._transport.handle_frame(frame):
+                            continue
+                        if frame.get("type") == "billing.state":
+                            if callable(self._on_billing_state):
+                                try:
+                                    self._on_billing_state(frame)
+                                except Exception:
+                                    pass
+                            continue
+                        header = frame.get("header") or {}
+                        payload = frame.get("payload") or {}
+                        event = header.get("event")
+                        if event == "task-started":
+                            started.set()
+                            self._notify_state("listening")
+                        elif event == "result-generated":
+                            output = payload.get("output") or {}
+                            sentence = output.get("sentence")
+                            if isinstance(sentence, dict):
+                                if sentence.get("heartbeat") is True:
+                                    continue
+                                text = str(sentence.get("text") or "").strip()
+                                if text:
+                                    is_final = bool(sentence.get("sentence_end")) or (
+                                        sentence.get("end_time") is not None
+                                        and sentence.get("sentence_end", True)
+                                    )
+                                    self._on_result(text, is_final, sentence)
+                        elif event == "task-finished":
+                            finished.set()
+                            return
+                        elif event == "task-failed":
+                            code = str(header.get("error_code") or "task_failed")
+                            message = str(header.get("error_message") or code)
+                            terminal_error.append((code, message))
+                            started.set()
+                            finished.set()
+                            return
+                except asyncio.CancelledError:
+                    raise
+                except BaseException as exc:
+                    recv_error.append(exc)
+                finally:
+                    started.set()
+                    finished.set()
 
             recv_task = asyncio.create_task(receiver())
             try:
                 await asyncio.wait_for(started.wait(), timeout=10.0)
+                if recv_error:
+                    raise recv_error[0]
                 if terminal_error:
                     code, message = terminal_error[0]
                     raise RuntimeError(f"{code}: {message}")
+                if finished.is_set():
+                    raise RuntimeError("WebSocket closed before task-started")
 
                 q = self._send_queue
                 while not self._stop_event.is_set() and not finished.is_set():
@@ -561,6 +577,11 @@ class QwenAudio3WsClient:
                         else:
                             await ws.send(data)
                         self._audio_sent_in_task = True
+                if recv_error:
+                    raise recv_error[0]
+                if terminal_error:
+                    code, message = terminal_error[0]
+                    raise RuntimeError(f"{code}: {message}")
             finally:
                 self._ws = None
                 if opus_encoder is not None:
@@ -572,5 +593,10 @@ class QwenAudio3WsClient:
                     recv_task.cancel()
                     try:
                         await recv_task
+                    except BaseException:
+                        pass
+                elif not recv_task.cancelled():
+                    try:
+                        recv_task.exception()
                     except BaseException:
                         pass

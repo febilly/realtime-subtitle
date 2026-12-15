@@ -188,3 +188,64 @@ def test_web_server_account_balance_includes_gemini_summary_and_redeem_preview(m
     prev_data = json.loads(resp_prev.text)
     assert resp_prev.status == 200
     assert prev_data["conversion"]["mode"] == "upgrade"
+
+
+def test_qwen_client_surfaces_close_before_task_started_without_timeout_or_leaked_task(monkeypatch):
+    import time
+    from websockets.exceptions import ConnectionClosedError
+    from websockets.frames import Close
+    from realtime_subtitle.speak import qwen_asr_client as qmod
+
+    class FakeCloseWs:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def send(self, payload):
+            return None
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            frame = Close(4003, "Invalid relay ticket")
+            raise ConnectionClosedError(frame, frame, True)
+
+    monkeypatch.setattr(qmod.websockets, "connect", lambda url, **kwargs: FakeCloseWs())
+
+    errors = []
+    unhandled = []
+
+    client = QwenAudio3WsClient(
+        on_result=lambda text, is_final, raw: None,
+        on_error=lambda code, msg: errors.append((code, msg)),
+        endpoint_resolver=lambda run_id: qmod.QwenEndpointInfo(
+            url="wss://relay.example/relay/qwen?ticket=bad",
+            headers={},
+            session_id="sess_bad",
+            hosted=True,
+        ),
+        use_opus=False,
+    )
+
+    async def run_check():
+        loop = asyncio.get_running_loop()
+        prev_handler = loop.get_exception_handler()
+        loop.set_exception_handler(lambda _loop, ctx: unhandled.append(ctx))
+        try:
+            t0 = time.monotonic()
+            await client._run_loop()
+            elapsed = time.monotonic() - t0
+            await asyncio.sleep(0)
+            return elapsed
+        finally:
+            loop.set_exception_handler(prev_handler)
+
+    elapsed = asyncio.run(run_check())
+    assert elapsed < 1.0
+    assert len(errors) == 1
+    assert errors[0][0] == "auth_or_balance"
+    assert "4003" in errors[0][1]
+    assert unhandled == []
