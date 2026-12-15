@@ -81,6 +81,7 @@ class _MicMeterAndGateSink:
         self._last_level_emit = 0.0
         self._muted = False
         self._speech_epoch = 0
+        self._last_loud_at = 0.0
 
     @property
     def in_speech(self) -> bool:
@@ -89,6 +90,10 @@ class _MicMeterAndGateSink:
     @property
     def speech_epoch(self) -> int:
         return self._speech_epoch
+
+    @property
+    def last_loud_at(self) -> float:
+        return self._last_loud_at
 
     @property
     def vad_gate_enabled(self) -> bool:
@@ -135,6 +140,7 @@ class _MicMeterAndGateSink:
         rms_thresh = 0.004 + (self._vad_threshold ** 2) * 0.045
         if rms >= rms_thresh:
             self._quiet_samples = 0
+            self._last_loud_at = now
             if not self._in_speech:
                 self._in_speech = True
                 self._speech_epoch += 1
@@ -966,6 +972,7 @@ class SpeakSession:
         if loop is None or loop.is_closed():
             return
         start_epoch = self._audio_sink.speech_epoch if self._audio_sink is not None else 0
+        scheduled_at = time.monotonic()
         if delay is None:
             gate_closed = bool(
                 self._audio_sink is not None
@@ -979,16 +986,18 @@ class SpeakSession:
             else:
                 delay = max(self.config.vad_silence_duration + 2.2, 3.0)
         task = loop.create_task(
-            self._partial_flush_watchdog(uid, generation, float(delay), trigger_asr_flush, start_epoch)
+            self._partial_flush_watchdog(uid, generation, float(delay), trigger_asr_flush, start_epoch, scheduled_at)
         )
         task.add_done_callback(self._log_future_exception)
         self._partial_flush_task = task
 
-    def _speech_resumed_since(self, start_epoch: int) -> bool:
+    def _speech_resumed_since(self, start_epoch: int, scheduled_at: float) -> bool:
         sink = self._audio_sink
         if sink is None or not sink.vad_gate_enabled:
             return False
-        return bool(sink.in_speech or sink.speech_epoch != start_epoch)
+        if sink.speech_epoch != start_epoch:
+            return True
+        return bool(sink.in_speech and sink.last_loud_at > scheduled_at)
 
     @staticmethod
     def _norm_dedupe_text(text: str) -> str:
@@ -1018,6 +1027,7 @@ class SpeakSession:
         delay: float,
         trigger_asr_flush: bool,
         start_epoch: int = 0,
+        scheduled_at: float = 0.0,
     ) -> None:
         try:
             await asyncio.sleep(max(0.05, delay))
@@ -1027,7 +1037,7 @@ class SpeakSession:
             return
         if self._final_lock.locked() or self._finalizing_uid == uid:
             return
-        if trigger_asr_flush and self._speech_resumed_since(start_epoch):
+        if trigger_asr_flush and self._speech_resumed_since(start_epoch, scheduled_at):
             return
 
         if trigger_asr_flush and self._asr_client is not None and hasattr(self._asr_client, "flush_utterance"):
@@ -1057,7 +1067,7 @@ class SpeakSession:
             or self._finalizing_uid == uid
         ):
             return
-        if trigger_asr_flush and self._speech_resumed_since(start_epoch):
+        if trigger_asr_flush and self._speech_resumed_since(start_epoch, scheduled_at):
             return
         latest = self._latest_source.strip()
         if not latest:
