@@ -192,6 +192,7 @@ class QwenAudio3WsClient:
         self._applied_context: Optional[List[str]] = None
         self._audio_sent_in_task = False
         self._pending_wake_audio: List[bytes] = []
+        self._muted_task_ids: set[str] = set()
 
     def set_hotwords(self, hot_words: Optional[Iterable[Any]]) -> None:
         self._vocabulary = build_vocabulary(hot_words)
@@ -408,8 +409,32 @@ class QwenAudio3WsClient:
                 endpoint = self._resolve_endpoint()
                 self.relay_session_id = endpoint.session_id
             except Exception as exc:
-                self._on_error("missing_api_key", str(exc))
-                return
+                if self._stop_event.is_set():
+                    break
+                msg = str(exc) or type(exc).__name__
+                low = msg.lower()
+                status_code = getattr(exc, "status_code", None)
+                if (
+                    status_code == 402
+                    or "4001" in low
+                    or "(402)" in low
+                    or any(tok in low for tok in ("insufficient", "exhausted", "balance"))
+                ):
+                    self._on_error("billing_exhausted", msg)
+                    return
+                if "dashscope_api_key" in low or "api_key" in low and "not configured" in low:
+                    self._on_error("missing_api_key", msg)
+                    return
+                if status_code in (401, 403) or "(401)" in low or "(403)" in low or any(
+                    tok in low for tok in ("unauthorized", "forbidden", "invalid api key", "invalidapi", "quota")
+                ):
+                    self._on_error("auth_or_balance", msg)
+                    return
+                logger.warning("[Speak/Qwen] Endpoint resolve error (%s)", type(exc).__name__)
+                self._on_error("connection_error", msg)
+                await asyncio.sleep(min(backoff, 8.0))
+                backoff = min(backoff * 1.8, 8.0)
+                continue
 
             try:
                 outcome = await self._run_single_connection(endpoint)
@@ -425,13 +450,13 @@ class QwenAudio3WsClient:
                 if self._stop_event.is_set():
                     break
                 msg = str(exc) or type(exc).__name__
-                logger.warning("[Speak/Qwen] WebSocket error: %s", msg)
                 close_code = None
                 rcvd = getattr(exc, "rcvd", None)
                 if rcvd is not None:
                     close_code = getattr(rcvd, "code", None)
                 if close_code is None:
                     close_code = getattr(exc, "code", None)
+                logger.warning("[Speak/Qwen] WebSocket error (%s, close_code=%s)", type(exc).__name__, close_code)
                 low = msg.lower()
                 if close_code == 4001 or getattr(exc, "status_code", None) == 402 or any(
                     tok in low for tok in ("insufficient", "exhausted", "4001", "balance")
@@ -595,6 +620,8 @@ class QwenAudio3WsClient:
                             started.set()
                             self._notify_state("listening")
                         elif event == "result-generated":
+                            if tid and tid in self._muted_task_ids:
+                                continue
                             output = payload.get("output") or {}
                             sentence = output.get("sentence")
                             if isinstance(sentence, dict):
@@ -606,7 +633,11 @@ class QwenAudio3WsClient:
                                         sentence.get("end_time") is not None
                                         and sentence.get("sentence_end", True)
                                     )
-                                    self._on_result(text, is_final, sentence)
+                                    if tid and tid != self._task_id and not is_final:
+                                        continue
+                                    enriched = dict(sentence)
+                                    enriched["task_id"] = tid or self._task_id
+                                    self._on_result(text, is_final, enriched)
                         elif event == "task-finished":
                             if not tid or tid == self._task_id:
                                 task_finished_event.set()
@@ -695,6 +726,11 @@ class QwenAudio3WsClient:
 
                     if kind == "__FINISH_PAUSE__":
                         had_audio = self._audio_sent_in_task
+                        if self._task_id:
+                            self._muted_task_ids.add(self._task_id)
+                            if len(self._muted_task_ids) > 32:
+                                self._muted_task_ids.clear()
+                                self._muted_task_ids.add(self._task_id)
                         await park_active_task(send_finish=True)
                         if endpoint.hosted:
                             # Keep the hosted VPS WS open across VRChat mute/unmute

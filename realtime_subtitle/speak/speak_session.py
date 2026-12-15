@@ -80,10 +80,15 @@ class _MicMeterAndGateSink:
         self._quiet_samples = 0
         self._last_level_emit = 0.0
         self._muted = False
+        self._speech_epoch = 0
 
     @property
     def in_speech(self) -> bool:
         return self._in_speech
+
+    @property
+    def speech_epoch(self) -> int:
+        return self._speech_epoch
 
     @property
     def vad_gate_enabled(self) -> bool:
@@ -132,6 +137,7 @@ class _MicMeterAndGateSink:
             self._quiet_samples = 0
             if not self._in_speech:
                 self._in_speech = True
+                self._speech_epoch += 1
                 while self._pre_roll:
                     self._downstream_send(self._pre_roll.popleft())
                 self._pre_roll_size = 0
@@ -220,11 +226,14 @@ class SpeakSession:
         self._pending_segment = None
         self._latest_source = ""
         self._latest_source_lang = ""
+        self._latest_source_task_id = ""
         self._finalizing_uid: Optional[str] = None
         self._partial_flush_task: Optional[asyncio.Task] = None
         self._partial_flush_gate_delay_s = 1.5
         self._partial_flush_idle_delay_s: Optional[float] = None
         self._partial_flush_grace_s = 1.5
+        self._fallback_finalized: deque[Tuple[float, str, str]] = deque(maxlen=16)
+        self._session_billing_by_id: Dict[str, Tuple[float, float]] = {}
         self._context_pairs: deque[Tuple[str, str]] = deque(maxlen=8)
         self._secondary_context = deque(maxlen=8)
         self._asr_context_lines: deque[Tuple[float, str]] = deque(maxlen=12)
@@ -434,6 +443,8 @@ class SpeakSession:
         self._session_stt_credits = 0.0
         self._session_llm_credits = 0.0
         self._session_billed_credits = 0.0
+        self._session_billing_by_id.clear()
+        self._fallback_finalized.clear()
         self._reset_utterance()
         self._remote_order = float("-inf")
         self._remote_bundled = False
@@ -597,7 +608,13 @@ class SpeakSession:
     async def _stop_locked(self) -> None:
         self._session_generation += 1
         self._running = False
+        had_active_utterance = bool(self._current_utterance_id)
         self._reset_utterance()
+        if had_active_utterance:
+            try:
+                self._osc_manager.set_typing_sync(False)
+            except Exception:
+                pass
         if self._audio_sink is not None:
             self._audio_sink.set_muted(True)
         self._mic_level = 0.0
@@ -647,6 +664,11 @@ class SpeakSession:
                 )
             self._session_generation += 1
             self._reset_utterance()
+            if pending_snapshot is not None:
+                try:
+                    self._osc_manager.set_typing_sync(False)
+                except Exception:
+                    pass
         if self._audio_sink is not None:
             self._audio_sink.set_muted(effective_mute)
         asr = self._asr_client
@@ -795,15 +817,25 @@ class SpeakSession:
                                 llm_sub += parsed_amount
             llm_credits = max(0.0, llm_prepaid + llm_sub)
 
-        self._session_stt_credits = stt_credits
-        self._session_llm_credits = llm_credits
-        self._session_billed_credits = stt_credits + llm_credits
+        sid = str(
+            frame.get("session_id")
+            or frame.get("sessionId")
+            or getattr(self._asr_client, "relay_session_id", None)
+            or "default"
+        )
+        self._session_billing_by_id[sid] = (stt_credits, llm_credits)
+        total_stt = sum(item[0] for item in self._session_billing_by_id.values())
+        total_llm = sum(item[1] for item in self._session_billing_by_id.values())
+        self._session_stt_credits = total_stt
+        self._session_llm_credits = total_llm
+        self._session_billed_credits = total_stt + total_llm
         self._broadcast_async({
             "type": "speak_billing_state",
             "side": "speak",
             "provider": self.config.asr_provider,
-            "stt_credits": round(stt_credits, 4),
-            "llm_credits": round(llm_credits, 4),
+            "session_id": sid,
+            "stt_credits": round(total_stt, 4),
+            "llm_credits": round(total_llm, 4),
             "total_credits": round(self._session_billed_credits, 4),
             "final": bool(frame.get("final")),
         })
@@ -876,6 +908,8 @@ class SpeakSession:
         loop.call_soon_threadsafe(self._arm_partial_flush_after_gate_close)
 
     def _arm_partial_flush_after_gate_close(self) -> None:
+        if self.config.asr_provider != "qwen":
+            return
         if not self._running or self._paused or self._muted_by_vrchat:
             return
         if self._current_utterance_id and self._latest_source:
@@ -886,6 +920,8 @@ class SpeakSession:
             )
 
     def _on_asr_task_ended(self) -> None:
+        if self.config.asr_provider != "qwen":
+            return
         loop = self.loop
         if loop is None or loop.is_closed() or not self._running:
             return
@@ -893,7 +929,7 @@ class SpeakSession:
         loop.call_soon_threadsafe(self._schedule_task_ended_finalize, gen)
 
     def _schedule_task_ended_finalize(self, generation: int) -> None:
-        if not self._active(generation):
+        if self.config.asr_provider != "qwen" or not self._active(generation):
             return
         if self._final_lock.locked() or self._finalizing_uid is not None:
             return
@@ -923,10 +959,13 @@ class SpeakSession:
         delay: Optional[float] = None,
         trigger_asr_flush: bool = True,
     ) -> None:
+        if self.config.asr_provider != "qwen":
+            return
         self._cancel_partial_flush()
         loop = self.loop
         if loop is None or loop.is_closed():
             return
+        start_epoch = self._audio_sink.speech_epoch if self._audio_sink is not None else 0
         if delay is None:
             gate_closed = bool(
                 self._audio_sink is not None
@@ -940,10 +979,37 @@ class SpeakSession:
             else:
                 delay = max(self.config.vad_silence_duration + 2.2, 3.0)
         task = loop.create_task(
-            self._partial_flush_watchdog(uid, generation, float(delay), trigger_asr_flush)
+            self._partial_flush_watchdog(uid, generation, float(delay), trigger_asr_flush, start_epoch)
         )
         task.add_done_callback(self._log_future_exception)
         self._partial_flush_task = task
+
+    def _speech_resumed_since(self, start_epoch: int) -> bool:
+        sink = self._audio_sink
+        if sink is None or not sink.vad_gate_enabled:
+            return False
+        return bool(sink.in_speech or sink.speech_epoch != start_epoch)
+
+    @staticmethod
+    def _norm_dedupe_text(text: str) -> str:
+        return "".join(draft_source_tokens(str(text or "").strip().lower()))
+
+    def _is_duplicate_late_final(self, text: str, raw: Dict[str, Any]) -> bool:
+        if self._current_utterance_id is not None:
+            return False
+        now = time.monotonic()
+        tid = str(raw.get("task_id") or "")
+        norm = self._norm_dedupe_text(text)
+        if not norm:
+            return False
+        for ts, f_tid, f_norm in reversed(self._fallback_finalized):
+            if now - ts > 8.0:
+                break
+            if f_tid and tid and f_tid != tid:
+                continue
+            if norm == f_norm or norm.startswith(f_norm) or f_norm.startswith(norm):
+                return True
+        return False
 
     async def _partial_flush_watchdog(
         self,
@@ -951,6 +1017,7 @@ class SpeakSession:
         generation: int,
         delay: float,
         trigger_asr_flush: bool,
+        start_epoch: int = 0,
     ) -> None:
         try:
             await asyncio.sleep(max(0.05, delay))
@@ -959,6 +1026,8 @@ class SpeakSession:
         if not self._active(generation) or self._current_utterance_id != uid:
             return
         if self._final_lock.locked() or self._finalizing_uid == uid:
+            return
+        if trigger_asr_flush and self._speech_resumed_since(start_epoch):
             return
 
         if trigger_asr_flush and self._asr_client is not None and hasattr(self._asr_client, "flush_utterance"):
@@ -988,6 +1057,8 @@ class SpeakSession:
             or self._finalizing_uid == uid
         ):
             return
+        if trigger_asr_flush and self._speech_resumed_since(start_epoch):
+            return
         latest = self._latest_source.strip()
         if not latest:
             if self._state == "speaking":
@@ -995,12 +1066,16 @@ class SpeakSession:
                 await self._broadcast(self.get_status_payload())
             return
         logger.info("[Speak] Finalizing stale partial utterance after silence (uid=%s)", uid)
+        fallback_tid = self._latest_source_task_id
+        norm_latest = self._norm_dedupe_text(latest)
+        if norm_latest:
+            self._fallback_finalized.append((time.monotonic(), fallback_tid, norm_latest))
         if self._partial_flush_task is asyncio.current_task():
             self._partial_flush_task = None
         await self._process_asr_result(
             latest,
             True,
-            {"language": self._latest_source_lang},
+            {"language": self._latest_source_lang, "task_id": fallback_tid, "_fallback_final": True},
             generation,
         )
 
@@ -1028,6 +1103,7 @@ class SpeakSession:
         self._pending_segment = None
         self._latest_source = ""
         self._latest_source_lang = ""
+        self._latest_source_task_id = ""
         self._current_utterance_id = None
         self._drafts.clear()
 
@@ -1062,6 +1138,13 @@ class SpeakSession:
             return
 
         # Invalidate even a running preview *before* waiting for this final.
+        if (
+            self.config.asr_provider == "qwen"
+            and not raw.get("_fallback_final")
+            and self._is_duplicate_late_final(text, raw)
+        ):
+            logger.debug("[Speak] Ignoring duplicate late Qwen final after fallback")
+            return
         self._cancel_partial_flush()
         self._preview_revision += 1
         self._finalizing_uid = self._current_utterance_id
@@ -1105,10 +1188,16 @@ class SpeakSession:
         prev_latest = self._latest_source
         self._latest_source = source_text
         self._latest_source_lang = detected
-        if not is_final and (
-            source_text != prev_latest
-            or self._partial_flush_task is None
-            or self._partial_flush_task.done()
+        if raw.get("task_id"):
+            self._latest_source_task_id = str(raw.get("task_id"))
+        if (
+            self.config.asr_provider == "qwen"
+            and not is_final
+            and (
+                source_text != prev_latest
+                or self._partial_flush_task is None
+                or self._partial_flush_task.done()
+            )
         ):
             self._schedule_partial_flush(uid, generation)
         segment = source_text

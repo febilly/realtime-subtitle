@@ -631,3 +631,79 @@ def test_speak_session_mute_finalizes_visible_partial_instead_of_leaving_blue():
     asyncio.run(run_check())
 
 
+def test_qwen_resolve_endpoint_402_maps_to_billing_exhausted():
+    errors = []
+
+    def fail_402(_run_id):
+        raise RuntimeError('Relay connection request failed (402): {"detail":"Insufficient credits","relay_close_code":4001}')
+
+    client = QwenAudio3WsClient(
+        on_result=lambda t, f, r: None,
+        on_error=lambda code, msg: errors.append((code, msg)),
+        endpoint_resolver=fail_402,
+    )
+    asyncio.run(client._run_loop())
+    assert len(errors) == 1
+    assert errors[0][0] == "billing_exhausted"
+
+
+def test_speak_session_deduplicates_late_qwen_final_and_skips_watchdog_for_gemini():
+    emitted = []
+    typing_calls = []
+
+    class _DummyOsc:
+        def set_typing_sync(self, v):
+            typing_calls.append(bool(v))
+
+        def add_speak_lines_and_send(self, *args, **kwargs):
+            return True
+
+    async def broadcast(payload):
+        emitted.append(payload)
+
+    async def run_check():
+        # 1. Late Qwen final after local fallback must NOT duplicate utterance or OSC.
+        session = SpeakSession(broadcast, osc_mgr=_DummyOsc())
+        session.loop = asyncio.get_running_loop()
+        session._running = True
+        session.config.asr_provider = "qwen"
+        session.config.mode = "asr_only"
+        session._partial_flush_gate_delay_s = 0.05
+        session._partial_flush_idle_delay_s = 0.05
+        session._partial_flush_grace_s = 0.05
+
+        await session._process_asr_result("迟到的定稿测试", False, {"language": "zh", "task_id": "t-late"}, session._session_generation)
+        await asyncio.sleep(0.25)
+        finals_before = [p for p in emitted if p.get("type") == "speak_update" and p.get("is_final")]
+        assert len(finals_before) == 1
+
+        # Late upstream final arrives for the same task_id & text -> must be suppressed.
+        await session._process_asr_result("迟到的定稿测试", True, {"language": "zh", "task_id": "t-late"}, session._session_generation)
+        finals_after = [p for p in emitted if p.get("type") == "speak_update" and p.get("is_final")]
+        assert len(finals_after) == 1
+
+        # 2. Gemini provider must NOT schedule Qwen's partial flush watchdog.
+        gem_session = SpeakSession(broadcast, osc_mgr=_DummyOsc())
+        gem_session.loop = asyncio.get_running_loop()
+        gem_session._running = True
+        gem_session.config.asr_provider = "gemini"
+        gem_session.config.mode = "asr_only"
+        await gem_session._process_asr_result("Gemini partial", False, {"language": "en"}, gem_session._session_generation)
+        assert gem_session._partial_flush_task is None
+
+        # 3. Mute releases typing indicator and billing accumulates across reconnect session_ids.
+        session._on_speak_billing_state({"session_id": "sess-1", "stt_credits": 2.0, "llm_credits": 1.0})
+        session._on_speak_billing_state({"session_id": "sess-2", "stt_credits": 0.5, "llm_credits": 0.25})
+        assert session._session_stt_credits == pytest.approx(2.5)
+        assert session._session_llm_credits == pytest.approx(1.25)
+        assert session._session_billed_credits == pytest.approx(3.75)
+
+        await session._process_asr_result("静音打字测试", False, {"language": "zh", "task_id": "t-mute"}, session._session_generation)
+        typing_calls.clear()
+        session._apply_vrchat_mute(True)
+        assert False in typing_calls
+
+    asyncio.run(run_check())
+
+
+
