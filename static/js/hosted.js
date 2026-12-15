@@ -140,27 +140,36 @@
             && subscriptions.some((pool) => subscriptionRemaining(pool) > 0);
     }
 
-    function isAccountExhausted(data) {
+    function hasActiveSubscriptionRecord(subscriptions, nowMs = Date.now()) {
+        return Array.isArray(subscriptions)
+            && subscriptions.some((pool) => pool && !isPoolExpired(pool, nowMs));
+    }
+
+    function isAccountExhausted(data, { nowMs = Date.now() } = {}) {
         if (!data) return false;
+        const hasSub = hasActiveSubscriptionRecord(data.subscriptions, nowMs);
         return !hasPositiveCredits(data.prepaid_balance)
-            && !hasUsableFreePool(data.free)
+            && (hasSub || !hasUsableFreePool(data.free))
             && !hasUsableSubscription(data.subscriptions);
     }
 
     /**
-     * Everything the account can still spend, across all three tiers. Unlimited
-     * pools return Infinity rather than a large number so callers comparing two
-     * totals cannot conclude that an unlimited account is running low.
+     * Everything the account can still spend. An active paid subscription
+     * replaces the free tier (never stacks). Unlimited pools return Infinity.
      */
-    function balanceTotalRemaining(data) {
+    function balanceTotalRemaining(data, { nowMs = Date.now() } = {}) {
         if (!data) return 0;
         let total = Math.max(0, Number(data.prepaid_balance || 0));
-        const pools = data.free && Array.isArray(data.free.pools) ? data.free.pools : [];
-        for (const pool of pools) {
-            if (pool.unlimited) return Infinity;
-            total += Math.max(0, Number(pool.remaining || 0));
+        const hasSub = hasActiveSubscriptionRecord(data.subscriptions, nowMs);
+        if (!hasSub) {
+            const pools = data.free && Array.isArray(data.free.pools) ? data.free.pools : [];
+            for (const pool of pools) {
+                if (pool.unlimited) return Infinity;
+                total += Math.max(0, Number(pool.remaining || 0));
+            }
         }
         for (const pool of subscriptionPools(data)) {
+            if (isPoolExpired(pool, nowMs)) continue;
             const remaining = subscriptionRemaining(pool);
             if (!Number.isFinite(remaining)) return Infinity;
             total += remaining;
@@ -275,7 +284,8 @@
         }
 
         let remaining = Math.max(0, Number(estimatedCost) || 0);
-        if (data.free && Array.isArray(data.free.pools)) {
+        const hasSub = hasActiveSubscriptionRecord(data.subscriptions, nowMs);
+        if (!hasSub && data.free && Array.isArray(data.free.pools)) {
             const pools = data.free.pools.map((pool) => Object.assign({}, pool));
             for (const pool of pools) {
                 if (remaining <= 0) break;

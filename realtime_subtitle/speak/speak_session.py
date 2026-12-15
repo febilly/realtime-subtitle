@@ -157,6 +157,10 @@ class SpeakSession:
         self._endpoint_resolver = endpoint_resolver
         self._gemini_key_resolver = gemini_key_resolver
         self._gemini_transport = None
+        self._qwen_transport = None
+        self._session_stt_credits = 0.0
+        self._session_llm_credits = 0.0
+        self._session_billed_credits = 0.0
         self._remote_bundled = False
         self._remote_order = float("-inf")
         self._translator_factory = translator_factory
@@ -234,6 +238,9 @@ class SpeakSession:
             "error_code": self._error_code,
             "error": self._error_message,
             "relay_session_id": getattr(self._asr_client, "relay_session_id", None),
+            "session_stt_credits": round(float(self._session_stt_credits), 4),
+            "session_llm_credits": round(float(self._session_llm_credits), 4),
+            "session_cost_credits": round(float(self._session_billed_credits), 4),
         }
 
     def get_full_state(self) -> Dict[str, Any]:
@@ -282,8 +289,10 @@ class SpeakSession:
                 self._apply_vrchat_mute(self.config.follow_vrchat_mute and self._osc_manager.get_last_mute_value() is True)
 
             if self._audio_sink is not None:
+                from realtime_subtitle.core import config as core_config
                 self._audio_sink.update_vad(
-                    enabled=self.config.vad_enabled and self.config.asr_provider == "qwen",
+                    enabled=(bool(core_config.RELAY_MODE) or self.config.vad_enabled)
+                    and self.config.asr_provider == "qwen",
                     threshold=self.config.vad_threshold,
                     tail_protection_ms=self.config.tail_protection_ms,
                 )
@@ -357,14 +366,21 @@ class SpeakSession:
             self._translator = LocalSpeakTranslator()
             self._secondary_translator = LocalSpeakTranslator()
         else:
-            self._translator = DeepSeekStreamingTranslator()
-            self._secondary_translator = DeepSeekStreamingTranslator()
+            from realtime_subtitle.core import config
+            from realtime_subtitle.hosted.hosted_llm import HostedLlmTransport
+
+            self._qwen_transport = HostedLlmTransport() if config.RELAY_MODE else None
+            self._translator = DeepSeekStreamingTranslator(hosted_transport=self._qwen_transport)
+            self._secondary_translator = DeepSeekStreamingTranslator(hosted_transport=self._qwen_transport)
         self._translator_backend = wanted
 
     async def _close_translators_locked(self) -> None:
         if self._gemini_transport is not None:
             self._gemini_transport.reset()
             self._gemini_transport = None
+        if self._qwen_transport is not None:
+            self._qwen_transport.reset()
+            self._qwen_transport = None
         for attr in ("_translator", "_secondary_translator"):
             tr = getattr(self, attr, None)
             setattr(self, attr, None)
@@ -384,6 +400,9 @@ class SpeakSession:
         self._session_generation += 1
         self._error_code = ""
         self._error_message = ""
+        self._session_stt_credits = 0.0
+        self._session_llm_credits = 0.0
+        self._session_billed_credits = 0.0
         self._reset_utterance()
         self._remote_order = float("-inf")
         self._remote_bundled = False
@@ -401,6 +420,7 @@ class SpeakSession:
                     on_result=self._handle_asr_result,
                     on_error=self._on_qwen_asr_error,
                     on_state=self._on_asr_state_change,
+                    on_billing_state=self._on_speak_billing_state,
                     transport=self._gemini_transport,
                 )
                 if self._gemini_transport:
@@ -470,21 +490,31 @@ class SpeakSession:
                     on_result=self._on_qwen_asr_result,
                     on_error=self._on_qwen_asr_error,
                     on_state_change=self._on_asr_state_change,
+                    on_billing_state=self._on_speak_billing_state,
                     endpoint_resolver=self._endpoint_resolver,
+                    transport=self._qwen_transport,
                     source_language=self.config.source_language or "auto",
                     max_sentence_silence_ms=int(round(self.config.vad_silence_duration * 1000)),
                     hot_words=parse_hotwords_entries(self.config.hotwords),
                     context_provider=self._get_asr_context_snapshot,
                     use_international=self.config.use_international_endpoint,
+                    use_opus=True,
                 )
+                if self._qwen_transport is not None:
+                    self._qwen_transport.configure(self.loop, asr.send_text)
                 asr.start(self.loop)
                 self._asr_client = asr
 
+            from realtime_subtitle.core import config as core_config
+            effective_vad_enabled = (
+                (bool(core_config.RELAY_MODE) or self.config.vad_enabled)
+                and self.config.asr_provider == "qwen"
+            )
             sink = _MicMeterAndGateSink(
                 self._asr_client.send,
                 on_level=self._on_mic_level,
                 final_silence_s=self.config.vad_silence_duration,
-                vad_gate_enabled=self.config.vad_enabled and self.config.asr_provider == "qwen",
+                vad_gate_enabled=effective_vad_enabled,
                 vad_threshold=self.config.vad_threshold,
                 tail_protection_ms=self.config.tail_protection_ms,
             )
@@ -620,6 +650,37 @@ class SpeakSession:
     def _on_qwen_asr_result(self, text: str, is_final: bool, raw: Dict[str, Any]) -> None:
         self._handle_asr_result(text, is_final, raw)
 
+    def _on_speak_billing_state(self, frame: Dict[str, Any]) -> None:
+        if not isinstance(frame, dict):
+            return
+        usage = frame.get("usage") if isinstance(frame.get("usage"), dict) else {}
+        stt_credits = float(usage.get("billed_credits") or frame.get("billed_credits") or 0.0)
+        llm_prepaid = float(frame.get("llm_prepaid_credits") or frame.get("llmPrepaidCredits") or 0.0)
+        llm_sub = 0.0
+        raw_llm_sub = frame.get("llm_subscription_credits") or frame.get("llmSubscriptionCredits")
+        if isinstance(raw_llm_sub, dict):
+            for periods in raw_llm_sub.values():
+                if isinstance(periods, dict):
+                    for amount in periods.values():
+                        try:
+                            llm_sub += float(amount or 0.0)
+                        except (TypeError, ValueError):
+                            pass
+        llm_credits = max(0.0, llm_prepaid + llm_sub)
+        stt_credits = max(0.0, stt_credits)
+        self._session_stt_credits = stt_credits
+        self._session_llm_credits = llm_credits
+        self._session_billed_credits = stt_credits + llm_credits
+        self._broadcast_async({
+            "type": "speak_billing_state",
+            "side": "speak",
+            "provider": self.config.asr_provider,
+            "stt_credits": round(stt_credits, 4),
+            "llm_credits": round(llm_credits, 4),
+            "total_credits": round(self._session_billed_credits, 4),
+            "final": bool(frame.get("final")),
+        })
+
     def _on_qwen_asr_error(self, code: str, message: str) -> None:
         self._error_code = code
         self._error_message = message
@@ -627,11 +688,19 @@ class SpeakSession:
         self._broadcast_async({
             "type": "speak_error",
             "side": "speak",
+            "provider": self.config.asr_provider,
             "code": code,
             "message": message,
         })
+        if code == "billing_exhausted":
+            self._broadcast_async({
+                "type": "speak_billing_exhausted",
+                "side": "speak",
+                "provider": self.config.asr_provider,
+                "message": message,
+            })
         self._broadcast_async(self.get_status_payload())
-        if code in ("missing_api_key", "auth_or_balance") and self.loop and not self.loop.is_closed():
+        if code in ("missing_api_key", "auth_or_balance", "billing_exhausted") and self.loop and not self.loop.is_closed():
             asyncio.run_coroutine_threadsafe(self.stop(), self.loop)
 
     def _on_local_asr_result(self, text: str, is_final: bool, raw: Optional[dict]) -> None:

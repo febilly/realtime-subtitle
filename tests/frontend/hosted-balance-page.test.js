@@ -1,7 +1,7 @@
 const { createPageHarness } = require('./helpers/page-harness');
 
 describe('full-page hosted balance wiring', () => {
-    it('folds to the session line, keeps updating it, and expands after quota termination', async () => {
+    it('renders single-line 2-item balance bar with hidden session item and rich hover tooltip', async () => {
         const page = await createPageHarness({
             uiConfig: {
                 relay_available: true,
@@ -15,60 +15,33 @@ describe('full-page hosted balance wiring', () => {
                 }),
             },
             balancePayload: {
-                prepaid_balance: 100,
-                price_per_second: 0.01,
-                free: { pools: [{ period: 'weekly', remaining: 5, max_credits: 10 }] },
-                subscriptions: [{ period: 'daily', remaining_credits: 3, quota_credits: 10 }],
+                prepaid_balance: 8240.85,
+                price_per_second: 0.25,
+                free: { pools: [{ period: 'daily', remaining: 450, max_credits: 450 }] },
+                subscriptions: [{
+                    period: 'daily',
+                    plan_name: 'Gemini Medium Plan',
+                    remaining_credits: 6975,
+                    quota_credits: 7200,
+                    expires_at: '2027-01-15T00:00:00Z',
+                }],
             },
         });
         try {
             const bar = page.document.getElementById('balanceBar');
-            const toggle = page.document.getElementById('balanceToggle');
             expect(bar.hidden).toBe(false);
-            expect(bar.classList.contains('is-collapsed')).toBe(false);
-            expect(toggle.getAttribute('aria-expanded')).toBe('true');
-            expect(toggle.hidden).toBe(true);
-
             const items = [...bar.querySelectorAll('.balance-item')].filter((item) => !item.hidden);
-            expect(items).toHaveLength(4);
-            const setRowTops = (tops) => items.forEach((item, index) => {
-                item.getBoundingClientRect = () => ({ top: tops[index], width: 80, height: 16 });
-            });
-            setRowTops([0, 0, 20, 20]);
-            page.window.dispatchEvent(new page.window.Event('resize'));
-            expect(toggle.hidden).toBe(true);
-
-            setRowTops([0, 20, 40, 40]);
-            page.window.dispatchEvent(new page.window.Event('resize'));
-            expect(toggle.hidden).toBe(false);
-            expect(bar.classList.contains('has-toggle')).toBe(true);
-
-            setRowTops([0, 0, 20, 20]);
-            page.window.dispatchEvent(new page.window.Event('resize'));
-            expect(toggle.hidden).toBe(false);
-
-            toggle.click();
-            expect(toggle.getAttribute('aria-expanded')).toBe('false');
-            expect(page.document.getElementById('sessionItem').textContent).toContain('This session');
-            for (const item of bar.children) {
-                if (item.id === 'sessionItem' || item.id === 'balanceToggle') continue;
-                expect(item.hidden, item.id).toBe(true);
-            }
-            expect(page.document.getElementById('sessionItem').hidden).toBe(false);
+            expect(items).toHaveLength(2);
+            expect(page.document.getElementById('balanceValue').textContent).toBe('8,240');
+            expect(page.document.querySelector('#subscriptionPools .balance-value').textContent).toBe('7h 45m');
+            expect(page.document.querySelectorAll('#freePools .balance-item')).toHaveLength(0);
+            expect(page.document.getElementById('sessionItem').hidden).toBe(true);
 
             await page.emitFrame({ type: 'llm_cost', credits: 1.25 });
-            expect(page.document.getElementById('sessionValue').textContent).toContain('LLM 1.25');
-            expect(bar.classList.contains('is-collapsed')).toBe(true);
-
-            await page.emitFrame({
-                type: 'session_disconnected', code: 'billing_exhausted', relay_terminal: true,
-            });
-            expect(bar.classList.contains('is-collapsed')).toBe(false);
-            expect(toggle.getAttribute('aria-expanded')).toBe('true');
-
-            toggle.click();
-            toggle.click();
-            expect(bar.classList.contains('is-collapsed')).toBe(false);
+            await page.emitFrame({ type: 'speak_billing_state', stt_credits: 2.5, llm_credits: 0.5, total_credits: 3.0 });
+            expect(bar.title).toContain('1.25');
+            expect(bar.title).toContain('3.00');
+            expect(bar.title).toContain('Gemini Medium Plan');
         } finally {
             page.close();
         }
@@ -109,7 +82,7 @@ describe('full-page hosted balance wiring', () => {
 
             await page.emitFrame({ type: 'session_connected' });
             await page.emitFrame({ type: 'llm_cost', credits: 1.25 });
-            expect(page.document.getElementById('balanceValue').textContent).toBe('98.75');
+            expect(page.document.getElementById('balanceValue').textContent).toBe('98');
             expect(page.document.getElementById('sessionValue').textContent).toContain('LLM 1.25');
 
             await page.emitFrame({ type: 'recognition_paused', paused: true });
@@ -172,15 +145,14 @@ describe('full-page hosted balance wiring', () => {
                 prepaid_credits: 1.5,
                 subscription_credits: 2.5,
             });
-            expect(page.document.getElementById('balanceValue').textContent).toBe('95.5');
-            expect(page.document.getElementById('llmSubscriptionPools').textContent).toContain('7.5 / 10');
+            expect(page.document.getElementById('balanceValue').textContent).toBe('95');
 
             await page.emitFrame({
                 type: 'relay_stream_ended',
                 session_id: 'session_live_1',
             });
-            // Still holds 95.5 until D1 confirms settlement
-            expect(page.document.getElementById('balanceValue').textContent).toBe('95.5');
+            // Still holds 95 (floored from 95.5) until D1 confirms settlement
+            expect(page.document.getElementById('balanceValue').textContent).toBe('95');
         } finally {
             page.close();
         }

@@ -2170,7 +2170,7 @@ class WebServer:
             return web.json_response({"status": "error", "message": "Not signed in"}, status=401)
 
         provider = request.query.get("provider", config.TRANSLATION_PROVIDER)
-        if provider not in ("soniox", "gemini", "local"):
+        if provider not in ("soniox", "gemini", "qwen", "local"):
             provider = config.TRANSLATION_PROVIDER
         model = self._active_relay_model(provider)
 
@@ -2180,36 +2180,40 @@ class WebServer:
         if s_sum != 200:
             return web.json_response(summary, status=s_sum)
 
+        def _extract_provider_slice(target_provider: str, target_model: str | None):
+            slice_prepaid = None
+            slice_subs = []
+            slice_pps = 0.0 if target_provider == "local" else 1.0
+            slice_free = None
+            found = False
+            for api in summary.get("apis", []):
+                if api.get("name") == target_provider or api.get("provider") == target_provider:
+                    found = True
+                    if api.get("prepaid_balance") is not None:
+                        slice_prepaid = api.get("prepaid_balance")
+                    listed = {
+                        m.get("model_name") for m in (api.get("models") or [])
+                        if isinstance(m, dict) and m.get("model_name")
+                    }
+                    shared = listed if target_model in listed else {target_model}
+                    slice_subs = [
+                        pool for pool in (api.get("subscriptions") or [])
+                        if not pool.get("model_name") or pool.get("model_name") in shared
+                    ]
+                    entry = self._billing_model_entry(api.get("models"), target_model)
+                    if entry is not None:
+                        slice_pps = entry.get("price_per_second", 1.0)
+                        slice_free = entry.get("free")
+                    break
+            return found, slice_prepaid, slice_subs, float(slice_pps), slice_free
+
         prepaid = summary.get("prepaid_balance")
-        subscriptions = []
-        # Local recognition never bills per second, even against a server that
-        # does not list the local provider.
-        price_per_second = 0.0 if provider == "local" else 1.0
-        free = None
-        for api in summary.get("apis", []):
-            if api.get("name") == provider or api.get("provider") == provider:
-                if api.get("prepaid_balance") is not None:
-                    prepaid = api.get("prepaid_balance")
-                # One subscription can fund several models; quota attached to a
-                # model this session will not use must neither be displayed nor
-                # counted towards whether the session can afford to start.
-                # Models the server lists under one API share its billing, so
-                # a pool labelled with any of them also funds the active model
-                # (e.g. a plan bought for stt-rt-v5 pays for stt-rt-v6).
-                listed = {
-                    m.get("model_name") for m in (api.get("models") or [])
-                    if isinstance(m, dict) and m.get("model_name")
-                }
-                shared = listed if model in listed else {model}
-                subscriptions = [
-                    pool for pool in (api.get("subscriptions") or [])
-                    if not pool.get("model_name") or pool.get("model_name") in shared
-                ]
-                entry = self._billing_model_entry(api.get("models"), model)
-                if entry is not None:
-                    price_per_second = entry.get("price_per_second", 1.0)
-                    free = entry.get("free")  # None unless the model offers free quota
-                break
+        _found, api_prepaid, subscriptions, price_per_second, free = _extract_provider_slice(provider, model)
+        if api_prepaid is not None:
+            prepaid = api_prepaid
+
+        gemini_model = self._active_relay_model("gemini")
+        gemini_found, _gp, gemini_subs, gemini_pps, gemini_free = _extract_provider_slice("gemini", gemini_model)
 
         payload = {
             "provider": provider,
@@ -2222,6 +2226,14 @@ class WebServer:
             "first_redeem_bonus_credits": summary.get("first_redeem_bonus_credits") or 0,
             "first_redeem_bonus_eligible": bool(summary.get("first_redeem_bonus_eligible")),
         }
+        if gemini_found:
+            payload["gemini_summary"] = {
+                "provider": "gemini",
+                "model": gemini_model,
+                "subscriptions": gemini_subs,
+                "free": gemini_free,
+                "price_per_second": float(gemini_pps),
+            }
         if isinstance(summary.get("unsettled_session_ids"), list):
             payload["unsettled_session_ids"] = summary["unsettled_session_ids"]
         if summary.get("active_sessions") is not None:
@@ -2347,6 +2359,26 @@ class WebServer:
         from urllib.parse import quote
         status, data = await self._server_request(
             "GET", f"/me/tickets/{quote(ticket_id, safe='')}", token=token
+        )
+        return web.json_response(data, status=status)
+
+    async def account_redeem_preview_handler(self, request):
+        if not self._is_loopback_request(request):
+            return web.json_response({"status": "error", "message": "localhost only"}, status=403)
+        if not config.RELAY_AVAILABLE:
+            return web.json_response({"status": "error", "message": "Subtitle server not configured"}, status=503)
+        token = self._relay_token()
+        if not token:
+            return web.json_response({"status": "error", "message": "Not signed in"}, status=401)
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = {}
+        code = str((payload or {}).get("code") or "").strip()
+        if not code:
+            return web.json_response({"status": "error", "message": "Missing code"}, status=400)
+        status, data = await self._server_request(
+            "POST", "/redeem/preview", json_body={"code": code}, token=token
         )
         return web.json_response(data, status=status)
 
@@ -5287,6 +5319,7 @@ class WebServer:
         app.router.add_get('/account/tickets', self.account_tickets_handler)
         app.router.add_get('/account/tickets/unread-summary', self.account_ticket_unread_summary_handler)
         app.router.add_get('/account/tickets/{ticket_id}', self.account_ticket_detail_handler)
+        app.router.add_post('/account/redeem/preview', self.account_redeem_preview_handler)
         app.router.add_post('/account/redeem', self.account_redeem_handler)
         app.router.add_post('/account/logout', self.account_logout_handler)
         app.router.add_post('/restart', self.restart_handler)

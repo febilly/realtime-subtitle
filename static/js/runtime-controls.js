@@ -108,9 +108,13 @@
             const currentName = t(currentKey);
             const current = state();
             if (current.vrchatPackEnabled) {
-                audioSourceButton.title = current.listenEnabled === false
-                    ? t('listen_button_off')
-                    : t('listen_button_tooltip', { current: currentName });
+                if (current.listenEnabled === false) {
+                    audioSourceButton.title = t('listen_button_off');
+                } else if (current.isPaused) {
+                    audioSourceButton.title = t('listen_button_paused');
+                } else {
+                    audioSourceButton.title = t('listen_button_tooltip', { current: currentName });
+                }
             } else {
                 audioSourceButton.title = t('audio_capture_tooltip', { current: currentName });
             }

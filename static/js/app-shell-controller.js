@@ -33,6 +33,7 @@
             if (elements.pauseButton) call('updatePauseButtonUi');
             if (elements.overlayButton) call('updateOverlayButton');
             if (elements.vrOverlayButton) call('updateVrOverlayButton');
+            if (elements.quickSettingsButton) elements.quickSettingsButton.title = t('quick_settings_title');
             if (elements.settingsButton) elements.settingsButton.title = t('settings');
 
             if (elements.subtitleContainer) {
@@ -50,6 +51,7 @@
                 elements.audioSourceButton,
                 elements.oscTranslationButton,
                 elements.translationLangButton,
+                elements.quickSettingsButton,
                 elements.settingsButton,
                 elements.overlayButton,
             ]) {

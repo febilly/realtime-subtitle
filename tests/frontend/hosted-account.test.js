@@ -369,9 +369,12 @@ describe('HostedAccount actions', () => {
     });
 
     it('localizes redeem and invite API failures', async () => {
-        const fetch = vi.fn()
-            .mockResolvedValueOnce(response({ detail: 'bad gift' }, { ok: false, status: 400 }))
-            .mockResolvedValueOnce(response({ message: 'no invite' }, { ok: false, status: 403 }));
+        const fetch = vi.fn(async (url) => {
+            if (url === '/account/redeem/preview') return response({}, { ok: false, status: 404 });
+            if (url === '/account/redeem') return response({ detail: 'bad gift' }, { ok: false, status: 400 });
+            if (url === '/account/invite') return response({ message: 'no invite' }, { ok: false, status: 403 });
+            return response({});
+        });
         const page = setup({ fetch });
         page.document.getElementById('redeemInput').value = 'bad';
 

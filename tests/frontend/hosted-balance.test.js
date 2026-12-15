@@ -199,46 +199,61 @@ describe('HostedBalance polling and fetching', () => {
 });
 
 describe('HostedBalance rendering and metering', () => {
-    it('renders free pools, subscriptions, and exhausted action state', () => {
+    it('renders single-line subscription or free duration quota (paid replaces free) and exhausted action state', () => {
         const page = setup();
+        // When an active subscription exists, it replaces the free tier in the single-line bar.
         page.controller.renderBalance(balance({
             prepaid_balance: 0,
+            price_per_second: 0.25,
             free: {
                 pools: [
-                    { period: 'daily', remaining: 2, max_credits: 10 },
-                    { period: 'weekly', unlimited: true, max_credits: 0 },
+                    { period: 'daily', remaining: 450, max_credits: 450 },
                 ],
             },
             subscriptions: [
-                { period: 'daily', remaining_credits: 4, quota_credits: 20 },
-                { period: 'monthly', remaining_credits: 300, quota_credits: 600 },
+                { period: 'daily', remaining_credits: 7200, quota_credits: 7200 },
             ],
         }));
-        expect(page.document.querySelectorAll('#freePools .balance-item')).toHaveLength(2);
-        // One entry per period, not just the first pool.
-        expect(page.document.querySelectorAll('#subscriptionPools .balance-item')).toHaveLength(2);
+        expect(page.document.querySelectorAll('#freePools .balance-item')).toHaveLength(0);
+        expect(page.document.querySelectorAll('#subscriptionPools .balance-item')).toHaveLength(1);
+        expect(page.document.querySelector('#subscriptionPools .balance-value').textContent).toBe('8h');
         expect(page.document.getElementById('balanceActionItem').hidden).toBe(true);
 
+        // When unsubscribed, the free daily quota is rendered.
+        page.controller.renderBalance(balance({
+            prepaid_balance: 0,
+            price_per_second: 0.25,
+            free: {
+                pools: [{ period: 'daily', remaining: 450, max_credits: 450 }],
+            },
+            subscriptions: [],
+        }));
+        expect(page.document.querySelectorAll('#freePools .balance-item')).toHaveLength(1);
+        expect(page.document.querySelector('#freePools .balance-value').textContent).toBe('30m');
+        expect(page.document.querySelectorAll('#subscriptionPools .balance-item')).toHaveLength(0);
+
         page.controller.renderBalance(balance({ prepaid_balance: 0 }));
-        // Nothing is rendered for an account that has no subscription at all.
         expect(page.document.querySelectorAll('#subscriptionPools .balance-item')).toHaveLength(0);
         expect(page.document.getElementById('balanceActionItem').hidden).toBe(false);
         page.dom.window.close();
     });
 
-    it('renders shared LLM subscription pools separately from ASR quota', () => {
+    it('keeps LLM subscription pools out of the compact top bar while renderSubscriptionPools formats them for account panel', () => {
         const page = setup();
+        const llmPools = [
+            { period: 'daily', remaining: 7, max_credits: 10, plan_name: 'Monthly' },
+            { period: 'monthly', unlimited: true },
+        ];
         page.controller.renderBalance(balance({
-            llm_subscription: { pools: [
-                { period: 'daily', remaining: 7, max_credits: 10, plan_name: 'Monthly' },
-                { period: 'monthly', unlimited: true },
-            ] },
+            llm_subscription: { pools: llmPools },
         }));
-        const rows = page.document.querySelectorAll('#llmSubscriptionPools .balance-item');
+        expect(page.document.querySelectorAll('#llmSubscriptionPools .balance-item')).toHaveLength(0);
+        const accountBox = page.document.createElement('div');
+        page.controller.renderSubscriptionPools(accountBox, llmPools, { detailed: true, llm: true });
+        const rows = accountBox.querySelectorAll('.balance-item');
         expect(rows).toHaveLength(2);
         expect(rows[0].textContent).toContain('LLM');
         expect(rows[0].textContent).toContain('7/10');
-        expect(page.document.querySelectorAll('#subscriptionPools .balance-item')).toHaveLength(0);
         page.dom.window.close();
     });
 
@@ -281,7 +296,7 @@ describe('HostedBalance rendering and metering', () => {
         page.controller.init();
         await page.controller.fetchBalance({ force: true });
 
-        expect(button.textContent).toBe('get_more_credits');
+        expect(button.textContent).toBe('balance_topup_btn');
         button.dispatchEvent(new page.dom.window.Event('click'));
         expect(page.onPurchaseCredits).toHaveBeenCalledOnce();
         expect(page.onOpenSettings).not.toHaveBeenCalled();
@@ -666,25 +681,20 @@ describe('HostedBalance anti-flicker & server-synchronized accounting', () => {
         const page = setup({
             fetch: vi.fn().mockResolvedValue(response(balance({
                 prepaid_balance: 100,
-                price_per_second: 1,
-                free: { pools: [{ period: 'daily', remaining: 50, max_credits: 50 }] },
-                subscriptions: [{ period: 'monthly', remaining_credits: 100, quota_credits: 100 }],
-                llm_subscription: { pools: [{ period: 'daily', remaining: 20, max_credits: 20 }] },
+                price_per_second: 0.25,
+                subscriptions: [{ period: 'daily', remaining_credits: 900, quota_credits: 7200 }],
             }))),
         });
         await page.controller.fetchBalance({ force: true });
-        const freeNode = page.document.querySelector('#freePools .balance-item');
         const subNode = page.document.querySelector('#subscriptionPools .balance-item');
-        const llmNode = page.document.querySelector('#llmSubscriptionPools .balance-item');
+        expect(subNode.querySelector('.balance-value').textContent).toBe('1h');
 
         page.controller.sessionCostResume();
-        page.advance(5_000);
+        page.advance(120_000);
         page.controller.renderBalanceView();
 
-        expect(page.document.querySelector('#freePools .balance-item')).toBe(freeNode);
         expect(page.document.querySelector('#subscriptionPools .balance-item')).toBe(subNode);
-        expect(page.document.querySelector('#llmSubscriptionPools .balance-item')).toBe(llmNode);
-        expect(freeNode.querySelector('.balance-value').textContent).toContain('45/50');
+        expect(subNode.querySelector('.balance-value').textContent).toBe('58m');
         page.dom.window.close();
     });
 });

@@ -21,12 +21,13 @@ logger = logging.getLogger(__name__)
 
 
 class GeminiMicClient:
-    def __init__(self, *, target, key_resolver, on_result, on_error, on_state, transport=None):
+    def __init__(self, *, target, key_resolver, on_result, on_error, on_state, on_billing_state=None, transport=None):
         self.target = target
         self._key_resolver = key_resolver or gemini_client.get_api_key
         self._on_result = on_result
         self._on_error = on_error
         self._on_state = on_state
+        self._on_billing_state = on_billing_state
         self._transport = transport
         self._hosted = bool(config.RELAY_MODE)
         self._run_id = uuid.uuid4().hex
@@ -104,6 +105,13 @@ class GeminiMicClient:
     def _receive(self, frame):
         if self._transport and self._transport.handle_frame(frame):
             return
+        if isinstance(frame, dict) and frame.get("type") == "billing.state":
+            if callable(self._on_billing_state):
+                try:
+                    self._on_billing_state(frame)
+                except Exception:
+                    pass
+            return
         if frame.get("error"):
             raise RuntimeError("Gemini Live returned an error")
         content = frame.get("serverContent") or frame.get("server_content") or {}
@@ -157,6 +165,13 @@ class GeminiMicClient:
                         break
             except Exception as exc:
                 if not self._stop.is_set() and self._active.is_set():
+                    close_code = getattr(exc, "code", None)
+                    if close_code is None and hasattr(exc, "rcvd") and exc.rcvd is not None:
+                        close_code = getattr(exc.rcvd, "code", None)
+                    msg = str(exc) or type(exc).__name__
+                    if close_code == 4001 or getattr(exc, "status_code", None) == 402 or "4001" in msg or "exhausted" in msg.lower() or "insufficient" in msg.lower():
+                        self._on_error("billing_exhausted", msg)
+                        return
                     self._on_error("gemini_stream", f"Gemini Live: {type(exc).__name__}")
                     self._stop.wait(2)
             finally:

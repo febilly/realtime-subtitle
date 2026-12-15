@@ -121,7 +121,7 @@ describe('Shared audio input without VRChat', () => {
             p.choose('mix');
             p.document.querySelector('#listenProviderSeg [data-val="gemini"]').click();
             await p.confirm();
-            expect(p.writes()).toEqual(['/audio-source', '/setup']);
+            expect(p.writes()).toEqual(['/audio-source', '/setup', '/translation-mode']);
             expect(p.fetchCalls.filter(([url]) => url === '/listen/enabled')).toHaveLength(0);
         } finally { p.close(); }
     });

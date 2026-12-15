@@ -144,6 +144,12 @@
                 </svg>
             </button>
 
+            <button class="control-button" id="quickSettingsButton" type="button" title="Quick settings" aria-expanded="false">
+                <svg class="control-icon" aria-hidden="true">
+                    <use href="icons/lucide-sprite.svg#sliders-horizontal"></use>
+                </svg>
+            </button>
+
             <button class="control-button" id="settingsButton" type="button" title="Settings">
                 <svg class="control-icon" aria-hidden="true">
                     <use href="icons/lucide-sprite.svg#settings"></use>
@@ -165,6 +171,32 @@
             <button class="secondary-button" id="confirmCancelButton" type="button"></button>
             <button class="secondary-button" id="confirmAltButton" type="button" hidden></button>
             <button class="danger-button" id="confirmOkButton" type="button"></button>
+        </div>
+    </div>
+
+    <!-- 5.x -> 6.0.0 first-launch migration card -->
+    <div class="confirm-overlay" id="v6MigrationOverlay" hidden></div>
+    <div class="confirm-dialog v6-migration-dialog" id="v6MigrationDialog" role="dialog" aria-modal="true" aria-labelledby="v6MigrationTitle" hidden>
+        <h1 class="v6-migration-title" id="v6MigrationTitle">Welcome to 6.0.0</h1>
+        <p class="field-hint v6-migration-intro" id="v6MigrationIntro"></p>
+        <div class="v6-migration-list">
+            <div class="v6-migration-row">
+                <span class="v6-migration-tier v6-migration-tier--premium" id="v6MigrationTierPremium">Premium</span>
+                <span class="v6-migration-desc" id="v6MigrationDescPremium"></span>
+            </div>
+            <div class="v6-migration-row">
+                <span class="v6-migration-tier v6-migration-tier--standard" id="v6MigrationTierStandard">Standard</span>
+                <span class="v6-migration-desc" id="v6MigrationDescStandard"></span>
+            </div>
+            <div class="v6-migration-row">
+                <span class="v6-migration-tier v6-migration-tier--local" id="v6MigrationTierLocal">Local</span>
+                <span class="v6-migration-desc" id="v6MigrationDescLocal"></span>
+            </div>
+        </div>
+        <p class="v6-migration-mapped" id="v6MigrationMapped"></p>
+        <div class="confirm-actions">
+            <button class="secondary-button" id="v6MigrationSettingsBtn" type="button">Settings</button>
+            <button class="primary-button" id="v6MigrationOkBtn" type="button">Got it</button>
         </div>
     </div>
 
@@ -386,6 +418,8 @@
     <script src="js/speak-ui.js"></script>
     <script src="js/recognition-controls.js"></script>
     <script src="js/settings-policy.js"></script>
+    <script src="js/tier-policy.js"></script>
+    <script src="js/quick-settings-ui.js"></script>
     <script src="js/confirm-dialog.js"></script>
     <script src="js/local-model-dialog.js"></script>
     <script src="js/settings-setup.js"></script>

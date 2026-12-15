@@ -54,6 +54,8 @@
         const isLocked = typeof options.isLocked === 'function' ? options.isLocked : () => false;
         const onOpenMoreSettings = typeof options.onOpenMoreSettings === 'function' ? options.onOpenMoreSettings : null;
         const onSpeakUpdate = typeof options.onSpeakUpdate === 'function' ? options.onSpeakUpdate : null;
+        const onSpeakBillingState = typeof options.onSpeakBillingState === 'function' ? options.onSpeakBillingState : null;
+        const onSpeakBillingExhausted = typeof options.onSpeakBillingExhausted === 'function' ? options.onSpeakBillingExhausted : null;
         const onStateChanged = typeof options.onStateChanged === 'function' ? options.onStateChanged : () => {};
         const onToast = typeof options.onToast === 'function' ? options.onToast : () => {};
 
@@ -194,6 +196,7 @@
             const isPaused = !!status.paused || state === 'paused';
             const isMuted = !!status.muted_by_vrchat || state === 'muted';
             button.classList.toggle('speak-active', enabled && state !== 'error');
+            button.classList.toggle('speak-paused', enabled && isPaused && state !== 'error');
             button.classList.toggle('speak-speaking', enabled && state === 'speaking' && !isPaused);
             button.classList.toggle('speak-muted', enabled && isMuted && !isPaused);
             button.classList.toggle('speak-error', state === 'error' && !!status.error);
@@ -547,6 +550,14 @@
             if (frame.type === 'speak_update') {
                 if (onSpeakUpdate) onSpeakUpdate(frame);
                 renderSpeakBar();
+                return true;
+            }
+            if (frame.type === 'speak_billing_state') {
+                if (onSpeakBillingState) onSpeakBillingState(frame);
+                return true;
+            }
+            if (frame.type === 'speak_billing_exhausted') {
+                if (onSpeakBillingExhausted) onSpeakBillingExhausted(frame);
                 return true;
             }
             if (frame.type === 'speak_error') {

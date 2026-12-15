@@ -38,6 +38,7 @@
                     <span class="nav-item-text">
                         <span class="nav-item-label" id="navListenLabel">Translate others</span>
                     </span>
+                    <span class="nav-tier-badge" id="navListenTierBadge"></span>
                     <span class="nav-status-dot" id="navListenDot"></span>
                 </button>
                 <button class="nav-item" type="button" role="tab" data-section="speak" id="navSpeak" aria-selected="false" hidden>
@@ -45,6 +46,7 @@
                     <span class="nav-item-text">
                         <span class="nav-item-label" id="navSpeakLabel">Translate my voice</span>
                     </span>
+                    <span class="nav-tier-badge" id="navSpeakTierBadge"></span>
                     <span class="nav-status-dot" id="navSpeakDot"></span>
                 </button>
                 <button class="nav-item" type="button" role="tab" data-section="output" id="navOutput" aria-selected="false">
@@ -156,53 +158,71 @@
 
                 <!-- 3-Column Visual Engine Selector -->
                 <div class="card">
-                    <div class="card-title" id="listenEngineCardTitle">Recognition engine</div>
+                    <div class="card-header-bar">
+                        <div class="card-title" id="listenEngineCardTitle">Recognition engine</div>
+                        <button class="customize-toggle-btn" type="button" id="listenCustomizeBtn" aria-expanded="false">
+                            <span id="listenCustomizeBtnLabel">Customize</span>
+                            <span class="customized-dot" id="listenCustomizedDot" hidden></span>
+                        </button>
+                    </div>
                     <div class="choice-grid choice-grid-3" id="listenProviderSeg">
                         <button class="choice-card seg-btn" type="button" data-val="soniox" id="listenProviderSonioxBtn">
                             <div class="choice-card-top">
-                                <span class="choice-card-title">Soniox</span>
+                                <span class="choice-card-title-wrap">
+                                    <span class="choice-card-title" id="listenProviderSonioxTitle">Premium</span>
+                                    <span class="tier-billing-tag tier-billing-tag--payg" id="listenTierTagPremium">Pay-as-you-go</span>
+                                </span>
                                 <span class="choice-check" aria-hidden="true"></span>
                             </div>
-                            <div class="choice-card-desc" id="listenSonioxDesc">Low latency and two-way translation, ideal for groups</div>
+                            <div class="choice-card-desc" id="listenSonioxDesc">Soniox · Low latency with hybrid translation</div>
                         </button>
                         <button class="choice-card seg-btn" type="button" data-val="gemini" id="listenProviderGeminiBtn">
                             <div class="choice-card-top">
-                                <span class="choice-card-title">Gemini</span>
+                                <span class="choice-card-title-wrap">
+                                    <span class="choice-card-title" id="listenProviderGeminiTitle">Standard</span>
+                                    <span class="tier-billing-tag tier-billing-tag--sub" id="listenTierTagStandard">Subscription</span>
+                                </span>
                                 <span class="choice-check" aria-hidden="true"></span>
                             </div>
-                            <div class="choice-card-desc" id="listenGeminiDesc">Natural, easy-to-read translations</div>
+                            <div class="choice-card-desc" id="listenGeminiDesc">Gemini · Natural translations covered by plan</div>
                         </button>
                         <button class="choice-card seg-btn" type="button" data-val="local" id="listenProviderLocalBtn">
                             <div class="choice-card-top">
-                                <span class="choice-card-title" id="listenProviderLocalTitle">Self-hosted</span>
+                                <span class="choice-card-title-wrap">
+                                    <span class="choice-card-title" id="listenProviderLocalTitle">Local</span>
+                                    <span class="tier-billing-tag tier-billing-tag--free" id="listenTierTagLocal">Free</span>
+                                </span>
                                 <span class="choice-check" aria-hidden="true"></span>
                             </div>
-                            <div class="choice-card-desc" id="listenLocalDesc">Qwen3-ASR + Hy-MT on this PC or a remote server</div>
+                            <div class="choice-card-desc" id="listenLocalDesc">Qwen3-ASR + Hy-MT on this PC or remote server</div>
                         </button>
                     </div>
 
                     <div class="engine-subfields" id="listenCloudSubfields" hidden>
-                        <div class="compact-field" id="listenModelRow" hidden>
-                            <label class="compact-label" id="listenModelSelectLabel" for="listenModelSelect">Model version</label>
-                            <select class="select-input" id="listenModelSelect"></select>
+                        <div class="compact-2col">
+                            <div class="compact-field" id="listenTranslationModeRow">
+                                <span class="compact-label" id="listenTranslationModeLabel">Translation mode</span>
+                                <div class="lang-picker-host lang-picker-full" id="listenTranslationModeHost"></div>
+                            </div>
+                            <div class="compact-field" id="listenModelRow" hidden>
+                                <label class="compact-label" id="listenModelSelectLabel" for="listenModelSelect">Model version</label>
+                                <select class="select-input" id="listenModelSelect"></select>
+                            </div>
+                        </div>
+                        <div class="customize-footer-row" id="listenCustomizeFooter" hidden>
+                            <button class="btn btn-secondary btn-xs" type="button" id="listenResetCustomizeBtn">Reset to default</button>
                         </div>
                     </div>
 
                     <div class="status-pill-row" id="listenLocalStatusBanner" hidden></div>
                 </div>
 
-                <!-- Languages & Translation (2-column compact grid) -->
+                <!-- Languages & Translation -->
                 <div class="card">
                     <div class="card-title" id="listenLangCardTitle">Languages &amp; translation</div>
-                    <div class="compact-2col">
-                        <div class="compact-field">
-                            <span class="compact-label" id="listenTargetLangLabel">Target language</span>
-                            <div class="lang-picker-host lang-picker-full" id="listenTargetLangHost"></div>
-                        </div>
-                        <div class="compact-field">
-                            <span class="compact-label" id="listenTranslationModeLabel">Translation mode</span>
-                            <div class="lang-picker-host lang-picker-full" id="listenTranslationModeHost"></div>
-                        </div>
+                    <div class="compact-field">
+                        <span class="compact-label" id="listenTargetLangLabel">Target language</span>
+                        <div class="lang-picker-host lang-picker-full" id="listenTargetLangHost"></div>
                     </div>
                 </div>
 
@@ -303,24 +323,33 @@
                     <div class="choice-grid choice-grid-3" id="speakAsrProviderSeg">
                         <button class="choice-card seg-btn active" type="button" data-val="qwen" id="speakAsrQwenBtn">
                             <div class="choice-card-top">
-                                <span class="choice-card-title" id="speakAsrQwenTitle">Qwen</span>
+                                <span class="choice-card-title-wrap">
+                                    <span class="choice-card-title" id="speakAsrQwenTitle">Premium</span>
+                                    <span class="tier-billing-tag tier-billing-tag--payg" id="speakTierTagPremium">Pay-as-you-go</span>
+                                </span>
                                 <span class="choice-check" aria-hidden="true"></span>
                             </div>
-                            <div class="choice-card-desc" id="speakQwenDesc">Cloud streaming ASR + LLM translation</div>
+                            <div class="choice-card-desc" id="speakQwenDesc">Qwen ASR + LLM · Billed only while speaking</div>
                         </button>
                         <button class="choice-card seg-btn" type="button" data-val="gemini" id="speakAsrGeminiBtn">
                             <div class="choice-card-top">
-                                <span class="choice-card-title">Gemini</span>
+                                <span class="choice-card-title-wrap">
+                                    <span class="choice-card-title" id="speakAsrGeminiTitle">Standard</span>
+                                    <span class="tier-billing-tag tier-billing-tag--sub" id="speakTierTagStandard">Subscription</span>
+                                </span>
                                 <span class="choice-check" aria-hidden="true"></span>
                             </div>
-                            <div class="choice-card-desc" id="speakGeminiDesc">Natural, easy-to-read translations</div>
+                            <div class="choice-card-desc" id="speakGeminiDesc">Gemini · Natural translations covered by plan</div>
                         </button>
                         <button class="choice-card seg-btn" type="button" data-val="self_hosted" id="speakAsrSelfHostedBtn">
                             <div class="choice-card-top">
-                                <span class="choice-card-title" id="speakAsrSelfHostedTitle">Self-hosted</span>
+                                <span class="choice-card-title-wrap">
+                                    <span class="choice-card-title" id="speakAsrSelfHostedTitle">Local</span>
+                                    <span class="tier-billing-tag tier-billing-tag--free" id="speakTierTagLocal">Free</span>
+                                </span>
                                 <span class="choice-check" aria-hidden="true"></span>
                             </div>
-                            <div class="choice-card-desc" id="speakSelfHostedDesc">Qwen3-ASR + Hy-MT on this PC or a remote server</div>
+                            <div class="choice-card-desc" id="speakSelfHostedDesc">Qwen3-ASR + Hy-MT on this PC or remote server</div>
                         </button>
                     </div>
 
@@ -822,6 +851,11 @@
                             <div id="localTranslationDevice"></div>
                         </div>
                     </div>
+                    <div class="form-field" id="localTranslationModeField">
+                        <span id="localTranslationModeLabel">Local translation mode</span>
+                        <div class="lang-picker-host lang-picker-full" id="localTranslationModeHost"></div>
+                        <p class="field-hint" id="localTranslationModeHint">Used when Translate others is set to Local tier.</p>
+                    </div>
                     <label class="form-field range-field" for="localVadSilenceDuration">
                         <span class="range-field-header">
                             <span id="localVadSilenceLabel">Pause before a sentence ends</span>
@@ -1153,6 +1187,7 @@
     <script src="js/language-ui.js"></script>
     <script src="js/settings-store.js"></script>
     <script src="js/settings-policy.js"></script>
+    <script src="js/tier-policy.js"></script>
     <script src="js/hosted.js"></script>
     <script src="js/hosted-balance.js"></script>
     <script src="js/hosted-account.js"></script>

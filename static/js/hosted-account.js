@@ -254,8 +254,9 @@
             const view = balanceCall('currentBalanceView');
             if (balanceHint) {
                 if (signedIn && view && view.prepaid_balance != null) {
+                    const whole = balanceCall('formatWholeCredits', view.prepaid_balance);
                     balanceHint.textContent = t('account_balance', {
-                        balance: formatCredits(view.prepaid_balance),
+                        balance: whole != null ? whole : formatCredits(view.prepaid_balance),
                     });
                     balanceHint.hidden = false;
                 } else {
@@ -263,14 +264,18 @@
                     balanceHint.hidden = true;
                 }
             }
+            const activeSubs = signedIn && view && Array.isArray(view.subscriptions)
+                ? view.subscriptions
+                : null;
             if (poolsBox) {
-                const pools = signedIn && view && view.free ? view.free.pools : null;
+                // Paid subscription replaces free tier (no stacking).
+                const hasActiveSub = Array.isArray(activeSubs) && activeSubs.length > 0;
+                const pools = (!hasActiveSub && signedIn && view && view.free) ? view.free.pools : null;
                 balanceCall('renderFreePools', poolsBox, pools);
             }
             if (subscriptionPoolsBox) {
-                const pools = signedIn && view ? view.subscriptions : null;
                 // The panel has room for the plan name and expiry the bar omits.
-                balanceCall('renderSubscriptionPools', subscriptionPoolsBox, pools, { detailed: true });
+                balanceCall('renderSubscriptionPools', subscriptionPoolsBox, activeSubs, { detailed: true });
             }
             if (llmSubscriptionPoolsBox) {
                 const pools = signedIn && view && view.llm_subscription ? view.llm_subscription.pools : null;
@@ -327,6 +332,41 @@
             const code = String((redeemInput && redeemInput.value) || '').trim();
             if (!code) return;
             try {
+                try {
+                    const previewResp = await fetchRef('/account/redeem/preview', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ code }),
+                    });
+                    if (previewResp && previewResp.ok) {
+                        const preview = await previewResp.json().catch(() => null);
+                        const conv = preview && preview.conversion;
+                        if (conv && (conv.mode === 'upgrade' || conv.mode === 'downgrade_convert')) {
+                            const lang = (root.I18N || {}).lang || 'en';
+                            const loc = (obj, field, fallback) => (
+                                root.ContentI18n && obj ? root.ContentI18n.localizedField(obj, field, lang) : fallback
+                            );
+                            const confirmKey = conv.mode === 'upgrade'
+                                ? 'account_redeem_upgrade_confirm'
+                                : 'account_redeem_downgrade_confirm';
+                            const msg = t(confirmKey, {
+                                from_plan: loc(conv.from_plan, 'name', String(conv.from_plan_name || '')),
+                                to_plan: loc(conv.to_plan, 'name', String(conv.to_plan_name || '')),
+                                from_days: formatCredits(conv.from_remaining_days ?? conv.incoming_days),
+                                incoming_days: formatCredits(conv.incoming_days),
+                                converted_days: formatCredits(conv.converted_days),
+                                total_days: formatCredits(conv.total_days),
+                            });
+                            const ok = await showConfirm(msg, {
+                                okLabel: t('account_redeem'),
+                                cancelLabel: t('cancel'),
+                            });
+                            if (!ok) return;
+                        }
+                    }
+                } catch (_) {
+                    // Older servers without /redeem/preview proceed directly.
+                }
                 const response = await fetchRef('/account/redeem', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },

@@ -43,9 +43,75 @@
     let draft = null;
     let saving = false;
     let listenTransModePicker = null;
+    let localTransModePicker = null;
+    let listenCustomizeExpanded = false;
     let obsPreviewLoadedUrl = '';
     let obsPreviewObserver = null;
     let announcementsLoadedOnce = false;
+
+    const LOCAL_TRANS_MODE_KEY = (typeof TierPolicy !== 'undefined' && TierPolicy.LOCAL_TRANSLATION_MODE_KEY)
+        ? TierPolicy.LOCAL_TRANSLATION_MODE_KEY
+        : 'localTranslationUiMode';
+
+    function loadStoredLocalTranslationMode(fallback = 'hybrid') {
+        try {
+            const val = localStorage.getItem(LOCAL_TRANS_MODE_KEY);
+            if (['fast', 'hybrid', 'accurate', 'off'].includes(val)) return val;
+        } catch (_) {}
+        return fallback;
+    }
+
+    function saveStoredLocalTranslationMode(mode) {
+        try {
+            if (['fast', 'hybrid', 'accurate', 'off'].includes(mode)) {
+                localStorage.setItem(LOCAL_TRANS_MODE_KEY, mode);
+            }
+        } catch (_) {}
+    }
+
+    function tierLabelForListen(provider) {
+        const tier = typeof TierPolicy !== 'undefined'
+            ? TierPolicy.tierForListenProvider(provider)
+            : (provider === 'gemini' ? 'standard' : (isSelfHosted(provider) ? 'local' : 'premium'));
+        return t('tier_' + tier);
+    }
+
+    function tierLabelForSpeak(provider) {
+        const tier = typeof TierPolicy !== 'undefined'
+            ? TierPolicy.tierForSpeakProvider(provider)
+            : (provider === 'gemini' ? 'standard' : (isSelfHosted(provider) ? 'local' : 'premium'));
+        return t('tier_' + tier);
+    }
+
+    function isCurrentListenCustomized() {
+        if (!draft) return false;
+        const provider = draft.listen.provider || 'soniox';
+        const latestModel = SettingsPolicy.latestProviderModel(state.uiConfig?.provider_models, provider) || '';
+        if (typeof TierPolicy !== 'undefined') {
+            return TierPolicy.isListenCustomized({
+                provider,
+                translationMode: draft.listen.translation_mode,
+                model: draft.listen.model || '',
+                latestModel,
+            });
+        }
+        return false;
+    }
+
+    function renderTierBadges() {
+        if (!draft) return;
+        const listenBadge = $('navListenTierBadge');
+        if (listenBadge) {
+            listenBadge.textContent = tierLabelForListen(draft.listen.provider);
+            const custom = isCurrentListenCustomized();
+            listenBadge.classList.toggle('is-customized', custom);
+            listenBadge.title = custom ? t('tier_customized_badge') : '';
+        }
+        const speakBadge = $('navSpeakTierBadge');
+        if (speakBadge) {
+            speakBadge.textContent = tierLabelForSpeak(draft.speak.asr_provider);
+        }
+    }
 
     const isSelfHosted = (value) => value === 'local' || value === 'remote';
     function deployment() {
@@ -365,10 +431,59 @@
         return state.speak?.env?.remote_asr_host || '';
     }
 
+    function createStatusActionButton(label, onClick) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'env-pill-action-btn';
+        btn.textContent = label;
+        btn.addEventListener('click', onClick);
+        return btn;
+    }
+
+    function renderByokMissingStatus(banner, missingServices) {
+        if (!banner) return;
+        if (!Array.isArray(missingServices) || !missingServices.length) {
+            banner.hidden = true;
+            banner.replaceChildren();
+            return;
+        }
+        banner.hidden = false;
+        banner.replaceChildren();
+        missingServices.forEach((service) => {
+            banner.appendChild(createStatusPill(
+                t('byok_key_missing_pill', { service }),
+                'missing',
+            ));
+        });
+        banner.appendChild(createStatusActionButton(
+            t('status_goto_account'),
+            () => selectSection('account'),
+        ));
+    }
+
     function renderListenLocalStatus() {
         const banner = $('listenLocalStatusBanner');
         if (!banner || !draft) return;
-        renderModelStatus(banner, draft.listen.provider === 'local', draft.listen.translation_mode === 'off');
+        if (draft.listen.provider === 'local') {
+            renderModelStatus(banner, true, draft.listen.translation_mode === 'off');
+            return;
+        }
+        // Missing-key hints ONLY appear in Own-key (BYOK) mode, never in Hosted mode.
+        const isRelay = draft.account.mode === 'relay';
+        const isOffline = !!state.uiConfig?.offline_mode;
+        if (isRelay || isOffline) {
+            banner.hidden = true;
+            banner.replaceChildren();
+            return;
+        }
+        const ready = computeByokReady();
+        const missing = [];
+        if (draft.listen.provider === 'soniox' && !ready.soniox) missing.push('Soniox');
+        if (draft.listen.provider === 'gemini' && !ready.gemini) missing.push('Gemini');
+        if (['hybrid', 'accurate'].includes(draft.listen.translation_mode) && !ready.llm) {
+            missing.push('LLM');
+        }
+        renderByokMissingStatus(banner, missing);
     }
 
     function renderModelStatus(banner, show, asrOnly = false) {
@@ -390,17 +505,32 @@
                 remoteHost ? 'info' : 'missing',
                 { icon: remoteHost ? 'server' : 'alert', title: remoteHost },
             ));
+            if (!remoteHost) {
+                banner.appendChild(createStatusActionButton(
+                    t('status_goto_models'),
+                    () => selectSection('models'),
+                ));
+            }
             return;
         }
         banner.appendChild(createStatusPill(
             `${t('local_asr_label')} · ${asrReady ? t('status_ready') : t('status_not_ready')}`,
             asrReady ? 'ok' : 'missing',
         ));
-        if (asrOnly) return;
-        banner.appendChild(createStatusPill(
-            `${t('local_translation_label')} · ${mtReady ? t('status_ready') : t('status_not_ready')}`,
-            mtReady ? 'ok' : 'missing',
-        ));
+        let needsConfig = !asrReady;
+        if (!asrOnly) {
+            banner.appendChild(createStatusPill(
+                `${t('local_translation_label')} · ${mtReady ? t('status_ready') : t('status_not_ready')}`,
+                mtReady ? 'ok' : 'missing',
+            ));
+            if (!mtReady) needsConfig = true;
+        }
+        if (needsConfig) {
+            banner.appendChild(createStatusActionButton(
+                t('status_goto_models'),
+                () => selectSection('models'),
+            ));
+        }
     }
 
     function computeByokReady() {
@@ -571,7 +701,10 @@
                 target_lang: cfg.translation_target_lang || 'zh',
                 translation_mode: ['fast', 'hybrid', 'accurate', 'off'].includes(cfg.translation_ui_mode)
                     ? cfg.translation_ui_mode
-                    : 'hybrid',
+                    : (provider === 'gemini' ? 'fast' : 'hybrid'),
+                local_translation_mode: provider === 'local'
+                    ? (['fast', 'hybrid', 'accurate', 'off'].includes(cfg.translation_ui_mode) ? cfg.translation_ui_mode : 'hybrid')
+                    : loadStoredLocalTranslationMode('hybrid'),
                 speaker_labels: !cfg.hide_speaker_labels,
                 flow_dir: localStorage.getItem('subtitleFlowDirection') === 'down' ? 'down' : 'up',
                 osc_enabled: !!state.oscEnabled,
@@ -636,6 +769,7 @@
 
     function syncDirtyState() {
         renderDeploymentTag();
+        renderTierBadges();
         const dirty = isDirty();
         const bar = $('unsavedBar');
         if (bar) bar.hidden = !dirty;
@@ -955,6 +1089,9 @@
                 body: JSON.stringify({ target_lang: d.listen.target_lang, auto: true }),
             }));
         }
+        if (d.listen.local_translation_mode !== b.listen.local_translation_mode) {
+            saveStoredLocalTranslationMode(d.listen.local_translation_mode);
+        }
         if (d.listen.translation_mode !== b.listen.translation_mode) {
             await runStep(async () => {
                 const result = await apiJson('/translation-mode', {
@@ -963,6 +1100,9 @@
                     body: JSON.stringify({ mode: d.listen.translation_mode }),
                 });
                 settingsStore.saveTranslationUiMode(result.mode || d.listen.translation_mode);
+                if (d.listen.provider === 'local') {
+                    saveStoredLocalTranslationMode(result.mode || d.listen.translation_mode);
+                }
                 if (result.needs_restart) {
                     await apiJson('/restart', {
                         method: 'POST',
@@ -1226,6 +1366,9 @@
         if (listenTransModePicker && typeof listenTransModePicker.close === 'function') {
             listenTransModePicker.close();
         }
+        if (localTransModePicker && typeof localTransModePicker.close === 'function') {
+            localTransModePicker.close();
+        }
         document.querySelectorAll('.nav-item').forEach((btn) => {
             const active = btn.dataset.section === target;
             btn.classList.toggle('active', active);
@@ -1270,14 +1413,23 @@
             listenMicLabel: 'microphone_device',
             listenRememberLabel: 'capture_remember',
             listenEngineCardTitle: 'settings_card_recognition_engine',
-            listenProviderLocalTitle: 'speak_asr_self_hosted',
-            listenSonioxDesc: 'listen_engine_soniox_desc',
-            listenGeminiDesc: 'listen_engine_gemini_desc',
-            listenLocalDesc: 'speak_engine_self_hosted_desc',
+            listenCustomizeBtnLabel: 'tier_customize_btn',
+            listenResetCustomizeBtn: 'tier_reset_defaults',
+            listenProviderSonioxTitle: 'tier_premium',
+            listenProviderGeminiTitle: 'tier_standard',
+            listenProviderLocalTitle: 'tier_local',
+            listenTierTagPremium: 'tier_tag_payg',
+            listenTierTagStandard: 'tier_tag_sub',
+            listenTierTagLocal: 'tier_tag_free',
+            listenSonioxDesc: 'tier_listen_premium_desc',
+            listenGeminiDesc: 'tier_listen_standard_desc',
+            listenLocalDesc: 'tier_listen_local_desc',
             listenModelSelectLabel: 'provider_model',
             listenLangCardTitle: 'settings_card_translation_flow',
             listenTargetLangLabel: 'target_language',
             listenTranslationModeLabel: 'translation_mode_setting',
+            localTranslationModeLabel: 'local_translation_mode_label',
+            localTranslationModeHint: 'local_translation_mode_hint',
             optSegPunct: 'segment_mode_punctuation',
             optSegEndpoint: 'segment_mode_endpoint',
             optSegTrans: 'segment_mode_translation',
@@ -1298,11 +1450,15 @@
             speakInputCardTitle: 'speak_mic_device_label',
             speakRefreshMicsBtn: 'audio_refresh_sources',
             speakEngineCardTitle: 'settings_card_recognition_engine',
-            speakAsrQwenTitle: 'speak_asr_qwen',
-            speakAsrSelfHostedTitle: 'speak_asr_self_hosted',
-            speakQwenDesc: 'speak_engine_qwen_desc',
-            speakGeminiDesc: 'listen_engine_gemini_desc',
-            speakSelfHostedDesc: 'speak_engine_self_hosted_desc',
+            speakAsrQwenTitle: 'tier_premium',
+            speakAsrGeminiTitle: 'tier_standard',
+            speakAsrSelfHostedTitle: 'tier_local',
+            speakTierTagPremium: 'tier_tag_payg',
+            speakTierTagStandard: 'tier_tag_sub',
+            speakTierTagLocal: 'tier_tag_free',
+            speakQwenDesc: 'tier_speak_premium_desc',
+            speakGeminiDesc: 'tier_speak_standard_desc',
+            speakSelfHostedDesc: 'tier_speak_local_desc',
             speakModelLangCardTitle: 'settings_card_translation_flow',
             speakModeTranslateBtn: 'speak_mode_translate',
             speakModeAsrOnlyBtn: 'speak_mode_asr_only',
@@ -1649,9 +1805,7 @@
         }
     }
 
-    function renderListenTranslationModePicker() {
-        const host = $('listenTranslationModeHost');
-        if (!host || !draft) return;
+    function buildTranslationModeOptions() {
         const cfg = state.uiConfig || {};
         const isOffline = !!cfg.offline_mode;
         const isDirect = draft.account.mode !== 'relay';
@@ -1659,7 +1813,7 @@
         const llmReady = isOffline ? false : (isDirect ? ready.llm : !!cfg.llm_refine_available);
         const keyReason = t('disabled_reason_configure_key_in_account');
         const offlineReason = t('disabled_reason_offline_mode');
-        const modes = [
+        return [
             {
                 value: 'fast',
                 label: t('translation_mode_fast'),
@@ -1687,6 +1841,12 @@
                 disabled: false,
             },
         ];
+    }
+
+    function renderListenTranslationModePicker() {
+        const host = $('listenTranslationModeHost');
+        if (!host || !draft) return;
+        const modes = buildTranslationModeOptions();
         if (listenTransModePicker && typeof listenTransModePicker.close === 'function') {
             listenTransModePicker.close();
         }
@@ -1697,11 +1857,57 @@
                 : 'hybrid',
             onChange: (val) => {
                 draft.listen.translation_mode = val;
+                renderListenCustomizeState();
                 renderListenLocalStatus();
                 syncDirtyState();
             },
         });
         host.appendChild(listenTransModePicker);
+    }
+
+    function renderLocalTranslationModePicker() {
+        const host = $('localTranslationModeHost');
+        if (!host || !draft) return;
+        const modes = buildTranslationModeOptions();
+        if (localTransModePicker && typeof localTransModePicker.close === 'function') {
+            localTransModePicker.close();
+        }
+        host.replaceChildren();
+        const currentVal = draft.listen.provider === 'local'
+            ? draft.listen.translation_mode
+            : (draft.listen.local_translation_mode || 'hybrid');
+        localTransModePicker = settingsUi.buildCustomSelect(modes, {
+            value: ['fast', 'hybrid', 'accurate', 'off'].includes(currentVal) ? currentVal : 'hybrid',
+            onChange: (val) => {
+                draft.listen.local_translation_mode = val;
+                if (draft.listen.provider === 'local') {
+                    draft.listen.translation_mode = val;
+                    renderListenLocalStatus();
+                }
+                syncDirtyState();
+            },
+        });
+        host.appendChild(localTransModePicker);
+    }
+
+    function renderListenCustomizeState() {
+        if (!draft) return;
+        const provider = draft.listen.provider || 'soniox';
+        const isCloud = provider !== 'local';
+        const customized = isCurrentListenCustomized();
+        const btn = $('listenCustomizeBtn');
+        if (btn) {
+            btn.hidden = !isCloud;
+            btn.classList.toggle('active', isCloud && listenCustomizeExpanded);
+            btn.setAttribute('aria-expanded', String(isCloud && listenCustomizeExpanded));
+        }
+        const dot = $('listenCustomizedDot');
+        if (dot) dot.hidden = !isCloud || !customized;
+        const subfields = $('listenCloudSubfields');
+        if (subfields) subfields.hidden = !isCloud || !listenCustomizeExpanded;
+        const footer = $('listenCustomizeFooter');
+        if (footer) footer.hidden = !isCloud || !customized;
+        renderTierBadges();
     }
 
     function renderListenSection() {
@@ -1743,9 +1949,8 @@
 
         const modelInfo = (cfg.provider_models || {})[provider];
         const modelOptions = modelInfo && Array.isArray(modelInfo.options) ? modelInfo.options : [];
-        const showModel = modelOptions.length > 1;
+        const showModel = provider !== 'local' && modelOptions.length > 1;
         $('listenModelRow').hidden = !showModel;
-        $('listenCloudSubfields').hidden = !showModel;
         if (showModel) {
             const selectedModel = modelOptions.some((m) => m.id === dl.model)
                 ? dl.model
@@ -1768,6 +1973,8 @@
         });
 
         renderListenTranslationModePicker();
+        renderLocalTranslationModePicker();
+        renderListenCustomizeState();
 
         const labelsSupported = provider === 'soniox' && (cfg.provider === provider
             ? cfg.speaker_diarization_enabled !== false : cfg.soniox_diarization_available !== false);
@@ -1857,9 +2064,25 @@
 
         setSegActive('speakAsrProviderSeg', isSelfHosted(provider) ? 'self_hosted' : provider);
         renderDeploymentTag();
+        renderTierBadges();
         $('speakMoreDetails').hidden = provider === 'gemini';
 
-        renderModelStatus($('speakSelfHostedPills'), isSelfHosted(provider), isAsrOnly);
+        const speakPills = $('speakSelfHostedPills');
+        if (isSelfHosted(provider)) {
+            renderModelStatus(speakPills, true, isAsrOnly);
+        } else if (!isRelay && !isOffline) {
+            const missing = [];
+            if (provider === 'qwen') {
+                if (!ready.dashscope) missing.push('DashScope');
+                if (qwenNeedsLlm && !ready.llm) missing.push('LLM');
+            } else if (provider === 'gemini' && !ready.gemini) {
+                missing.push('Gemini');
+            }
+            renderByokMissingStatus(speakPills, missing);
+        } else if (speakPills) {
+            speakPills.hidden = true;
+            speakPills.replaceChildren();
+        }
 
         setSegActive('speakModeSeg', c.mode || 'translate');
 
@@ -2503,6 +2726,14 @@
         bindSeg('listenProviderSeg', (provider) => {
             if (!draft || draft.listen.provider === provider) return;
             draft.listen.provider = provider;
+            listenCustomizeExpanded = false;
+            if (provider === 'local') {
+                draft.listen.translation_mode = draft.listen.local_translation_mode || 'hybrid';
+            } else if (typeof TierPolicy !== 'undefined') {
+                draft.listen.translation_mode = TierPolicy.defaultTranslationModeForListenProvider(provider);
+            } else {
+                draft.listen.translation_mode = provider === 'gemini' ? 'fast' : 'hybrid';
+            }
             const codes = state.uiConfig?.provider_languages?.[provider];
             if (codes?.length) {
                 const current = draft.listen.target_lang;
@@ -2520,9 +2751,28 @@
             if (provider === 'local' && !draft.listen.local_config) void loadLocalConfig();
         });
 
+        $('listenCustomizeBtn').addEventListener('click', () => {
+            if (!draft || draft.listen.provider === 'local') return;
+            listenCustomizeExpanded = !listenCustomizeExpanded;
+            renderListenCustomizeState();
+        });
+
+        $('listenResetCustomizeBtn').addEventListener('click', () => {
+            if (!draft || draft.listen.provider === 'local') return;
+            const provider = draft.listen.provider;
+            draft.listen.translation_mode = typeof TierPolicy !== 'undefined'
+                ? TierPolicy.defaultTranslationModeForListenProvider(provider)
+                : (provider === 'gemini' ? 'fast' : 'hybrid');
+            const latest = SettingsPolicy.latestProviderModel(state.uiConfig?.provider_models, provider);
+            if (latest) draft.listen.model = latest;
+            renderListenSection();
+            syncDirtyState();
+        });
+
         $('listenModelSelect').addEventListener('change', (e) => {
             if (!draft) return;
             draft.listen.model = e.target.value;
+            renderListenCustomizeState();
             syncDirtyState();
         });
 

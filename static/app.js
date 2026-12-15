@@ -150,6 +150,7 @@ let translationProvider = 'soniox';
 let segmentModeSupported = true;
 let twoWaySupported = true;
 
+const quickSettingsButton = document.getElementById('quickSettingsButton');
 const settingsButton = document.getElementById('settingsButton');
 const confirmOverlay = document.getElementById('confirmOverlay');
 const confirmDialog = document.getElementById('confirmDialog');
@@ -813,6 +814,7 @@ function syncSwitchIndicators() {
     const vrchatOn = isVrchatPackOn();
     if (audioSourceButton) {
         audioSourceButton.classList.toggle('listen-active', vrchatOn && listenEnabled);
+        audioSourceButton.classList.toggle('is-paused', !!isPaused && (!vrchatOn || listenEnabled));
     }
     runtimeControls.updateAudioSourceButton();
     const bothOff = isBothSwitchesOff();
@@ -943,7 +945,18 @@ const speakUi = (typeof SpeakUI !== 'undefined' && speakButton)
                 subtitleRuntimeController.render();
             }
         },
-        onStateChanged: () => { syncSwitchIndicators(); },
+        onSpeakBillingState: (frame) => {
+            if (hostedBalance && typeof hostedBalance.handleSpeakBillingState === 'function') {
+                hostedBalance.handleSpeakBillingState(frame);
+            }
+        },
+        onSpeakBillingExhausted: (frame) => {
+            void handleBillingExhausted(frame, { stream: 'speak' });
+        },
+        onStateChanged: () => {
+            syncSwitchIndicators();
+            if (quickSettingsUi) quickSettingsUi.refresh();
+        },
         onToast: (msg, type) => showToast(msg, type === 'error'),
     })
     : null;
@@ -1002,6 +1015,7 @@ const appShellController = AppShellController.create({
         audioSourceButton,
         overlayButton,
         vrOverlayButton,
+        quickSettingsButton,
         settingsButton,
         translationLangButton,
         segmentModeButton,
@@ -1215,40 +1229,108 @@ function renderServerNotice(notice) {
     showToast(t(`${messageKey}_${period}`), false, toastOptions);
 }
 
-async function handleBillingExhausted() {
+const EXHAUSTION_DEBOUNCE_MS = 1500;
+let exhaustionMergeWindowUntil = 0;
+let lastExhaustedTier = null;
+const pendingExhaustedStreams = new Set();
+
+function resolveExhaustionActionLabel(actionId) {
+    switch (actionId) {
+        case 'switch_standard': return t('v6_exhausted_switch_standard');
+        case 'top_up': return t('v6_exhausted_top_up');
+        case 'subscribe_gemini': return t('v6_exhausted_subscribe');
+        case 'upgrade_large': return t('v6_exhausted_upgrade_large');
+        case 'invite': return t('invite_friends_for_rewards');
+        default: return t('open_settings');
+    }
+}
+
+async function switchExhaustedStreamsToStandard() {
+    const switchListen = pendingExhaustedStreams.has('listen')
+        || TierPolicy.tierForListenProvider(translationProvider) === 'premium';
+    const switchSpeak = pendingExhaustedStreams.has('speak')
+        && speakUi && isVrchatPackOn() && speakUi.getConfig().enabled;
+    if (switchListen) {
+        await switchHostedProvider('gemini');
+    }
+    if (switchSpeak) {
+        await speakUi.pushPatch({ asr_provider: 'gemini', enabled: true });
+    }
+    pendingExhaustedStreams.clear();
+}
+
+function buildExhaustionToastActions(plan) {
+    const actions = [];
+    for (const item of (plan.actions || [])) {
+        if (item.id === 'switch_standard') {
+            actions.push({
+                label: resolveExhaustionActionLabel(item.id),
+                onAction: () => { void switchExhaustedStreamsToStandard(); },
+            });
+        } else if (item.id === 'top_up' || item.id === 'subscribe_gemini' || item.id === 'upgrade_large') {
+            actions.push({
+                label: resolveExhaustionActionLabel(item.id),
+                onAction: openCreditsPurchasePage,
+            });
+        } else if (item.id === 'invite') {
+            actions.push({
+                label: resolveExhaustionActionLabel(item.id),
+                onAction: openInviteRewardsPage,
+            });
+        }
+    }
+    if (!actions.length) {
+        actions.push({ label: t('open_settings'), onAction: () => openDedicatedSettingsWindow('account') });
+    }
+    return actions;
+}
+
+async function handleBillingExhausted(frame = null, { stream = 'listen' } = {}) {
     hostedBalance.expand();
+    const provider = stream === 'speak'
+        ? ((frame && frame.provider) || (speakUi && speakUi.getConfig().asr_provider) || 'qwen')
+        : ((frame && frame.provider) || translationProvider);
+    const exhaustedTier = stream === 'speak'
+        ? TierPolicy.tierForSpeakProvider(provider)
+        : TierPolicy.tierForListenProvider(provider);
+
+    if (exhaustedTier === 'local' || settingsPorts.getConnectionMode() !== 'relay') {
+        showStandardBillingExhaustedToast();
+        return;
+    }
+
+    const nowMs = Date.now();
+    if (nowMs < exhaustionMergeWindowUntil && lastExhaustedTier === exhaustedTier) {
+        pendingExhaustedStreams.add(stream);
+        return;
+    }
+    exhaustionMergeWindowUntil = nowMs + EXHAUSTION_DEBOUNCE_MS;
+    lastExhaustedTier = exhaustedTier;
+    pendingExhaustedStreams.clear();
+    pendingExhaustedStreams.add(stream);
+
     if (checkingAlternativeQuota) return;
-    const current = translationProvider;
-    if (!PROVIDER_LABELS[current] || settingsPorts.getConnectionMode() !== 'relay') {
-        showStandardBillingExhaustedToast();
-        return;
-    }
-    const alternative = current === 'soniox' ? 'gemini' : 'soniox';
     checkingAlternativeQuota = true;
-    const [currentBalance, alternativeBalance] = await Promise.all([
-        hostedBalance.fetchProviderBalance(current),
-        hostedBalance.fetchProviderBalance(alternative),
-    ]);
+    const geminiBalance = await hostedBalance.fetchProviderBalance('gemini');
     checkingAlternativeQuota = false;
-    const resetText = dailyFreeResetText(currentBalance);
-    const switchTo = providerIsUsable(alternativeBalance) ? alternative : null;
-    if (!resetText && !switchTo) {
-        showStandardBillingExhaustedToast();
-        return;
-    }
+
+    const plan = TierPolicy.buildExhaustionPlan({
+        exhaustedTier,
+        geminiBalance,
+        hasPurchaseUrl: !!creditsPurchaseUrl,
+        hasInvite: !!hostedAccount,
+    });
+
     const lines = [];
-    if (resetText) lines.push(resetText);
-    if (switchTo) {
-        // Gemini only offers the fast translation mode, so say so up front.
-        lines.push(t(switchTo === 'gemini' ? 'billing_alternative_body_fast' : 'billing_alternative_body', {
-            provider: PROVIDER_LABELS[switchTo],
-        }));
+    if (exhaustedTier === 'standard') {
+        const resetText = dailyFreeResetText(geminiBalance);
+        if (resetText) lines.push(resetText);
     }
+    lines.push(t(plan.bodyKey));
+
     showToast(lines.join('\n'), true, {
-        title: t(resetText ? 'billing_daily_free_title' : 'billing_provider_exhausted_title', {
-            provider: PROVIDER_LABELS[current],
-        }),
-        actions: billingExhaustedActions(switchTo),
+        title: t(plan.titleKey),
+        actions: buildExhaustionToastActions(plan),
     });
 }
 
@@ -1363,6 +1445,129 @@ appShellController.applyStaticText();
 
 const settingsUi = SettingsUI.create({ document, window, storage: localStorage });
 settingsButton.addEventListener('click', () => { void openDedicatedSettingsWindow(); });
+
+async function quickSwitchListenTier(tier) {
+    const provider = TierPolicy.listenProviderForTier(tier);
+    if (provider === translationProvider) return true;
+    const mode = settingsPorts.getConnectionMode() === 'relay' ? 'relay' : 'direct';
+    const saved = settingsPorts.loadProviderSettings();
+    const server = settingsPorts.loadServerSettings();
+
+    if (provider === 'local') {
+        const localConfig = saved.localConfig || {};
+        if (localConfig.backend !== 'remote') {
+            const localMode = localStorage.getItem(TierPolicy.LOCAL_TRANSLATION_MODE_KEY) || 'hybrid';
+            const llmAvailable = translationModeController.isAvailable();
+            const needsTranslation = LocalModelDialog.needsMachineTranslation({
+                uiTranslationMode: 'one_way',
+                translationUiMode: localMode,
+                llmAvailable,
+            });
+            const check = await localModelDialog.confirmLocalProvider({
+                llmAvailable,
+                needsTranslation,
+                modelId: localConfig.translation_model,
+                allowRemote: !offlineMode,
+                initialServerUrl: localConfig.server_url,
+            });
+            if (!check.ok) return false;
+            if (check.remoteServerUrl) {
+                saved.localConfig = { ...localConfig, backend: 'remote', server_url: check.remoteServerUrl };
+            }
+        }
+        const localTransMode = localStorage.getItem(TierPolicy.LOCAL_TRANSLATION_MODE_KEY) || 'hybrid';
+        await translationModeController.setTranslationUiMode(localTransMode, {
+            restartIfNeeded: false,
+            provider: 'local',
+        });
+        const result = await settingsSetup.push('local', null, {
+            silent: true,
+            mode,
+            token: mode === 'relay' ? (server.token || null) : null,
+            localConfig: saved.localConfig || {},
+        });
+        if (!result || !result.ok) {
+            void openDedicatedSettingsWindow('models');
+            return false;
+        }
+        saved.providerOverride = 'local';
+        settingsPorts.saveProviderSettings(saved);
+        if (quickSettingsUi) quickSettingsUi.refresh();
+        return true;
+    }
+
+    const defaultMode = TierPolicy.defaultTranslationModeForListenProvider(provider);
+    await translationModeController.setTranslationUiMode(defaultMode, {
+        restartIfNeeded: false,
+        provider,
+    });
+    const apiKey = mode === 'direct' ? (saved.keys && saved.keys[provider] ? saved.keys[provider] : null) : null;
+    const result = await settingsSetup.push(provider, apiKey, {
+        silent: true,
+        mode,
+        region: provider === 'soniox' ? (saved.sonioxRegion || null) : null,
+        token: mode === 'relay' ? (server.token || null) : null,
+    });
+    if (!result || !result.ok || (result.data && result.data.setup_required)) {
+        if (mode === 'direct') void openDedicatedSettingsWindow('account');
+        else showToast(t('connection_error_try_again'), true);
+        return false;
+    }
+    saved.providerOverride = provider;
+    settingsPorts.saveProviderSettings(saved);
+    if (quickSettingsUi) quickSettingsUi.refresh();
+    return true;
+}
+
+async function quickSwitchSpeakTier(tier) {
+    if (!speakUi) return false;
+    const saved = settingsPorts.loadProviderSettings();
+    const deploy = (saved.localConfig && saved.localConfig.backend === 'remote') ? 'remote' : 'local';
+    const asrProvider = TierPolicy.speakProviderForTier(tier, deploy);
+    const res = await speakUi.pushPatch({ asr_provider: asrProvider });
+    if (quickSettingsUi) quickSettingsUi.refresh();
+    return !!res;
+}
+
+const quickSettingsUi = (typeof QuickSettingsUI !== 'undefined' && quickSettingsButton)
+    ? QuickSettingsUI.create({
+        document,
+        window,
+        t,
+        settingsUI: SettingsUI,
+        tierPolicy: TierPolicy,
+        button: quickSettingsButton,
+        isLocked: () => lockManualControls || isRemoteClient,
+        getState: () => {
+            const latestModel = SettingsPolicy.latestProviderModel(providerModels, translationProvider) || '';
+            const currentModel = SettingsPolicy.backendProviderModel(providerModels, translationProvider) || '';
+            return {
+                vrchatPackEnabled: isVrchatPackOn(),
+                offlineMode,
+                listenProvider: translationProvider,
+                speakProvider: speakUi ? speakUi.getConfig().asr_provider : 'qwen',
+                translationUiMode: translationModeController.getTranslationUiMode(),
+                currentModel,
+                latestModel,
+                displayMode,
+                theme: localStorage.getItem('theme') || 'dark',
+            };
+        },
+        onSelectListenTier: quickSwitchListenTier,
+        onSelectSpeakTier: quickSwitchSpeakTier,
+        onSelectDisplayMode: (mode) => {
+            displayMode = mode;
+            localStorage.setItem('displayMode', mode);
+            runtimeControls.updateDisplayModeButton();
+            subtitleRuntimeController.render();
+        },
+        onSelectTheme: (theme) => {
+            themeController.apply(theme);
+        },
+        onOpenMoreSettings: (section) => { void openDedicatedSettingsWindow(section || 'listen'); },
+    })
+    : null;
+if (quickSettingsUi) quickSettingsUi.init();
 transcriptController = TranscriptController.create({
     document,
     storage: localStorage,
@@ -2007,6 +2212,7 @@ const hostedBalance = HostedBalance.create({
         translationUiMode: translationModeController.getTranslationUiMode(),
         sonioxNoTranslationFactor,
         creditsPurchaseUrl,
+        vrchatPackEnabled: isVrchatPackOn(),
     }),
     onAccountSectionChanged: hostedPorts.updateAccountSection,
     onAccountBalanceChanged: hostedPorts.updateAccountBalance,
@@ -2067,6 +2273,61 @@ const hostedController = Hosted.createController({
     isPaused: () => isPaused,
 });
 
+function maybeShowV6MigrationCard() {
+    if (lockManualControls || isRemoteClient || updateDialogShowing()) return false;
+    if (loginPanel && !loginPanel.hidden) return false;
+    if (typeof TierPolicy === 'undefined') return false;
+    const overlay = document.getElementById('v6MigrationOverlay');
+    const dialog = document.getElementById('v6MigrationDialog');
+    if (!overlay || !dialog) return false;
+    const latestModel = SettingsPolicy.latestProviderModel(providerModels, translationProvider) || '';
+    const currentModel = SettingsPolicy.backendProviderModel(providerModels, translationProvider) || '';
+    const info = TierPolicy.detectV6Migration({
+        storage: localStorage,
+        currentListenProvider: translationProvider,
+        currentTranslationMode: translationModeController.getTranslationUiMode(),
+        currentModel,
+        latestModel,
+    });
+    if (!info.shouldShow) return false;
+
+    const set = (id, text) => {
+        const el = document.getElementById(id);
+        if (el) el.textContent = text;
+    };
+    set('v6MigrationTitle', t('v6_migration_title'));
+    set('v6MigrationIntro', t('v6_migration_intro'));
+    set('v6MigrationTierPremium', t('tier_premium'));
+    set('v6MigrationTierStandard', t('tier_standard'));
+    set('v6MigrationTierLocal', t('tier_local'));
+    set('v6MigrationDescPremium', t('v6_migration_row_premium'));
+    set('v6MigrationDescStandard', t('v6_migration_row_standard'));
+    set('v6MigrationDescLocal', t('v6_migration_row_local'));
+    const tierName = t('tier_' + info.tier);
+    set('v6MigrationMapped', t(info.customized ? 'v6_migration_mapped_custom' : 'v6_migration_mapped', { tier: tierName }));
+    set('v6MigrationSettingsBtn', t('settings'));
+    set('v6MigrationOkBtn', t('v6_migration_got_it'));
+
+    const dismiss = () => {
+        TierPolicy.markV6MigrationShown(localStorage);
+        overlay.hidden = true;
+        dialog.hidden = true;
+    };
+    const okBtn = document.getElementById('v6MigrationOkBtn');
+    const settingsBtn = document.getElementById('v6MigrationSettingsBtn');
+    if (okBtn) okBtn.onclick = dismiss;
+    if (settingsBtn) {
+        settingsBtn.onclick = () => {
+            dismiss();
+            void openDedicatedSettingsWindow('listen');
+        };
+    }
+    overlay.onclick = dismiss;
+    overlay.hidden = false;
+    dialog.hidden = false;
+    return true;
+}
+
 document.addEventListener('DOMContentLoaded', () => {
     void audioSourceUi.fetchState();
     audioSourceUi.startMonitoring();
@@ -2077,6 +2338,7 @@ document.addEventListener('DOMContentLoaded', () => {
     void hostedController.startup().then(() => {
         timedNotifications.start();
         void featurePacks.maybeShowStartupPicker();
+        maybeShowV6MigrationCard();
     });
 });
 

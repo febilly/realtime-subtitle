@@ -1613,6 +1613,8 @@ def relay_model_name(provider: str) -> str | None:
         return f"models/{GEMINI_MODEL}"
     if provider == "soniox":
         return SONIOX_MODEL
+    if provider == "qwen":
+        return str(globals().get("SPEAK_QWEN_ASR_MODEL") or "qwen-audio-3.1-asr-flash-streaming")
     if provider == "local":
         return "local"
     return None
@@ -1635,7 +1637,7 @@ def set_relay_token(token) -> str:
 def _relay_provider(provider: str | None = None) -> str:
     p = (provider or globals().get("TRANSLATION_PROVIDER") or "soniox")
     p = str(p).strip().lower()
-    if p not in ("soniox", "gemini", "local"):
+    if p not in ("soniox", "gemini", "qwen", "local"):
         p = "soniox"
     return p
 

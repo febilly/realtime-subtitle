@@ -65,7 +65,7 @@ describe('hosted notification flows', () => {
                     json: async () => ({
                         provider: parsed.searchParams.get('provider') || 'soniox',
                         prepaid_balance: 0,
-                        subscriptions: [{ remaining_credits: 15 }],
+                        subscriptions: [{ remaining_credits: 20 }],
                         free: { pools: [{ remaining: 5 }] },
                     }),
                 };
@@ -213,11 +213,11 @@ describe('hosted notification flows', () => {
             await page.flush(6);
 
             const toast = page.document.getElementById('toast');
-            expect(toast.querySelector('.toast-title').textContent).toBe('Soniox quota used up');
-            expect(toast.querySelector('.toast-body').textContent).toContain('Gemini still has quota');
+            expect(toast.querySelector('.toast-title').textContent).toBe('Credits exhausted');
+            expect(toast.querySelector('.toast-body').textContent).toContain('Standard tier');
             const actions = toast.querySelectorAll('.toast-actions .toast-action');
             expect(actions).toHaveLength(1);
-            expect(actions[0].textContent).toBe('Switch to Gemini');
+            expect(actions[0].textContent).toBe('Switch to Standard');
             actions[0].click();
             await page.flush(16);
 
@@ -283,8 +283,8 @@ describe('hosted notification flows', () => {
             await page.flush(6);
 
             const toast = page.document.getElementById('toast');
-            expect(toast.textContent).toContain('Switch to Gemini');
-            expect(toast.textContent).not.toContain('Your credits and free quota are used up.');
+            expect(toast.textContent).toContain('Switch to Standard');
+            expect(toast.textContent).not.toContain('Local');
         } finally {
             page.close();
         }
@@ -337,25 +337,19 @@ describe('hosted notification flows', () => {
             const toast = page.document.getElementById('toast');
             const actions = toast.querySelectorAll('.toast-action');
             expect([...actions].map((action) => action.textContent)).toEqual([
-                'Switch to Gemini',
-                'get more Credits',
-                'invite friends for rewards',
+                'Switch to Standard',
+                'Top up credits',
             ]);
-            expect(toast.querySelectorAll('.toast-actions .toast-action')).toHaveLength(3);
+            expect(toast.querySelectorAll('.toast-actions .toast-action')).toHaveLength(2);
             expect(toast.querySelector('.toast-action-separator')).toBeNull();
 
-            actions[2].click();
+            actions[1].click();
             await page.flush(4);
             expect(page.window.open).toHaveBeenCalledWith(
-                'https://account.example/invite',
+                'https://credits.example/buy',
                 '_blank',
                 'noopener,noreferrer',
             );
-            expect(page.fetchCalls.some(([url]) => {
-                const parsed = new URL(String(url), 'http://localhost/');
-                return parsed.pathname === '/account/web-login-url'
-                    && parsed.searchParams.get('next') === '/invite';
-            })).toBe(true);
             expect(page.fetchCalls.some(([url]) => (
                 new URL(String(url), 'http://localhost/').pathname === '/setup'
             ))).toBe(false);
@@ -399,12 +393,13 @@ describe('hosted notification flows', () => {
 
             const toast = page.document.getElementById('toast');
             expect(toast.querySelector('.toast-title').textContent)
-                .toBe("Gemini's free quota for today is used up");
+                .toBe('Daily free quota used up');
             const body = toast.querySelector('.toast-body').textContent;
             expect(body).toMatch(/It resets (today|tomorrow) at .+\. Come back then\./);
-            expect(body).toContain('Soniox still has quota you can switch to.');
+            expect(body).toContain('Gemini Medium');
+            expect(body).not.toContain('Local');
             expect([...toast.querySelectorAll('.toast-action')].map((action) => action.textContent))
-                .toEqual(['Switch to Soniox']);
+                .toEqual(['invite friends for rewards']);
         } finally {
             page.close();
         }
@@ -512,15 +507,15 @@ describe('hosted notification flows', () => {
             await page.flush(6);
 
             const toast = page.document.getElementById('toast');
-            expect(toast.querySelector('.toast-title').textContent).toBe('Out of quota');
-            expect(toast.querySelector('.toast-body').textContent).toBe('Your credits and free quota are used up.');
+            expect(toast.querySelector('.toast-title').textContent).toBe('Credits exhausted');
+            expect(toast.querySelector('.toast-body').textContent).toContain('Standard tier');
             const actions = toast.querySelectorAll('.toast-action');
             expect([...actions].map((action) => action.textContent)).toEqual([
-                'get more Credits',
-                'invite friends for rewards',
+                'Switch to Standard',
+                'Top up credits',
             ]);
 
-            actions[0].click();
+            actions[1].click();
             expect(page.window.open).toHaveBeenCalledWith(
                 'https://credits.example/buy',
                 '_blank',

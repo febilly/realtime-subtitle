@@ -66,6 +66,9 @@
         let priceLoaded = false;
         let sessionLlmCost = 0;
         let sessionHadLlmCost = false;
+        let speakSessionSttCost = 0;
+        let speakSessionLlmCost = 0;
+        let speakSessionTotalCost = 0;
         const runStreamIds = new Set();
         let runSettledSttCost = 0;
 
@@ -142,6 +145,37 @@
 
         function formatCredits(value) {
             return Billing.formatCredits(value);
+        }
+
+        function formatWholeCredits(value) {
+            if (root.TierPolicy && typeof root.TierPolicy.formatWholeCredits === 'function') {
+                return root.TierPolicy.formatWholeCredits(value);
+            }
+            if (value === null || value === undefined) return '—';
+            const number = Number(value);
+            if (!Number.isFinite(number)) return '—';
+            return Math.floor(Math.max(0, number)).toLocaleString('en-US');
+        }
+
+        function formatQuotaDuration(remainingCredits, rate, unlimited) {
+            const unlimitedLabel = t('balance_free_unlimited');
+            if (root.TierPolicy && typeof root.TierPolicy.formatQuotaDuration === 'function') {
+                return root.TierPolicy.formatQuotaDuration(remainingCredits, rate, {
+                    unlimited,
+                    unlimitedLabel,
+                });
+            }
+            if (unlimited || remainingCredits === null || remainingCredits === undefined) return unlimitedLabel;
+            const rem = Math.max(0, Number(remainingCredits) || 0);
+            if (rem <= 0) return '0m';
+            const r = Number(rate) > 0 ? Number(rate) : 0.25;
+            const mins = Math.floor(rem / (r * 60));
+            if (mins <= 0) return '<1m';
+            const h = Math.floor(mins / 60);
+            const m = mins % 60;
+            if (h > 0 && m > 0) return `${h}h ${m}m`;
+            if (h > 0) return `${h}h`;
+            return `${m}m`;
         }
 
         function balanceBarShouldShow() {
@@ -649,15 +683,88 @@
             }
         }
 
+        function buildBalanceTooltip(view, quota) {
+            const atMs = now();
+            const rate = effectivePricePerSecond();
+            const sttCost = estimatedSessionCost(atMs);
+            const displayRate = rate > 0 ? rate : sessionSegmentRate;
+            const listenTotal = sttCost + Math.max(0, sessionLlmCost);
+            const listenCostStr = (sessionHadLlmCost || sessionLlmCost > 0)
+                ? (Math.round(listenTotal * 100) / 100).toFixed(2)
+                : Billing.formatSessionCost(sttCost, displayRate);
+            const lines = [t('balance_tooltip_listen', { cost: listenCostStr })];
+            const current = runtimeState();
+            if (speakSessionTotalCost > 0 || current.vrchatPackEnabled) {
+                const speakStr = (Math.round(Math.max(0, speakSessionTotalCost) * 100) / 100).toFixed(2);
+                lines.push(t('balance_tooltip_speak', { cost: speakStr }));
+            }
+            if (quota && quota.kind === 'subscription' && quota.pool) {
+                if (quota.pool.plan_name) {
+                    const localizedPlan = root.ContentI18n
+                        ? root.ContentI18n.localizedField(quota.pool, 'plan_name', (root.I18N || {}).lang || 'en')
+                        : quota.pool.plan_name;
+                    lines.push(t('balance_tooltip_sub_plan', { plan: localizedPlan }));
+                }
+                const expiry = formatExpiry(quota.expiresAt || quota.pool.expires_at);
+                if (expiry) {
+                    lines.push(t('balance_tooltip_expires', { date: expiry }));
+                }
+                lines.push(t('balance_tooltip_daily_reset'));
+            } else if (quota && quota.kind === 'free') {
+                lines.push(t('balance_tooltip_daily_reset'));
+            }
+            return lines.join('\n');
+        }
+
+        function resolveTopBarQuota(view) {
+            if (root.TierPolicy && typeof root.TierPolicy.resolveTopBarQuota === 'function') {
+                return root.TierPolicy.resolveTopBarQuota(view, { nowMs: now() });
+            }
+            if (!view) return null;
+            const subs = Array.isArray(view.subscriptions) ? view.subscriptions : [];
+            if (subs.length > 0) {
+                const daily = subs.find((p) => p.period === 'daily') || subs[0];
+                const unlimited = Billing.subscriptionIsUnlimited(daily);
+                return {
+                    kind: 'subscription',
+                    period: daily.period || 'daily',
+                    remaining: unlimited ? null : Math.max(0, Number(daily.remaining_credits || 0)),
+                    unlimited,
+                    pricePerSecond: Number(view.price_per_second) || 0.25,
+                    pool: daily,
+                    expiresAt: daily.expires_at || null,
+                };
+            }
+            const freePools = view.free && Array.isArray(view.free.pools) ? view.free.pools : [];
+            if (freePools.length > 0) {
+                const daily = freePools.find((p) => p.period === 'daily') || freePools[0];
+                const unlimited = !!daily.unlimited || daily.remaining === null || Number(daily.max_credits) < 0;
+                return {
+                    kind: 'free',
+                    period: daily.period || 'daily',
+                    remaining: unlimited ? null : Math.max(0, Number(daily.remaining || 0)),
+                    unlimited,
+                    pricePerSecond: Number(view.price_per_second) || 0.25,
+                    pool: daily,
+                    expiresAt: null,
+                };
+            }
+            return null;
+        }
+
         function renderBalanceView() {
             updateSessionCostDisplay();
             const view = currentBalanceView();
             if (!view) return;
             setText('balanceLabel', t('balance_label'));
-            setText('balanceValue', formatCredits(view.prepaid_balance));
+            setText('balanceValue', formatWholeCredits(view.prepaid_balance));
             setText('sessionLabel', t('balance_session'));
+            const sessionItemEl = documentRef && documentRef.getElementById('sessionItem');
+            if (sessionItemEl) {
+                sessionItemEl.hidden = true;
+            }
             if (balanceOpenSettingsButton) {
-                const actionText = t(canPurchaseCredits() ? 'get_more_credits' : 'open_settings');
+                const actionText = t(canPurchaseCredits() ? 'balance_topup_btn' : 'open_settings');
                 if (balanceOpenSettingsButton.textContent !== actionText) {
                     balanceOpenSettingsButton.textContent = actionText;
                 }
@@ -665,19 +772,31 @@
             if (balanceActionItem) {
                 balanceActionItem.hidden = !expanded || !balanceIsLow();
             }
-            renderFreePools(
-                documentRef.getElementById('freePools'),
-                view.free && view.free.pools,
-            );
-            renderSubscriptionPools(
-                documentRef.getElementById('subscriptionPools'),
-                view.subscriptions,
-            );
-            renderSubscriptionPools(
-                documentRef.getElementById('llmSubscriptionPools'),
-                view.llm_subscription && view.llm_subscription.pools,
-                { llm: true },
-            );
+            const quota = resolveTopBarQuota(view);
+            const freeContainer = documentRef && documentRef.getElementById('freePools');
+            const subContainer = documentRef && documentRef.getElementById('subscriptionPools');
+            const llmContainer = documentRef && documentRef.getElementById('llmSubscriptionPools');
+            if (quota && quota.kind === 'subscription') {
+                renderBalanceItems(freeContainer, []);
+                renderBalanceItems(subContainer, [{
+                    label: t('balance_quota_sub_today'),
+                    value: formatQuotaDuration(quota.remaining, quota.pricePerSecond, quota.unlimited),
+                }]);
+            } else if (quota && quota.kind === 'free') {
+                renderBalanceItems(subContainer, []);
+                renderBalanceItems(freeContainer, [{
+                    label: t('balance_quota_free_today'),
+                    value: formatQuotaDuration(quota.remaining, quota.pricePerSecond, quota.unlimited),
+                }]);
+            } else {
+                renderBalanceItems(freeContainer, []);
+                renderBalanceItems(subContainer, []);
+            }
+            renderBalanceItems(llmContainer, []);
+            if (balanceBar) {
+                const tip = buildBalanceTooltip(view, quota);
+                if (balanceBar.title !== tip) balanceBar.title = tip;
+            }
             showToggleIfNeeded();
             onAccountBalanceChanged();
         }
@@ -832,7 +951,7 @@
         }
 
         async function fetchProviderBalance(provider) {
-            if (!fetchRef || !['soniox', 'gemini'].includes(provider)) return null;
+            if (!fetchRef || !['soniox', 'gemini', 'qwen'].includes(provider)) return null;
             try {
                 const response = await fetchRef(`/account/balance?provider=${encodeURIComponent(provider)}`);
                 if (!response.ok) return null;
@@ -840,6 +959,22 @@
             } catch (error) {
                 return null;
             }
+        }
+
+        function handleSpeakBillingState(frame = {}) {
+            if (!frame || typeof frame !== 'object') return false;
+            const stt = Number(frame.stt_credits);
+            const llm = Number(frame.llm_credits);
+            const total = Number(frame.total_credits);
+            if (Number.isFinite(stt) && stt >= 0) speakSessionSttCost = stt;
+            if (Number.isFinite(llm) && llm >= 0) speakSessionLlmCost = llm;
+            if (Number.isFinite(total) && total >= 0) {
+                speakSessionTotalCost = total;
+            } else {
+                speakSessionTotalCost = Math.max(0, speakSessionSttCost) + Math.max(0, speakSessionLlmCost);
+            }
+            renderBalanceView();
+            return true;
         }
 
         function ensureTrackedStream(sessionId, {
@@ -1169,6 +1304,9 @@
                 sessionAccruedSttCost,
                 sessionLlmCost,
                 sessionHadLlmCost,
+                speakSessionSttCost,
+                speakSessionLlmCost,
+                speakSessionTotalCost,
                 pricePerSecond,
                 firstRedeemBonusCredits,
                 firstRedeemBonusEligible,
@@ -1230,6 +1368,7 @@
             fetchBalance,
             fetchProviderBalance,
             formatCredits,
+            formatWholeCredits,
             freePoolsSummary,
             getDebugState,
             getFirstRedeemBonus,
@@ -1237,6 +1376,7 @@
             handleRelayBillingState,
             handleRelayStreamEnded,
             handleRelayStreamStarted,
+            handleSpeakBillingState,
             init,
             renderBalance,
             renderBalanceView,

@@ -103,6 +103,28 @@ def resolve_direct_qwen_endpoint(
     )
 
 
+def resolve_hosted_qwen_endpoint(*, run_id: str, model: str) -> QwenEndpointInfo:
+    """Request a short-lived relay ticket for Qwen ASR from subtitle-server."""
+    from realtime_subtitle.core import config as core_config
+
+    info = core_config.relay_connect_info("qwen", model=model, run_id=run_id)
+    return QwenEndpointInfo(
+        url=str(info["url"]),
+        headers=dict(info.get("headers") or {}),
+        session_id=info.get("session_id"),
+        hosted=True,
+    )
+
+
+def _create_ogg_opus_encoder(sample_rate: int):
+    try:
+        from realtime_subtitle.sessions.soniox_audio import OggOpusEncoder
+        return OggOpusEncoder(sample_rate=sample_rate)
+    except Exception as exc:
+        logger.warning("[Speak/Qwen] OggOpusEncoder unavailable (%s); falling back to PCM16", exc)
+        return None
+
+
 class QwenAudio3WsClient:
     """Async/thread-bridged Qwen-Audio-3.1 streaming ASR client.
 
@@ -117,7 +139,9 @@ class QwenAudio3WsClient:
         on_result: Callable[[str, bool, Dict[str, Any]], None],
         on_error: Callable[[str, str], None],
         on_state_change: Optional[Callable[[str], None]] = None,
+        on_billing_state: Optional[Callable[[Dict[str, Any]], None]] = None,
         endpoint_resolver: Optional[Callable[[str], QwenEndpointInfo]] = None,
+        transport: Any = None,
         model: Optional[str] = None,
         sample_rate: int = 16000,
         source_language: str = "auto",
@@ -125,11 +149,14 @@ class QwenAudio3WsClient:
         hot_words: Optional[Iterable[Any]] = None,
         context_provider: Optional[Callable[[], List[str]]] = None,
         use_international: bool = False,
+        use_opus: bool = True,
     ) -> None:
         self._on_result = on_result
         self._on_error = on_error
         self._on_state_change = on_state_change
+        self._on_billing_state = on_billing_state
         self._endpoint_resolver = endpoint_resolver
+        self._transport = transport
         self._model = model or resolve_dashscope_model()
         self._sample_rate = int(sample_rate or 16000)
         self._source_language = str(source_language or "auto").strip()
@@ -137,6 +164,7 @@ class QwenAudio3WsClient:
         self._vocabulary = build_vocabulary(hot_words)
         self._context_provider = context_provider
         self._use_international = bool(use_international)
+        self._use_opus = bool(use_opus)
 
         # Independent per-session relay state (never touches Listen globals)
         self.relay_session_id: Optional[str] = None
@@ -176,9 +204,9 @@ class QwenAudio3WsClient:
             ]
         }
 
-    def build_run_task_message(self, task_id: str) -> Dict[str, Any]:
+    def build_run_task_message(self, task_id: str, *, audio_format: str = "pcm") -> Dict[str, Any]:
         params: Dict[str, Any] = {
-            "format": "pcm",
+            "format": "opus" if audio_format == "opus" else "pcm",
             "sample_rate": self._sample_rate,
             "max_sentence_silence": self._max_sentence_silence_ms,
         }
@@ -297,6 +325,15 @@ class QwenAudio3WsClient:
         except Exception:
             pass
 
+    def send_text(self, text: str) -> None:
+        """Send a multiplexed control/LLM JSON frame over the active relay socket."""
+        if not text or self._stop_event.is_set():
+            raise RuntimeError("Qwen ASR stream is stopped")
+        loop = self._loop
+        if loop is None or loop.is_closed() or self._send_queue is None:
+            raise RuntimeError("Qwen ASR stream is offline")
+        loop.call_soon_threadsafe(self._enqueue_nowait, ("text", str(text)))
+
     def _enqueue_nowait(self, item) -> None:
         q = self._send_queue
         if q is None:
@@ -321,6 +358,10 @@ class QwenAudio3WsClient:
     def _resolve_endpoint(self) -> QwenEndpointInfo:
         if self._endpoint_resolver is not None:
             return self._endpoint_resolver(self.run_id)
+        from realtime_subtitle.core import config as core_config
+
+        if getattr(core_config, "RELAY_MODE", False):
+            return resolve_hosted_qwen_endpoint(run_id=self.run_id, model=self._model)
         return resolve_direct_qwen_endpoint(use_international=self._use_international)
 
     async def _run_loop(self) -> None:
@@ -347,9 +388,17 @@ class QwenAudio3WsClient:
                     break
                 msg = str(exc) or type(exc).__name__
                 logger.warning("[Speak/Qwen] WebSocket error: %s", msg)
-                # Fatal auth / balance errors stop immediately without spin-reconnecting.
+                close_code = getattr(exc, "code", None)
+                if close_code is None and hasattr(exc, "rcvd") and exc.rcvd is not None:
+                    close_code = getattr(exc.rcvd, "code", None)
                 low = msg.lower()
-                if any(tok in low for tok in ("401", "403", "invalidapi", "insufficient", "quota", "balance")):
+                if close_code == 4001 or getattr(exc, "status_code", None) == 402 or any(
+                    tok in low for tok in ("insufficient", "exhausted", "4001", "balance")
+                ):
+                    self._on_error("billing_exhausted", msg)
+                    return
+                # Fatal auth / quota errors stop immediately without spin-reconnecting.
+                if close_code in (4003, 4004) or any(tok in low for tok in ("401", "403", "invalidapi", "quota")):
                     self._on_error("auth_or_balance", msg)
                     return
                 self._on_error("connection_error", msg)
@@ -386,7 +435,9 @@ class QwenAudio3WsClient:
 
         async with websockets.connect(endpoint.url, **connect_kwargs) as ws:
             self._ws = ws
-            run_msg = self.build_run_task_message(self._task_id)
+            opus_encoder = _create_ogg_opus_encoder(self._sample_rate) if self._use_opus else None
+            audio_format = "opus" if opus_encoder is not None else "pcm"
+            run_msg = self.build_run_task_message(self._task_id, audio_format=audio_format)
             await ws.send(json.dumps(run_msg, ensure_ascii=False))
 
             started = asyncio.Event()
@@ -400,6 +451,17 @@ class QwenAudio3WsClient:
                     try:
                         frame = json.loads(raw)
                     except Exception:
+                        continue
+                    if not isinstance(frame, dict):
+                        continue
+                    if self._transport is not None and self._transport.handle_frame(frame):
+                        continue
+                    if frame.get("type") == "billing.state":
+                        if callable(self._on_billing_state):
+                            try:
+                                self._on_billing_state(frame)
+                            except Exception:
+                                pass
                         continue
                     header = frame.get("header") or {}
                     payload = frame.get("payload") or {}
@@ -452,7 +514,14 @@ class QwenAudio3WsClient:
                         # Send 100ms silence padding so DashScope never errors on empty finish.
                         silence = b"\x00" * int(self._sample_rate * 0.1 * 2)
                         try:
-                            await ws.send(silence)
+                            if opus_encoder is not None:
+                                for page in opus_encoder.encode_pages(silence):
+                                    await ws.send(page)
+                                eos = opus_encoder.finish()
+                                if eos:
+                                    await ws.send(eos)
+                            else:
+                                await ws.send(silence)
                             await ws.send(
                                 json.dumps(self.build_finish_task_message(self._task_id), ensure_ascii=False)
                             )
@@ -463,6 +532,10 @@ class QwenAudio3WsClient:
                         except asyncio.TimeoutError:
                             pass
                         return
+
+                    if kind == "text" and data:
+                        await ws.send(data)
+                        continue
 
                     if kind == "audio" and data:
                         # Push dynamic context updates before the audio chunk if changed.
@@ -482,10 +555,19 @@ class QwenAudio3WsClient:
                                     ensure_ascii=False,
                                 )
                             )
-                        await ws.send(data)
+                        if opus_encoder is not None:
+                            for page in opus_encoder.encode_pages(data):
+                                await ws.send(page)
+                        else:
+                            await ws.send(data)
                         self._audio_sent_in_task = True
             finally:
                 self._ws = None
+                if opus_encoder is not None:
+                    try:
+                        opus_encoder.close()
+                    except Exception:
+                        pass
                 if not recv_task.done():
                     recv_task.cancel()
                     try:

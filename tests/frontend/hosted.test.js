@@ -42,7 +42,7 @@ describe('Hosted.Billing metering', () => {
         expect(Billing.estimatedSessionCost(1000, 0)).toBe(0);
     });
 
-    it('spends free pools, then subscription quota, then prepaid, without mutating input', () => {
+    it('spends subscription quota before prepaid when subscribed, skipping free tier without mutating input', () => {
         const input = {
             prepaid_balance: 10,
             free: { pools: [{ remaining: 2 }, { remaining: 3 }] },
@@ -50,25 +50,33 @@ describe('Hosted.Billing metering', () => {
         };
         const output = Billing.applyEstimatedDeduction(input, 7);
         expect(output).toEqual({
-            // The subscription covers the 2 credits the free pools could not,
-            // so the prepaid balance is untouched.
+            // Active paid subscription replaces free tier (never stacks), so
+            // all 7 credits come from the subscription pool.
             prepaid_balance: 10,
-            free: { pools: [{ remaining: 0 }, { remaining: 0 }] },
-            subscriptions: [{ remaining_credits: 48, quota_credits: 50 }],
+            free: { pools: [{ remaining: 2 }, { remaining: 3 }] },
+            subscriptions: [{ remaining_credits: 43, quota_credits: 50 }],
         });
         expect(input.free.pools.map((pool) => pool.remaining)).toEqual([2, 3]);
         expect(input.subscriptions[0].remaining_credits).toBe(50);
     });
 
-    it('falls through to prepaid once free and subscription quota are both spent', () => {
-        const output = Billing.applyEstimatedDeduction({
+    it('falls through to prepaid once subscription quota is spent, and uses free tier when unsubscribed', () => {
+        const subscribed = Billing.applyEstimatedDeduction({
             prepaid_balance: 10,
             free: { pools: [{ remaining: 2 }] },
             subscriptions: [{ remaining_credits: 3, quota_credits: 20 }],
         }, 9);
-        expect(output.free.pools[0].remaining).toBe(0);
-        expect(output.subscriptions[0].remaining_credits).toBe(0);
-        expect(output.prepaid_balance).toBe(6);
+        expect(subscribed.free.pools[0].remaining).toBe(2);
+        expect(subscribed.subscriptions[0].remaining_credits).toBe(0);
+        expect(subscribed.prepaid_balance).toBe(4);
+
+        const unsubscribed = Billing.applyEstimatedDeduction({
+            prepaid_balance: 10,
+            free: { pools: [{ remaining: 2 }] },
+            subscriptions: [],
+        }, 9);
+        expect(unsubscribed.free.pools[0].remaining).toBe(0);
+        expect(unsubscribed.prepaid_balance).toBe(3);
     });
 
     it('treats an unlimited subscription pool as inexhaustible, not as empty', () => {
@@ -108,8 +116,9 @@ describe('Hosted.Billing metering', () => {
         const view = Billing.currentBalanceView({
             lastBalanceData: base, estimatedCost: 2, sessionLlmCost: 7,
         });
-        expect(view.free.pools[0].remaining).toBe(1);
-        expect(view.subscriptions[0].remaining_credits).toBe(4);
+        // Active subscription replaces free tier; ASR spends from subscription.
+        expect(view.free.pools[0].remaining).toBe(3);
+        expect(view.subscriptions[0].remaining_credits).toBe(2);
         expect(view.llm_subscription.pools[0].remaining).toBe(0);
         expect(view.prepaid_balance).toBe(8);
         expect(base.llm_subscription.pools[0].remaining).toBe(5);
@@ -149,14 +158,14 @@ describe('Hosted.Billing metering', () => {
             sessionLlmCost: 6,
             nowMs,
         });
-        // Free (5) + non-expired sub (10) + prepaid (3) = 18; expired daily sub untouched.
-        expect(view.free.pools[0].remaining).toBe(0);
+        // Active non-expired sub (10) replaces free tier (5 untouched) + prepaid (8) = 18.
+        expect(view.free.pools[0].remaining).toBe(5);
         expect(view.subscriptions[0].remaining_credits).toBe(20);
         expect(view.subscriptions[1].remaining_credits).toBe(0);
         // Non-expired LLM sub (4) + prepaid (2) = 6; expired daily LLM sub untouched.
         expect(view.llm_subscription.pools[0].remaining).toBe(15);
         expect(view.llm_subscription.pools[1].remaining).toBe(0);
-        expect(view.prepaid_balance).toBe(45);
+        expect(view.prepaid_balance).toBe(40);
         expect(Billing.llmSubscriptionTotalRemaining(base, { nowMs })).toBe(4);
 
         // Authoritative server breakdown deducts each tier directly.
@@ -177,11 +186,12 @@ describe('Hosted.Billing metering', () => {
         expect(Billing.isAccountExhausted({ prepaid_balance: 0, free: { pools: [{ unlimited: true }] } })).toBe(false);
         expect(Billing.isAccountExhausted({ prepaid_balance: 0, subscriptions: [{ remaining_credits: 1 }] })).toBe(false);
         expect(Billing.balanceTotalRemaining({ prepaid_balance: 2, free: { pools: [{ remaining: 3 }] } })).toBe(5);
+        // Active subscription replaces free tier: 2 prepaid + 4 subscription = 6.
         expect(Billing.balanceTotalRemaining({
             prepaid_balance: 2,
             free: { pools: [{ remaining: 3 }] },
             subscriptions: [{ remaining_credits: 4, quota_credits: 10 }],
-        })).toBe(9);
+        })).toBe(6);
         // An unlimited pool has no total to report; saying 5 would let a caller
         // comparing two totals conclude the account is running low.
         expect(Billing.balanceTotalRemaining({ prepaid_balance: 2, free: { pools: [{ remaining: 3 }, { unlimited: true }] } })).toBe(Infinity);
@@ -191,12 +201,12 @@ describe('Hosted.Billing metering', () => {
         expect(Billing.hasAtLeastCredits({
             prepaid_balance: 5,
             free: { pools: [{ remaining: 4 }] },
-            subscriptions: [{ remaining_credits: 11 }],
+            subscriptions: [{ remaining_credits: 15 }],
         }, 20)).toBe(true);
         expect(Billing.hasAtLeastCredits({
             prepaid_balance: 5,
             free: { pools: [{ remaining: 4 }] },
-            subscriptions: [{ remaining_credits: 10.99 }],
+            subscriptions: [{ remaining_credits: 14.99 }],
         }, 20)).toBe(false);
         expect(Billing.hasAtLeastCredits({
             prepaid_balance: 0,

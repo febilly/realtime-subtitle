@@ -473,6 +473,117 @@ html, body {
 .nav-item-text, .choice-card-title { overflow-wrap: anywhere; }
 .choice-card { min-width: 0; }
 
+.nav-tier-badge {
+    flex: none;
+    border-radius: 6px;
+    font-size: 10.5px;
+    font-weight: 600;
+    padding: 2px 6px;
+    background: var(--border);
+    color: var(--muted);
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+}
+.nav-tier-badge:empty { display: none; }
+.nav-item.active .nav-tier-badge {
+    background: var(--accent-soft);
+    color: var(--accent);
+}
+.nav-tier-badge.is-customized::after {
+    content: '';
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: var(--warn);
+}
+
+.choice-card-title-wrap {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+}
+
+.tier-billing-tag {
+    font-size: 10px;
+    font-weight: 700;
+    padding: 1.5px 6px;
+    border-radius: 999px;
+    line-height: 1.3;
+    letter-spacing: 0.01em;
+    white-space: nowrap;
+}
+.tier-billing-tag--payg {
+    background: rgba(245, 158, 11, 0.16);
+    color: var(--warn);
+}
+.tier-billing-tag--sub {
+    background: var(--accent-soft);
+    color: var(--accent);
+}
+.tier-billing-tag--free {
+    background: rgba(34, 197, 94, 0.15);
+    color: var(--ok);
+}
+
+.customize-toggle-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border-radius: 7px;
+    border: 1px solid var(--tile-border);
+    background: var(--tile-bg);
+    color: var(--text);
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+.customize-toggle-btn:hover {
+    background: var(--tile-bg-hover);
+    border-color: var(--accent-border);
+}
+.customize-toggle-btn.active {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent);
+}
+.customize-toggle-btn[hidden] { display: none !important; }
+.customized-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--warn);
+}
+.customize-footer-row {
+    display: flex;
+    justify-content: flex-end;
+    margin-top: 8px;
+}
+.customize-footer-row[hidden] { display: none !important; }
+
+.env-pill-action-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 3.5px 9px;
+    border-radius: 999px;
+    border: 1px solid var(--accent-border);
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 0.14s ease, color 0.14s ease;
+}
+.env-pill-action-btn:hover {
+    background: var(--accent);
+    color: #ffffff;
+}
+
 .status-pill-row {
     display: flex;
     flex-wrap: wrap;

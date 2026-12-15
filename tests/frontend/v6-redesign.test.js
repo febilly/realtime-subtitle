@@ -1,0 +1,246 @@
+const TierPolicy = require('../../static/js/tier-policy.js');
+const { createPageHarness, defaultFetchResponse } = require('./helpers/page-harness');
+
+describe('TierPolicy 6.0.0 core logic', () => {
+    it('maps Listen & Speak providers to unified tiers and tracks cloud customization', () => {
+        expect(TierPolicy.tierForListenProvider('soniox')).toBe('premium');
+        expect(TierPolicy.tierForListenProvider('gemini')).toBe('standard');
+        expect(TierPolicy.tierForListenProvider('local')).toBe('local');
+        expect(TierPolicy.tierForSpeakProvider('qwen')).toBe('premium');
+        expect(TierPolicy.tierForSpeakProvider('gemini')).toBe('standard');
+        expect(TierPolicy.tierForSpeakProvider('remote')).toBe('local');
+
+        expect(TierPolicy.isListenCustomized({ provider: 'soniox', translationMode: 'hybrid' })).toBe(false);
+        expect(TierPolicy.isListenCustomized({ provider: 'soniox', translationMode: 'accurate' })).toBe(true);
+        expect(TierPolicy.isListenCustomized({ provider: 'gemini', translationMode: 'fast' })).toBe(false);
+        expect(TierPolicy.isListenCustomized({ provider: 'gemini', translationMode: 'hybrid' })).toBe(true);
+        expect(TierPolicy.isListenCustomized({ provider: 'local', translationMode: 'off' })).toBe(false);
+    });
+
+    it('formats whole integer credits and quota durations including unlimited null remaining', () => {
+        expect(TierPolicy.formatWholeCredits(8240.99)).toBe('8,240');
+        expect(TierPolicy.formatWholeCredits(0)).toBe('0');
+        expect(TierPolicy.formatWholeCredits(null)).toBe('—');
+
+        // 0.25 credits/sec = 15 credits/min
+        expect(TierPolicy.formatQuotaDuration(6975, 0.25)).toBe('7h 45m');
+        expect(TierPolicy.formatQuotaDuration(7200, 0.25)).toBe('8h');
+        expect(TierPolicy.formatQuotaDuration(450, 0.25)).toBe('30m');
+        expect(TierPolicy.formatQuotaDuration(5, 0.25)).toBe('<1m');
+        expect(TierPolicy.formatQuotaDuration(0, 0.25)).toBe('0m');
+        expect(TierPolicy.formatQuotaDuration(null, 0.25, { unlimited: true, unlimitedLabel: 'Unlimited' })).toBe('Unlimited');
+    });
+
+    it('builds exhaustion funnels for Premium and Standard (Free/Medium/Large) and never recommends Local', () => {
+        const prem = TierPolicy.buildExhaustionPlan({
+            exhaustedTier: 'premium',
+            hasPurchaseUrl: true,
+            hasInvite: true,
+        });
+        expect(prem.actions.map((a) => a.id)).toEqual(['switch_standard', 'top_up']);
+
+        const freePlan = TierPolicy.buildExhaustionPlan({
+            exhaustedTier: 'standard',
+            geminiBalance: { subscriptions: [], free: { pools: [{ period: 'daily', remaining: 0 }] } },
+            hasPurchaseUrl: true,
+            hasInvite: true,
+        });
+        expect(freePlan.geminiPlan).toBe('free');
+        expect(freePlan.actions.map((a) => a.id)).toEqual(['subscribe_gemini', 'invite']);
+
+        const medPlan = TierPolicy.buildExhaustionPlan({
+            exhaustedTier: 'standard',
+            geminiBalance: { subscriptions: [{ period: 'daily', upgrade_tier: 1, quota_credits: 7200, remaining_credits: 0 }] },
+            hasPurchaseUrl: true,
+            hasInvite: true,
+        });
+        expect(medPlan.geminiPlan).toBe('medium');
+        expect(medPlan.actions.map((a) => a.id)).toEqual(['upgrade_large', 'top_up', 'invite']);
+
+        const largePlan = TierPolicy.buildExhaustionPlan({
+            exhaustedTier: 'standard',
+            geminiBalance: { subscriptions: [{ period: 'daily', upgrade_tier: 2, quota_credits: 14400, remaining_credits: 0 }] },
+            hasPurchaseUrl: true,
+            hasInvite: true,
+        });
+        expect(largePlan.geminiPlan).toBe('large');
+        expect(largePlan.actions.map((a) => a.id)).toEqual(['top_up', 'invite']);
+
+        for (const plan of [prem, freePlan, medPlan, largePlan]) {
+            expect(plan.actions.some((a) => a.id.includes('local'))).toBe(false);
+        }
+    });
+});
+
+describe('Settings 6.0.0 UI/UX redesign', () => {
+    it('shows 3-tier cards, nav tier badges, Customize toggle, and puts local translation mode in Self-hosted models tab', async () => {
+        const page = await createPageHarness({
+            page: 'settings',
+            uiConfig: {
+                provider: 'soniox',
+                mode: 'relay',
+                relay_available: true,
+                logged_in: true,
+                translation_ui_mode: 'accurate',
+            },
+            fetch: async (url, req = {}) => {
+                if (url === '/speak/config') {
+                    return {
+                        ok: true,
+                        status: 200,
+                        json: async () => ({
+                            config: { enabled: true, asr_provider: 'qwen', mode: 'translate' },
+                            status: { state: 'idle' },
+                            env: { local_asr_ready: false, local_mt_ready: false },
+                        }),
+                    };
+                }
+                return defaultFetchResponse(url, {
+                    ...req,
+                    uiConfig: {
+                        provider: 'soniox',
+                        mode: 'relay',
+                        relay_available: true,
+                        logged_in: true,
+                        translation_ui_mode: 'accurate',
+                    },
+                });
+            },
+        });
+        try {
+            const doc = page.document;
+            // Nav tier badges & customized dot (accurate != soniox default hybrid)
+            expect(doc.getElementById('navListenTierBadge').textContent).toBe('Premium');
+            expect(doc.getElementById('navListenTierBadge').classList.contains('is-customized')).toBe(true);
+            expect(doc.getElementById('listenCustomizedDot').hidden).toBe(false);
+
+            // Cloud subfields collapsed until Customize is clicked; hosted mode NEVER shows missing-key pill
+            expect(doc.getElementById('listenCloudSubfields').hidden).toBe(true);
+            expect(doc.getElementById('listenLocalStatusBanner').hidden).toBe(true);
+            doc.getElementById('listenCustomizeBtn').click();
+            expect(doc.getElementById('listenCloudSubfields').hidden).toBe(false);
+
+            // Switch to Local -> Customize hides, Local status banner shows Not ready + one-click jump to Self-hosted models tab
+            doc.querySelector('#listenProviderSeg [data-val="local"]').click();
+            expect(doc.getElementById('listenCustomizeBtn').hidden).toBe(true);
+            expect(doc.getElementById('listenCloudSubfields').hidden).toBe(true);
+            expect(doc.getElementById('navListenTierBadge').textContent).toBe('Local');
+            const banner = doc.getElementById('listenLocalStatusBanner');
+            expect(banner.hidden).toBe(false);
+            const jumpBtn = banner.querySelector('.env-pill-action-btn');
+            expect(jumpBtn).not.toBeNull();
+            jumpBtn.click();
+            expect(doc.getElementById('pageModels').classList.contains('active')).toBe(true);
+            // Local translation mode lives inside Self-hosted models tab
+            expect(doc.querySelector('#pageModels #localTranslationModeHost .custom-select')).not.toBeNull();
+        } finally {
+            page.close();
+        }
+    });
+
+    it('shows BYOK missing-key pill with jump to Account ONLY in direct mode, never in relay mode', async () => {
+        const page = await createPageHarness({
+            page: 'settings',
+            uiConfig: {
+                provider: 'soniox',
+                mode: 'direct',
+                relay_available: true,
+                env_key_present: { soniox: false, gemini: false },
+            },
+            fetch: async (url, req = {}) => defaultFetchResponse(url, {
+                ...req,
+                uiConfig: {
+                    provider: 'soniox',
+                    mode: 'direct',
+                    relay_available: true,
+                    env_key_present: { soniox: false, gemini: false },
+                },
+            }),
+        });
+        try {
+            const doc = page.document;
+            const banner = doc.getElementById('listenLocalStatusBanner');
+            expect(banner.hidden).toBe(false);
+            expect(banner.textContent).toContain('Soniox');
+            const jumpBtn = banner.querySelector('.env-pill-action-btn');
+            expect(jumpBtn).not.toBeNull();
+            jumpBtn.click();
+            expect(doc.getElementById('pageAccount').classList.contains('active')).toBe(true);
+        } finally {
+            page.close();
+        }
+    });
+});
+
+describe('Main window 6.0.0 Quick Settings, Dual-Stream Debounce & Migration Card', () => {
+    it('opens Quick Settings popover and debounces simultaneous Listen + Speak Gemini exhaustion into one toast', async () => {
+        const hostedConfig = {
+            provider: 'gemini',
+            translation_ui_mode: 'fast',
+            relay_available: true,
+            server_url: 'https://relay.example',
+            mode: 'relay',
+            logged_in: true,
+            credits_purchase_url: 'https://shop.example/store',
+        };
+        const page = await createPageHarness({
+            initialUiConfig: hostedConfig,
+            uiConfig: hostedConfig,
+            featurePacks: { vrchat: true },
+            localStorage: {
+                'subtitleServer.v1': JSON.stringify({ mode: 'relay', modeChosen: true, token: 'relay-token' }),
+                'featurePacks.v1': JSON.stringify({ version: 1, confirmed: true, enabled: { vrchat: true } }),
+            },
+            fetch: async (url, req = {}) => {
+                const parsed = new URL(String(url), 'http://localhost/');
+                if (parsed.pathname === '/account/balance') {
+                    return {
+                        ok: true,
+                        status: 200,
+                        json: async () => ({
+                            provider: 'gemini',
+                            prepaid_balance: 0,
+                            price_per_second: 0.25,
+                            subscriptions: [{
+                                period: 'daily',
+                                upgrade_tier: 1,
+                                plan_name: 'Gemini Medium Plan',
+                                remaining_credits: 0,
+                                quota_credits: 7200,
+                            }],
+                            free: { pools: [] },
+                        }),
+                    };
+                }
+                return defaultFetchResponse(url, { ...req, uiConfig: hostedConfig, featurePacks: { vrchat: true } });
+            },
+        });
+        try {
+            const doc = page.document;
+            // 5.x -> 6.0.0 migration card shown for existing user (had subtitleServer.v1)
+            expect(doc.getElementById('v6MigrationDialog').hidden).toBe(false);
+            doc.getElementById('v6MigrationOkBtn').click();
+            expect(doc.getElementById('v6MigrationDialog').hidden).toBe(true);
+            expect(page.window.localStorage.getItem(TierPolicy.MIGRATION_NOTICE_KEY)).toBe('1');
+
+            // Quick settings button opens popover with Listen + Speak 3-tier switchers
+            doc.getElementById('quickSettingsButton').click();
+            const popover = doc.getElementById('quickSettingsPopover');
+            expect(popover).not.toBeNull();
+            expect(popover.querySelectorAll('.quick-tier-grid')).toHaveLength(2);
+
+            // Emit simultaneous Listen + Speak exhaustion on Standard (Gemini Medium)
+            await page.emitFrame({ type: 'session_disconnected', code: 'billing_exhausted', relay_terminal: true });
+            await page.emitFrame({ type: 'speak_billing_exhausted', provider: 'gemini', message: 'Quota exhausted' });
+            await page.flush(8);
+
+            const toasts = doc.querySelectorAll('#toast .toast');
+            expect(toasts).toHaveLength(1);
+            expect(toasts[0].textContent).toContain('Medium plan daily quota used up');
+            expect(toasts[0].textContent).toContain('Upgrade to Large (16h/day)');
+            expect(toasts[0].textContent).not.toContain('Local');
+        } finally {
+            page.close();
+        }
+    });
+});
