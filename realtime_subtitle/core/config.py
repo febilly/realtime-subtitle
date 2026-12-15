@@ -749,7 +749,11 @@ SONIOX_CUSTOM_URL = bool(os.environ.get("SONIOX_WEBSOCKET_URL", "").strip())
 # Labels are product names and are not translated.
 SONIOX_MODEL_OPTIONS = (
     ("stt-rt-v6", "Soniox STT v6"),
+    ("stt-rt-v5", "Soniox STT v5"),
 )
+MODEL_SUNSET_DATES = {
+    "stt-rt-v5": "2027-01-31",
+}
 GEMINI_MODEL_OPTIONS = (
     ("gemini-4-live-translate", "Gemini 4 Live Translate"),
     ("gemini-3.5-live-translate-preview", "Gemini 3.5 Live Translate"),
@@ -1572,10 +1576,13 @@ def _normalize_provider_model(provider: str, model) -> str:
 def provider_model_options(provider: str) -> list[dict]:
     """Models the UI offers for ``provider``: the built-in list, newest first,
     plus a model pinned in .env that the list does not know."""
-    options = [
-        {"id": model_id, "label": label, "latest": index == 0}
-        for index, (model_id, label) in enumerate(PROVIDER_MODEL_OPTIONS.get(provider, ()))
-    ]
+    options = []
+    for index, (model_id, label) in enumerate(PROVIDER_MODEL_OPTIONS.get(provider, ())):
+        entry = {"id": model_id, "label": label, "latest": index == 0}
+        sunset_date = MODEL_SUNSET_DATES.get(model_id)
+        if sunset_date:
+            entry["sunset_date"] = sunset_date
+        options.append(entry)
     env_model = {"soniox": _ENV_SONIOX_MODEL, "gemini": _ENV_GEMINI_MODEL}.get(provider)
     if env_model and all(option["id"] != env_model for option in options):
         options.append({"id": env_model, "label": env_model, "latest": False})

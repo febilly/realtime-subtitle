@@ -1957,7 +1957,13 @@
                 : (modelInfo.current || modelOptions[0].id);
             populateSelect(
                 $('listenModelSelect'),
-                modelOptions.map((m) => ({ value: m.id, label: m.label || m.id })),
+                modelOptions.map((m) => ({
+                    value: m.id,
+                    label: SettingsPolicy.formatProviderModelLabel(m, {
+                        t,
+                        lang: (window.I18N && window.I18N.lang) || 'en',
+                    }),
+                })),
                 selectedModel,
             );
         }

@@ -70,6 +70,21 @@ describe('TierPolicy 6.0.0 core logic', () => {
             expect(plan.actions.some((a) => a.id.includes('local'))).toBe(false);
         }
     });
+
+    it('formats Soniox v5 sunset notice in parentheses across zh and en locales', () => {
+        const SettingsPolicy = require('../../static/js/settings-policy.js');
+        const i18n = require('../../static/i18n.js');
+        const makeT = (lang) => (key, vars = {}) => {
+            let text = i18n.MESSAGES[lang][key] || key;
+            for (const [k, v] of Object.entries(vars)) text = text.replace(`{${k}}`, String(v));
+            return text;
+        };
+        const v5 = { id: 'stt-rt-v5', label: 'Soniox STT v5', latest: false, sunset_date: '2027-01-31' };
+        expect(SettingsPolicy.formatProviderModelLabel(v5, { t: makeT('zh'), lang: 'zh' }))
+            .toBe('Soniox STT v5（将于2027年1月31日下线）');
+        expect(SettingsPolicy.formatProviderModelLabel(v5, { t: makeT('en'), lang: 'en' }))
+            .toBe('Soniox STT v5 (retiring January 31, 2027)');
+    });
 });
 
 describe('Settings 6.0.0 UI/UX redesign', () => {

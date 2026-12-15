@@ -242,11 +242,14 @@
             providerModelPickerProvider = null;
             const options = policy.providerModelOptions(state().providerModels, provider);
             if (!options.length) return;
+            const lang = (root.I18N && root.I18N.lang) || 'en';
             const selectOptions = options.map((option) => ({
                 value: option.id,
-                label: option.latest
-                    ? t('provider_model_latest', { model: option.label || option.id })
-                    : (option.label || option.id),
+                label: typeof policy.formatProviderModelLabel === 'function'
+                    ? policy.formatProviderModelLabel(option, { t, lang })
+                    : (option.latest
+                        ? t('provider_model_latest', { model: option.label || option.id })
+                        : (option.label || option.id)),
             }));
             const value = options.some((option) => option.id === selectedModel)
                 ? selectedModel
