@@ -5,12 +5,14 @@ import asyncio
 from collections import deque
 import json
 import logging
+import socket
 import threading
+import time
 from typing import Any, Callable
 from urllib.parse import urlsplit
 
 from websockets.asyncio.client import connect as async_connect
-from websockets.exceptions import ConnectionClosed
+from websockets.exceptions import ConnectionClosed, ProxyError
 from websockets.sync.client import connect as sync_connect
 
 from realtime_subtitle.audio.opus_audio import FRAME_MS, RawOpusEncoder
@@ -22,6 +24,128 @@ STREAM_SERVICE = "subtitle_stream"
 REQUIRED_AUDIO_ENCODING = "opus"
 SAMPLE_RATE = 16000
 _MAX_QUEUED_AUDIO_PACKETS = 256
+TRYCLOUDFLARE_EDGE_HOST = "trycloudflare.com"
+_TRYCLOUDFLARE_SUFFIX = f".{TRYCLOUDFLARE_EDGE_HOST}"
+_TRYCLOUDFLARE_FALLBACK_ERRORS = (socket.gaierror, ProxyError)
+
+
+def _trycloudflare_fallback_target(url: str) -> tuple[str, str, int] | None:
+    """Return (edge_host, server_hostname, port) for wss://<sub>.trycloudflare.com URLs."""
+    parsed = urlsplit(url)
+    if parsed.scheme != "wss":
+        return None
+    hostname = (parsed.hostname or "").rstrip(".").lower()
+    if not hostname.endswith(_TRYCLOUDFLARE_SUFFIX):
+        return None
+    label = hostname[: -len(_TRYCLOUDFLARE_SUFFIX)]
+    if not label or "." in label:
+        return None
+    return TRYCLOUDFLARE_EDGE_HOST, hostname, parsed.port or 443
+
+
+def _remaining_timeout(open_timeout: float | None, started_at: float) -> float | None:
+    if open_timeout is None:
+        return None
+    return max(1.0, float(open_timeout) - (time.monotonic() - started_at))
+
+
+def _prefer_primary_error(fallback_error: Exception) -> bool:
+    return isinstance(fallback_error, (socket.gaierror, ConnectionResetError)) or not str(fallback_error).strip()
+
+
+def connect_remote_sync(url: str, *, open_timeout: float | None = 10.0, **kwargs: Any):
+    """Connect synchronously, falling back to trycloudflare.com edge on quick-tunnel DNS lag."""
+    started = time.monotonic()
+    try:
+        return sync_connect(url, open_timeout=open_timeout, **kwargs)
+    except _TRYCLOUDFLARE_FALLBACK_ERRORS as primary_error:
+        target = _trycloudflare_fallback_target(url)
+        if target is None or kwargs.get("sock") is not None:
+            raise
+        edge_host, server_hostname, port = target
+        remaining = _remaining_timeout(open_timeout, started)
+        logger.info(
+            "Quick-tunnel DNS/proxy lookup failed for %s (%s); retrying via %s edge",
+            server_hostname,
+            primary_error,
+            edge_host,
+        )
+        fallback_kwargs = dict(kwargs)
+        fallback_kwargs.pop("proxy", None)
+        fallback_kwargs.setdefault("server_hostname", server_hostname)
+        sock = None
+        try:
+            sock = socket.create_connection((edge_host, port), timeout=remaining)
+            return sync_connect(
+                url,
+                sock=sock,
+                open_timeout=remaining,
+                **fallback_kwargs,
+            )
+        except Exception as fallback_error:
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+            if _prefer_primary_error(fallback_error):
+                raise primary_error from fallback_error
+            raise
+
+
+class _RemoteAsyncConnect:
+    """Awaitable + async context manager mirroring websockets.asyncio.client.connect."""
+
+    def __init__(self, url: str, *, open_timeout: float | None = 10.0, **kwargs: Any) -> None:
+        self._url = url
+        self._open_timeout = open_timeout
+        self._kwargs = kwargs
+        self._ws = None
+
+    async def _open(self):
+        started = time.monotonic()
+        try:
+            return await async_connect(self._url, open_timeout=self._open_timeout, **self._kwargs)
+        except _TRYCLOUDFLARE_FALLBACK_ERRORS as primary_error:
+            target = _trycloudflare_fallback_target(self._url)
+            if target is None or self._kwargs.get("sock") is not None or "host" in self._kwargs:
+                raise
+            edge_host, server_hostname, port = target
+            remaining = _remaining_timeout(self._open_timeout, started)
+            logger.info(
+                "Quick-tunnel DNS/proxy lookup failed for %s (%s); retrying via %s edge",
+                server_hostname,
+                primary_error,
+                edge_host,
+            )
+            fallback_kwargs = dict(self._kwargs)
+            fallback_kwargs["host"] = edge_host
+            fallback_kwargs["port"] = port
+            fallback_kwargs.setdefault("server_hostname", server_hostname)
+            fallback_kwargs["proxy"] = None
+            try:
+                return await async_connect(self._url, open_timeout=remaining, **fallback_kwargs)
+            except Exception as fallback_error:
+                if _prefer_primary_error(fallback_error):
+                    raise primary_error from fallback_error
+                raise
+
+    def __await__(self):
+        return self._open().__await__()
+
+    async def __aenter__(self):
+        self._ws = await self._open()
+        return self._ws
+
+    async def __aexit__(self, exc_type, exc_val, exc_tb) -> None:
+        ws, self._ws = self._ws, None
+        if ws is not None:
+            await ws.close()
+
+
+def connect_remote_async(url: str, *, open_timeout: float | None = 10.0, **kwargs: Any) -> _RemoteAsyncConnect:
+    """Connect asynchronously, falling back to trycloudflare.com edge on quick-tunnel DNS lag."""
+    return _RemoteAsyncConnect(url, open_timeout=open_timeout, **kwargs)
 
 
 def normalize_server_url(value: str | None) -> str:
@@ -60,7 +184,7 @@ def probe_remote_server(url: str, *, timeout: float = 10.0) -> dict[str, Any]:
         normalized = normalize_server_url(url)
         if not normalized:
             raise ValueError("远程推理服务器地址为空")
-        with sync_connect(normalized, open_timeout=timeout, close_timeout=1) as ws:
+        with connect_remote_sync(normalized, open_timeout=timeout, close_timeout=1) as ws:
             ws.send(json.dumps({"type": "health", "protocol_version": PROTOCOL_VERSION}))
             reply = _recv_json(ws, timeout)
         if (
@@ -285,7 +409,7 @@ class RemoteSubtitleStreamClient:
         disconnect_error: Exception | None = None
         handshake_done = False
         try:
-            async with async_connect(
+            async with connect_remote_async(
                 self.server_url,
                 open_timeout=self.timeout,
                 close_timeout=2.0,

@@ -393,12 +393,12 @@ class RemoteSpeakTranslator(SpeakTranslator):
 
     async def translate(self, text, *, source_language, target_language, is_partial,
                         previous_source=None, previous_translation=None, context_pairs=None, **kwargs):
-        from realtime_subtitle.local_inference.remote_client import PROTOCOL_VERSION, async_connect
+        from realtime_subtitle.local_inference.remote_client import PROTOCOL_VERSION, connect_remote_async
 
         async with self._lock:
             try:
                 if self._ws is None:
-                    self._ws = await async_connect(self._url, open_timeout=self._timeout, close_timeout=1)
+                    self._ws = await connect_remote_async(self._url, open_timeout=self._timeout, close_timeout=1)
                     hello = await self._request({
                         "type": "init", "service": "text_translation", "protocol_version": PROTOCOL_VERSION,
                     }, "init_ok")
