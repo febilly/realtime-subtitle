@@ -653,21 +653,57 @@ class SpeakSession:
     def _on_speak_billing_state(self, frame: Dict[str, Any]) -> None:
         if not isinstance(frame, dict):
             return
+
+        def _nonneg_float(value: Any) -> Optional[float]:
+            if value is None or isinstance(value, bool):
+                return None
+            try:
+                num = float(value)
+            except (TypeError, ValueError):
+                return None
+            return max(0.0, num) if num == num else None
+
         usage = frame.get("usage") if isinstance(frame.get("usage"), dict) else {}
-        stt_credits = float(usage.get("billed_credits") or frame.get("billed_credits") or 0.0)
-        llm_prepaid = float(frame.get("llm_prepaid_credits") or frame.get("llmPrepaidCredits") or 0.0)
-        llm_sub = 0.0
-        raw_llm_sub = frame.get("llm_subscription_credits") or frame.get("llmSubscriptionCredits")
-        if isinstance(raw_llm_sub, dict):
-            for periods in raw_llm_sub.values():
-                if isinstance(periods, dict):
-                    for amount in periods.values():
-                        try:
-                            llm_sub += float(amount or 0.0)
-                        except (TypeError, ValueError):
-                            pass
-        llm_credits = max(0.0, llm_prepaid + llm_sub)
-        stt_credits = max(0.0, stt_credits)
+        stt_candidates = (
+            frame.get("stt_credits"),
+            usage.get("billed_credits"),
+            frame.get("billed_credits"),
+            frame.get("stt_prepaid_credits"),
+        )
+        stt_credits = 0.0
+        for candidate in stt_candidates:
+            parsed = _nonneg_float(candidate)
+            if parsed is not None:
+                stt_credits = parsed
+                break
+
+        direct_llm = _nonneg_float(frame.get("llm_credits"))
+        if direct_llm is not None:
+            llm_credits = direct_llm
+        else:
+            llm_prepaid = _nonneg_float(
+                frame.get("llm_prepaid_credits")
+                if frame.get("llm_prepaid_credits") is not None
+                else frame.get("llmPrepaidCredits")
+            ) or 0.0
+            llm_sub = 0.0
+            raw_llm_sub = (
+                frame.get("llm_subscription_credits")
+                if frame.get("llm_subscription_credits") is not None
+                else frame.get("llmSubscriptionCredits")
+            )
+            numeric_llm_sub = _nonneg_float(raw_llm_sub)
+            if numeric_llm_sub is not None:
+                llm_sub = numeric_llm_sub
+            elif isinstance(raw_llm_sub, dict):
+                for periods in raw_llm_sub.values():
+                    if isinstance(periods, dict):
+                        for amount in periods.values():
+                            parsed_amount = _nonneg_float(amount)
+                            if parsed_amount is not None:
+                                llm_sub += parsed_amount
+            llm_credits = max(0.0, llm_prepaid + llm_sub)
+
         self._session_stt_credits = stt_credits
         self._session_llm_credits = llm_credits
         self._session_billed_credits = stt_credits + llm_credits

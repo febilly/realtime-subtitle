@@ -453,3 +453,39 @@ def test_qwen_direct_byok_idle_park_enters_standby_and_preserves_wake_audio(monk
 
     asyncio.run(run_check())
     assert errors == []
+
+
+def test_speak_session_parses_canonical_billing_state_frame():
+    """Canonical relay billing.state frames carry stt_credits and llm_credits at top level."""
+    from realtime_subtitle.speak.speak_session import SpeakSession
+
+    emitted = []
+
+    async def broadcast(payload):
+        emitted.append(payload)
+
+    async def run_check():
+        session = SpeakSession(broadcast)
+        session.loop = asyncio.get_running_loop()
+        session._on_speak_billing_state({
+            "type": "billing.state",
+            "duration_seconds": 18.68,
+            "stt_credits": 9.34,
+            "stt_prepaid_credits": 9.34,
+            "llm_credits": 5.3244,
+            "llm_prepaid_credits": 5.3244,
+            "llm_subscription_credits": 0,
+            "final": False,
+        })
+        await asyncio.sleep(0.05)
+        assert session._session_stt_credits == 9.34
+        assert session._session_llm_credits == 5.3244
+        assert abs(session._session_billed_credits - 14.6644) < 1e-6
+
+    asyncio.run(run_check())
+    assert len(emitted) == 1
+    assert emitted[0]["type"] == "speak_billing_state"
+    assert emitted[0]["stt_credits"] == 9.34
+    assert emitted[0]["llm_credits"] == 5.3244
+    assert emitted[0]["total_credits"] == 14.6644
+
