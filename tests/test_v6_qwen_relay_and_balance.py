@@ -489,3 +489,142 @@ def test_speak_session_parses_canonical_billing_state_frame():
     assert emitted[0]["llm_credits"] == 5.3244
     assert emitted[0]["total_credits"] == 14.6644
 
+
+def test_mic_gate_sink_pads_clean_silence_and_stops_early_on_final():
+    """After tail protection, _MicMeterAndGateSink feeds clean zero silence so room noise cannot stall DashScope VAD."""
+    import numpy as np
+    from realtime_subtitle.speak.speak_session import _MicMeterAndGateSink
+
+    forwarded = []
+    gate_closed = []
+    sink = _MicMeterAndGateSink(
+        forwarded.append,
+        on_level=lambda _lvl: None,
+        on_gate_closed=lambda: gate_closed.append(True),
+        vad_gate_enabled=True,
+        vad_threshold=0.5,
+        tail_protection_ms=200,
+        final_silence_s=0.8,
+        sample_rate=16000,
+    )
+
+    loud = (np.full(1024, 6000, dtype=np.int16)).tobytes()
+    quiet_noise = (np.full(1024, 150, dtype=np.int16)).tobytes()
+
+    sink.send(loud)
+    assert sink.in_speech is True
+    # Feed 2.5 seconds of quiet room noise; first >=350ms stays raw, remainder becomes clean zeros, then gate closes.
+    for _ in range(40):
+        sink.send(quiet_noise)
+
+    assert sink.in_speech is False
+    assert len(gate_closed) == 1
+    assert any(chunk == quiet_noise for chunk in forwarded[1:])
+    assert any(chunk == b"\x00" * len(quiet_noise) for chunk in forwarded[1:])
+
+    # Verify mark_utterance_finalized immediately cuts off remaining tail silence.
+    forwarded.clear()
+    sink.send(loud)
+    sink.send(quiet_noise)
+    assert sink.in_speech is True
+    sink.mark_utterance_finalized()
+    assert sink.in_speech is False
+    before = len(forwarded)
+    sink.send(quiet_noise)
+    assert len(forwarded) == before
+
+
+def test_speak_session_watchdog_flushes_and_finalizes_stuck_partial():
+    """A stuck partial invokes flush_utterance and falls back to local finalization without staying blue/speaking."""
+    from realtime_subtitle.speak.speak_session import SpeakSession
+    from realtime_subtitle.speak.translator import SpeakTranslationResult
+
+    emitted = []
+    flushes = []
+
+    class _DummyAsr:
+        def flush_utterance(self):
+            flushes.append(True)
+
+    class _DummyTranslator:
+        async def translate(self, text, **kwargs):
+            return SpeakTranslationResult(f"TR:{text}", kwargs.get("is_partial", False), "dummy")
+
+        def reset_sentence(self):
+            pass
+
+        async def close(self):
+            pass
+
+    class _DummyOsc:
+        def set_typing_sync(self, _v):
+            pass
+
+        def add_speak_lines_and_send(self, *args, **kwargs):
+            return True
+
+    async def broadcast(payload):
+        emitted.append(payload)
+
+    async def run_check():
+        session = SpeakSession(broadcast, osc_mgr=_DummyOsc())
+        session.loop = asyncio.get_running_loop()
+        session._running = True
+        session._asr_client = _DummyAsr()
+        session._translator = _DummyTranslator()
+        session.config.mode = "translate"
+        session.config.target_language = "ja"
+        session._partial_flush_gate_delay_s = 0.08
+        session._partial_flush_idle_delay_s = 0.08
+        session._partial_flush_grace_s = 0.12
+
+        await session._process_asr_result("就纯是一个钢笔的名字", False, {"language": "zh"}, session._session_generation)
+        assert session._state == "speaking"
+
+        # Wait past flush delay + grace period -> should flush_utterance and finalize cleanly.
+        await asyncio.sleep(0.45)
+        assert flushes == [True]
+        assert session._state == "listening"
+        assert session._current_utterance_id is None
+        finals = [p for p in emitted if p.get("type") == "speak_update" and p.get("is_final")]
+        assert len(finals) == 1
+        assert finals[0]["source"] == "就纯是一个钢笔的名字"
+        assert finals[0]["translation"] == "TR:就纯是一个钢笔的名字"
+
+    asyncio.run(run_check())
+
+
+def test_speak_session_mute_finalizes_visible_partial_instead_of_leaving_blue():
+    """Toggling VRChat mute while a partial is visible finalizes it cleanly rather than stranding it non-final."""
+    from realtime_subtitle.speak.speak_session import SpeakSession
+
+    emitted = []
+
+    class _DummyOsc:
+        def set_typing_sync(self, _v):
+            pass
+
+        def add_speak_lines_and_send(self, *args, **kwargs):
+            return True
+
+    async def broadcast(payload):
+        emitted.append(payload)
+
+    async def run_check():
+        session = SpeakSession(broadcast, osc_mgr=_DummyOsc())
+        session.loop = asyncio.get_running_loop()
+        session._running = True
+        session.config.mode = "asr_only"
+        await session._process_asr_result("就纯是一个名字", False, {"language": "zh"}, session._session_generation)
+        uid = session._current_utterance_id
+        assert uid is not None
+        session._apply_vrchat_mute(True)
+        await asyncio.sleep(0.08)
+        assert session._state == "muted"
+        finals = [p for p in emitted if p.get("type") == "speak_update" and p.get("utterance_id") == uid and p.get("is_final")]
+        assert len(finals) == 1
+        assert finals[0]["source"] == "就纯是一个名字"
+
+    asyncio.run(run_check())
+
+

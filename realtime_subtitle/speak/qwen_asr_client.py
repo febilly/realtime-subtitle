@@ -145,6 +145,7 @@ class QwenAudio3WsClient:
         on_error: Callable[[str, str], None],
         on_state_change: Optional[Callable[[str], None]] = None,
         on_billing_state: Optional[Callable[[Dict[str, Any]], None]] = None,
+        on_task_ended: Optional[Callable[[], None]] = None,
         endpoint_resolver: Optional[Callable[[str], QwenEndpointInfo]] = None,
         transport: Any = None,
         model: Optional[str] = None,
@@ -161,6 +162,7 @@ class QwenAudio3WsClient:
         self._on_error = on_error
         self._on_state_change = on_state_change
         self._on_billing_state = on_billing_state
+        self._on_task_ended = on_task_ended
         self._endpoint_resolver = endpoint_resolver
         self._transport = transport
         self._model = model or resolve_dashscope_model()
@@ -321,6 +323,17 @@ class QwenAudio3WsClient:
             except Exception:
                 pass
 
+    def flush_utterance(self) -> None:
+        """Ask DashScope to finalize the active task/utterance without closing the hosted relay WS."""
+        if self._stop_event.is_set() or self._paused:
+            return
+        loop = self._loop
+        if loop and not loop.is_closed() and self._send_queue is not None:
+            try:
+                loop.call_soon_threadsafe(self._enqueue_nowait, ("__FLUSH__", None))
+            except Exception:
+                pass
+
     def send(self, pcm_bytes: bytes) -> None:
         """AudioStreamer-compatible sink."""
         if not pcm_bytes or self._stop_event.is_set() or self._paused:
@@ -360,6 +373,13 @@ class QwenAudio3WsClient:
         if self._on_state_change is not None:
             try:
                 self._on_state_change(state)
+            except Exception:
+                pass
+
+    def _notify_task_ended(self) -> None:
+        if self._on_task_ended is not None:
+            try:
+                self._on_task_ended()
             except Exception:
                 pass
 
@@ -560,6 +580,7 @@ class QwenAudio3WsClient:
                                 close_encoder()
                                 task_active = False
                                 self._audio_sent_in_task = False
+                                self._notify_task_ended()
                             continue
                         header = frame.get("header") or {}
                         payload = frame.get("payload") or {}
@@ -584,6 +605,7 @@ class QwenAudio3WsClient:
                         elif event == "task-finished":
                             if not tid or tid == self._task_id:
                                 task_finished_event.set()
+                                self._notify_task_ended()
                             if endpoint.hosted:
                                 continue
                             socket_closed.set()
@@ -595,6 +617,7 @@ class QwenAudio3WsClient:
                             message = str(header.get("error_message") or code)
                             if code == "CLIENT_ERROR" and "timeout" in message.lower():
                                 idle_parked_by_server[0] = True
+                                self._notify_task_ended()
                                 started.set()
                                 socket_closed.set()
                                 return
@@ -682,8 +705,34 @@ class QwenAudio3WsClient:
                     if kind == "__RESUME__":
                         continue
 
+                    if kind == "__FLUSH__":
+                        if task_active and self._audio_sent_in_task:
+                            task_finished_event.clear()
+                            await park_active_task(send_finish=True)
+                            if not endpoint.hosted:
+                                try:
+                                    await asyncio.wait_for(task_finished_event.wait(), timeout=2.0)
+                                except asyncio.TimeoutError:
+                                    pass
+                                return "standby"
+                        continue
+
                     if kind == "text" and data:
                         await ws.send(data)
+                        if (
+                            task_active
+                            and self._idle_park_seconds > 0
+                            and (time.monotonic() - last_audio_at) >= self._idle_park_seconds
+                        ):
+                            had_audio = self._audio_sent_in_task
+                            await park_active_task(send_finish=True)
+                            if not endpoint.hosted:
+                                if had_audio:
+                                    try:
+                                        await asyncio.wait_for(task_finished_event.wait(), timeout=2.0)
+                                    except asyncio.TimeoutError:
+                                        pass
+                                return "standby"
                         continue
 
                     if kind == "audio" and data:

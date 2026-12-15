@@ -57,6 +57,7 @@ class _MicMeterAndGateSink:
         downstream_send: Callable[[bytes], None],
         *,
         on_level: Callable[[float], None],
+        on_gate_closed: Optional[Callable[[], None]] = None,
         vad_gate_enabled: bool = False,
         vad_threshold: float = 0.50,
         tail_protection_ms: int = 200,
@@ -66,6 +67,7 @@ class _MicMeterAndGateSink:
     ) -> None:
         self._downstream_send = downstream_send
         self._on_level = on_level
+        self._on_gate_closed = on_gate_closed
         self._vad_gate_enabled = bool(vad_gate_enabled)
         self._vad_threshold = float(vad_threshold)
         self._tail_s = max(0.0, float(tail_protection_ms) / 1000.0)
@@ -79,10 +81,25 @@ class _MicMeterAndGateSink:
         self._last_level_emit = 0.0
         self._muted = False
 
+    @property
+    def in_speech(self) -> bool:
+        return self._in_speech
+
+    @property
+    def vad_gate_enabled(self) -> bool:
+        return self._vad_gate_enabled
+
+    def mark_utterance_finalized(self) -> None:
+        """Stop forwarding remaining tail silence once ASR has already finalized the utterance."""
+        if self._in_speech and self._quiet_samples > 0:
+            self._in_speech = False
+            self._quiet_samples = 0
+
     def set_muted(self, muted: bool) -> None:
         self._muted = bool(muted)
         if self._muted:
             self._in_speech = False
+            self._quiet_samples = 0
             self._pre_roll.clear()
             self._pre_roll_size = 0
             self._on_level(0.0)
@@ -122,16 +139,24 @@ class _MicMeterAndGateSink:
             return
 
         if self._in_speech:
-            # DashScope measures silence in received audio, not wall time. Its
-            # speech endpoint can trail our RMS gate (especially on quiet
-            # consonants). Leave room for that lag and server frame batching,
-            # or the last sentence stays partial until the next utterance.
-            tail_samples = self._sample_rate * max(self._final_silence_s + 0.8, self._tail_s)
-            if self._quiet_samples < tail_samples:
+            # DashScope measures silence in received audio, not wall time.
+            # Keep raw mic audio during tail protection so quiet trailing
+            # consonants are not clipped, then feed clean digital silence so
+            # ambient room/fan noise cannot stall DashScope's endpoint VAD.
+            real_tail_samples = int(self._sample_rate * max(0.35, self._tail_s))
+            total_tail_samples = int(self._sample_rate * max(self._final_silence_s + 0.8, self._tail_s))
+            if self._quiet_samples < total_tail_samples:
+                use_silence = self._quiet_samples >= real_tail_samples
                 self._quiet_samples += samples.size
-                self._downstream_send(data)
+                self._downstream_send(b"\x00" * len(data) if use_silence else data)
                 return
             self._in_speech = False
+            self._quiet_samples = 0
+            if callable(self._on_gate_closed):
+                try:
+                    self._on_gate_closed()
+                except Exception:
+                    pass
 
         self._pre_roll.append(data)
         self._pre_roll_size += len(data)
@@ -194,6 +219,12 @@ class SpeakSession:
         self._preview_revision = 0
         self._pending_segment = None
         self._latest_source = ""
+        self._latest_source_lang = ""
+        self._finalizing_uid: Optional[str] = None
+        self._partial_flush_task: Optional[asyncio.Task] = None
+        self._partial_flush_gate_delay_s = 1.5
+        self._partial_flush_idle_delay_s: Optional[float] = None
+        self._partial_flush_grace_s = 1.5
         self._context_pairs: deque[Tuple[str, str]] = deque(maxlen=8)
         self._secondary_context = deque(maxlen=8)
         self._asr_context_lines: deque[Tuple[float, str]] = deque(maxlen=12)
@@ -491,6 +522,7 @@ class SpeakSession:
                     on_error=self._on_qwen_asr_error,
                     on_state_change=self._on_asr_state_change,
                     on_billing_state=self._on_speak_billing_state,
+                    on_task_ended=self._on_asr_task_ended,
                     endpoint_resolver=self._endpoint_resolver,
                     transport=self._qwen_transport,
                     source_language=self.config.source_language or "auto",
@@ -513,6 +545,7 @@ class SpeakSession:
             sink = _MicMeterAndGateSink(
                 self._asr_client.send,
                 on_level=self._on_mic_level,
+                on_gate_closed=self._on_vad_gate_closed,
                 final_silence_s=self.config.vad_silence_duration,
                 vad_gate_enabled=effective_vad_enabled,
                 vad_threshold=self.config.vad_threshold,
@@ -603,7 +636,15 @@ class SpeakSession:
     def _apply_vrchat_mute(self, muted: bool) -> None:
         self._muted_by_vrchat = bool(muted)
         effective_mute = self._paused or self._muted_by_vrchat
+        pending_snapshot = None
         if effective_mute:
+            if self._current_utterance_id and self._latest_source:
+                pending_snapshot = (
+                    self._current_utterance_id,
+                    self._latest_source,
+                    self._latest_source_lang,
+                    list(self._drafts),
+                )
             self._session_generation += 1
             self._reset_utterance()
         if self._audio_sink is not None:
@@ -622,6 +663,56 @@ class SpeakSession:
         else:
             self._state = "muted" if self._muted_by_vrchat else "listening"
         self._broadcast_async(self.get_status_payload())
+        if pending_snapshot is not None and self.loop and not self.loop.is_closed():
+            fut = asyncio.run_coroutine_threadsafe(
+                self._finalize_dangling_on_mute(*pending_snapshot),
+                self.loop,
+            )
+            fut.add_done_callback(self._log_future_exception)
+
+    async def _finalize_dangling_on_mute(
+        self,
+        uid: str,
+        source_text: str,
+        source_lang: str,
+        drafts: List[_Draft],
+    ) -> None:
+        """Close an already-rendered partial cleanly when muting so it does not stay blue forever."""
+        c = self.config
+        detected = source_lang or (c.source_language if c.source_language != "auto" else detect_simple_language(source_text))
+        targets = (None, None)
+        if c.mode != "asr_only" and self._translator is not None:
+            targets = resolve_effective_targets(
+                source_language=detected, target_language=c.target_language,
+                secondary_target_language=c.secondary_target_language, fallback_language=c.fallback_language,
+                smart_primary=c.smart_target_primary, smart_secondary=c.smart_target_secondary,
+                smart_selector=self._smart_selector,
+            )
+        primary, secondary = targets
+        best_draft = None
+        tokens = draft_source_tokens(source_text)
+        longest = 0
+        for d in drafts:
+            if d.targets != targets:
+                continue
+            prefix = draft_source_tokens(d.source)
+            if prefix and len(prefix) >= longest and tokens[:len(prefix)] == prefix:
+                best_draft, longest = d, len(prefix)
+        translation = best_draft.translations[0] if best_draft else ""
+        second = best_draft.translations[1] if best_draft else ""
+        await self._emit_update(
+            utterance_id=uid,
+            source=source_text,
+            source_language=detected,
+            translated_source=best_draft.source if best_draft else source_text,
+            translation=translation,
+            target_language=primary or "",
+            secondary_translation=second,
+            secondary_target_language=secondary or "",
+            is_final=True,
+            expect_translation=bool(primary),
+            send_osc=False,
+        )
 
     # ── Audio level & ASR callbacks ───────────────────────────────────
 
@@ -767,25 +858,176 @@ class SpeakSession:
     def _on_local_asr_error(self, error: Exception | str) -> None:
         self._on_qwen_asr_error("local_asr_error", str(error))
 
+    @staticmethod
+    def _log_future_exception(fut: Any) -> None:
+        try:
+            if fut.cancelled():
+                return
+            exc = fut.exception()
+        except BaseException:
+            return
+        if exc is not None and not isinstance(exc, asyncio.CancelledError):
+            logger.warning("[Speak] Background task failed: %s", exc, exc_info=exc)
+
+    def _on_vad_gate_closed(self) -> None:
+        loop = self.loop
+        if loop is None or loop.is_closed() or not self._running:
+            return
+        loop.call_soon_threadsafe(self._arm_partial_flush_after_gate_close)
+
+    def _arm_partial_flush_after_gate_close(self) -> None:
+        if not self._running or self._paused or self._muted_by_vrchat:
+            return
+        if self._current_utterance_id and self._latest_source:
+            self._schedule_partial_flush(
+                self._current_utterance_id,
+                self._session_generation,
+                delay=self._partial_flush_gate_delay_s,
+            )
+
+    def _on_asr_task_ended(self) -> None:
+        loop = self.loop
+        if loop is None or loop.is_closed() or not self._running:
+            return
+        gen = self._session_generation
+        loop.call_soon_threadsafe(self._schedule_task_ended_finalize, gen)
+
+    def _schedule_task_ended_finalize(self, generation: int) -> None:
+        if not self._active(generation):
+            return
+        if self._final_lock.locked() or self._finalizing_uid is not None:
+            return
+        uid = self._current_utterance_id
+        if not uid or not self._latest_source:
+            if self._state == "speaking":
+                self._state = "listening"
+                self._broadcast_async(self.get_status_payload())
+            return
+        self._schedule_partial_flush(uid, generation, delay=0.25, trigger_asr_flush=False)
+
+    def _cancel_partial_flush(self) -> None:
+        task, self._partial_flush_task = self._partial_flush_task, None
+        if task is not None and not task.done():
+            try:
+                if task is asyncio.current_task():
+                    return
+            except RuntimeError:
+                pass
+            task.cancel()
+
+    def _schedule_partial_flush(
+        self,
+        uid: str,
+        generation: int,
+        *,
+        delay: Optional[float] = None,
+        trigger_asr_flush: bool = True,
+    ) -> None:
+        self._cancel_partial_flush()
+        loop = self.loop
+        if loop is None or loop.is_closed():
+            return
+        if delay is None:
+            gate_closed = bool(
+                self._audio_sink is not None
+                and self._audio_sink.vad_gate_enabled
+                and not self._audio_sink.in_speech
+            )
+            if gate_closed:
+                delay = self._partial_flush_gate_delay_s
+            elif self._partial_flush_idle_delay_s is not None:
+                delay = self._partial_flush_idle_delay_s
+            else:
+                delay = max(self.config.vad_silence_duration + 2.2, 3.0)
+        task = loop.create_task(
+            self._partial_flush_watchdog(uid, generation, float(delay), trigger_asr_flush)
+        )
+        task.add_done_callback(self._log_future_exception)
+        self._partial_flush_task = task
+
+    async def _partial_flush_watchdog(
+        self,
+        uid: str,
+        generation: int,
+        delay: float,
+        trigger_asr_flush: bool,
+    ) -> None:
+        try:
+            await asyncio.sleep(max(0.05, delay))
+        except asyncio.CancelledError:
+            return
+        if not self._active(generation) or self._current_utterance_id != uid:
+            return
+        if self._final_lock.locked() or self._finalizing_uid == uid:
+            return
+
+        if trigger_asr_flush and self._asr_client is not None and hasattr(self._asr_client, "flush_utterance"):
+            try:
+                self._asr_client.flush_utterance()
+            except Exception:
+                logger.debug("[Speak] flush_utterance failed", exc_info=True)
+            # Wait briefly for DashScope's authoritative sentence_end=True before falling back.
+            deadline = time.monotonic() + max(0.2, self._partial_flush_grace_s)
+            while time.monotonic() < deadline:
+                try:
+                    await asyncio.sleep(0.1)
+                except asyncio.CancelledError:
+                    return
+                if (
+                    not self._active(generation)
+                    or self._current_utterance_id != uid
+                    or self._final_lock.locked()
+                    or self._finalizing_uid == uid
+                ):
+                    return
+
+        if (
+            not self._active(generation)
+            or self._current_utterance_id != uid
+            or self._final_lock.locked()
+            or self._finalizing_uid == uid
+        ):
+            return
+        latest = self._latest_source.strip()
+        if not latest:
+            if self._state == "speaking":
+                self._state = "listening"
+                await self._broadcast(self.get_status_payload())
+            return
+        logger.info("[Speak] Finalizing stale partial utterance after silence (uid=%s)", uid)
+        if self._partial_flush_task is asyncio.current_task():
+            self._partial_flush_task = None
+        await self._process_asr_result(
+            latest,
+            True,
+            {"language": self._latest_source_lang},
+            generation,
+        )
+
     def _handle_asr_result(self, text: str, is_final: bool, raw: Dict[str, Any]) -> None:
         cleaned = str(text or "").strip()
         if not cleaned or not self._running or self._paused or self._muted_by_vrchat:
             return
+        if is_final and self._audio_sink is not None:
+            self._audio_sink.mark_utterance_finalized()
         loop = self.loop
         if loop is None or loop.is_closed():
             return
         gen = self._session_generation
-        asyncio.run_coroutine_threadsafe(
+        fut = asyncio.run_coroutine_threadsafe(
             self._process_asr_result(cleaned, is_final, raw, gen),
             loop,
         )
+        fut.add_done_callback(self._log_future_exception)
 
     # ── Translation + OSC + WebSocket publishing ──────────────────────
 
     def _reset_utterance(self):
+        self._cancel_partial_flush()
         self._preview_revision += 1
         self._pending_segment = None
         self._latest_source = ""
+        self._latest_source_lang = ""
         self._current_utterance_id = None
         self._drafts.clear()
 
@@ -820,17 +1062,22 @@ class SpeakSession:
             return
 
         # Invalidate even a running preview *before* waiting for this final.
+        self._cancel_partial_flush()
         self._preview_revision += 1
-        async with self._final_lock:
-            # Native translations are aligned to whole turns, never split a
-            # translated turn into N sources carrying the same translation.
-            sentences = [text] if "native_target" in raw else split_text_at_sentence_boundaries(text)
-            sentences = [s.strip() for s in sentences if s.strip()]
-            group = {} if len(sentences) > 1 else None
-            for index, sentence in enumerate(sentences):
-                await self._process_utterance(
-                    sentence, True, raw, generation, group=group, last=index == len(sentences) - 1,
-                )
+        self._finalizing_uid = self._current_utterance_id
+        try:
+            async with self._final_lock:
+                # Native translations are aligned to whole turns, never split a
+                # translated turn into N sources carrying the same translation.
+                sentences = [text] if "native_target" in raw else split_text_at_sentence_boundaries(text)
+                sentences = [s.strip() for s in sentences if s.strip()]
+                group = {} if len(sentences) > 1 else None
+                for index, sentence in enumerate(sentences):
+                    await self._process_utterance(
+                        sentence, True, raw, generation, group=group, last=index == len(sentences) - 1,
+                    )
+        finally:
+            self._finalizing_uid = None
 
     async def _process_utterance(self, source_text, is_final, raw, generation, *, group=None, last=True):
         if not self._active(generation):
@@ -855,7 +1102,15 @@ class SpeakSession:
         primary, secondary = targets
         native = raw.get("native_target")
         native_text = raw.get("native_translation") or ""
+        prev_latest = self._latest_source
         self._latest_source = source_text
+        self._latest_source_lang = detected
+        if not is_final and (
+            source_text != prev_latest
+            or self._partial_flush_task is None
+            or self._partial_flush_task.done()
+        ):
+            self._schedule_partial_flush(uid, generation)
         segment = source_text
         if not is_final and primary:
             # A source update is cheap. Translation is only triggered by a new
