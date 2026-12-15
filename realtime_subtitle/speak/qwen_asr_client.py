@@ -46,6 +46,7 @@ MAX_CONTEXT_CHARS_PER_ROUND = 400
 # cleanly at 15s (leaving 8s margin for network jitter) and wake seamlessly on
 # the next speech burst without dropping audio or re-calling the Worker.
 DEFAULT_IDLE_PARK_SECONDS = 15.0
+DEFAULT_VAD_MODEL = "near_meeting_16k"
 
 
 def build_vocabulary(hot_words: Optional[Iterable[Any]]) -> Dict[str, int]:
@@ -152,6 +153,7 @@ class QwenAudio3WsClient:
         sample_rate: int = 16000,
         source_language: str = "auto",
         max_sentence_silence_ms: int = 800,
+        vad_model: str = DEFAULT_VAD_MODEL,
         hot_words: Optional[Iterable[Any]] = None,
         context_provider: Optional[Callable[[], List[str]]] = None,
         use_international: bool = False,
@@ -169,6 +171,7 @@ class QwenAudio3WsClient:
         self._sample_rate = int(sample_rate or 16000)
         self._source_language = str(source_language or "auto").strip()
         self._max_sentence_silence_ms = max(200, min(6000, int(max_sentence_silence_ms or 800)))
+        self._vad_model = str(vad_model or "").strip()
         self._vocabulary = build_vocabulary(hot_words)
         self._context_provider = context_provider
         self._use_international = bool(use_international)
@@ -220,6 +223,8 @@ class QwenAudio3WsClient:
             "sample_rate": self._sample_rate,
             "max_sentence_silence": self._max_sentence_silence_ms,
         }
+        if self._vad_model:
+            params["vad_model"] = self._vad_model
         hint = DASHSCOPE_LANGUAGE_HINTS.get(self._source_language.lower())
         if hint:
             params["language_hints"] = [hint]

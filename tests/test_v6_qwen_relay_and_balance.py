@@ -60,6 +60,9 @@ def test_qwen_client_uses_opus_and_supports_multiplexed_send_text():
         use_opus=True,
     )
     assert client._use_opus is True
+    run_msg = client.build_run_task_message("task-opus", audio_format="opus")
+    assert run_msg["payload"]["parameters"]["format"] == "opus"
+    assert run_msg["payload"]["parameters"]["vad_model"] == "near_meeting_16k"
 
     sent = []
 
