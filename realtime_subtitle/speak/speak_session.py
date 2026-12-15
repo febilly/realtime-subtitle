@@ -971,8 +971,6 @@ class SpeakSession:
         loop = self.loop
         if loop is None or loop.is_closed():
             return
-        start_epoch = self._audio_sink.speech_epoch if self._audio_sink is not None else 0
-        scheduled_at = time.monotonic()
         if delay is None:
             gate_closed = bool(
                 self._audio_sink is not None
@@ -986,18 +984,16 @@ class SpeakSession:
             else:
                 delay = max(self.config.vad_silence_duration + 2.2, 3.0)
         task = loop.create_task(
-            self._partial_flush_watchdog(uid, generation, float(delay), trigger_asr_flush, start_epoch, scheduled_at)
+            self._partial_flush_watchdog(uid, generation, float(delay), trigger_asr_flush)
         )
         task.add_done_callback(self._log_future_exception)
         self._partial_flush_task = task
 
-    def _speech_resumed_since(self, start_epoch: int, scheduled_at: float) -> bool:
+    def _is_actively_speaking(self) -> bool:
         sink = self._audio_sink
         if sink is None or not sink.vad_gate_enabled:
             return False
-        if sink.speech_epoch != start_epoch:
-            return True
-        return bool(sink.in_speech and sink.last_loud_at > scheduled_at)
+        return bool(sink.in_speech and (time.monotonic() - sink.last_loud_at) < 1.2)
 
     @staticmethod
     def _norm_dedupe_text(text: str) -> str:
@@ -1026,18 +1022,26 @@ class SpeakSession:
         generation: int,
         delay: float,
         trigger_asr_flush: bool,
-        start_epoch: int = 0,
-        scheduled_at: float = 0.0,
     ) -> None:
         try:
             await asyncio.sleep(max(0.05, delay))
         except asyncio.CancelledError:
             return
+        while trigger_asr_flush and self._is_actively_speaking():
+            if (
+                not self._active(generation)
+                or self._current_utterance_id != uid
+                or self._final_lock.locked()
+                or self._finalizing_uid == uid
+            ):
+                return
+            try:
+                await asyncio.sleep(0.4)
+            except asyncio.CancelledError:
+                return
         if not self._active(generation) or self._current_utterance_id != uid:
             return
         if self._final_lock.locked() or self._finalizing_uid == uid:
-            return
-        if trigger_asr_flush and self._speech_resumed_since(start_epoch, scheduled_at):
             return
 
         if trigger_asr_flush and self._asr_client is not None and hasattr(self._asr_client, "flush_utterance"):
@@ -1067,7 +1071,7 @@ class SpeakSession:
             or self._finalizing_uid == uid
         ):
             return
-        if trigger_asr_flush and self._speech_resumed_since(start_epoch, scheduled_at):
+        if trigger_asr_flush and self._is_actively_speaking():
             return
         latest = self._latest_source.strip()
         if not latest:
