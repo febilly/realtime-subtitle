@@ -744,9 +744,8 @@ SONIOX_REGION = _infer_soniox_region(SONIOX_WEBSOCKET_URL)
 # selection and show a "custom" label, regardless of which URL was provided.
 SONIOX_CUSTOM_URL = bool(os.environ.get("SONIOX_WEBSOCKET_URL", "").strip())
 
-# Selectable recognition models, newest first. The first entry is the default,
-# so users who never picked a model follow the newest one across upgrades.
-# Labels are product names and are not translated.
+# Selectable recognition models, newest first. Labels are product names and are
+# not translated.
 SONIOX_MODEL_OPTIONS = (
     ("stt-rt-v6", "Soniox STT v6"),
     ("stt-rt-v5", "Soniox STT v5"),
@@ -759,10 +758,14 @@ GEMINI_MODEL_OPTIONS = (
     ("gemini-3.5-live-translate-preview", "Gemini 3.5 Live Translate"),
 )
 PROVIDER_MODEL_OPTIONS = {"soniox": SONIOX_MODEL_OPTIONS, "gemini": GEMINI_MODEL_OPTIONS}
+DEFAULT_PROVIDER_MODELS = {
+    "soniox": "stt-rt-v5",
+    "gemini": GEMINI_MODEL_OPTIONS[0][0],
+}
 
 # Active Soniox model. SONIOX_MODEL in .env may name any model (also one not
 # listed above); the UI can switch it at runtime via set_provider_model().
-SONIOX_MODEL = _env_str("SONIOX_MODEL", SONIOX_MODEL_OPTIONS[0][0])
+SONIOX_MODEL = _env_str("SONIOX_MODEL", DEFAULT_PROVIDER_MODELS["soniox"])
 _ENV_SONIOX_MODEL = SONIOX_MODEL
 
 SONIOX_TEMP_KEY_URL = os.environ.get("SONIOX_TEMP_KEY_URL")
@@ -793,7 +796,7 @@ GEMINI_WEBSOCKET_URL = _env_str(
     "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent",
 )
 # Active Gemini model, without the "models/" prefix. Same rules as SONIOX_MODEL.
-GEMINI_MODEL = _env_str("GEMINI_MODEL", GEMINI_MODEL_OPTIONS[0][0]).removeprefix("models/")
+GEMINI_MODEL = _env_str("GEMINI_MODEL", DEFAULT_PROVIDER_MODELS["gemini"]).removeprefix("models/")
 _ENV_GEMINI_MODEL = GEMINI_MODEL
 GEMINI_TEMP_KEY_URL = os.environ.get("GEMINI_TEMP_KEY_URL")
 GEMINI_USES_TEMP_API_KEY = not bool(os.environ.get("GEMINI_API_KEY", "").strip())
@@ -1587,6 +1590,11 @@ def provider_model_options(provider: str) -> list[dict]:
     if env_model and all(option["id"] != env_model for option in options):
         options.append({"id": env_model, "label": env_model, "latest": False})
     return options
+
+
+def default_provider_model(provider: str) -> str | None:
+    """Default recognition model for ``provider`` when the user made no explicit choice."""
+    return DEFAULT_PROVIDER_MODELS.get(provider)
 
 
 def get_provider_model(provider: str) -> str | None:

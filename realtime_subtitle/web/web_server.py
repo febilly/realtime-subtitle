@@ -1274,6 +1274,7 @@ class WebServer:
         return {
             provider: {
                 "current": config.get_provider_model(provider),
+                "default": config.default_provider_model(provider),
                 "options": config.provider_model_options(provider),
             }
             for provider in ("soniox", "gemini")

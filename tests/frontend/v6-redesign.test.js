@@ -84,6 +84,16 @@ describe('TierPolicy 6.0.0 core logic', () => {
             .toBe('Soniox STT v5（将于2027年1月31日下线）');
         expect(SettingsPolicy.formatProviderModelLabel(v5, { t: makeT('en'), lang: 'en' }))
             .toBe('Soniox STT v5 (retiring January 31, 2027)');
+        expect(SettingsPolicy.defaultProviderModel({
+            soniox: {
+                current: 'stt-rt-v5',
+                default: 'stt-rt-v5',
+                options: [
+                    { id: 'stt-rt-v6', label: 'Soniox STT v6', latest: true },
+                    v5,
+                ],
+            },
+        }, 'soniox')).toBe('stt-rt-v5');
     });
 });
 

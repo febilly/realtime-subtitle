@@ -36,7 +36,7 @@ def validate_soniox_api_key(
     *,
     connect_func: Callable | None = None,
     recv_timeout: float = 5.0,
-    model: str = "stt-rt-v6",
+    model: str = "stt-rt-v5",
 ) -> tuple[bool, str | None]:
     """Open a Soniox stream briefly to check whether the key is accepted."""
     url = websocket_url or os.environ.get("SONIOX_WEBSOCKET_URL") or DEFAULT_SONIOX_WEBSOCKET_URL

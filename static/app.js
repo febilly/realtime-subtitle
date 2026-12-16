@@ -1539,7 +1539,7 @@ const quickSettingsUi = (typeof QuickSettingsUI !== 'undefined' && quickSettings
         button: quickSettingsButton,
         isLocked: () => lockManualControls || isRemoteClient,
         getState: () => {
-            const latestModel = SettingsPolicy.latestProviderModel(providerModels, translationProvider) || '';
+            const latestModel = SettingsPolicy.defaultProviderModel(providerModels, translationProvider) || '';
             const currentModel = SettingsPolicy.backendProviderModel(providerModels, translationProvider) || '';
             return {
                 vrchatPackEnabled: isVrchatPackOn(),
@@ -2280,7 +2280,7 @@ function maybeShowV6MigrationCard() {
     const overlay = document.getElementById('v6MigrationOverlay');
     const dialog = document.getElementById('v6MigrationDialog');
     if (!overlay || !dialog) return false;
-    const latestModel = SettingsPolicy.latestProviderModel(providerModels, translationProvider) || '';
+    const latestModel = SettingsPolicy.defaultProviderModel(providerModels, translationProvider) || '';
     const currentModel = SettingsPolicy.backendProviderModel(providerModels, translationProvider) || '';
     const info = TierPolicy.detectV6Migration({
         storage: localStorage,

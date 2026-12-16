@@ -219,8 +219,11 @@
 
         function getDesiredProviderModel(provider) {
             const providerModels = state().providerModels;
+            const defaultModel = typeof policy.defaultProviderModel === 'function'
+                ? policy.defaultProviderModel(providerModels, provider)
+                : policy.latestProviderModel(providerModels, provider);
             return policy.savedProviderModel(loadProviderSettings(), provider, providerModels)
-                || policy.latestProviderModel(providerModels, provider)
+                || defaultModel
                 || policy.backendProviderModel(providerModels, provider);
         }
 
@@ -697,7 +700,10 @@
                 apiKey: elements.apiKeyInput ? elements.apiKeyInput.value : '',
             };
             if (draft.model) {
-                draft.modelIsLatest = draft.model === policy.latestProviderModel(state().providerModels, provider);
+                const defaultModel = typeof policy.defaultProviderModel === 'function'
+                    ? policy.defaultProviderModel(state().providerModels, provider)
+                    : policy.latestProviderModel(state().providerModels, provider);
+                draft.modelIsLatest = draft.model === defaultModel;
             }
             if (provider === 'local') {
                 const backend = getLocalBackend();

@@ -25,12 +25,14 @@ def fresh_config(monkeypatch):
             set_module("realtime_subtitle.core.config", previous)
 
 
-def test_newest_models_are_the_default(fresh_config):
+def test_default_provider_models(fresh_config):
     config = fresh_config()
 
-    assert config.SONIOX_MODEL == "stt-rt-v6"
+    assert config.SONIOX_MODEL == "stt-rt-v5"
+    assert config.default_provider_model("soniox") == "stt-rt-v5"
     assert config.GEMINI_MODEL == "gemini-4-live-translate"
-    assert config.relay_model_name("soniox") == "stt-rt-v6"
+    assert config.default_provider_model("gemini") == "gemini-4-live-translate"
+    assert config.relay_model_name("soniox") == "stt-rt-v5"
     assert config.relay_model_name("gemini") == "models/gemini-4-live-translate"
     options = config.provider_model_options("gemini")
     assert [(o["id"], o["latest"]) for o in options] == [
@@ -47,9 +49,11 @@ def test_switching_models_accepts_only_offered_ones(fresh_config):
         ("stt-rt-v6", True, None),
         ("stt-rt-v5", False, "2027-01-31"),
     ]
+    assert config.set_provider_model("soniox", "stt-rt-v6") == "stt-rt-v6"
+    assert config.SONIOX_MODEL == "stt-rt-v6"
+    assert config.set_provider_model("soniox", "stt-rt-v99") == "stt-rt-v6"
     assert config.set_provider_model("soniox", "stt-rt-v5") == "stt-rt-v5"
     assert config.SONIOX_MODEL == "stt-rt-v5"
-    assert config.set_provider_model("soniox", "stt-rt-v99") == "stt-rt-v5"
     assert config.set_provider_model("gemini", "models/gemini-3.5-live-translate-preview") == (
         "gemini-3.5-live-translate-preview"
     )

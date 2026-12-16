@@ -86,13 +86,13 @@
     function isCurrentListenCustomized() {
         if (!draft) return false;
         const provider = draft.listen.provider || 'soniox';
-        const latestModel = SettingsPolicy.latestProviderModel(state.uiConfig?.provider_models, provider) || '';
+        const defaultModel = SettingsPolicy.defaultProviderModel(state.uiConfig?.provider_models, provider) || '';
         if (typeof TierPolicy !== 'undefined') {
             return TierPolicy.isListenCustomized({
                 provider,
                 translationMode: draft.listen.translation_mode,
                 model: draft.listen.model || '',
-                latestModel,
+                latestModel: defaultModel,
             });
         }
         return false;
@@ -668,7 +668,9 @@
         const provider = cfg.provider || 'soniox';
         const modelInfo = (cfg.provider_models || {})[provider];
         const modelOptions = modelInfo && Array.isArray(modelInfo.options) ? modelInfo.options : [];
-        const currentModel = modelOptions.length > 0 ? (modelInfo.current || modelOptions[0].id) : '';
+        const currentModel = modelOptions.length > 0
+            ? (modelInfo.current || SettingsPolicy.defaultProviderModel(cfg.provider_models, provider) || modelOptions[0].id)
+            : '';
         const sp = state.speak?.config || {};
         const savedProvider = settingsStore.loadProviderSettings();
         const savedByok = loadStoredByok();
@@ -1049,7 +1051,7 @@
                 if (result.setup_required) throw new Error(t('setup_required_hint'));
                 if (!state.uiConfig?.offline_mode) {
                     const models = { ...saved.models };
-                    if (d.listen.model && d.listen.model !== SettingsPolicy.latestProviderModel(state.uiConfig?.provider_models, provider)) {
+                    if (d.listen.model && d.listen.model !== SettingsPolicy.defaultProviderModel(state.uiConfig?.provider_models, provider)) {
                         models[provider] = d.listen.model;
                     } else {
                         delete models[provider];
@@ -1954,7 +1956,7 @@
         if (showModel) {
             const selectedModel = modelOptions.some((m) => m.id === dl.model)
                 ? dl.model
-                : (modelInfo.current || modelOptions[0].id);
+                : (modelInfo.current || SettingsPolicy.defaultProviderModel(cfg.provider_models, provider) || modelOptions[0].id);
             populateSelect(
                 $('listenModelSelect'),
                 modelOptions.map((m) => ({
@@ -2750,7 +2752,9 @@
             }
             const modelInfo = (state.uiConfig?.provider_models || {})[provider];
             const opts = modelInfo && Array.isArray(modelInfo.options) ? modelInfo.options : [];
-            draft.listen.model = opts.length > 0 ? (modelInfo.current || opts[0].id) : '';
+            draft.listen.model = opts.length > 0
+                ? (modelInfo.current || SettingsPolicy.defaultProviderModel(state.uiConfig?.provider_models, provider) || opts[0].id)
+                : '';
             renderListenSection();
             renderSpeakSection();
             syncDirtyState();
@@ -2769,8 +2773,8 @@
             draft.listen.translation_mode = typeof TierPolicy !== 'undefined'
                 ? TierPolicy.defaultTranslationModeForListenProvider(provider)
                 : (provider === 'gemini' ? 'fast' : 'hybrid');
-            const latest = SettingsPolicy.latestProviderModel(state.uiConfig?.provider_models, provider);
-            if (latest) draft.listen.model = latest;
+            const defaultModel = SettingsPolicy.defaultProviderModel(state.uiConfig?.provider_models, provider);
+            if (defaultModel) draft.listen.model = defaultModel;
             renderListenSection();
             syncDirtyState();
         });

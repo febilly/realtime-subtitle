@@ -43,6 +43,19 @@
         return latest ? latest.id : null;
     }
 
+    function defaultProviderModel(providerModels, provider) {
+        const info = providerModelInfo(providerModels, provider);
+        const options = providerModelOptions(providerModels, provider);
+        if (info && typeof info.default === 'string' && info.default) {
+            if (!options.length || options.some((option) => option.id === info.default)) {
+                return info.default;
+            }
+        }
+        const flagged = options.find((option) => option.default);
+        if (flagged) return flagged.id;
+        return latestProviderModel(providerModels, provider);
+    }
+
     function formatModelSunsetDate(isoDate, lang = 'en') {
         const text = String(isoDate || '').trim();
         const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(text);
@@ -347,6 +360,7 @@
         backendProviderModel,
         savedProviderModel,
         latestProviderModel,
+        defaultProviderModel,
         formatModelSunsetDate,
         formatProviderModelLabel,
         hasExplicitConnectionMode,
