@@ -29,6 +29,65 @@ describe('TierPolicy 6.0.0 core logic', () => {
         expect(TierPolicy.formatQuotaDuration(5, 0.25)).toBe('<1m');
         expect(TierPolicy.formatQuotaDuration(0, 0.25)).toBe('0m');
         expect(TierPolicy.formatQuotaDuration(null, 0.25, { unlimited: true, unlimitedLabel: 'Unlimited' })).toBe('Unlimited');
+
+        // Localized short duration units (zh, ja)
+        const i18n = require('../../static/i18n.js');
+        const makeT = (lang) => (key, vars = {}) => {
+            let text = i18n.MESSAGES[lang][key] || key;
+            for (const [k, v] of Object.entries(vars)) text = text.replace(`{${k}}`, String(v));
+            return text;
+        };
+        const tZh = makeT('zh');
+        expect(TierPolicy.formatQuotaDuration(6975, 0.25, { t: tZh })).toBe('7小时45分');
+        expect(TierPolicy.formatQuotaDuration(7200, 0.25, { t: tZh })).toBe('8小时');
+        expect(TierPolicy.formatQuotaDuration(450, 0.25, { t: tZh })).toBe('30分');
+        expect(TierPolicy.formatQuotaDuration(5, 0.25, { t: tZh })).toBe('不到1分');
+        expect(TierPolicy.formatQuotaDuration(0, 0.25, { t: tZh })).toBe('0分');
+        expect(TierPolicy.formatQuotaDuration(6975, 0.25, { t: makeT('ja') })).toBe('7時間45分');
+
+        // Ring ratio & subscription days left
+        expect(TierPolicy.computeQuotaRingRatio({ remaining: 3600, quota: 7200, unlimited: false })).toBe(0.5);
+        expect(TierPolicy.computeQuotaRingRatio({ remaining: null, quota: null, unlimited: true })).toBe(1);
+        expect(TierPolicy.computeSubscriptionDaysLeft('2026-12-27T00:00:00Z', Date.parse('2026-12-17T00:00:00Z'))).toBe(10);
+        expect(TierPolicy.computeSubscriptionDaysLeft('2026-12-16T00:00:00Z', Date.parse('2026-12-17T00:00:00Z'))).toBe(0);
+    });
+
+    it('detects active Gemini subscription while on Premium tier and deduplicates per subscription cycle', () => {
+        const mem = new Map();
+        const storage = { getItem: (k) => (mem.has(k) ? mem.get(k) : null), setItem: (k, v) => mem.set(k, v) };
+        const nowMs = Date.parse('2026-12-17T00:00:00Z');
+        const balance = {
+            prepaid_balance: 500,
+            gemini_summary: {
+                price_per_second: 0.25,
+                subscriptions: [{
+                    subscription_id: 99,
+                    period: 'daily',
+                    plan_name: 'Gemini Medium Plan',
+                    remaining_credits: 7200,
+                    quota_credits: 7200,
+                    expires_at: '2027-01-16T00:00:00Z',
+                }],
+            },
+        };
+        const first = TierPolicy.detectSubscriptionSwitchPrompt({
+            balance, listenProvider: 'soniox', speakProvider: 'qwen', speakEnabled: true, storage, nowMs,
+        });
+        expect(first.shouldPrompt).toBe(true);
+        expect(first.listenIsPremium).toBe(true);
+        expect(first.speakIsPremium).toBe(true);
+
+        TierPolicy.markSubscriptionSwitchSeen(storage, first.subKey);
+        const second = TierPolicy.detectSubscriptionSwitchPrompt({
+            balance, listenProvider: 'soniox', speakProvider: 'qwen', speakEnabled: true, storage, nowMs,
+        });
+        expect(second.shouldPrompt).toBe(false);
+
+        // Already on Standard -> no prompt
+        const onStandard = TierPolicy.detectSubscriptionSwitchPrompt({
+            balance, listenProvider: 'gemini', speakProvider: 'gemini', speakEnabled: true, storage: null, nowMs,
+        });
+        expect(onStandard.shouldPrompt).toBe(false);
     });
 
     it('builds exhaustion funnels for Premium and Standard (Free/Medium/Large) and never recommends Local', () => {

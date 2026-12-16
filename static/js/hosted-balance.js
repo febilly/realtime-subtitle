@@ -157,25 +157,31 @@
             return Math.floor(Math.max(0, number)).toLocaleString('en-US');
         }
 
+        function translateDurationFallback(key, vars, fallback) {
+            const val = t(key, vars);
+            return val && val !== key && !String(val).startsWith(`${key}:`) ? val : fallback;
+        }
+
         function formatQuotaDuration(remainingCredits, rate, unlimited) {
             const unlimitedLabel = t('balance_free_unlimited');
             if (root.TierPolicy && typeof root.TierPolicy.formatQuotaDuration === 'function') {
                 return root.TierPolicy.formatQuotaDuration(remainingCredits, rate, {
                     unlimited,
                     unlimitedLabel,
+                    t,
                 });
             }
             if (unlimited || remainingCredits === null || remainingCredits === undefined) return unlimitedLabel;
             const rem = Math.max(0, Number(remainingCredits) || 0);
-            if (rem <= 0) return '0m';
+            if (rem <= 0) return translateDurationFallback('duration_zero', {}, '0m');
             const r = Number(rate) > 0 ? Number(rate) : 0.25;
             const mins = Math.floor(rem / (r * 60));
-            if (mins <= 0) return '<1m';
+            if (mins <= 0) return translateDurationFallback('duration_lt1m', {}, '<1m');
             const h = Math.floor(mins / 60);
             const m = mins % 60;
-            if (h > 0 && m > 0) return `${h}h ${m}m`;
-            if (h > 0) return `${h}h`;
-            return `${m}m`;
+            if (h > 0 && m > 0) return translateDurationFallback('duration_hm', { h, m }, `${h}h ${m}m`);
+            if (h > 0) return translateDurationFallback('duration_h', { h }, `${h}h`);
+            return translateDurationFallback('duration_m', { m }, `${m}m`);
         }
 
         function balanceBarShouldShow() {
@@ -315,6 +321,53 @@
             });
         }
 
+        const QUOTA_RING_RADIUS = 6.5;
+        const QUOTA_RING_CIRCUMFERENCE = 2 * Math.PI * QUOTA_RING_RADIUS;
+
+        function createQuotaRingSvg(ratioValue) {
+            const SVG_NS = 'http://www.w3.org/2000/svg';
+            const svg = documentRef.createElementNS(SVG_NS, 'svg');
+            svg.setAttribute('viewBox', '0 0 18 18');
+            svg.setAttribute('aria-hidden', 'true');
+
+            const outline = documentRef.createElementNS(SVG_NS, 'circle');
+            outline.setAttribute('cx', '9');
+            outline.setAttribute('cy', '9');
+            outline.setAttribute('r', '8');
+            outline.setAttribute('class', 'quota-ring-outline');
+
+            const used = documentRef.createElementNS(SVG_NS, 'circle');
+            used.setAttribute('cx', '9');
+            used.setAttribute('cy', '9');
+            used.setAttribute('r', String(QUOTA_RING_RADIUS));
+            used.setAttribute('class', 'quota-ring-used');
+
+            const remaining = documentRef.createElementNS(SVG_NS, 'circle');
+            remaining.setAttribute('cx', '9');
+            remaining.setAttribute('cy', '9');
+            remaining.setAttribute('r', String(QUOTA_RING_RADIUS));
+            remaining.setAttribute('class', 'quota-ring-remaining');
+            remaining.setAttribute('transform', 'rotate(-90 9 9)');
+            remaining.setAttribute('stroke-dasharray', QUOTA_RING_CIRCUMFERENCE.toFixed(2));
+
+            svg.append(outline, used, remaining);
+            updateQuotaRingSvg(svg, ratioValue);
+            return svg;
+        }
+
+        function updateQuotaRingSvg(svg, ratioValue) {
+            const ratio = Math.max(0, Math.min(1, Number.isFinite(Number(ratioValue)) ? Number(ratioValue) : 0));
+            const nextClass = ratio > 0 && ratio <= 0.15 ? 'quota-ring is-low' : 'quota-ring';
+            if (svg.getAttribute('class') !== nextClass) svg.setAttribute('class', nextClass);
+            const remaining = svg.querySelector('.quota-ring-remaining');
+            if (remaining) {
+                const offset = (QUOTA_RING_CIRCUMFERENCE * (1 - ratio)).toFixed(2);
+                if (remaining.getAttribute('stroke-dashoffset') !== offset) {
+                    remaining.setAttribute('stroke-dashoffset', offset);
+                }
+            }
+        }
+
         function renderBalanceItems(container, entries) {
             if (!container) return;
             const count = entries.length;
@@ -323,21 +376,33 @@
                 return;
             }
             const existing = container.children;
-            const canReuse = existing.length === count && Array.from(existing).every((el) => (
-                el.className === 'balance-item'
-                && el.children.length === 2
-                && el.children[0].className === 'balance-label'
-                && el.children[1].className === 'balance-value'
-            ));
+            const canReuse = existing.length === count && Array.from(existing).every((el, idx) => {
+                if (el.className !== 'balance-item') return false;
+                const wantsRing = entries[idx].ringRatio !== undefined;
+                if (wantsRing) {
+                    return el.children.length === 3
+                        && el.children[0].className === 'balance-label'
+                        && el.children[1].tagName.toLowerCase() === 'svg'
+                        && el.children[2].className === 'balance-value';
+                }
+                return el.children.length === 2
+                    && el.children[0].className === 'balance-label'
+                    && el.children[1].className === 'balance-value';
+            });
             if (canReuse) {
                 for (let index = 0; index < count; index += 1) {
+                    const entry = entries[index];
+                    const wantsRing = entry.ringRatio !== undefined;
                     const labelEl = existing[index].children[0];
-                    const valueEl = existing[index].children[1];
-                    if (labelEl.textContent !== entries[index].label) {
-                        labelEl.textContent = entries[index].label;
+                    const valueEl = existing[index].children[wantsRing ? 2 : 1];
+                    if (labelEl.textContent !== entry.label) {
+                        labelEl.textContent = entry.label;
                     }
-                    if (valueEl.textContent !== entries[index].value) {
-                        valueEl.textContent = entries[index].value;
+                    if (wantsRing) {
+                        updateQuotaRingSvg(existing[index].children[1], entry.ringRatio);
+                    }
+                    if (valueEl.textContent !== entry.value) {
+                        valueEl.textContent = entry.value;
                     }
                 }
                 return;
@@ -352,7 +417,11 @@
                 const value = documentRef.createElement('span');
                 value.className = 'balance-value';
                 value.textContent = entry.value;
-                item.append(label, value);
+                if (entry.ringRatio !== undefined) {
+                    item.append(label, createQuotaRingSvg(entry.ringRatio), value);
+                } else {
+                    item.append(label, value);
+                }
                 container.appendChild(item);
             }
         }
@@ -683,6 +752,48 @@
             }
         }
 
+        function topBarQuotaLabel(quota) {
+            if (!quota) return '';
+            const period = quota.period || 'daily';
+            if (quota.kind === 'subscription') {
+                if (period === 'weekly') return t('balance_quota_sub_week');
+                if (period === 'monthly') return t('balance_quota_sub_month');
+                return t('balance_quota_sub_today');
+            }
+            if (period === 'weekly') return t('balance_quota_free_week');
+            if (period === 'monthly') return t('balance_quota_free_month');
+            return t('balance_quota_free_today');
+        }
+
+        function resetHintForPeriod(period) {
+            if (period === 'weekly') return t('balance_tooltip_weekly_reset');
+            if (period === 'monthly') return t('balance_tooltip_monthly_reset');
+            return t('balance_tooltip_daily_reset');
+        }
+
+        function quotaRingRatio(quota) {
+            if (root.TierPolicy && typeof root.TierPolicy.computeQuotaRingRatio === 'function') {
+                return root.TierPolicy.computeQuotaRingRatio(quota);
+            }
+            if (!quota) return 0;
+            if (quota.unlimited || quota.remaining === null || quota.remaining === undefined) return 1;
+            const cap = Number(quota.quota);
+            const rem = Math.max(0, Number(quota.remaining) || 0);
+            if (Number.isFinite(cap) && cap > 0) return Math.max(0, Math.min(1, rem / cap));
+            return rem > 0 ? 1 : 0;
+        }
+
+        function subscriptionDaysLeft(expiresAt, atMs) {
+            if (root.TierPolicy && typeof root.TierPolicy.computeSubscriptionDaysLeft === 'function') {
+                return root.TierPolicy.computeSubscriptionDaysLeft(expiresAt, atMs);
+            }
+            if (!expiresAt) return null;
+            const expiryMs = Date.parse(expiresAt);
+            if (!Number.isFinite(expiryMs)) return null;
+            const diff = expiryMs - atMs;
+            return diff <= 0 ? 0 : Math.max(1, Math.ceil(diff / 86_400_000));
+        }
+
         function buildBalanceTooltip(view, quota) {
             const atMs = now();
             const rate = effectivePricePerSecond();
@@ -692,12 +803,7 @@
             const listenCostStr = (sessionHadLlmCost || sessionLlmCost > 0)
                 ? (Math.round(listenTotal * 100) / 100).toFixed(2)
                 : Billing.formatSessionCost(sttCost, displayRate);
-            const lines = [t('balance_tooltip_listen', { cost: listenCostStr })];
-            const current = runtimeState();
-            if (speakSessionTotalCost > 0 || current.vrchatPackEnabled) {
-                const speakStr = (Math.round(Math.max(0, speakSessionTotalCost) * 100) / 100).toFixed(2);
-                lines.push(t('balance_tooltip_speak', { cost: speakStr }));
-            }
+            const lines = [];
             if (quota && quota.kind === 'subscription' && quota.pool) {
                 if (quota.pool.plan_name) {
                     const localizedPlan = root.ContentI18n
@@ -705,13 +811,43 @@
                         : quota.pool.plan_name;
                     lines.push(t('balance_tooltip_sub_plan', { plan: localizedPlan }));
                 }
-                const expiry = formatExpiry(quota.expiresAt || quota.pool.expires_at);
-                if (expiry) {
+                if (quota.unlimited) {
+                    lines.push(t('balance_tooltip_quota_total', { time: t('balance_free_unlimited') }));
+                } else {
+                    const totalCredits = Math.max(0, Number(quota.quota ?? quota.pool.quota_credits ?? 0));
+                    const remCredits = Math.max(0, Number(quota.remaining ?? 0));
+                    const usedCredits = Math.max(0, totalCredits - remCredits);
+                    lines.push(t('balance_tooltip_quota_total', { time: formatQuotaDuration(totalCredits, quota.pricePerSecond, false) }));
+                    lines.push(t('balance_tooltip_quota_used', { time: formatQuotaDuration(usedCredits, quota.pricePerSecond, false) }));
+                    lines.push(t('balance_tooltip_quota_remaining', { time: formatQuotaDuration(remCredits, quota.pricePerSecond, false) }));
+                }
+                const expiryIso = quota.expiresAt || quota.pool.expires_at;
+                const expiry = formatExpiry(expiryIso);
+                const daysLeft = subscriptionDaysLeft(expiryIso, atMs);
+                if (daysLeft !== null && expiry) {
+                    lines.push(t('balance_tooltip_days_left', { days: daysLeft, date: expiry }));
+                } else if (expiry) {
                     lines.push(t('balance_tooltip_expires', { date: expiry }));
                 }
-                lines.push(t('balance_tooltip_daily_reset'));
+                lines.push(resetHintForPeriod(quota.period));
             } else if (quota && quota.kind === 'free') {
-                lines.push(t('balance_tooltip_daily_reset'));
+                if (quota.unlimited) {
+                    lines.push(t('balance_tooltip_quota_total', { time: t('balance_free_unlimited') }));
+                } else {
+                    const totalCredits = Math.max(0, Number(quota.quota ?? (quota.pool && quota.pool.max_credits) ?? 0));
+                    const remCredits = Math.max(0, Number(quota.remaining ?? 0));
+                    const usedCredits = Math.max(0, totalCredits - remCredits);
+                    lines.push(t('balance_tooltip_quota_total', { time: formatQuotaDuration(totalCredits, quota.pricePerSecond, false) }));
+                    lines.push(t('balance_tooltip_quota_used', { time: formatQuotaDuration(usedCredits, quota.pricePerSecond, false) }));
+                    lines.push(t('balance_tooltip_quota_remaining', { time: formatQuotaDuration(remCredits, quota.pricePerSecond, false) }));
+                }
+                lines.push(resetHintForPeriod(quota.period));
+            }
+            lines.push(t('balance_tooltip_listen', { cost: listenCostStr }));
+            const current = runtimeState();
+            if (speakSessionTotalCost > 0 || current.vrchatPackEnabled) {
+                const speakStr = (Math.round(Math.max(0, speakSessionTotalCost) * 100) / 100).toFixed(2);
+                lines.push(t('balance_tooltip_speak', { cost: speakStr }));
             }
             return lines.join('\n');
         }
@@ -729,6 +865,7 @@
                     kind: 'subscription',
                     period: daily.period || 'daily',
                     remaining: unlimited ? null : Math.max(0, Number(daily.remaining_credits || 0)),
+                    quota: unlimited ? null : Math.max(0, Number(daily.quota_credits || 0)),
                     unlimited,
                     pricePerSecond: Number(view.price_per_second) || 0.25,
                     pool: daily,
@@ -743,6 +880,7 @@
                     kind: 'free',
                     period: daily.period || 'daily',
                     remaining: unlimited ? null : Math.max(0, Number(daily.remaining || 0)),
+                    quota: unlimited ? null : Math.max(0, Number(daily.max_credits || 0)),
                     unlimited,
                     pricePerSecond: Number(view.price_per_second) || 0.25,
                     pool: daily,
@@ -779,13 +917,15 @@
             if (quota && quota.kind === 'subscription') {
                 renderBalanceItems(freeContainer, []);
                 renderBalanceItems(subContainer, [{
-                    label: t('balance_quota_sub_today'),
+                    label: topBarQuotaLabel(quota),
+                    ringRatio: quotaRingRatio(quota),
                     value: formatQuotaDuration(quota.remaining, quota.pricePerSecond, quota.unlimited),
                 }]);
             } else if (quota && quota.kind === 'free') {
                 renderBalanceItems(subContainer, []);
                 renderBalanceItems(freeContainer, [{
-                    label: t('balance_quota_free_today'),
+                    label: topBarQuotaLabel(quota),
+                    ringRatio: quotaRingRatio(quota),
                     value: formatQuotaDuration(quota.remaining, quota.pricePerSecond, quota.unlimited),
                 }]);
             } else {

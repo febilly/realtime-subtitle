@@ -1326,7 +1326,16 @@ async function handleBillingExhausted(frame = null, { stream = 'listen' } = {}) 
         const resetText = dailyFreeResetText(geminiBalance);
         if (resetText) lines.push(resetText);
     }
-    lines.push(t(plan.bodyKey));
+    if (plan.hasActiveSubWithQuota && plan.subQuota) {
+        const subTime = TierPolicy.formatQuotaDuration(
+            plan.subQuota.remaining,
+            plan.subQuota.pricePerSecond,
+            { unlimited: plan.subQuota.unlimited, unlimitedLabel: t('balance_free_unlimited'), t },
+        );
+        lines.push(t(plan.bodyKey, { time: subTime }));
+    } else {
+        lines.push(t(plan.bodyKey));
+    }
 
     showToast(lines.join('\n'), true, {
         title: t(plan.titleKey),
@@ -1527,6 +1536,63 @@ async function quickSwitchSpeakTier(tier) {
     const res = await speakUi.pushPatch({ asr_provider: asrProvider });
     if (quickSettingsUi) quickSettingsUi.refresh();
     return !!res;
+}
+
+async function switchBothTiersToStandard() {
+    if (translationProvider === 'soniox') {
+        await quickSwitchListenTier('standard');
+    }
+    if (speakUi) {
+        const speakCfg = speakUi.getConfig();
+        if (speakCfg && speakCfg.asr_provider === 'qwen') {
+            await quickSwitchSpeakTier('standard');
+        }
+    }
+}
+
+function maybePromptSubscriptionSwitch() {
+    if (lockManualControls || isRemoteClient || offlineMode || updateDialogShowing()) return false;
+    if (loginPanel && !loginPanel.hidden) return false;
+    const toastHost = document.getElementById('toast');
+    if (toastHost && toastHost.querySelector('.toast.error')) return false;
+    if (settingsPorts.getConnectionMode() !== 'relay' || !backendLoggedIn) return false;
+    if (typeof TierPolicy === 'undefined' || typeof TierPolicy.detectSubscriptionSwitchPrompt !== 'function') return false;
+    const balance = hostedBalance.getLastBalanceData();
+    if (!balance) return false;
+    const speakCfg = speakUi ? speakUi.getConfig() : null;
+    const speakEnabled = isVrchatPackOn() && !!(speakCfg && speakCfg.enabled);
+    const speakProvider = (speakCfg && speakCfg.asr_provider) || 'qwen';
+    const prompt = TierPolicy.detectSubscriptionSwitchPrompt({
+        balance,
+        listenProvider: translationProvider,
+        speakProvider,
+        speakEnabled,
+        storage: localStorage,
+    });
+    if (!prompt.shouldPrompt) return false;
+    TierPolicy.markSubscriptionSwitchSeen(localStorage, prompt.subKey);
+    const timeText = TierPolicy.formatQuotaDuration(
+        prompt.quota.remaining,
+        prompt.quota.pricePerSecond,
+        { unlimited: prompt.quota.unlimited, unlimitedLabel: t('balance_free_unlimited'), t },
+    );
+    const bodyKey = (prompt.listenIsPremium && (prompt.speakIsPremium || (isVrchatPackOn() && speakProvider === 'qwen')))
+        ? 'v6_sub_switch_body_both'
+        : 'v6_sub_switch_body';
+    showToast(t(bodyKey, { time: timeText }), false, {
+        title: t('v6_sub_switch_title'),
+        actions: [
+            {
+                label: t('v6_sub_switch_confirm'),
+                onAction: () => { void switchBothTiersToStandard(); },
+            },
+            {
+                label: t('v6_sub_switch_keep'),
+                onAction: () => {},
+            },
+        ],
+    });
+    return true;
 }
 
 const quickSettingsUi = (typeof QuickSettingsUI !== 'undefined' && quickSettingsButton)
@@ -2215,7 +2281,10 @@ const hostedBalance = HostedBalance.create({
         vrchatPackEnabled: isVrchatPackOn(),
     }),
     onAccountSectionChanged: hostedPorts.updateAccountSection,
-    onAccountBalanceChanged: hostedPorts.updateAccountBalance,
+    onAccountBalanceChanged: () => {
+        hostedPorts.updateAccountBalance();
+        maybePromptSubscriptionSwitch();
+    },
     onOpenSettings: () => { void openDedicatedSettingsWindow('account'); },
     onPurchaseCredits: openCreditsPurchasePage,
     elements: {

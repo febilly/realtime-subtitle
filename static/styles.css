@@ -2883,9 +2883,68 @@ body.chroma-theme .balance-bar {
 
 .balance-item {
     display: inline-flex;
-    align-items: baseline;
+    align-items: center;
     gap: 5px;
     white-space: nowrap;
+}
+
+.quota-ring {
+    width: 14px;
+    height: 14px;
+    flex: 0 0 auto;
+    display: inline-block;
+    vertical-align: middle;
+}
+
+.quota-ring-outline {
+    fill: none;
+    stroke: rgba(31, 41, 55, 0.22);
+    stroke-width: 1;
+}
+
+.quota-ring-used {
+    fill: none;
+    stroke: #ffffff;
+    stroke-width: 3;
+}
+
+.quota-ring-remaining {
+    fill: none;
+    stroke: #2563eb;
+    stroke-width: 3;
+    stroke-linecap: butt;
+}
+
+.quota-ring.is-low .quota-ring-remaining {
+    stroke: #d97706;
+}
+
+body.dark-theme .quota-ring-outline {
+    stroke: rgba(229, 231, 235, 0.24);
+}
+
+body.dark-theme .quota-ring-used {
+    stroke: #1e1e2e;
+}
+
+body.dark-theme .quota-ring-remaining {
+    stroke: #60a5fa;
+}
+
+body.dark-theme .quota-ring.is-low .quota-ring-remaining {
+    stroke: #fbbf24;
+}
+
+body.chroma-theme .quota-ring-outline {
+    stroke: rgba(0, 51, 0, 0.35);
+}
+
+body.chroma-theme .quota-ring-used {
+    stroke: #00ff00;
+}
+
+body.chroma-theme .quota-ring-remaining {
+    stroke: #005500;
 }
 
 /* Wrapper for the dynamically-rendered free pools in the top balance bar; lets

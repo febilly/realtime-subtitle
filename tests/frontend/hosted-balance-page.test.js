@@ -34,6 +34,9 @@ describe('full-page hosted balance wiring', () => {
             expect(items).toHaveLength(2);
             expect(page.document.getElementById('balanceValue').textContent).toBe('8,240');
             expect(page.document.querySelector('#subscriptionPools .balance-value').textContent).toBe('7h 45m');
+            const ring = page.document.querySelector('#subscriptionPools svg.quota-ring');
+            expect(ring).toBeTruthy();
+            expect(ring.querySelector('.quota-ring-remaining')).toBeTruthy();
             expect(page.document.querySelectorAll('#freePools .balance-item')).toHaveLength(0);
             expect(page.document.getElementById('sessionItem').hidden).toBe(true);
 
@@ -42,6 +45,9 @@ describe('full-page hosted balance wiring', () => {
             expect(bar.title).toContain('1.25');
             expect(bar.title).toContain('3.00');
             expect(bar.title).toContain('Gemini Medium Plan');
+            expect(bar.title).toContain('8h');
+            expect(bar.title).toContain('15m');
+            expect(bar.title).toContain('7h 45m');
         } finally {
             page.close();
         }

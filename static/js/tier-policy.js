@@ -59,21 +59,111 @@
         return Math.floor(Math.max(0, num)).toLocaleString('en-US');
     }
 
-    function formatQuotaDuration(remainingCredits, pricePerSecond, { unlimited = false, unlimitedLabel = '∞' } = {}) {
+    const SUB_SWITCH_SEEN_KEY = 'v6SubscriptionSwitchSeen.v1';
+
+    function translateDuration(t, key, vars, fallback) {
+        if (typeof t !== 'function') return fallback;
+        const translated = t(key, vars);
+        if (!translated || translated === key || String(translated).startsWith(`${key}:`)) return fallback;
+        return translated;
+    }
+
+    function formatQuotaDuration(remainingCredits, pricePerSecond, { unlimited = false, unlimitedLabel = '∞', t = null } = {}) {
         if (unlimited || remainingCredits === null || remainingCredits === undefined) {
             return unlimitedLabel;
         }
         const rem = Math.max(0, Number(remainingCredits) || 0);
-        if (rem <= 0) return '0m';
+        if (rem <= 0) return translateDuration(t, 'duration_zero', {}, '0m');
         const rate = Number(pricePerSecond);
         const effectiveRate = Number.isFinite(rate) && rate > 0 ? rate : DEFAULT_GEMINI_CREDITS_PER_SECOND;
         const totalMinutes = Math.floor(rem / (effectiveRate * 60));
-        if (totalMinutes <= 0) return '<1m';
+        if (totalMinutes <= 0) return translateDuration(t, 'duration_lt1m', {}, '<1m');
         const hours = Math.floor(totalMinutes / 60);
         const mins = totalMinutes % 60;
-        if (hours > 0 && mins > 0) return `${hours}h ${mins}m`;
-        if (hours > 0) return `${hours}h`;
-        return `${mins}m`;
+        if (hours > 0 && mins > 0) return translateDuration(t, 'duration_hm', { h: hours, m: mins }, `${hours}h ${mins}m`);
+        if (hours > 0) return translateDuration(t, 'duration_h', { h: hours }, `${hours}h`);
+        return translateDuration(t, 'duration_m', { m: mins }, `${mins}m`);
+    }
+
+    function computeQuotaRingRatio(quota) {
+        if (!quota || typeof quota !== 'object') return 0;
+        if (quota.unlimited || quota.remaining === null || quota.remaining === undefined) return 1;
+        const rem = Math.max(0, Number(quota.remaining) || 0);
+        const cap = Number(quota.quota);
+        if (Number.isFinite(cap) && cap > 0) {
+            return Math.max(0, Math.min(1, rem / cap));
+        }
+        return rem > 0 ? 1 : 0;
+    }
+
+    function computeSubscriptionDaysLeft(expiresAt, nowMs = Date.now()) {
+        if (!expiresAt) return null;
+        const expiryMs = Date.parse(expiresAt);
+        if (!Number.isFinite(expiryMs)) return null;
+        const diff = expiryMs - nowMs;
+        return diff <= 0 ? 0 : Math.max(1, Math.ceil(diff / 86_400_000));
+    }
+
+    function detectSubscriptionSwitchPrompt({
+        balance = null,
+        listenProvider = 'soniox',
+        speakProvider = 'qwen',
+        speakEnabled = false,
+        storage = null,
+        nowMs = Date.now(),
+    } = {}) {
+        if (!balance || typeof balance !== 'object') return { shouldPrompt: false };
+        // Only prompt for an actual Gemini subscription (from gemini_summary or a Gemini-scoped balance),
+        // never a Soniox/other-provider subscription row.
+        const geminiSource = (balance.gemini_summary && typeof balance.gemini_summary === 'object')
+            ? balance.gemini_summary
+            : (balance.provider === 'gemini' ? balance : null);
+        if (!geminiSource) return { shouldPrompt: false };
+        const activeSubs = (Array.isArray(geminiSource.subscriptions) ? geminiSource.subscriptions : [])
+            .filter((pool) => pool && !isPoolExpired(pool, nowMs));
+        if (!activeSubs.length) return { shouldPrompt: false };
+        const pool = activeSubs.find((p) => p.period === 'daily') || activeSubs[0];
+        const unlimited = subscriptionPoolIsUnlimited(pool);
+        const rate = Number(geminiSource.price_per_second) > 0
+            ? Number(geminiSource.price_per_second)
+            : DEFAULT_GEMINI_CREDITS_PER_SECOND;
+        const quota = {
+            kind: 'subscription',
+            period: pool.period || 'daily',
+            remaining: unlimited ? null : Math.max(0, Number(pool.remaining_credits || 0)),
+            quota: unlimited ? null : Math.max(0, Number(pool.quota_credits || 0)),
+            unlimited,
+            pricePerSecond: rate,
+            pool,
+            upgradeTier: Number(pool.upgrade_tier ?? 1),
+            expiresAt: pool.expires_at || null,
+        };
+        const listenIsPremium = listenProvider === 'soniox';
+        const speakIsPremium = !!speakEnabled && speakProvider === 'qwen';
+        if (!listenIsPremium && !speakIsPremium) return { shouldPrompt: false };
+        const subId = pool.subscription_id || pool.plan_name || 'sub';
+        const subKey = `${subId}:${quota.expiresAt || ''}`;
+        try {
+            if (storage && typeof storage.getItem === 'function' && storage.getItem(SUB_SWITCH_SEEN_KEY) === subKey) {
+                return { shouldPrompt: false };
+            }
+        } catch (_) {}
+        return {
+            shouldPrompt: true,
+            subKey,
+            quota,
+            listenIsPremium,
+            speakIsPremium,
+        };
+    }
+
+    function markSubscriptionSwitchSeen(storage = null, subKey = '') {
+        if (!subKey) return;
+        try {
+            if (storage && typeof storage.setItem === 'function') {
+                storage.setItem(SUB_SWITCH_SEEN_KEY, String(subKey));
+            }
+        } catch (_) {}
     }
 
     function isPoolExpired(pool, nowMs = Date.now()) {
@@ -217,11 +307,20 @@
             if (hasPurchaseUrl) {
                 actions.push({ id: 'top_up', primary: false });
             }
+            const geminiPlan = classifyGeminiTier(geminiBalance, { nowMs });
+            const geminiQuota = geminiBalance ? resolveTopBarQuota(geminiBalance, { nowMs }) : null;
+            const hasActiveSubWithQuota = !!(
+                geminiQuota
+                && geminiQuota.kind === 'subscription'
+                && (geminiQuota.unlimited || Number(geminiQuota.remaining || 0) > 0)
+            );
             return {
                 tier: 'premium',
-                geminiPlan: classifyGeminiTier(geminiBalance, { nowMs }),
+                geminiPlan,
+                hasActiveSubWithQuota,
+                subQuota: hasActiveSubWithQuota ? geminiQuota : null,
                 titleKey: 'v6_exhausted_premium_title',
-                bodyKey: 'v6_exhausted_premium_body',
+                bodyKey: hasActiveSubWithQuota ? 'v6_exhausted_premium_has_sub_body' : 'v6_exhausted_premium_body',
                 actions,
             };
         }
@@ -325,6 +424,7 @@
     const api = {
         TIERS,
         MIGRATION_NOTICE_KEY,
+        SUB_SWITCH_SEEN_KEY,
         LOCAL_TRANSLATION_MODE_KEY,
         DEFAULT_GEMINI_CREDITS_PER_SECOND,
         isSelfHosted,
@@ -336,6 +436,10 @@
         isListenCustomized,
         formatWholeCredits,
         formatQuotaDuration,
+        computeQuotaRingRatio,
+        computeSubscriptionDaysLeft,
+        detectSubscriptionSwitchPrompt,
+        markSubscriptionSwitchSeen,
         isPoolExpired,
         subscriptionPoolIsUnlimited,
         resolveTopBarQuota,
