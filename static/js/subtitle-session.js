@@ -29,6 +29,7 @@
         // order.
         const ordinaryDisplayPositions = new Map();
         let displayPositionCounter = 0;
+        let openOrdinaryDisplayPosition = null;
         let lastArrivalKind = null;
         const refineState = refineStateApi.createRefineState(options.refineStateOptions);
 
@@ -87,12 +88,22 @@
                     .filter((token) => token && token.text !== '<end>');
                 if (finalTokens.length && lastArrivalKind === 'local') {
                     addOrdinaryBridge();
+                    openOrdinaryDisplayPosition = null;
                 }
-                const position = finalTokens.length ? nextDisplayPosition() : null;
                 for (const token of finalTokens) {
                     hasNewFinalContent = true;
                     insertFinalToken(token);
-                    rememberOrdinaryDisplayPosition(token, position);
+                    if (token.is_separator) {
+                        if (openOrdinaryDisplayPosition !== null) {
+                            rememberOrdinaryDisplayPosition(token, openOrdinaryDisplayPosition);
+                            openOrdinaryDisplayPosition = null;
+                        }
+                    } else {
+                        if (openOrdinaryDisplayPosition === null) {
+                            openOrdinaryDisplayPosition = nextDisplayPosition();
+                        }
+                        rememberOrdinaryDisplayPosition(token, openOrdinaryDisplayPosition);
+                    }
                 }
                 if (finalTokens.length) lastArrivalKind = 'ordinary';
             }
@@ -101,11 +112,23 @@
                     .filter((token) => token && token.text !== '<end>');
                 currentNonFinalTokens.forEach(assignSequenceIndex);
                 if (currentNonFinalTokens.length) {
-                    const position = nextDisplayPosition();
+                    if (lastArrivalKind === 'local') {
+                        openOrdinaryDisplayPosition = null;
+                    }
+                    if (openOrdinaryDisplayPosition === null) {
+                        openOrdinaryDisplayPosition = nextDisplayPosition();
+                    }
                     currentNonFinalTokens.forEach((token) => {
-                        if (!token.is_separator) rememberOrdinaryDisplayPosition(token, position);
+                        if (!token.is_separator) {
+                            rememberOrdinaryDisplayPosition(token, openOrdinaryDisplayPosition);
+                        }
                     });
                     lastArrivalKind = 'ordinary';
+                } else {
+                    const lastFinal = allFinalTokens[allFinalTokens.length - 1];
+                    if (!lastFinal || lastFinal.is_separator) {
+                        openOrdinaryDisplayPosition = null;
+                    }
                 }
             }
             if (hasNewFinalContent) mergeFinalTokens();
@@ -114,6 +137,9 @@
                 lastArrivalKind = localSegments.size ? 'local' : (
                     allFinalTokens.length || currentNonFinalTokens.length ? 'ordinary' : null
                 );
+                if (lastArrivalKind === 'local') {
+                    openOrdinaryDisplayPosition = null;
+                }
             }
             return { changed: true, hasNewFinalContent };
         }
@@ -226,6 +252,7 @@
                 is_final: true,
                 separator_type: 'reconnect',
             });
+            openOrdinaryDisplayPosition = null;
             currentNonFinalTokens = [];
             mergeFinalTokens();
             return { changed: true, invalidateRenderCache: true };
@@ -514,6 +541,7 @@
             speakOrderCounter = 0;
             ordinaryDisplayPositions.clear();
             displayPositionCounter = 0;
+            openOrdinaryDisplayPosition = null;
             lastArrivalKind = null;
             lastMergedIndex = 0;
             tokenSequenceCounter = 0;
@@ -609,7 +637,9 @@
                     requires_translation: combinedTranslation.length > 0,
                 }],
             });
-            if (result.arrived) lastArrivalKind = 'local';
+            // Own concurrent speech (is_self) appears immediately below any
+            // open Listen sentence without splitting it; the pushed-up Listen
+            // sentence keeps growing in place until its own separator arrives.
             return result;
         }
 

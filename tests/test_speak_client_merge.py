@@ -909,3 +909,50 @@ async def test_manual_restart_clears_speak_recent_utterances(monkeypatch):
         assert res_speak_only.status == 200
         assert len(ws_srv.speak_session._recent_utterances) == 0
         assert any(m.get("type") == "clear" and not m.get("preserve_existing") for m in broadcasts)
+
+
+def test_overlay_model_speak_does_not_split_unfinished_listen_sentence():
+    from realtime_subtitle.outputs.overlay_window import SubtitleModel
+
+    model = SubtitleModel()
+    model.apply_update({
+        "final_tokens": [{"text": "三角形の辺の長さがね、", "is_final": True, "speaker": "1", "language": "ja"}],
+        "non_final_tokens": [{"text": "三角形は", "is_final": False, "speaker": "1", "language": "ja"}],
+    })
+    model.apply_update({
+        "local_segments": [{
+            "id": "speak:spk-1",
+            "order": 1,
+            "revision": 1,
+            "source": "好像是这样的。",
+            "source_language": "zh",
+            "translation": "そうみたいですね。",
+            "target_language": "ja",
+            "is_final": True,
+        }],
+    })
+    model.apply_update({
+        "final_tokens": [
+            {"text": "三角形はできないんだけど。", "is_final": True, "speaker": "1", "language": "ja"},
+            {"is_separator": True, "is_final": True},
+        ],
+        "non_final_tokens": [],
+    })
+    model.apply_update({
+        "final_tokens": [{"text": "じゃ四角形の場合は", "is_final": True, "speaker": "1", "language": "ja"}],
+        "non_final_tokens": [],
+    })
+
+    blocks = model.build_blocks()
+    sources = [
+        "".join(
+            "".join(tok.get("text", "") for tok in s.get("original", []))
+            for s in b.get("sentences", [])
+        )
+        for b in blocks
+    ]
+    assert sources == [
+        "三角形の辺の長さがね、三角形はできないんだけど。",
+        "好像是这样的。",
+        "じゃ四角形の場合は",
+    ]

@@ -1149,6 +1149,7 @@ class SubtitleModel:
         self._local_insert_counter = 0
         self._arrival_counter = 0
         self._ordinary_position = 0
+        self._open_ordinary_position = None
         self._last_arrival_kind = None
 
     def clear(self, preserve_existing=False):
@@ -1161,6 +1162,7 @@ class SubtitleModel:
         else:
             self.final_tokens = []
         self.non_final_tokens = []
+        self._open_ordinary_position = None
 
         if not preserve_existing:
             self.local_segments.clear()
@@ -1173,17 +1175,46 @@ class SubtitleModel:
 
     def apply_update(self, data: dict):
         # Match the browser: IPC/ordinary content in this frame precedes new
-        # local rows. Translation-only row revisions never interrupt it.
+        # local rows. Translation-only row revisions and concurrent own speech
+        # never split an open ordinary sentence.
         incoming_final = [tk for tk in (data.get("final_tokens") or []) if tk.get("text") != "<end>"]
         incoming_live = [tk for tk in (data.get("non_final_tokens") or []) if tk.get("text") != "<end>"]
-        if incoming_final or incoming_live:
-            if self._last_arrival_kind != "ordinary":
-                self._arrival_counter += 1
-                self._ordinary_position = self._arrival_counter
+        if incoming_final:
+            if self._last_arrival_kind == "local":
+                self._open_ordinary_position = None
+            for tk in incoming_final:
+                if tk.get("is_separator"):
+                    pos = (
+                        self._open_ordinary_position
+                        if self._open_ordinary_position is not None
+                        else self._ordinary_position
+                    )
+                    self.final_tokens.append(dict(tk, _overlay_position=pos))
+                    self._open_ordinary_position = None
+                else:
+                    if self._open_ordinary_position is None:
+                        self._arrival_counter += 1
+                        self._open_ordinary_position = self._arrival_counter
+                    self._ordinary_position = self._open_ordinary_position
+                    self.final_tokens.append(dict(tk, _overlay_position=self._open_ordinary_position))
             self._last_arrival_kind = "ordinary"
-        self.final_tokens.extend(dict(tk, _overlay_position=self._ordinary_position) for tk in incoming_final)
         if "non_final_tokens" in data:
-            self.non_final_tokens = [dict(tk, _overlay_position=self._ordinary_position) for tk in incoming_live]
+            if incoming_live:
+                if self._last_arrival_kind == "local":
+                    self._open_ordinary_position = None
+                if self._open_ordinary_position is None:
+                    self._arrival_counter += 1
+                    self._open_ordinary_position = self._arrival_counter
+                self._ordinary_position = self._open_ordinary_position
+                self.non_final_tokens = [
+                    dict(tk, _overlay_position=self._open_ordinary_position)
+                    for tk in incoming_live
+                ]
+                self._last_arrival_kind = "ordinary"
+            else:
+                self.non_final_tokens = []
+                if not self.final_tokens or self.final_tokens[-1].get("is_separator"):
+                    self._open_ordinary_position = None
         self._apply_local_segments(data)
 
     def retract(self, sentence_id) -> bool:
@@ -1372,7 +1403,9 @@ class SubtitleModel:
                 else:
                     self._arrival_counter += 1
                     row["_display_position"] = self._arrival_counter
-                    self._last_arrival_kind = "local"
+                    if not str(identifier).startswith("speak:"):
+                        self._last_arrival_kind = "local"
+                        self._open_ordinary_position = None
 
     def _local_render_tokens(self):
         tokens = []
