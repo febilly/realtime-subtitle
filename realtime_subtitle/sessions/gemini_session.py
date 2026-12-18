@@ -862,6 +862,7 @@ class GeminiSession(RealtimeSessionBase):
         osc_pub = OscDraftPublisher(
             osc_manager,
             enabled=self.get_osc_translation_enabled(),
+            enabled_getter=self.get_osc_translation_enabled,
             wants_draft=(mode != "translate" and not draft_mismatched),
         )
         osc_pub.send_draft(self._select_osc_text(display_translation, source, original_tokens))

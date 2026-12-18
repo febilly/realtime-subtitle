@@ -406,7 +406,7 @@ class QwenAudio3WsClient:
                 if self._stop_event.is_set():
                     break
             try:
-                endpoint = self._resolve_endpoint()
+                endpoint = await asyncio.to_thread(self._resolve_endpoint)
                 self.relay_session_id = endpoint.session_id
             except Exception as exc:
                 if self._stop_event.is_set():

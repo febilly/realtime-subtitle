@@ -327,6 +327,8 @@ class WebServer:
             osc_mgr=osc_manager,
             gemini_key_resolver=self._speak_gemini_key,
             is_others_sending_osc=self._is_others_sending_osc,
+            transcript_recorder=self.transcript_recorder,
+            can_send_osc=lambda: self.is_pack_enabled("vrchat"),
         )
         raw_speak = stored_settings.get("speakSettings.v1") if isinstance(stored_settings, dict) else None
         if isinstance(raw_speak, str) and raw_speak.strip():
@@ -381,9 +383,30 @@ class WebServer:
             return False
         if not self.listen_enabled or self._global_paused:
             return False
-        if self.session is not None and bool(getattr(self.session, "is_paused", False)):
+        if self.session is None or bool(getattr(self.session, "is_paused", False)):
             return False
-        return bool(osc_manager.get_enabled())
+        getter = getattr(self.session, "get_osc_translation_enabled", None)
+        if callable(getter):
+            return bool(getter())
+        return bool(getattr(self.session, "osc_translation_enabled", False))
+
+    async def _ensure_listen_audio_source_system_for_vrchat(self) -> None:
+        """In VRChat split mode, Speak owns the microphone; keep Listen on system audio."""
+        if self.session is None or not hasattr(self.session, "get_audio_source"):
+            return
+        try:
+            current_source = self.session.get_audio_source()
+        except Exception:
+            return
+        if current_source in ("microphone", "mix") and hasattr(self.session, "set_audio_source"):
+            ok, _msg = self.session.set_audio_source("system")
+            if ok:
+                if self.provider_manager is not None:
+                    if hasattr(self.provider_manager, "_capture_audio_preferences"):
+                        self.provider_manager._capture_audio_preferences(self.session)
+                    else:
+                        self.provider_manager.audio_source = "system"
+                await self.broadcast_to_clients({"type": "audio_source_changed"})
 
     def set_open_settings_callback(self, callback):
         self.open_settings_callback = callback
@@ -3106,6 +3129,8 @@ class WebServer:
         except Exception:
             payload = {}
         enabled = bool(payload.get("enabled")) if isinstance(payload, dict) and "enabled" in payload else (not self.listen_enabled)
+        if not enabled and not self.is_pack_enabled("vrchat"):
+            return self._vrchat_disabled_response()
         async with self._session_lifecycle_lock():
             if not enabled:
                 await asyncio.to_thread(self.session.pause)
@@ -3465,6 +3490,8 @@ class WebServer:
         # Key validation and pause synchronization may have yielded to a pack change.
         if patch.get("enabled") and not self.is_pack_enabled("vrchat"):
             return self._vrchat_disabled_response()
+        if patch.get("enabled"):
+            await self._ensure_listen_audio_source_system_for_vrchat()
         state = await self.speak_session.apply_config(patch)
         return web.json_response({"status": "ok", **state})
 
@@ -3484,6 +3511,8 @@ class WebServer:
             await self.speak_session.set_paused(self._global_paused)
         if enabled and not self.is_pack_enabled("vrchat"):
             return self._vrchat_disabled_response()
+        if enabled:
+            await self._ensure_listen_audio_source_system_for_vrchat()
         if enabled and getattr(self, "offline_mode", False):
             state = await self.speak_session.apply_config({"enabled": True, "asr_provider": "local"})
         else:
@@ -3731,7 +3760,9 @@ class WebServer:
                     except Exception as err:
                         logger.warning("Could not auto-resume unified stream on VRChat pack off: %s", err)
         elif not was_vrchat and now_vrchat:
-            # Re-entering VRChat split mode: restore saved Listen & Speak states.
+            # Re-entering VRChat split mode: keep Listen off microphone so Speak owns mic,
+            # and restore saved Listen & Speak states.
+            await self._ensure_listen_audio_source_system_for_vrchat()
             if (
                 not self.listen_enabled
                 and self.session is not None
@@ -3829,6 +3860,10 @@ class WebServer:
 
         self._update_learning_languages(raw_langs)
         langs_state = self.get_learning_languages_state()
+        try:
+            local_store.merge(updates={"learningLanguages.v1": json.dumps(langs_state)})
+        except Exception:
+            pass
         await self.broadcast_to_clients({
             "type": "learning_languages",
             "languages": langs_state,

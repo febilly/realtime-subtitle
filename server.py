@@ -403,6 +403,18 @@ class ProviderManager:
             except Exception:
                 pass
 
+    def _apply_ui_translation_mode(self, session) -> None:
+        if self.ui_translation_mode and hasattr(session, "set_translation_mode"):
+            try:
+                res = session.set_translation_mode(self.ui_translation_mode)
+                if isinstance(res, tuple) and res and res[0] is False:
+                    if hasattr(session, "get_translation_mode"):
+                        self.ui_translation_mode = session.get_translation_mode()
+            except Exception as e:
+                print(f"⚠️  Failed to re-apply translation mode: {e}")
+                if hasattr(session, "get_translation_mode"):
+                    self.ui_translation_mode = session.get_translation_mode()
+
     def _apply_audio_preferences(self, session) -> None:
         """Apply remembered audio choices to a freshly-created session."""
         if session is None:
@@ -543,11 +555,7 @@ class ProviderManager:
         # Re-apply the unified 翻译模式 BEFORE start so 准确 opens the stream with
         # soniox translation already disabled (correct billing factor, no
         # translation tokens) instead of needing another restart.
-        if self.ui_translation_mode and hasattr(new_session, "set_translation_mode"):
-            try:
-                new_session.set_translation_mode(self.ui_translation_mode)
-            except Exception as e:
-                print(f"⚠️  Failed to re-apply translation mode: {e}")
+        self._apply_ui_translation_mode(new_session)
         self._apply_audio_preferences(new_session)
 
         if (

@@ -2467,13 +2467,13 @@ window.addEventListener('storage', (event) => {
         themeController.apply(event.newValue);
     } else if (event.key === 'subtitleFlowDirection' && event.newValue) {
         subtitleFlowDirection = settingsStore.loadSubtitleFlowDirection();
-        subtitleRuntimeController.applyFlowDirection(subtitleFlowDirection);
+        setSubtitleFlowDirection(subtitleFlowDirection, { persist: false, render: true });
     } else if (event.key === 'autoRestartEnabled') {
         autoRestartEnabled = lockManualControls || settingsStore.loadAutoRestartEnabled();
         recognitionControls.updateAutoRestartButton();
     } else if (event.key === BUNDLED_CJK_FONT_STORAGE_KEY) {
         useBundledCjkFont = event.newValue === 'true';
-        applyBundledCjkFontPreference(useBundledCjkFont, { persist: false, syncBackend: false });
+        settingsPorts.applyBundledCjkFontPreference(useBundledCjkFont, { persist: false, sync: false });
     } else if (event.key === 'providerSettings.v1' || event.key === 'translationUiMode' || event.key === 'subtitleServer.v1') {
         void uiConfigController.fetch();
     } else if (event.key === 'featurePacks.v1' && featurePacks) {

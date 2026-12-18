@@ -675,10 +675,49 @@ class OSCManager:
         """组合历史消息，最多9行且超长时优先丢弃旧消息，始终保留头部（需要在锁内调用）"""
         return self._build_combined_history_from_messages(self._message_history)
 
-    def clear_history(self):
-        """清空历史消息（线程安全）"""
+    def _cancel_pending_locked(self) -> None:
+        """在锁内取消挂起的节流定时器并清空待发消息。"""
+        if self._pending_timer is not None:
+            try:
+                self._pending_timer.cancel()
+            except Exception:
+                pass
+            self._pending_timer = None
+        self._pending_message = None
+
+    def cancel_pending(self) -> None:
+        """取消挂起的节流定时器并清空待发消息（线程安全）。"""
         with self._state_lock:
-            self._message_history.clear()
+            self._cancel_pending_locked()
+
+    def clear_history(self, source: Optional[str] = None):
+        """清空历史消息（线程安全）。
+
+        - source=None: 清空全部历史并取消挂起定时器（兼容旧调用）。
+        - source="others": 仅清理 Listen（他人字幕）历史，保留 Speak 上下文。
+        - source="speak": 仅清理 Speak 历史，保留他人字幕上下文。
+        """
+        with self._state_lock:
+            if source is None:
+                self._message_history.clear()
+                self._cancel_pending_locked()
+            elif source == "others":
+                self._message_history = [
+                    m for m in self._message_history
+                    if getattr(m, "prefix", None) is not None or getattr(m, "own", False)
+                ]
+            elif source == "speak":
+                self._message_history = [
+                    m for m in self._message_history
+                    if getattr(m, "prefix", None) is None and not getattr(m, "own", False)
+                ]
+            else:
+                self._message_history.clear()
+                self._cancel_pending_locked()
+
+    def clear_others_history(self):
+        """仅清理他人（Listen）字幕历史，保留 Speak 自己说话历史（线程安全）。"""
+        self.clear_history(source="others")
 
     def add_message_and_send(self, text: str, ongoing: bool = False, speaker: Optional[str] = None, own: bool = False) -> Optional[int]:
         """记录消息并按历史拼接发送，自动清理过期消息。

@@ -217,7 +217,12 @@
             const hasError = status.state === 'error' && !!status.error;
             const visible = vrchatEnabled && (!!config.enabled || hasError);
             speakBar.hidden = !visible;
-            if (!visible) return;
+            if (!visible) {
+                speakBar.classList.remove('is-speaking', 'is-listening', 'is-paused', 'is-muted', 'is-sending', 'is-error');
+                const statusLabel = speakBar.querySelector('#speakBarStatusText');
+                if (statusLabel) statusLabel.textContent = '';
+                return;
+            }
 
             const isPaused = !!status.paused || status.state === 'paused';
             const isMuted = !!status.muted_by_vrchat || status.state === 'muted';

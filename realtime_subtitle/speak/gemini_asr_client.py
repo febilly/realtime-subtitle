@@ -168,9 +168,27 @@ class GeminiMicClient:
                     close_code = getattr(exc, "code", None)
                     if close_code is None and hasattr(exc, "rcvd") and exc.rcvd is not None:
                         close_code = getattr(exc.rcvd, "code", None)
+                    status_code = getattr(exc, "status_code", None)
                     msg = str(exc) or type(exc).__name__
-                    if close_code == 4001 or getattr(exc, "status_code", None) == 402 or "4001" in msg or "exhausted" in msg.lower() or "insufficient" in msg.lower():
+                    low = msg.lower()
+                    if (
+                        close_code == 4001
+                        or status_code == 402
+                        or "4001" in low
+                        or "exhausted" in low
+                        or "insufficient" in low
+                    ):
                         self._on_error("billing_exhausted", msg)
+                        return
+                    if (
+                        close_code in (4003, 4004)
+                        or status_code in (401, 403)
+                        or "(401)" in low
+                        or "(403)" in low
+                        or "4003" in low
+                        or any(tok in low for tok in ("unauthorized", "forbidden", "invalid api key", "invalidapi", "quota"))
+                    ):
+                        self._on_error("auth_or_balance", msg)
                         return
                     self._on_error("gemini_stream", f"Gemini Live: {type(exc).__name__}")
                     self._stop.wait(2)

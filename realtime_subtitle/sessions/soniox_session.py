@@ -840,6 +840,7 @@ class SonioxSession(RealtimeSessionBase):
         osc_pub = OscDraftPublisher(
             osc_manager,
             enabled=self.get_osc_translation_enabled(),
+            enabled_getter=self.get_osc_translation_enabled,
             wants_draft=(mode != "translate"),
             speaker=speaker,
         )

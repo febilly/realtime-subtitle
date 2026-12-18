@@ -328,7 +328,10 @@ class RealtimeSessionBase:
 
         if translation_target_lang is not None:
             self.set_translation_target_lang(translation_target_lang)
-        osc_manager.clear_history()
+        if hasattr(osc_manager, "clear_others_history"):
+            osc_manager.clear_others_history()
+        else:
+            osc_manager.clear_history()
 
         # 初始化日志文件（如果启用且还没有创建）
         if self.logger.enabled and self.logger.log_file is None:
@@ -427,7 +430,10 @@ class RealtimeSessionBase:
 
         if self.thread is None:
             self.stop_event = None
-            osc_manager.clear_history()
+            if hasattr(osc_manager, "clear_others_history"):
+                osc_manager.clear_others_history()
+            else:
+                osc_manager.clear_history()
             self._clear_segmentation_state()
             self._reset_osc_live_state()
             with self._ipc_lock:
@@ -734,6 +740,14 @@ class RealtimeSessionBase:
 
     def set_vrchat_pack_enabled(self, enabled: bool) -> None:
         self._vrchat_pack_enabled = bool(enabled)
+        if not self._vrchat_pack_enabled:
+            if hasattr(osc_manager, "cancel_pending"):
+                osc_manager.cancel_pending()
+            if hasattr(osc_manager, "clear_others_history"):
+                osc_manager.clear_others_history()
+            else:
+                osc_manager.clear_history()
+            self._reset_osc_live_state()
         self._sync_vrchat_mic_mute_state()
         if self._vrchat_pack_enabled:
             self._ensure_vrchat_mute_listener()
@@ -984,14 +998,21 @@ class RealtimeSessionBase:
     # ------------------------------------------------------------------
 
     def get_osc_translation_enabled(self) -> bool:
-        return self.osc_translation_enabled
+        if not getattr(self, "_vrchat_pack_enabled", True):
+            return False
+        return bool(self.osc_translation_enabled)
 
     def set_osc_translation_enabled(self, enabled: bool):
         """开启或关闭翻译结果通过 OSC 发送"""
         value = bool(enabled)
         self.osc_translation_enabled = value
         if not value:
-            osc_manager.clear_history()
+            if hasattr(osc_manager, "cancel_pending"):
+                osc_manager.cancel_pending()
+            if hasattr(osc_manager, "clear_others_history"):
+                osc_manager.clear_others_history()
+            else:
+                osc_manager.clear_history()
             self._reset_osc_live_state()
         
         if ipc_server and hasattr(ipc_server, "broadcast_osc_state"):
@@ -1066,10 +1087,13 @@ class RealtimeSessionBase:
         return True
 
     def _reset_osc_live_state(self, speaker: Optional[str] = None) -> None:
-        if speaker is None:
-            self._osc_live_last_text_by_speaker.clear()
+        live_map = getattr(self, "_osc_live_last_text_by_speaker", None)
+        if not isinstance(live_map, dict):
             return
-        self._osc_live_last_text_by_speaker.pop(str(speaker), None)
+        if speaker is None:
+            live_map.clear()
+            return
+        live_map.pop(str(speaker), None)
 
     def _maybe_send_live_osc_translation(self, non_final_tokens: list[dict]) -> None:
         """在非 Pure LLM 模式下，实时发送最新翻译（ongoing=True）。"""

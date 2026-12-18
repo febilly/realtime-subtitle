@@ -188,6 +188,8 @@ class SpeakSession:
         endpoint_resolver: Optional[Callable[[str], QwenEndpointInfo]] = None,
         translator_factory: Optional[Callable[[str], SpeakTranslator]] = None,
         is_others_sending_osc: Optional[Callable[[], bool]] = None,
+        transcript_recorder=None,
+        can_send_osc: Optional[Callable[[], bool]] = None,
     ) -> None:
         self._broadcast_callback = broadcast_callback
         self._osc_manager = osc_mgr if osc_mgr is not None else osc_manager
@@ -202,6 +204,9 @@ class SpeakSession:
         self._remote_order = float("-inf")
         self._translator_factory = translator_factory
         self._is_others_sending_osc = is_others_sending_osc
+        self._transcript_recorder = transcript_recorder
+        self._can_send_osc_checker = can_send_osc
+        self._transcript_run_start_monotonic = time.monotonic()
 
         self.config = SpeakConfig()
         self.loop: Optional[asyncio.AbstractEventLoop] = None
@@ -379,6 +384,58 @@ class SpeakSession:
 
     def set_others_sending_osc_checker(self, checker: Optional[Callable[[], bool]]) -> None:
         self._is_others_sending_osc = checker
+
+    def set_transcript_recorder(self, recorder) -> None:
+        self._transcript_recorder = recorder
+
+    def _can_send_osc(self) -> bool:
+        if self._osc_manager is None:
+            return False
+        if not self._running or self._paused or self._muted_by_vrchat:
+            return False
+        if callable(self._can_send_osc_checker):
+            try:
+                if not self._can_send_osc_checker():
+                    return False
+            except Exception:
+                return False
+        return True
+
+    def _record_transcript_final(self, payload: Dict[str, Any]) -> None:
+        recorder = self._transcript_recorder
+        if recorder is None:
+            return
+        try:
+            raw_source = str(payload.get("source") or "").strip()
+            if not raw_source:
+                return
+            uid = str(payload.get("utterance_id") or "").strip()
+            if not uid:
+                uid = f"spk-{uuid.uuid4().hex[:10]}"
+            elif not uid.startswith("spk-"):
+                uid = f"spk-{uid}"
+            trans_parts = [
+                str(payload.get("translation") or "").strip(),
+                str(payload.get("secondary_translation") or "").strip(),
+            ]
+            translation_text = "\n".join(p for p in trans_parts if p)
+            run_wall = getattr(recorder, "_run_started_wall", None)
+            if run_wall is not None:
+                from datetime import datetime
+                end_ms = max(0, int((datetime.now() - run_wall).total_seconds() * 1000))
+            else:
+                end_ms = max(0, int((time.monotonic() - self._transcript_run_start_monotonic) * 1000))
+            start_ms = max(0, end_ms - 1000)
+            recorder.record_sentence(
+                uid,
+                start_ms,
+                end_ms,
+                f"[Me] {raw_source}",
+                source_language=str(payload.get("source_language") or ""),
+                translation=translation_text,
+            )
+        except Exception:
+            logger.debug("[Speak] Failed to record transcript entry", exc_info=True)
 
     async def stop(self) -> None:
         async with self._lifecycle_lock:
@@ -619,6 +676,11 @@ class SpeakSession:
         if had_active_utterance:
             try:
                 self._osc_manager.set_typing_sync(False)
+            except Exception:
+                pass
+        if hasattr(self._osc_manager, "cancel_pending"):
+            try:
+                self._osc_manager.cancel_pending()
             except Exception:
                 pass
         if self._audio_sink is not None:
@@ -1228,8 +1290,11 @@ class SpeakSession:
                 self._pending_segment = pending
             revision = self._preview_revision
             previous = self._matching_draft(source_text, targets)
-            if previous is None:
-                self._osc_manager.set_typing_sync(True)
+            if previous is None and self._can_send_osc():
+                try:
+                    self._osc_manager.set_typing_sync(True)
+                except Exception:
+                    pass
             await self._emit_update(
                 utterance_id=uid, source=source_text, source_language=detected,
                 translated_source=previous.source if previous else "",
@@ -1301,8 +1366,11 @@ class SpeakSession:
         elif translation or second:
             self._drafts.append(_Draft(segment, targets, (translation, second)))
 
-        if filler and not any(texts):
-            self._osc_manager.set_typing_sync(False)
+        if filler and not any(texts) and self._can_send_osc():
+            try:
+                self._osc_manager.set_typing_sync(False)
+            except Exception:
+                pass
         await self._emit_update(
             utterance_id=uid, source=source_text if is_final else self._latest_source,
             source_language=detected, translated_source=segment, translation=translation,
@@ -1400,7 +1468,7 @@ class SpeakSession:
         last: bool = True,
     ) -> None:
         sent_to_osc = False
-        if send_osc:
+        if send_osc and self._can_send_osc():
             lines = self._build_chatbox_lines(
                 source=source,
                 translated_source=translated_source,
@@ -1410,9 +1478,12 @@ class SpeakSession:
                 expect_translation=expect_translation,
             )
             if lines:
-                combined_with_others = bool(
-                    callable(self._is_others_sending_osc) and self._is_others_sending_osc()
-                )
+                combined_with_others = False
+                if callable(self._is_others_sending_osc):
+                    try:
+                        combined_with_others = bool(self._is_others_sending_osc())
+                    except Exception as exc:
+                        logger.warning("[Speak] Failed to check others OSC state: %s", exc)
                 try:
                     if hasattr(self._osc_manager, "add_speak_lines_and_send"):
                         res = self._osc_manager.add_speak_lines_and_send(
@@ -1463,5 +1534,6 @@ class SpeakSession:
             payload["is_final"] = last
         if payload["is_final"]:
             self._recent_utterances.append(payload)
+            self._record_transcript_final(payload)
         await self._broadcast(payload)
         await self._broadcast(self.get_status_payload())

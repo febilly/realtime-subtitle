@@ -20,16 +20,35 @@ class OscDraftPublisher:
         pub.publish_final(final_osc_text, no_change=no_change)
     """
 
-    def __init__(self, manager, *, enabled: bool, wants_draft: bool, speaker: Optional[str] = None):
+    def __init__(
+        self,
+        manager,
+        *,
+        enabled: bool,
+        wants_draft: bool,
+        speaker: Optional[str] = None,
+        enabled_getter=None,
+    ):
         self._manager = manager
         self._enabled = bool(enabled)
+        self._enabled_getter = enabled_getter
         self._wants_draft = bool(wants_draft)
         self._speaker = speaker
         self._handle: Optional[int] = None
         self._draft_sent = False
 
+    def _is_enabled_now(self) -> bool:
+        if not self._enabled:
+            return False
+        if callable(self._enabled_getter):
+            try:
+                return bool(self._enabled_getter())
+            except Exception:
+                return False
+        return True
+
     def send_draft(self, text: str) -> None:
-        if not self._enabled or not self._wants_draft:
+        if not self._is_enabled_now() or not self._wants_draft:
             return
         text = (text or "").strip()
         if not text:
@@ -41,7 +60,7 @@ class OscDraftPublisher:
             print(f"OSC draft send failed: {error}")
 
     def publish_final(self, text: str, *, no_change: bool) -> None:
-        if not self._enabled:
+        if not self._is_enabled_now():
             return
         text = (text or "").strip()
         try:
