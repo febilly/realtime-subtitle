@@ -455,6 +455,10 @@ body.dark-theme #restartButton {
     margin-bottom: 4px;
 }
 
+.hide-self-subtitles .subtitle-block-self {
+    display: none;
+}
+
 /* 标签 float 在行文起点侧：首行环绕标签，换行后占满整宽，避免标签下方左侧空白竖条 */
 .subtitle-line {
     display: flow-root;

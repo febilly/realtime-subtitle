@@ -212,3 +212,72 @@ describe('SpeakUI #speakBar state cleanup when hidden', () => {
         }
     });
 });
+
+describe('Speak self-speech visibility toggles (main window & overlay)', () => {
+    const fs = require('fs');
+    const path = require('path');
+    const ROOT = path.resolve(__dirname, '../..');
+
+    it('adds subtitle-block-self class only for __self__ speaker blocks', () => {
+        const { createRenderHtml } = require('../../static/js/render-html.js');
+        const dom = new JSDOM('<!doctype html><html><body></body></html>');
+        try {
+            const { renderSpeakerBlockHtml } = createRenderHtml({
+                document: dom.window.document,
+                translate: (key) => key,
+            });
+            const selfHtml = renderSpeakerBlockHtml({
+                speaker: '__self__',
+                sentenceHtml: ['<div class="sentence-group">hi</div>'],
+            });
+            const otherHtml = renderSpeakerBlockHtml({
+                speaker: '1',
+                sentenceHtml: ['<div class="sentence-group">hello</div>'],
+            });
+
+            expect(selfHtml).toContain('subtitle-block subtitle-block-self');
+            expect(otherHtml).not.toContain('subtitle-block-self');
+        } finally {
+            dom.window.close();
+        }
+    });
+
+    it('toggles hide-self-subtitles on #subtitleContainer from speak_config and places settings toggles side-by-side', async () => {
+        const page = await createPageHarness();
+        try {
+            const container = page.document.getElementById('subtitleContainer');
+            expect(container.classList.contains('hide-self-subtitles')).toBe(false);
+
+            await page.emitFrame({
+                type: 'speak_config',
+                config: { enabled: true, show_self_in_main: false, show_self_in_overlay: false },
+            });
+            expect(container.classList.contains('hide-self-subtitles')).toBe(true);
+
+            await page.emitFrame({
+                type: 'speak_config',
+                config: { enabled: true, show_self_in_main: true, show_self_in_overlay: false },
+            });
+            expect(container.classList.contains('hide-self-subtitles')).toBe(false);
+        } finally {
+            page.close();
+        }
+
+        const settingsHtml = fs.readFileSync(path.join(ROOT, 'static/settings.html'), 'utf-8');
+        const domSettings = new JSDOM(settingsHtml);
+        try {
+            const mainToggle = domSettings.window.document.getElementById('speakShowSelfMainToggle');
+            const overlayToggle = domSettings.window.document.getElementById('speakShowSelfOverlayToggle');
+            expect(mainToggle).not.toBeNull();
+            expect(overlayToggle).not.toBeNull();
+            const grid = mainToggle.closest('.tile-grid');
+            expect(grid).not.toBeNull();
+            expect(overlayToggle.closest('.tile-grid')).toBe(grid);
+        } finally {
+            domSettings.window.close();
+        }
+
+        const stylesCss = fs.readFileSync(path.join(ROOT, 'static/styles.css'), 'utf-8');
+        expect(stylesCss).toContain('.hide-self-subtitles .subtitle-block-self');
+    });
+});

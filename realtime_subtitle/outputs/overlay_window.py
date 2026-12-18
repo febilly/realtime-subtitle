@@ -1376,7 +1376,10 @@ class SubtitleModel:
 
     def _local_render_tokens(self):
         tokens = []
+        show_self = getattr(self, "show_self_segments", True)
         for identifier in self._local_segment_order:
+            if not show_self and str(identifier).startswith("speak:"):
+                continue
             row = self.local_segments.get(identifier)
             if not row:
                 continue
@@ -2574,6 +2577,14 @@ class OverlayWindow(QWidget):
             self._render()
         elif mtype == "speak_update":
             self._apply_speak_update_to_model(data)
+        elif mtype == "speak_config":
+            cfg = data.get("config") if isinstance(data.get("config"), dict) else {}
+            if "show_self_in_overlay" in cfg:
+                enabled = bool(cfg.get("show_self_in_overlay"))
+                if getattr(self.model, "show_self_segments", True) != enabled:
+                    self.model.show_self_segments = enabled
+                    self._last_html = None
+                    self._render()
         elif mtype == "spec_translation_pending":
             source = (data.get("source") or "").strip()
             if source:

@@ -744,6 +744,8 @@
                 secondary_target_language: sp.secondary_target_language || '',
                 smart_target_primary: !!sp.smart_target_primary,
                 smart_target_secondary: !!sp.smart_target_secondary,
+                show_self_in_main: sp.show_self_in_main !== false,
+                show_self_in_overlay: sp.show_self_in_overlay !== false,
                 show_original_in_chatbox: sp.show_original_in_chatbox !== false,
                 follow_vrchat_mute: sp.follow_vrchat_mute !== false,
                 vad_enabled: sp.vad_enabled !== false,
@@ -1494,6 +1496,9 @@
             speakTargetLangLabel: 'speak_target_lang_label',
             speakFallbackLangLabel: 'speak_fallback_lang_label',
             speakSecondaryLangLabel: 'speak_secondary_lang_label',
+            speakDisplayCardTitle: 'settings_speak_display_card',
+            speakShowSelfMainLabel: 'settings_speak_show_self_main',
+            speakShowSelfOverlayLabel: 'settings_speak_show_self_overlay',
             speakChatboxCardTitle: 'settings_card_chatbox',
             speakShowOriginalLabel: 'settings_speak_show_original',
             speakFollowMuteLabel: 'settings_speak_follow_mute',
@@ -2204,6 +2209,8 @@
             }
         }
 
+        $('speakShowSelfMainToggle').checked = c.show_self_in_main !== false;
+        $('speakShowSelfOverlayToggle').checked = c.show_self_in_overlay !== false;
         $('speakShowOriginalToggle').checked = !!c.show_original_in_chatbox;
         $('speakFollowMuteToggle').checked = !!c.follow_vrchat_mute;
         $('sharedSensitiveFilterToggle').checked = !!draft.shared.sensitive_filter;
@@ -2900,6 +2907,16 @@
             if (!draft) return;
             draft.speak.mode = val;
             renderSpeakSection();
+            syncDirtyState();
+        });
+        $('speakShowSelfMainToggle').addEventListener('change', (e) => {
+            if (!draft) return;
+            draft.speak.show_self_in_main = e.target.checked;
+            syncDirtyState();
+        });
+        $('speakShowSelfOverlayToggle').addEventListener('change', (e) => {
+            if (!draft) return;
+            draft.speak.show_self_in_overlay = e.target.checked;
             syncDirtyState();
         });
         $('speakShowOriginalToggle').addEventListener('change', (e) => {

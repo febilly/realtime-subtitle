@@ -526,3 +526,75 @@ async def test_10_speak_session_typing_guarded_when_osc_disallowed():
     await speak._process_utterance("嗯", True, {"language": "zh"}, speak._session_generation)
 
     assert typing_calls == [], f"Expected no /chatbox/typing calls when OSC disallowed, got {typing_calls}"
+
+
+# ---------------------------------------------------------------------------
+# Feature: Speak display toggles (show_self_in_main / show_self_in_overlay)
+# ---------------------------------------------------------------------------
+
+def test_11a_speak_config_show_self_defaults_and_non_restart_patch():
+    from realtime_subtitle.speak.config import SpeakConfig
+
+    cfg = SpeakConfig()
+    assert cfg.show_self_in_main is True
+    assert cfg.show_self_in_overlay is True
+    d = cfg.to_dict()
+    assert d["show_self_in_main"] is True
+    assert d["show_self_in_overlay"] is True
+
+    needs_restart = cfg.apply_patch({
+        "show_self_in_main": False,
+        "show_self_in_overlay": False,
+    })
+    assert needs_restart is False
+    assert cfg.show_self_in_main is False
+    assert cfg.show_self_in_overlay is False
+
+
+def test_11b_overlay_model_hides_and_restores_speak_segments_only():
+    from realtime_subtitle.outputs.overlay_window import SubtitleModel
+
+    model = SubtitleModel()
+    model._apply_local_segments({"local_segments": [
+        {
+            "id": "listen-1",
+            "revision": 1,
+            "source": "Hello from friend",
+            "translation": "来自朋友的问候",
+            "source_language": "en",
+            "target_language": "zh",
+            "is_final": True,
+            "requires_translation": True,
+        },
+        {
+            "id": "speak:u1",
+            "revision": 1,
+            "source": "我自己说的话",
+            "translation": "What I said myself",
+            "source_language": "zh",
+            "target_language": "en",
+            "is_final": True,
+            "requires_translation": True,
+        },
+    ]})
+
+    # Default: both listen and speak segments render
+    tokens_on = model._local_render_tokens()
+    texts_on = [tk.get("text", "") for tk in tokens_on if not tk.get("is_separator")]
+    assert "Hello from friend" in texts_on
+    assert "我自己说的话" in texts_on
+
+    # Hide self in overlay: speak: segment is suppressed, listen segment remains
+    model.show_self_segments = False
+    tokens_off = model._local_render_tokens()
+    texts_off = [tk.get("text", "") for tk in tokens_off if not tk.get("is_separator")]
+    assert "Hello from friend" in texts_off
+    assert "我自己说的话" not in texts_off
+    assert "What I said myself" not in texts_off
+
+    # Re-enable: speak: segment is immediately restored
+    model.show_self_segments = True
+    tokens_restored = model._local_render_tokens()
+    texts_restored = [tk.get("text", "") for tk in tokens_restored if not tk.get("is_separator")]
+    assert "我自己说的话" in texts_restored
+

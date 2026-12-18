@@ -432,10 +432,10 @@
                 : '';
             const content = `${label}${sentences}`;
             if (!content.trim()) return '';
-            const className = speaker === previousSpeaker
-                ? 'subtitle-block same-speaker'
-                : 'subtitle-block';
-            return `<div class="${className}" dir="${direction}">${content}</div>`;
+            const classes = ['subtitle-block'];
+            if (speaker === previousSpeaker) classes.push('same-speaker');
+            if (speaker === '__self__') classes.push('subtitle-block-self');
+            return `<div class="${classes.join(' ')}" dir="${direction}">${content}</div>`;
         }
 
         return {

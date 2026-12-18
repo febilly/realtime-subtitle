@@ -954,7 +954,10 @@ const speakUi = (typeof SpeakUI !== 'undefined' && speakButton)
         onSpeakBillingExhausted: (frame) => {
             void handleBillingExhausted(frame, { stream: 'speak' });
         },
-        onStateChanged: () => {
+        onStateChanged: (nextState) => {
+            if (subtitleContainer && nextState && nextState.config) {
+                subtitleContainer.classList.toggle('hide-self-subtitles', nextState.config.show_self_in_main === false);
+            }
             syncSwitchIndicators();
             if (quickSettingsUi) quickSettingsUi.refresh();
         },
@@ -964,6 +967,9 @@ const speakUi = (typeof SpeakUI !== 'undefined' && speakButton)
 if (speakUi) {
     speakUi.init();
     speakUi.setVrchatPackEnabled(isVrchatPackOn());
+    if (subtitleContainer && typeof speakUi.getConfig === 'function') {
+        subtitleContainer.classList.toggle('hide-self-subtitles', speakUi.getConfig().show_self_in_main === false);
+    }
     if (INITIAL_UI_CONFIG.speak_enabled) {
         speakUi.applyFullState({ config: { enabled: true } });
     }

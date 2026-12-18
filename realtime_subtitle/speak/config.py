@@ -302,6 +302,8 @@ class SpeakConfig:
     smart_target_primary: bool = False
     smart_target_secondary: bool = False
     show_original_in_chatbox: bool = True
+    show_self_in_main: bool = True
+    show_self_in_overlay: bool = True
     send_partial_to_chatbox: bool = True
     follow_vrchat_mute: bool = True
     vad_enabled: bool = True
@@ -378,6 +380,8 @@ class SpeakConfig:
             "smart_target_primary",
             "smart_target_secondary",
             "show_original_in_chatbox",
+            "show_self_in_main",
+            "show_self_in_overlay",
             "follow_vrchat_mute",
             "vad_enabled",
             "use_international_endpoint",
