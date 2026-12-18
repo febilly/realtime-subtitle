@@ -357,6 +357,19 @@
             header.appendChild(masterToggle);
             popover.appendChild(header);
 
+            if (onOpenMoreSettings) {
+                const moreRow = node('div', 'popover-more-row');
+                const moreBtn = node('button', 'link-button popover-more-button', t('popover_more_settings'));
+                moreBtn.type = 'button';
+                moreBtn.id = 'speakMoreSettingsButton';
+                moreBtn.addEventListener('click', () => {
+                    hidePopover();
+                    onOpenMoreSettings('speak');
+                });
+                moreRow.appendChild(moreBtn);
+                popover.appendChild(moreRow);
+            }
+
             const scrollBody = node('div', 'popover-scroll-body');
 
             // Card 1: Microphone device
@@ -413,19 +426,6 @@
             });
             actions.append(refreshBtn, cancelBtn, applyBtn);
             stickyFooter.appendChild(actions);
-
-            if (onOpenMoreSettings) {
-                const moreRow = node('div', 'popover-more-row');
-                const moreBtn = node('button', 'link-button popover-more-button', t('popover_more_settings'));
-                moreBtn.type = 'button';
-                moreBtn.id = 'speakMoreSettingsButton';
-                moreBtn.addEventListener('click', () => {
-                    hidePopover();
-                    onOpenMoreSettings('speak');
-                });
-                moreRow.appendChild(moreBtn);
-                stickyFooter.appendChild(moreRow);
-            }
             popover.appendChild(stickyFooter);
         }
 

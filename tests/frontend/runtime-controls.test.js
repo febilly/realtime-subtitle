@@ -11,7 +11,7 @@ function jsonResponse(data, options = {}) {
 
 function setup(overrides = {}) {
     const dom = new JSDOM(`<!doctype html><body>
-        <button id="display"></button>
+        <button id="display"><svg id="displayIcon"></svg></button>
         <button id="pause"><svg id="pauseIcon"></svg></button>
         <button id="audio"><svg id="audioIcon"></svg></button>
         <button id="overlay"></button>
@@ -34,6 +34,7 @@ function setup(overrides = {}) {
     const controller = RuntimeControls.create({
         elements: {
             displayModeButton: document.getElementById('display'),
+            displayModeIcon: document.getElementById('displayIcon'),
             pauseButton: document.getElementById('pause'),
             pauseIcon: document.getElementById('pauseIcon'),
             audioSourceButton: document.getElementById('audio'),
@@ -75,13 +76,20 @@ describe('RuntimeControls', () => {
         const page = setup();
         page.controller.init({ refreshOverlay: false });
         const button = page.document.getElementById('display');
+        const icon = page.document.getElementById('displayIcon');
+        page.controller.updateDisplayModeButton();
+        expect(page.setControlIcon).toHaveBeenLastCalledWith(icon, 'eye');
         button.click();
         expect(page.state.displayMode).toBe('original');
         expect(page.dom.window.localStorage.getItem('displayMode')).toBe('original');
         expect(button.title).toBe('display_mode_format:display_mode_original>display_mode_translation');
+        expect(page.setControlIcon).toHaveBeenLastCalledWith(icon, 'eye-original');
         button.click();
+        expect(page.state.displayMode).toBe('translation');
+        expect(page.setControlIcon).toHaveBeenLastCalledWith(icon, 'eye-translation');
         button.click();
         expect(page.state.displayMode).toBe('both');
+        expect(page.setControlIcon).toHaveBeenLastCalledWith(icon, 'eye');
         expect(page.renderSubtitles).toHaveBeenCalledTimes(3);
         page.dom.window.close();
     });

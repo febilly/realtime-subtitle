@@ -48,7 +48,7 @@
             captureError = data.capture_error || '';
             settings = data.settings || {
                 desktop_enabled: data.source !== 'microphone', microphone_enabled: ['microphone', 'mix'].includes(data.source),
-                desktop_mode: 'output', output_device_id: '', microphone_device_id: '', follow_vrchat_mic_mute: false, window: null, remember: false,
+                desktop_mode: 'output', output_device_id: '', microphone_device_id: '', follow_vrchat_mic_mute: false, window: null, remember: true,
             };
             button.classList.toggle('audio-window-waiting', !!(settings.desktop_enabled
                 && settings.desktop_mode === 'window' && settings.window
@@ -339,7 +339,6 @@
                     view.micContent.hidden = !draft.microphone_enabled;
                 }
                 if (view.mixHint) view.mixHint.hidden = !(draft.desktop_enabled && draft.microphone_enabled);
-                view.rememberSwitch.value = String(draft.remember);
                 syncDesktopModeButtons();
                 renderDesktopPicker();
                 if (!isListenMode) {
@@ -376,6 +375,19 @@
                 panel.appendChild(header);
             } else {
                 panel.appendChild(node('h2', 'lang-popover-title', t('audio_capture_title')));
+            }
+
+            if (typeof options.onOpenMoreSettings === 'function') {
+                const moreRow = node('div', 'popover-more-row');
+                const moreBtn = node('button', 'link-button popover-more-button', t('popover_more_settings'));
+                moreBtn.type = 'button';
+                moreBtn.id = 'listenMoreSettingsButton';
+                moreBtn.addEventListener('click', () => {
+                    hide();
+                    options.onOpenMoreSettings('listen');
+                });
+                moreRow.appendChild(moreBtn);
+                panel.appendChild(moreRow);
             }
 
             let desktopSection;
@@ -437,18 +449,6 @@
                 scrollBody.appendChild(oscRow);
             }
 
-            const remember = node('label', 'settings-row popover-remember');
-            const rememberText = node('span', 'settings-row-text', t('remember_my_settings'));
-            rememberText.id = 'rememberAudioSettingsLabel';
-            const rememberSwitch = ui.buildToggleSwitch({ value: String(draft.remember),
-                onChange: (value) => {
-                    draft.remember = value === 'true';
-                } });
-            rememberSwitch.id = 'rememberAudioSettings';
-            rememberSwitch.setAttribute('aria-labelledby', rememberText.id);
-            remember.append(rememberText, rememberSwitch);
-            scrollBody.appendChild(remember);
-
             panel.appendChild(scrollBody);
 
             const message = node('p', 'field-hint audio-source-error');
@@ -470,19 +470,6 @@
             apply.addEventListener('click', () => { void applyDraft(); });
             actions.append(refresh, cancel, apply);
             stickyFooter.appendChild(actions);
-
-            if (typeof options.onOpenMoreSettings === 'function') {
-                const moreRow = node('div', 'popover-more-row');
-                const moreBtn = node('button', 'link-button popover-more-button', t('popover_more_settings'));
-                moreBtn.type = 'button';
-                moreBtn.id = 'listenMoreSettingsButton';
-                moreBtn.addEventListener('click', () => {
-                    hide();
-                    options.onOpenMoreSettings('listen');
-                });
-                moreRow.appendChild(moreBtn);
-                stickyFooter.appendChild(moreRow);
-            }
             panel.appendChild(stickyFooter);
 
             view = {
@@ -500,7 +487,6 @@
                 followRow: null,
                 followToggle: null,
                 oscSwitch,
-                rememberSwitch,
             };
             renderDesktopPicker();
             if (!isListenMode) {
@@ -531,6 +517,7 @@
             const token = ++generation;
             if (!await fetchState() || token !== generation || locked()) return false;
             draft = clone(settings);
+            draft.remember = true;
             oscInitial = typeof options.getOscEnabled === 'function' ? !!options.getOscEnabled() : false;
             oscDraft = oscInitial;
             listenActiveInitial = listenOnly() && typeof options.isListenActive === 'function'
@@ -576,6 +563,7 @@
                     await options.onToggleListen(false);
                     listenActiveInitial = false;
                 }
+                draft.remember = true;
                 const audioChanged = !settings || JSON.stringify(draft) !== JSON.stringify(settings);
                 if (listenActiveDraft || (audioChanged && validSource && !missingWindow)) {
                     accept(await request('/audio-source', {

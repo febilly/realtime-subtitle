@@ -121,6 +121,47 @@ def test_speak_session_enforces_vad_in_hosted_qwen_and_broadcasts_billing(monkey
     asyncio.run(run_check())
 
 
+def test_speak_session_gemini_never_enables_local_vad_gate(monkeypatch):
+    async def broadcast(frame):
+        pass
+
+    async def run_check():
+        for relay_mode in (True, False):
+            monkeypatch.setattr(config, "RELAY_MODE", relay_mode)
+            for vad_enabled in (True, False):
+                session = SpeakSession(broadcast_callback=broadcast)
+                session.loop = asyncio.get_running_loop()
+                session.config = SpeakConfig(asr_provider="gemini", vad_enabled=vad_enabled)
+                assert session._should_enable_vad_gate() is False
+
+                forwarded = []
+                sink = _MicMeterAndGateSink(
+                    forwarded.append,
+                    on_level=lambda lv: None,
+                    vad_gate_enabled=True,
+                )
+                session._audio_sink = sink
+                await session.apply_config({"vad_enabled": True})
+                assert sink.vad_gate_enabled is False
+
+                # Quiet/silent PCM frames must pass straight through to Gemini without gating.
+                silent_pcm = b"\x00\x00" * 1024
+                sink.send(silent_pcm)
+                assert forwarded == [silent_pcm]
+
+        # Qwen retains local VAD gating when RELAY_MODE=True or vad_enabled=True.
+        monkeypatch.setattr(config, "RELAY_MODE", False)
+        qwen_session = SpeakSession(broadcast_callback=broadcast)
+        qwen_session.config = SpeakConfig(asr_provider="qwen", vad_enabled=True)
+        assert qwen_session._should_enable_vad_gate() is True
+        qwen_session.config = SpeakConfig(asr_provider="qwen", vad_enabled=False)
+        assert qwen_session._should_enable_vad_gate() is False
+        monkeypatch.setattr(config, "RELAY_MODE", True)
+        assert qwen_session._should_enable_vad_gate() is True
+
+    asyncio.run(run_check())
+
+
 def test_web_server_account_balance_includes_gemini_summary_and_redeem_preview(monkeypatch):
     monkeypatch.setattr(config, "RELAY_AVAILABLE", True)
     monkeypatch.setattr(config, "TRANSLATION_PROVIDER", "soniox")

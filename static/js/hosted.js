@@ -232,20 +232,20 @@
      * `billing.state` frames), each tier is deducted directly instead of
      * guessing the split.
      */
-    function applyEstimatedDeduction(data, estimatedCost, options = {}) {
-        if (!data) return data;
-        const nowMs = Number.isFinite(Number(options && options.nowMs)) ? Number(options.nowMs) : Date.now();
-        const breakdown = options && options.breakdown && typeof options.breakdown === 'object'
-            ? options.breakdown
-            : null;
-        const output = Object.assign({}, data);
+    function deductQuotaSlice(slice, estimatedCost, { nowMs, breakdown = null } = {}) {
+        const result = {
+            free: slice ? slice.free : undefined,
+            subscriptions: slice ? slice.subscriptions : undefined,
+            remaining: Math.max(0, Number(estimatedCost) || 0),
+        };
+        if (!slice || typeof slice !== 'object') return result;
 
         if (breakdown) {
             const freeByPeriod = breakdown.freeCredits && typeof breakdown.freeCredits === 'object'
                 ? breakdown.freeCredits
                 : {};
-            if (data.free && Array.isArray(data.free.pools)) {
-                const pools = data.free.pools.map((pool) => {
+            if (slice.free && Array.isArray(slice.free.pools)) {
+                const pools = slice.free.pools.map((pool) => {
                     const next = Object.assign({}, pool);
                     if (next.unlimited) return next;
                     const spent = Math.max(0, Number(freeByPeriod[next.period] || 0));
@@ -254,11 +254,11 @@
                     }
                     return next;
                 });
-                output.free = Object.assign({}, data.free, { pools });
+                result.free = Object.assign({}, slice.free, { pools });
             }
             let subRemaining = Math.max(0, Number(breakdown.subscriptionCredits || 0));
-            if (Array.isArray(data.subscriptions)) {
-                const pools = data.subscriptions.map((pool) => Object.assign({}, pool));
+            if (Array.isArray(slice.subscriptions)) {
+                const pools = slice.subscriptions.map((pool) => Object.assign({}, pool));
                 for (const pool of pools) {
                     if (subRemaining <= 0) break;
                     if (isPoolExpired(pool, nowMs)) continue;
@@ -273,20 +273,16 @@
                         subRemaining -= taken;
                     }
                 }
-                output.subscriptions = pools;
+                result.subscriptions = pools;
             }
-            const prepaidSpent = Math.max(0, Number(breakdown.prepaidCredits || 0));
-            if (prepaidSpent > 0) {
-                const prepaid = Math.max(0, Number(data.prepaid_balance || 0));
-                output.prepaid_balance = Math.max(0, prepaid - prepaidSpent);
-            }
-            return output;
+            result.remaining = Math.max(0, Number(breakdown.prepaidCredits || 0));
+            return result;
         }
 
         let remaining = Math.max(0, Number(estimatedCost) || 0);
-        const hasSub = hasActiveSubscriptionRecord(data.subscriptions, nowMs);
-        if (!hasSub && data.free && Array.isArray(data.free.pools)) {
-            const pools = data.free.pools.map((pool) => Object.assign({}, pool));
+        const hasSub = hasActiveSubscriptionRecord(slice.subscriptions, nowMs);
+        if (!hasSub && slice.free && Array.isArray(slice.free.pools)) {
+            const pools = slice.free.pools.map((pool) => Object.assign({}, pool));
             for (const pool of pools) {
                 if (remaining <= 0) break;
                 if (pool.unlimited) {
@@ -300,10 +296,10 @@
                     remaining -= taken;
                 }
             }
-            output.free = Object.assign({}, data.free, { pools });
+            result.free = Object.assign({}, slice.free, { pools });
         }
-        if (Array.isArray(data.subscriptions)) {
-            const pools = data.subscriptions.map((pool) => Object.assign({}, pool));
+        if (Array.isArray(slice.subscriptions)) {
+            const pools = slice.subscriptions.map((pool) => Object.assign({}, pool));
             for (const pool of pools) {
                 if (remaining <= 0) break;
                 if (isPoolExpired(pool, nowMs)) continue;
@@ -318,11 +314,77 @@
                     remaining -= taken;
                 }
             }
-            output.subscriptions = pools;
+            result.subscriptions = pools;
         }
-        if (remaining > 0) {
+        result.remaining = remaining;
+        return result;
+    }
+
+    function applyEstimatedDeduction(data, estimatedCost, options = {}) {
+        if (!data) return data;
+        const nowMs = Number.isFinite(Number(options && options.nowMs)) ? Number(options.nowMs) : Date.now();
+        const breakdown = options && options.breakdown && typeof options.breakdown === 'object'
+            ? options.breakdown
+            : null;
+        const output = Object.assign({}, data);
+        const baseProvider = String(data.provider || '').trim().toLowerCase();
+        const targetProvider = String((options && options.provider) || baseProvider).trim().toLowerCase();
+        const sameAsBase = !targetProvider || !baseProvider || targetProvider === baseProvider;
+
+        const summaries = (data.provider_summaries && typeof data.provider_summaries === 'object')
+            ? data.provider_summaries
+            : null;
+        const summaryEntry = (targetProvider && summaries && summaries[targetProvider] && typeof summaries[targetProvider] === 'object')
+            ? summaries[targetProvider]
+            : null;
+        const geminiEntry = (targetProvider === 'gemini' && data.gemini_summary && typeof data.gemini_summary === 'object')
+            ? data.gemini_summary
+            : null;
+
+        let prepaidDelta = 0;
+        let hasAuthoritativeSlice = false;
+
+        if (summaryEntry) {
+            const nextSummary = deductQuotaSlice(summaryEntry, estimatedCost, { nowMs, breakdown });
+            output.provider_summaries = Object.assign({}, summaries, {
+                [targetProvider]: Object.assign({}, summaryEntry, {
+                    free: nextSummary.free,
+                    subscriptions: nextSummary.subscriptions,
+                }),
+            });
+            prepaidDelta = nextSummary.remaining;
+            hasAuthoritativeSlice = true;
+        }
+
+        if (geminiEntry) {
+            const nextGemini = deductQuotaSlice(geminiEntry, estimatedCost, { nowMs, breakdown });
+            output.gemini_summary = Object.assign({}, geminiEntry, {
+                free: nextGemini.free,
+                subscriptions: nextGemini.subscriptions,
+            });
+            if (!hasAuthoritativeSlice) {
+                prepaidDelta = nextGemini.remaining;
+                hasAuthoritativeSlice = true;
+            }
+        }
+
+        if (sameAsBase) {
+            const nextTop = deductQuotaSlice(data, estimatedCost, { nowMs, breakdown });
+            if (data.free !== undefined) output.free = nextTop.free;
+            if (data.subscriptions !== undefined) output.subscriptions = nextTop.subscriptions;
+            if (!hasAuthoritativeSlice) {
+                prepaidDelta = nextTop.remaining;
+                hasAuthoritativeSlice = true;
+            }
+        } else if (!hasAuthoritativeSlice) {
+            prepaidDelta = breakdown
+                ? Math.max(0, Number(breakdown.prepaidCredits || 0))
+                : Math.max(0, Number(estimatedCost) || 0);
+        }
+
+        if (prepaidDelta > 0) {
             const prepaid = Math.max(0, Number(data.prepaid_balance || 0));
-            output.prepaid_balance = Math.max(0, prepaid - remaining);
+            output.prepaid_balance = Math.max(0, prepaid - prepaidDelta);
         }
         return output;
     }

@@ -242,6 +242,52 @@ describe('Hosted.Billing metering', () => {
     it('locks the current scientific-notation formatting edge for a separate fix', () => {
         expect(Billing.formatSessionCost(3e-7, 1e-7)).toBe('0');
     });
+
+    it('deducts subscription and free pools inside provider_summaries and gemini_summary in real time', () => {
+        const snapshot = {
+            provider: 'gemini',
+            prepaid_balance: 500,
+            price_per_second: 0.25,
+            subscriptions: [{ period: 'monthly', remaining_credits: 100, quota_credits: 600 }],
+            free: null,
+            gemini_summary: {
+                provider: 'gemini',
+                price_per_second: 0.25,
+                subscriptions: [{ period: 'monthly', remaining_credits: 100, quota_credits: 600 }],
+                free: null,
+            },
+            provider_summaries: {
+                gemini: {
+                    provider: 'gemini',
+                    price_per_second: 0.25,
+                    subscriptions: [{ period: 'monthly', remaining_credits: 100, quota_credits: 600 }],
+                    free: null,
+                },
+                soniox: {
+                    provider: 'soniox',
+                    price_per_second: 1,
+                    subscriptions: [],
+                    free: { pools: [{ period: 'daily', remaining: 50, max_credits: 100 }] },
+                },
+            },
+        };
+
+        const afterEstimated = Billing.applyEstimatedDeduction(snapshot, 15, { nowMs: 1000 });
+        expect(afterEstimated.subscriptions[0].remaining_credits).toBe(85);
+        expect(afterEstimated.provider_summaries.gemini.subscriptions[0].remaining_credits).toBe(85);
+        expect(afterEstimated.gemini_summary.subscriptions[0].remaining_credits).toBe(85);
+        expect(afterEstimated.prepaid_balance).toBe(500);
+        // Unrelated provider slice untouched
+        expect(afterEstimated.provider_summaries.soniox.free.pools[0].remaining).toBe(50);
+
+        // Cross-provider deduction (e.g. Speak on gemini while Listen is soniox)
+        const dualSnapshot = { ...snapshot, provider: 'soniox', subscriptions: [], free: snapshot.provider_summaries.soniox.free };
+        const afterSpeak = Billing.applyEstimatedDeduction(dualSnapshot, 20, { nowMs: 1000, provider: 'gemini' });
+        expect(afterSpeak.provider_summaries.gemini.subscriptions[0].remaining_credits).toBe(80);
+        expect(afterSpeak.gemini_summary.subscriptions[0].remaining_credits).toBe(80);
+        expect(afterSpeak.provider_summaries.soniox.free.pools[0].remaining).toBe(50);
+        expect(afterSpeak.prepaid_balance).toBe(500);
+    });
 });
 
 describe('Hosted controller orchestration', () => {

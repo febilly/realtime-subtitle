@@ -323,6 +323,14 @@ class SpeakSession:
 
     # ── Lifecycle & config ────────────────────────────────────────────
 
+    def _should_enable_vad_gate(self) -> bool:
+        """Local mic RMS VAD gate is only used for Qwen ASR; Gemini Live handles its own endpointing."""
+        from realtime_subtitle.core import config as core_config
+        return (
+            self.config.asr_provider == "qwen"
+            and (bool(core_config.RELAY_MODE) or self.config.vad_enabled)
+        )
+
     async def apply_config(self, patch: Dict[str, Any]) -> Dict[str, Any]:
         async with self._lifecycle_lock:
             was_enabled = self.config.enabled
@@ -340,10 +348,8 @@ class SpeakSession:
                 self._apply_vrchat_mute(self.config.follow_vrchat_mute and self._osc_manager.get_last_mute_value() is True)
 
             if self._audio_sink is not None:
-                from realtime_subtitle.core import config as core_config
                 self._audio_sink.update_vad(
-                    enabled=(bool(core_config.RELAY_MODE) or self.config.vad_enabled)
-                    and self.config.asr_provider == "qwen",
+                    enabled=self._should_enable_vad_gate(),
                     threshold=self.config.vad_threshold,
                     tail_protection_ms=self.config.tail_protection_ms,
                 )
@@ -611,11 +617,7 @@ class SpeakSession:
                 asr.start(self.loop)
                 self._asr_client = asr
 
-            from realtime_subtitle.core import config as core_config
-            effective_vad_enabled = (
-                (bool(core_config.RELAY_MODE) or self.config.vad_enabled)
-                and self.config.asr_provider == "qwen"
-            )
+            effective_vad_enabled = self._should_enable_vad_gate()
             sink = _MicMeterAndGateSink(
                 self._asr_client.send,
                 on_level=self._on_mic_level,

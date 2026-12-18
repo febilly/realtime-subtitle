@@ -40,14 +40,20 @@ describe('full-page hosted balance wiring', () => {
             expect(page.document.querySelectorAll('#freePools .balance-item')).toHaveLength(0);
             expect(page.document.getElementById('sessionItem').hidden).toBe(true);
 
+            expect(bar.title).toContain('Gemini Medium Plan');
+            expect(bar.title).toContain('8h 0m 0s');
+            expect(bar.title).toContain('15m 0s');
+            expect(bar.title).toContain('7h 45m 0s');
+
             await page.emitFrame({ type: 'llm_cost', credits: 1.25 });
             await page.emitFrame({ type: 'speak_billing_state', stt_credits: 2.5, llm_credits: 0.5, total_credits: 3.0 });
             expect(bar.title).toContain('1.25');
             expect(bar.title).toContain('3.00');
             expect(bar.title).toContain('Gemini Medium Plan');
             expect(bar.title).toContain('8h 0m 0s');
-            expect(bar.title).toContain('15m 0s');
-            expect(bar.title).toContain('7h 45m 0s');
+            // 2.5 STT credits at 0.25 cr/s = 10s deducted from subscription quota in real time
+            expect(bar.title).toContain('15m 10s');
+            expect(bar.title).toContain('7h 44m 50s');
         } finally {
             page.close();
         }

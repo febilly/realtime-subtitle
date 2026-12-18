@@ -69,6 +69,9 @@
         let speakSessionSttCost = 0;
         let speakSessionLlmCost = 0;
         let speakSessionTotalCost = 0;
+        let speakBaselineSttCost = 0;
+        let speakBillingProvider = '';
+        let speakBillingSessionId = '';
         const runStreamIds = new Set();
         let runSettledSttCost = 0;
 
@@ -686,23 +689,38 @@
 
         function applyTrackedStreamsToSnapshot(base, atMs = now()) {
             let view = base;
-            const baseProvider = base && base.provider ? String(base.provider) : '';
+            const baseProvider = base && base.provider ? String(base.provider).trim().toLowerCase() : '';
             for (const stream of trackedStreams.values()) {
-                const sameProvider = !baseProvider || !stream.provider || stream.provider === baseProvider;
+                const streamProvider = stream.provider ? String(stream.provider).trim().toLowerCase() : '';
+                const sameProvider = !baseProvider || !streamProvider || streamProvider === baseProvider;
+                const hasProviderSlice = !!(
+                    streamProvider
+                    && base
+                    && ((base.provider_summaries && base.provider_summaries[streamProvider])
+                        || (streamProvider === 'gemini' && base.gemini_summary))
+                );
                 const sttTotal = streamSttCost(stream, atMs);
                 if (sttTotal > 0) {
-                    if (sameProvider) {
+                    if (sameProvider || hasProviderSlice) {
+                        const targetProvider = streamProvider || baseProvider || undefined;
                         if (stream.serverSyncedAt != null && stream.serverSttBreakdown) {
                             const extraDelta = Math.max(0, sttTotal - (stream.serverSttCost || 0));
                             view = Billing.applyEstimatedDeduction(view, 0, {
                                 nowMs: atMs,
+                                provider: targetProvider,
                                 breakdown: stream.serverSttBreakdown,
                             });
                             if (extraDelta > 0) {
-                                view = Billing.applyEstimatedDeduction(view, extraDelta, { nowMs: atMs });
+                                view = Billing.applyEstimatedDeduction(view, extraDelta, {
+                                    nowMs: atMs,
+                                    provider: targetProvider,
+                                });
                             }
                         } else {
-                            view = Billing.applyEstimatedDeduction(view, sttTotal, { nowMs: atMs });
+                            view = Billing.applyEstimatedDeduction(view, sttTotal, {
+                                nowMs: atMs,
+                                provider: targetProvider,
+                            });
                         }
                     } else if (stream.serverSttBreakdown && stream.serverSttBreakdown.prepaidCredits > 0) {
                         // A closing stream from a different provider only shares prepaid balance.
@@ -727,18 +745,30 @@
             return view;
         }
 
+        function applySpeakBillingDelta(view, atMs = now()) {
+            if (!view) return view;
+            const speakDelta = Math.max(0, speakSessionSttCost - speakBaselineSttCost);
+            if (speakDelta <= 0) return view;
+            if (speakBillingSessionId && trackedStreams.has(speakBillingSessionId)) return view;
+            const targetProvider = String(speakBillingProvider || runtimeState().speakProvider || '').trim().toLowerCase();
+            return Billing.applyEstimatedDeduction(view, speakDelta, {
+                nowMs: atMs,
+                provider: targetProvider || undefined,
+            });
+        }
+
         function currentBalanceView() {
             const atMs = now();
             syncPiecewiseRate(atMs);
             if (trackedStreams.size > 0) {
                 const base = balanceBaseline || lastBalanceData;
                 if (!base) return null;
-                return applyTrackedStreamsToSnapshot(base, atMs);
+                return applySpeakBillingDelta(applyTrackedStreamsToSnapshot(base, atMs), atMs);
             }
             if (legacyPendingHold && atMs < legacyPendingHold.expiresAt) {
                 return legacyPendingHold.viewSnapshot;
             }
-            return Billing.currentBalanceView({
+            const view = Billing.currentBalanceView({
                 balanceBaseline,
                 lastBalanceData,
                 estimatedCost: Math.max(0, estimatedSessionCost(atMs) - balanceBaselineSttCost),
@@ -746,6 +776,7 @@
                 llmBreakdown: legacyLlmBreakdown(),
                 nowMs: atMs,
             });
+            return applySpeakBillingDelta(view, atMs);
         }
 
         function reanchorBalance(data) {
@@ -753,6 +784,7 @@
             balanceBaseline = data;
             balanceBaselineSttCost = estimatedSessionCost(atMs);
             balanceBaselineLlmCost = sessionLlmCost;
+            speakBaselineSttCost = speakSessionSttCost;
             legacyLlmPrepaid = 0;
             legacyLlmSubscription = 0;
             legacyLlmUnclassified = 0;
@@ -1212,6 +1244,12 @@
             const stt = Number(frame.stt_credits);
             const llm = Number(frame.llm_credits);
             const total = Number(frame.total_credits);
+            if (typeof frame.provider === 'string' && frame.provider.trim()) {
+                speakBillingProvider = frame.provider.trim().toLowerCase();
+            }
+            if (typeof frame.session_id === 'string' && frame.session_id.trim()) {
+                speakBillingSessionId = frame.session_id.trim();
+            }
             if (Number.isFinite(stt) && stt >= 0) speakSessionSttCost = stt;
             if (Number.isFinite(llm) && llm >= 0) speakSessionLlmCost = llm;
             if (Number.isFinite(total) && total >= 0) {

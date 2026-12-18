@@ -33,6 +33,10 @@
     function create(options = {}) {
         const elements = options.elements || {};
         const displayModeButton = elements.displayModeButton || options.displayModeButton || null;
+        const displayModeIcon = elements.displayModeIcon || options.displayModeIcon
+            || (displayModeButton && typeof displayModeButton.querySelector === 'function'
+                ? displayModeButton.querySelector('svg')
+                : null);
         const pauseButton = elements.pauseButton || options.pauseButton || null;
         const pauseIcon = elements.pauseIcon || options.pauseIcon || null;
         const audioSourceButton = elements.audioSourceButton || options.audioSourceButton || null;
@@ -75,15 +79,23 @@
             const displayMode = state().displayMode;
             let nextKey;
             let currentKey;
+            let iconName;
             if (displayMode === 'both') {
                 nextKey = 'display_mode_original';
                 currentKey = 'display_mode_both';
+                iconName = 'eye';
             } else if (displayMode === 'original') {
                 nextKey = 'display_mode_translation';
                 currentKey = 'display_mode_original';
+                iconName = 'eye-original';
             } else {
                 nextKey = 'display_mode_both';
                 currentKey = 'display_mode_translation';
+                iconName = 'eye-translation';
+            }
+            if (displayModeIcon) setControlIcon(displayModeIcon, iconName);
+            if (displayModeButton.dataset) {
+                displayModeButton.dataset.displayMode = displayMode || 'both';
             }
             const currentName = t(currentKey);
             const nextName = t(nextKey);

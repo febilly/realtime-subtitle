@@ -405,11 +405,8 @@ describe('Main window 6.0.0 Quick Settings, Dual-Stream Debounce & Migration Car
             expect(doc.getElementById('v6MigrationDialog').hidden).toBe(true);
             expect(page.window.localStorage.getItem(TierPolicy.MIGRATION_NOTICE_KEY)).toBe('1');
 
-            // Quick settings button opens popover with Listen + Speak 3-tier switchers
-            doc.getElementById('quickSettingsButton').click();
-            const popover = doc.getElementById('quickSettingsPopover');
-            expect(popover).not.toBeNull();
-            expect(popover.querySelectorAll('.quick-tier-grid')).toHaveLength(2);
+            // Quick settings button has been removed from the main sidebar
+            expect(doc.getElementById('quickSettingsButton')).toBeNull();
 
             // Emit simultaneous Listen + Speak exhaustion on Standard (Gemini Medium)
             await page.emitFrame({ type: 'session_disconnected', code: 'billing_exhausted', relay_terminal: true });

@@ -1585,7 +1585,6 @@
             outputTranscriptOpenFolder: 'transcript_open_folder',
 
             accountPageTitle: 'settings_nav_account',
-            accountPageDesc: 'settings_account_desc',
             accountHostedTitle: 'account',
             accountRedeemLabel: 'account_redeem_label',
             redeemButton: 'account_redeem',
@@ -1625,7 +1624,6 @@
             announcementsRefreshBtn: 'audio_refresh_sources',
 
             aboutPageTitle: 'settings_nav_about',
-            aboutPageDesc: 'settings_about_desc',
             aboutInfoCardTitle: 'settings_card_application',
             aboutVersionLabel: 'settings_version_label',
             aboutResetLabel: 'reset_all',
@@ -2362,7 +2360,11 @@
         if (!draft) return;
         const cfg = state.uiConfig || {};
         const relayAvail = !!cfg.relay_available;
-        $('accountPageDesc').textContent = t(cfg.offline_mode ? 'offline_api_locked_hint' : 'settings_account_desc');
+        const offlineHint = $('accountOfflineHint');
+        if (offlineHint) {
+            offlineHint.hidden = !cfg.offline_mode;
+            offlineHint.textContent = cfg.offline_mode ? t('offline_api_locked_hint') : '';
+        }
         $('accountModeCard').hidden = !relayAvail || !!cfg.offline_mode;
         setSegActive('accountModeSeg', draft.account.mode || 'direct');
         $('accountHostedCard').hidden = !relayAvail || draft.account.mode !== 'relay' || !!cfg.offline_mode;

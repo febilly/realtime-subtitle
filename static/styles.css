@@ -943,10 +943,6 @@ body.dark-theme .panel-close-button:hover {
     min-width: 0;
 }
 
-.quick-settings-card .segmented-control:has(> :nth-child(3)) {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-}
-
 body.dark-theme .segmented-control {
     border-color: rgba(255, 255, 255, 0.12);
     background: rgba(255, 255, 255, 0.06);
@@ -4165,111 +4161,6 @@ body.dark-theme #speakButton.speak-paused .source-status-dot {
     border-color: #1e1e2e;
 }
 
-/* Quick Settings Popover (6.0.0) */
-.quick-settings-popover {
-    width: min(330px, calc(100vw - 64px));
-    max-height: calc(100vh - var(--lang-popover-top) - 12px);
-    padding: 13px 14px 12px;
-}
-
-.quick-settings-card {
-    margin-bottom: 8px;
-    padding: 10px 11px;
-}
-
-.quick-settings-label-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    margin-bottom: 6px;
-}
-
-.quick-settings-label-row .speak-field-label {
-    margin-bottom: 0;
-}
-
-.quick-settings-custom-badge {
-    font-size: 10.5px;
-    font-weight: 600;
-    padding: 1px 6px;
-    border-radius: 999px;
-    background: rgba(245, 158, 11, 0.16);
-    color: #b45309;
-}
-
-body.dark-theme .quick-settings-custom-badge {
-    background: rgba(251, 191, 36, 0.18);
-    color: #fbbf24;
-}
-
-.quick-tier-grid {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 5px;
-}
-
-.quick-tier-btn {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    gap: 2px;
-    min-width: 0;
-    padding: 6px 3px;
-    border-radius: 8px;
-    border: 1.5px solid rgba(15, 23, 42, 0.14);
-    background: rgba(15, 23, 42, 0.03);
-    color: #1f2937;
-    text-align: center;
-    overflow-wrap: break-word;
-    cursor: pointer;
-    transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
-}
-
-body.dark-theme .quick-tier-btn {
-    border-color: rgba(255, 255, 255, 0.14);
-    background: rgba(255, 255, 255, 0.05);
-    color: #f1f5f9;
-}
-
-.quick-tier-btn:hover:not(:disabled) {
-    border-color: rgba(79, 70, 229, 0.45);
-}
-
-.quick-tier-btn.selected {
-    border-color: #4f46e5;
-    background: rgba(79, 70, 229, 0.12);
-    color: #4338ca;
-}
-
-body.dark-theme .quick-tier-btn.selected {
-    border-color: #818cf8;
-    background: rgba(129, 140, 248, 0.22);
-    color: #c7d2fe;
-}
-
-.quick-tier-btn:disabled {
-    opacity: 0.45;
-    cursor: not-allowed;
-}
-
-.quick-tier-name {
-    max-width: 100%;
-    font-size: 11px;
-    font-weight: 700;
-    line-height: 1.2;
-    overflow-wrap: break-word;
-}
-
-.quick-tier-tag {
-    max-width: 100%;
-    font-size: 9.5px;
-    opacity: 0.78;
-    line-height: 1.2;
-    overflow-wrap: break-word;
-}
-
 /* 5.x -> 6.0.0 Migration Dialog */
 .v6-migration-dialog {
     max-width: 440px;
@@ -4362,13 +4253,13 @@ body.dark-theme #speakButton.speak-error .source-status-dot {
     border-color: #1e1e2e;
 }
 
-/* Popover header & "More settings ->" footer */
+/* Popover header & "More settings ->" sub-row */
 .popover-header-row {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 10px;
-    margin-bottom: 10px;
+    margin-bottom: 2px;
 }
 
 .popover-header-row .lang-popover-title {
@@ -4377,14 +4268,14 @@ body.dark-theme #speakButton.speak-error .source-status-dot {
 
 .popover-more-row {
     display: flex;
-    justify-content: flex-end;
-    margin-top: 8px;
-    padding-top: 8px;
-    border-top: 1px solid rgba(15, 23, 42, 0.08);
+    justify-content: flex-start;
+    margin: 0 0 8px;
+    padding: 0;
 }
 
-body.dark-theme .popover-more-row {
-    border-top-color: rgba(255, 255, 255, 0.08);
+.popover-more-row .popover-more-button {
+    padding: 0;
+    line-height: 1.3;
 }
 
 /* Hidden sidebar controls stay completely out of layout.

@@ -150,7 +150,6 @@ let translationProvider = 'soniox';
 let segmentModeSupported = true;
 let twoWaySupported = true;
 
-const quickSettingsButton = document.getElementById('quickSettingsButton');
 const settingsButton = document.getElementById('settingsButton');
 const confirmOverlay = document.getElementById('confirmOverlay');
 const confirmDialog = document.getElementById('confirmDialog');
@@ -876,6 +875,7 @@ const runtimeControls = RuntimeControls.create({
     vrOverlayConnected: INITIAL_UI_CONFIG.vr_overlay_connected,
     elements: {
         displayModeButton,
+        displayModeIcon: displayModeText,
         pauseButton,
         pauseIcon,
         audioSourceButton,
@@ -974,7 +974,6 @@ const speakUi = (typeof SpeakUI !== 'undefined' && speakButton)
                 subtitleContainer.classList.toggle('hide-self-subtitles', nextState.config.show_self_in_main === false);
             }
             syncSwitchIndicators();
-            if (quickSettingsUi) quickSettingsUi.refresh();
         },
         onToast: (msg, type) => showToast(msg, type === 'error'),
     })
@@ -1037,7 +1036,6 @@ const appShellController = AppShellController.create({
         audioSourceButton,
         overlayButton,
         vrOverlayButton,
-        quickSettingsButton,
         settingsButton,
         translationLangButton,
         segmentModeButton,
@@ -1527,7 +1525,6 @@ async function quickSwitchListenTier(tier) {
         }
         saved.providerOverride = 'local';
         settingsPorts.saveProviderSettings(saved);
-        if (quickSettingsUi) quickSettingsUi.refresh();
         return true;
     }
 
@@ -1550,7 +1547,6 @@ async function quickSwitchListenTier(tier) {
     }
     saved.providerOverride = provider;
     settingsPorts.saveProviderSettings(saved);
-    if (quickSettingsUi) quickSettingsUi.refresh();
     return true;
 }
 
@@ -1560,7 +1556,6 @@ async function quickSwitchSpeakTier(tier) {
     const deploy = (saved.localConfig && saved.localConfig.backend === 'remote') ? 'remote' : 'local';
     const asrProvider = TierPolicy.speakProviderForTier(tier, deploy);
     const res = await speakUi.pushPatch({ asr_provider: asrProvider });
-    if (quickSettingsUi) quickSettingsUi.refresh();
     return !!res;
 }
 
@@ -1640,45 +1635,6 @@ function maybePromptSubscriptionSwitch() {
     return true;
 }
 
-const quickSettingsUi = (typeof QuickSettingsUI !== 'undefined' && quickSettingsButton)
-    ? QuickSettingsUI.create({
-        document,
-        window,
-        t,
-        settingsUI: SettingsUI,
-        tierPolicy: TierPolicy,
-        button: quickSettingsButton,
-        isLocked: () => lockManualControls || isRemoteClient,
-        getState: () => {
-            const latestModel = SettingsPolicy.defaultProviderModel(providerModels, translationProvider) || '';
-            const currentModel = SettingsPolicy.backendProviderModel(providerModels, translationProvider) || '';
-            return {
-                vrchatPackEnabled: isVrchatPackOn(),
-                offlineMode,
-                listenProvider: translationProvider,
-                speakProvider: speakUi ? speakUi.getConfig().asr_provider : 'qwen',
-                translationUiMode: translationModeController.getTranslationUiMode(),
-                currentModel,
-                latestModel,
-                displayMode,
-                theme: localStorage.getItem('theme') || 'dark',
-            };
-        },
-        onSelectListenTier: quickSwitchListenTier,
-        onSelectSpeakTier: quickSwitchSpeakTier,
-        onSelectDisplayMode: (mode) => {
-            displayMode = mode;
-            localStorage.setItem('displayMode', mode);
-            runtimeControls.updateDisplayModeButton();
-            subtitleRuntimeController.render();
-        },
-        onSelectTheme: (theme) => {
-            themeController.apply(theme);
-        },
-        onOpenMoreSettings: (section) => { void openDedicatedSettingsWindow(section || 'listen'); },
-    })
-    : null;
-if (quickSettingsUi) quickSettingsUi.init();
 transcriptController = TranscriptController.create({
     document,
     storage: localStorage,
@@ -1730,7 +1686,6 @@ featurePacks = FeaturePacks.create({
                     void runtimeControls.closeVrOverlayForPack();
                 }
                 if (speakUi) speakUi.setVrchatPackEnabled(false);
-                if (quickSettingsUi) quickSettingsUi.refresh();
                 languageUi.invalidate();
                 languageUi.updateAvailability();
                 audioSourceUi.refreshView();
@@ -1744,7 +1699,6 @@ featurePacks = FeaturePacks.create({
                     void runtimeControls.restoreVrOverlayState();
                 }
                 if (speakUi) speakUi.setVrchatPackEnabled(true);
-                if (quickSettingsUi) quickSettingsUi.refresh();
                 languageUi.invalidate();
                 languageUi.updateAvailability();
                 audioSourceUi.refreshView();
