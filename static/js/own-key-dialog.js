@@ -124,6 +124,11 @@
             if (errorElement) errorElement.textContent = message || '';
         }
 
+        function hasEnvKey(provider) {
+            const env = state().envKeyPresent;
+            return !!(env && env[normalizeProvider(provider)]);
+        }
+
         function updateApiKeyField(provider, { preserveInput = false } = {}) {
             const normalized = normalizeProvider(provider);
             const providerName = getProviderDisplayName(normalized);
@@ -134,7 +139,10 @@
                 if (!preserveInput) {
                     apiKeyInput.value = draftKeys[normalized] || '';
                 }
-                apiKeyInput.placeholder = t('api_key_placeholder_env_missing', {
+                const placeholderKey = hasEnvKey(normalized)
+                    ? 'api_key_placeholder_env_configured'
+                    : 'api_key_placeholder_env_missing';
+                apiKeyInput.placeholder = t(placeholderKey, {
                     provider: providerName,
                 });
             }
@@ -272,7 +280,7 @@
             const provider = getSelectedProvider();
             const region = provider === 'soniox' ? getSelectedRegion() : null;
             const apiKey = String((apiKeyInput && apiKeyInput.value) || '').trim();
-            if (!apiKey) {
+            if (!apiKey && !hasEnvKey(provider)) {
                 setError(t('api_key_required'));
                 if (apiKeyInput) apiKeyInput.focus();
                 return { ok: false, reason: 'empty' };
@@ -282,7 +290,7 @@
             setBusy(true);
             let result = null;
             try {
-                result = await call('pushSetup', provider, apiKey, {
+                result = await call('pushSetup', provider, apiKey || null, {
                     silent: true,
                     mode: 'direct',
                     region,
@@ -303,10 +311,12 @@
             if (provider === 'soniox' && region) {
                 settings.sonioxRegion = region;
             }
-            settings.keys = {
+            const nextKeys = {
                 ...(settings.keys && typeof settings.keys === 'object' ? settings.keys : {}),
-                [provider]: apiKey,
             };
+            if (apiKey) nextKeys[provider] = apiKey;
+            else delete nextKeys[provider];
+            settings.keys = nextKeys;
             saveProviderSettings(settings);
             hide();
             void call('createDesktopShortcutIfRequested', { target: 'ownKey' });

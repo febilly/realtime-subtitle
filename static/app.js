@@ -262,6 +262,7 @@ let backendKeySource = 'env';
 let backendSonioxRegion = 'us';
 // True when the backend pins a custom Soniox endpoint; region is not selectable.
 let backendSonioxCustomUrl = false;
+let envKeyPresent = { soniox: false, gemini: false };
 // Recognition model per provider from /ui-config:
 // { soniox: { current, options: [{ id, label, latest }] }, gemini: {...} }.
 let providerModels = {};
@@ -1020,6 +1021,10 @@ const appShellController = AppShellController.create({
         translationLangButton,
         segmentModeButton,
         oscTranslationButton,
+        speakButton,
+        obsCopyLinkButton: document.getElementById('obsCopyLinkButton'),
+        exportTranscriptButton: document.getElementById('exportTranscriptButton'),
+        furiganaButton,
         subtitleContainer,
         ipcStatusButton: document.getElementById('ipcStatusButton'),
     },
@@ -1538,16 +1543,22 @@ async function quickSwitchSpeakTier(tier) {
     return !!res;
 }
 
+let subSwitchPromptShownKey = null;
+
 async function switchBothTiersToStandard() {
+    let switched = false;
     if (translationProvider === 'soniox') {
-        await quickSwitchListenTier('standard');
+        const ok = await quickSwitchListenTier('standard');
+        if (ok) switched = true;
     }
-    if (speakUi) {
+    if (isVrchatPackOn() && speakUi) {
         const speakCfg = speakUi.getConfig();
         if (speakCfg && speakCfg.asr_provider === 'qwen') {
-            await quickSwitchSpeakTier('standard');
+            const ok = await quickSwitchSpeakTier('standard');
+            if (ok) switched = true;
         }
     }
+    return switched;
 }
 
 function maybePromptSubscriptionSwitch() {
@@ -1570,7 +1581,8 @@ function maybePromptSubscriptionSwitch() {
         storage: localStorage,
     });
     if (!prompt.shouldPrompt) return false;
-    TierPolicy.markSubscriptionSwitchSeen(localStorage, prompt.subKey);
+    if (subSwitchPromptShownKey === prompt.subKey) return false;
+    subSwitchPromptShownKey = prompt.subKey;
     const timeText = TierPolicy.formatQuotaDuration(
         prompt.quota.remaining,
         prompt.quota.pricePerSecond,
@@ -1581,14 +1593,26 @@ function maybePromptSubscriptionSwitch() {
         : 'v6_sub_switch_body';
     showToast(t(bodyKey, { time: timeText }), false, {
         title: t('v6_sub_switch_title'),
+        onDismiss: () => {
+            TierPolicy.markSubscriptionSwitchSeen(localStorage, prompt.subKey);
+        },
         actions: [
             {
                 label: t('v6_sub_switch_confirm'),
-                onAction: () => { void switchBothTiersToStandard(); },
+                onAction: async () => {
+                    const ok = await switchBothTiersToStandard();
+                    if (ok) {
+                        TierPolicy.markSubscriptionSwitchSeen(localStorage, prompt.subKey);
+                    } else {
+                        subSwitchPromptShownKey = null;
+                    }
+                },
             },
             {
                 label: t('v6_sub_switch_keep'),
-                onAction: () => {},
+                onAction: () => {
+                    TierPolicy.markSubscriptionSwitchSeen(localStorage, prompt.subKey);
+                },
             },
         ],
     });
@@ -1685,6 +1709,7 @@ featurePacks = FeaturePacks.create({
                     void runtimeControls.closeVrOverlayForPack();
                 }
                 if (speakUi) speakUi.setVrchatPackEnabled(false);
+                if (quickSettingsUi) quickSettingsUi.refresh();
                 audioSourceUi.refreshView();
                 runtimeControls.updateAudioSourceButton();
                 syncSwitchIndicators();
@@ -1696,6 +1721,7 @@ featurePacks = FeaturePacks.create({
                     void runtimeControls.restoreVrOverlayState();
                 }
                 if (speakUi) speakUi.setVrchatPackEnabled(true);
+                if (quickSettingsUi) quickSettingsUi.refresh();
                 audioSourceUi.refreshView();
                 runtimeControls.updateAudioSourceButton();
                 syncSwitchIndicators();
@@ -1729,6 +1755,7 @@ featurePacks = FeaturePacks.create({
     },
 });
 featurePacks.applyAll({ sync: false });
+featurePacks.applyI18n();
 featurePacksRuntimeActive = true;
 transcriptController.init();
 obsController.init();
@@ -1782,6 +1809,7 @@ function updateUiConfigState(patch) {
             case 'backendKeySource': backendKeySource = value; break;
             case 'backendSonioxRegion': backendSonioxRegion = value; break;
             case 'backendSonioxCustomUrl': backendSonioxCustomUrl = value; break;
+            case 'envKeyPresent': envKeyPresent = value || { soniox: false, gemini: false }; break;
             case 'providerModels': providerModels = value; break;
             case 'relayAvailable': relayAvailable = value; break;
             case 'relayServerUrl': relayServerUrl = value; break;
@@ -2186,6 +2214,7 @@ const ownKeyDialog = OwnKeyDialog.create({
         translationProvider,
         backendSonioxRegion,
         backendSonioxCustomUrl,
+        envKeyPresent,
     }),
     actions: {
         pushSetup: settingsPorts.pushSetup,
@@ -2243,6 +2272,7 @@ const hostedLogin = HostedLogin.create({
         openOwnKeyDialog: ownKeyDialog.open,
         hideOwnKeyDialog: ownKeyDialog.hide,
         maybeShowFeaturePacksPicker: () => featurePacks.maybeShowAfterLogin(),
+        maybeShowV6MigrationCard: () => maybeShowV6MigrationCard(),
     },
     elements: {
         overlay: loginOverlay,
@@ -2342,17 +2372,21 @@ const hostedController = Hosted.createController({
     isPaused: () => isPaused,
 });
 
+let hadPriorSettingsAtStartup = null;
+
 function maybeShowV6MigrationCard() {
     if (lockManualControls || isRemoteClient || updateDialogShowing()) return false;
     if (loginPanel && !loginPanel.hidden) return false;
+    if (featurePacks && typeof featurePacks.isPickerOpen === 'function' && featurePacks.isPickerOpen()) return false;
     if (typeof TierPolicy === 'undefined') return false;
     const overlay = document.getElementById('v6MigrationOverlay');
     const dialog = document.getElementById('v6MigrationDialog');
-    if (!overlay || !dialog) return false;
+    if (!overlay || !dialog || !dialog.hidden) return false;
     const latestModel = SettingsPolicy.defaultProviderModel(providerModels, translationProvider) || '';
     const currentModel = SettingsPolicy.backendProviderModel(providerModels, translationProvider) || '';
     const info = TierPolicy.detectV6Migration({
         storage: localStorage,
+        hadPriorSettings: hadPriorSettingsAtStartup,
         currentListenProvider: translationProvider,
         currentTranslationMode: translationModeController.getTranslationUiMode(),
         currentModel,
@@ -2377,7 +2411,14 @@ function maybeShowV6MigrationCard() {
     set('v6MigrationSettingsBtn', t('settings'));
     set('v6MigrationOkBtn', t('v6_migration_got_it'));
 
+    const onKeyDown = (event) => {
+        if (event && event.key === 'Escape' && !dialog.hidden) {
+            event.preventDefault();
+            dismiss();
+        }
+    };
     const dismiss = () => {
+        document.removeEventListener('keydown', onKeyDown);
         TierPolicy.markV6MigrationShown(localStorage);
         overlay.hidden = true;
         dialog.hidden = true;
@@ -2392,21 +2433,27 @@ function maybeShowV6MigrationCard() {
         };
     }
     overlay.onclick = dismiss;
+    document.addEventListener('keydown', onKeyDown);
     overlay.hidden = false;
     dialog.hidden = false;
     return true;
 }
 
 document.addEventListener('DOMContentLoaded', () => {
+    hadPriorSettingsAtStartup = !!(
+        localStorage.getItem('providerSettings.v1')
+        || localStorage.getItem('subtitleServer.v1')
+        || localStorage.getItem('speakSettings.v1')
+    );
     void audioSourceUi.fetchState();
     audioSourceUi.startMonitoring();
     void featurePacks.syncToBackend();
     if (learningLanguages) void learningLanguages.syncToBackend();
     if (transcriptController) void transcriptController.syncToBackend();
     if (obsController) void obsController.syncToBackend();
-    void hostedController.startup().then(() => {
+    void hostedController.startup().then(async () => {
         timedNotifications.start();
-        void featurePacks.maybeShowStartupPicker();
+        await featurePacks.maybeShowStartupPicker();
         maybeShowV6MigrationCard();
     });
 });

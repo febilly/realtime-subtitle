@@ -150,6 +150,22 @@
                     visitor: 'Visitor', new_user: 'New User', user: 'User',
                     known_user: 'Known User', trusted_user: 'Trusted User',
                 },
+                ru: {
+                    visitor: 'Гость (Visitor)', new_user: 'Новичок (New User)', user: 'Пользователь (User)',
+                    known_user: 'Известный пользователь (Known User)', trusted_user: 'Доверенный пользователь (Trusted User)',
+                },
+                es: {
+                    visitor: 'Visitante (Visitor)', new_user: 'Nuevo usuario (New User)', user: 'Usuario (User)',
+                    known_user: 'Usuario conocido (Known User)', trusted_user: 'Usuario de confianza (Trusted User)',
+                },
+                pt: {
+                    visitor: 'Visitante (Visitor)', new_user: 'Novo usuário (New User)', user: 'Usuário (User)',
+                    known_user: 'Usuário conhecido (Known User)', trusted_user: 'Usuário confiável (Trusted User)',
+                },
+                ko: {
+                    visitor: '방문자 (Visitor)', new_user: '신규 유저 (New User)', user: '유저 (User)',
+                    known_user: '알려진 유저 (Known User)', trusted_user: '신뢰받는 유저 (Trusted User)',
+                },
             };
             const lang = (windowRef.I18N && windowRef.I18N.lang) || 'en';
             return (labels[lang] && labels[lang][key])
@@ -194,6 +210,10 @@
             manualShown = !!show;
             const field = documentRef && documentRef.getElementById('loginManualField');
             if (field) field.hidden = !manualShown;
+            if (manualShown) {
+                stopPolling();
+                setWaiting(false);
+            }
             if (manualShown && userInput) userInput.focus();
             updateSubmitState();
         }
@@ -318,11 +338,13 @@
                     silent: true,
                     mode: 'relay',
                     token: data.api_key,
+                    region: settings.sonioxRegion,
                 });
             } catch (error) {
                 call('showToast', String(error), true);
             }
             await call('maybeShowFeaturePacksPicker');
+            await call('maybeShowV6MigrationCard');
         }
 
         async function pollLoginCallback() {

@@ -125,15 +125,28 @@ class TestFeaturePacksServer:
             data, status = await server.feature_packs_post_handler(bad_req)
             assert status == 400
 
-            # Valid update updates state, ignores non-bool/unknown keys, and broadcasts
+            # Non-bool or unknown keys return 400 without broadcasting
+            invalid_req = AsyncMock()
+            invalid_req.remote = "127.0.0.1"
+            invalid_req.json.return_value = {
+                "packs": {
+                    "vrchat": True,
+                    "learning": True,
+                    "obs": "invalid",
+                    "unknown": True,
+                },
+            }
+            data, status = await server.feature_packs_post_handler(invalid_req)
+            assert status == 400
+            server.broadcast_to_clients.assert_not_awaited()
+
+            # Valid update updates state and broadcasts
             post_req = AsyncMock()
             post_req.remote = "127.0.0.1"
             post_req.json.return_value = {
                 "packs": {
                     "vrchat": True,
                     "learning": True,
-                    "obs": "invalid",
-                    "unknown": True,
                 },
             }
             data, status = await server.feature_packs_post_handler(post_req)

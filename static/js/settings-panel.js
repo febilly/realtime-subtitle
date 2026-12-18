@@ -61,6 +61,7 @@
         let providerChangeSeq = 0;
         let lastLocalBackend = 'local';
         let localBackendChangeSeq = 0;
+        let lastRemoteStatus = null;
 
         function state() {
             const value = getState();
@@ -488,16 +489,19 @@
         }
 
         function renderRemoteStatus(remoteStatus) {
-            const element = elements.localRemoteStatus;
-            if (!element) return;
             const status = remoteStatus && typeof remoteStatus === 'object' ? remoteStatus : null;
-            const ready = !!(status && status.ready);
-            const detail = status && (status.error || status.health);
-            element.textContent = ready
-                ? t('local_remote_ready')
-                : (detail ? String(detail) : t('local_remote_not_tested'));
-            element.classList.toggle('ready', ready);
-            element.classList.toggle('missing', !!status && !ready);
+            lastRemoteStatus = status;
+            const element = elements.localRemoteStatus;
+            if (element) {
+                const ready = !!(status && status.ready);
+                const detail = status && (status.error || status.health);
+                element.textContent = ready
+                    ? t('local_remote_ready')
+                    : (detail ? String(detail) : t('local_remote_not_tested'));
+                element.classList.toggle('ready', ready);
+                element.classList.toggle('missing', !!status && !ready);
+            }
+            call('onRemoteStatusChange', lastRemoteStatus);
         }
 
         // [config key, slider, value label, default mark]
@@ -665,7 +669,9 @@
                 }
                 return !!(data.remote_status && data.remote_status.ready);
             } catch (error) {
-                renderRemoteStatus({ ready: false, error: String(error) });
+                if (!elements.localRemoteServerUrl || elements.localRemoteServerUrl.value.trim() === serverUrl) {
+                    renderRemoteStatus({ ready: false, error: String(error) });
+                }
                 return false;
             } finally {
                 if (button) button.disabled = false;
@@ -1193,6 +1199,7 @@
             getDebugState,
             getDraft,
             getMode,
+            getRemoteStatus: () => lastRemoteStatus,
             refreshLocalInferenceStatus,
             probeRemoteInference,
             getProviderDescription,

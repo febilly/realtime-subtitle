@@ -968,6 +968,7 @@ class WebServer:
                 else "none"
             ),
             "window_on_top": bool(getattr(self, "window_on_top_state", True)),
+            "feature_packs": self.get_feature_packs_state(),
             "speak": self.speak_session.get_full_state() if getattr(self, "speak_session", None) is not None else None,
         }
 
@@ -1437,10 +1438,26 @@ class WebServer:
             url = normalize_server_url(payload.get("server_url"))
             if not url:
                 raise ValueError("远程推理服务器地址为空")
+            raw_translation = payload.get("translation_enabled", True)
+            if raw_translation is None:
+                translation_enabled = True
+            elif isinstance(raw_translation, bool):
+                translation_enabled = raw_translation
+            else:
+                raise ValueError("translation_enabled must be a boolean")
+            raw_timeout = payload.get("timeout")
+            if raw_timeout is None:
+                timeout = 10
+            elif isinstance(raw_timeout, bool):
+                raise ValueError("探测超时须在 1–60 秒之间")
+            else:
+                timeout = float(raw_timeout)
+                if not math.isfinite(timeout) or not (1.0 <= timeout <= 60.0):
+                    raise ValueError("探测超时须在 1–60 秒之间")
         except (ValueError, TypeError) as error:
             return web.json_response({"status": "error", "message": str(error)}, status=400)
-        result = await asyncio.to_thread(probe_remote_server, url, timeout=10)
-        error = remote_readiness_error(result, translation_enabled=True)
+        result = await asyncio.to_thread(probe_remote_server, url, timeout=timeout)
+        error = remote_readiness_error(result, translation_enabled=translation_enabled)
         result = {**result, "ready": not bool(error)}
         if error:
             result["error"] = error
@@ -3605,7 +3622,10 @@ class WebServer:
         return dict(default_new)
 
     def get_feature_packs_state(self):
-        return dict(self.feature_packs)
+        packs = getattr(self, "feature_packs", None)
+        if isinstance(packs, dict):
+            return dict(packs)
+        return {pack_id: False for pack_id in FEATURE_PACK_IDS}
 
     def is_pack_enabled(self, pack_id):
         packs = getattr(self, "feature_packs", None)
@@ -3631,16 +3651,45 @@ class WebServer:
         if not isinstance(payload, dict):
             return web.json_response({"status": "error", "message": "Invalid JSON payload"}, status=400)
 
-        raw_packs = payload.get("packs") if "packs" in payload else payload
-        if not isinstance(raw_packs, dict):
+        if "packs" in payload:
+            raw_packs = payload.get("packs")
+        else:
+            raw_packs = {k: v for k, v in payload.items() if k != "learning_languages"}
+        if not isinstance(raw_packs, dict) or not raw_packs:
             return web.json_response({"status": "error", "message": "Invalid packs payload"}, status=400)
 
+        unknown_keys = [k for k in raw_packs if k not in FEATURE_PACK_IDS]
+        if unknown_keys:
+            return web.json_response(
+                {"status": "error", "message": f"Unknown feature pack(s): {', '.join(map(str, unknown_keys))}"},
+                status=400,
+            )
+        invalid_values = [k for k, v in raw_packs.items() if not isinstance(v, bool)]
+        if invalid_values:
+            return web.json_response(
+                {"status": "error", "message": f"Invalid feature pack value(s): {', '.join(invalid_values)}"},
+                status=400,
+            )
+
         was_vrchat = self.is_pack_enabled("vrchat")
-        for pack_id in FEATURE_PACK_IDS:
-            if pack_id in raw_packs and isinstance(raw_packs[pack_id], bool):
-                self.feature_packs[pack_id] = raw_packs[pack_id]
+        for pack_id, enabled in raw_packs.items():
+            self.feature_packs[pack_id] = enabled
 
         packs_state = self.get_feature_packs_state()
+        try:
+            existing_raw = local_store.load().get("featurePacks.v1")
+            stored_record = json.loads(existing_raw) if isinstance(existing_raw, str) else {}
+            if not isinstance(stored_record, dict):
+                stored_record = {}
+        except Exception:
+            stored_record = {}
+        stored_record["version"] = 1
+        stored_record["confirmed"] = True
+        stored_record["enabled"] = dict(packs_state)
+        try:
+            local_store.merge(updates={"featurePacks.v1": json.dumps(stored_record)})
+        except Exception:
+            pass
         now_vrchat = bool(packs_state.get("vrchat"))
         # The dedicated Speak stream is only available with the VRChat pack.
         # Turning VRChat pack off/on must preserve the saved Listen and Speak
@@ -4937,14 +4986,19 @@ class WebServer:
             return web.json_response({"status": "error", "message": "Invalid JSON payload"}, status=400)
 
         service = str(payload.get("service") or "").strip().lower()
+        use_env = bool(payload.get("use_env"))
         t0 = time.perf_counter()
 
         if service == "soniox":
-            key = str(payload.get("api_key") or "").strip()
-            if not key and self.provider_manager is not None:
-                key = str(self.provider_manager.runtime_keys.get("soniox") or "").strip()
-            if not key:
-                key = os.environ.get("SONIOX_API_KEY", "").strip()
+            env_key = os.environ.get("SONIOX_API_KEY", "").strip()
+            if use_env:
+                key = env_key
+            else:
+                key = str(payload.get("api_key") or "").strip()
+                if not key:
+                    key = env_key
+                if not key and self.provider_manager is not None:
+                    key = str(self.provider_manager.runtime_keys.get("soniox") or "").strip()
             if not key:
                 return web.json_response({"status": "error", "service": service, "message": "Soniox API key is not configured"}, status=400)
             region = str(payload.get("soniox_region") or "").strip().lower() or config.SONIOX_REGION
@@ -4955,11 +5009,15 @@ class WebServer:
             return web.json_response({"status": "ok", "service": service, "latency_ms": latency_ms})
 
         if service == "gemini":
-            key = str(payload.get("api_key") or "").strip()
-            if not key and self.provider_manager is not None:
-                key = str(self.provider_manager.runtime_keys.get("gemini") or "").strip()
-            if not key:
-                key = os.environ.get("GEMINI_API_KEY", "").strip()
+            env_key = os.environ.get("GEMINI_API_KEY", "").strip()
+            if use_env:
+                key = env_key
+            else:
+                key = str(payload.get("api_key") or "").strip()
+                if not key:
+                    key = env_key
+                if not key and self.provider_manager is not None:
+                    key = str(self.provider_manager.runtime_keys.get("gemini") or "").strip()
             if not key:
                 return web.json_response({"status": "error", "service": service, "message": "Gemini API key is not configured"}, status=400)
             ok, err = await asyncio.to_thread(self._validate_provider_key, "gemini", key)
@@ -4971,7 +5029,14 @@ class WebServer:
         if service == "dashscope":
             from realtime_subtitle.speak.config import resolve_dashscope_api_key
 
-            key = str(payload.get("api_key") or "").strip() or resolve_dashscope_api_key()
+            env_key = (
+                os.environ.get("DASHSCOPE_API_KEY", "").strip()
+                or os.environ.get("QWEN_API_KEY", "").strip()
+            )
+            if use_env:
+                key = env_key
+            else:
+                key = str(payload.get("api_key") or "").strip() or env_key or resolve_dashscope_api_key()
             if not key:
                 return web.json_response({"status": "error", "service": service, "message": "DashScope API key is not configured"}, status=400)
             use_intl = bool(
@@ -4992,8 +5057,16 @@ class WebServer:
         if service == "llm":
             from realtime_subtitle.llm.llm_client import LlmConfig, chat_completion
 
-            raw_key = str(payload.get("api_key") or "").strip()
-            keys = config._parse_llm_api_keys(raw_key) if raw_key else config.get_llm_api_keys()
+            env_raw = (
+                os.environ.get("LLM_API_KEYS", "").strip()
+                or os.environ.get("LLM_API_KEY", "").strip()
+            )
+            env_keys = config._parse_llm_api_keys(env_raw) if env_raw else []
+            if use_env:
+                keys = env_keys
+            else:
+                raw_key = str(payload.get("api_key") or "").strip()
+                keys = config._parse_llm_api_keys(raw_key) if raw_key else (env_keys or config.get_llm_api_keys())
             api_key = keys[0] if keys else ""
             base_url = str(payload.get("base_url") or "").strip() or (config.LLM_BASE_URL or "").strip()
             model = str(payload.get("model") or "").strip() or (config.LLM_MODEL or "").strip()

@@ -123,6 +123,7 @@
         let pickerOpen = false;
         let pickerSelection = {};
         let pickerResolve = null;
+        let pickerKeydownHandler = null;
 
         function runtimeState() {
             const value = getRuntimeState();
@@ -258,20 +259,33 @@
 
         function applyBackendPacks(packs) {
             if (!packs || typeof packs !== 'object') return false;
-            let changed = false;
+            const changedPacks = [];
             const nextEnabled = { ...state.enabled };
             for (const pack of PACKS) {
                 if (typeof packs[pack.id] === 'boolean' && nextEnabled[pack.id] !== packs[pack.id]) {
                     nextEnabled[pack.id] = packs[pack.id];
-                    changed = true;
+                    changedPacks.push(pack);
                 }
             }
-            if (!changed) return false;
+            if (!changedPacks.length) return false;
+            let confirmed = !!state.confirmed;
+            if (!confirmed && storage && typeof storage.getItem === 'function') {
+                try {
+                    const raw = storage.getItem(STORAGE_KEY);
+                    if (raw) {
+                        const parsed = JSON.parse(raw);
+                        if (parsed && parsed.confirmed) confirmed = true;
+                    }
+                } catch (_) {
+                    // ignore storage read errors
+                }
+            }
             saveState({
                 ...state,
+                confirmed,
                 enabled: nextEnabled,
             });
-            for (const pack of PACKS) {
+            for (const pack of changedPacks) {
                 applyPackVisibility(pack);
                 invokeHook(pack.id, isEnabled(pack.id));
             }
@@ -377,6 +391,10 @@
         }
 
         function closePicker(result) {
+            if (pickerKeydownHandler && documentRef) {
+                documentRef.removeEventListener('keydown', pickerKeydownHandler);
+                pickerKeydownHandler = null;
+            }
             const { overlay, dialog } = getPickerElements();
             if (overlay) overlay.hidden = true;
             if (dialog) dialog.hidden = true;
@@ -421,6 +439,15 @@
 
             return new Promise((resolve) => {
                 pickerResolve = resolve;
+                if (cancellable && documentRef) {
+                    pickerKeydownHandler = (event) => {
+                        if (event.key === 'Escape') {
+                            event.preventDefault();
+                            closePicker(null);
+                        }
+                    };
+                    documentRef.addEventListener('keydown', pickerKeydownHandler);
+                }
                 if (confirmButton) {
                     confirmButton.onclick = () => {
                         const result = confirmSelection(pickerSelection);

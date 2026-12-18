@@ -214,7 +214,7 @@ describe('SettingsSave direct mode', () => {
         }));
     });
 
-    it('rejects a missing direct key after saving the connection mode but before provider settings', async () => {
+    it('rejects a missing direct key without persisting connection mode or provider settings', async () => {
         const page = setup({
             draft: { apiKey: '' },
             providerSettings: { keys: {} },
@@ -224,7 +224,7 @@ describe('SettingsSave direct mode', () => {
             status: 'api_key_required', mode: 'direct',
         });
 
-        expect(page.saveServerSettings).toHaveBeenCalledOnce();
+        expect(page.saveServerSettings).not.toHaveBeenCalled();
         expect(page.runtime.applyRuntimeControlSettings).toHaveBeenCalledOnce();
         expect(page.saveProviderSettings).not.toHaveBeenCalled();
         expect(page.runtime.saveMicrophoneDeviceSelection).not.toHaveBeenCalled();
@@ -249,7 +249,7 @@ describe('SettingsSave direct mode', () => {
         expect(page.actions.finishHotSettingsSave).toHaveBeenCalledOnce();
     });
 
-    it('stops after runtime failure without saving provider settings', async () => {
+    it('stops after runtime failure without saving server or provider settings', async () => {
         const page = setup({
             runtime: {
                 applyRuntimeControlSettings: vi.fn().mockResolvedValue({ ok: false, message: 'runtime bad' }),
@@ -258,13 +258,13 @@ describe('SettingsSave direct mode', () => {
 
         await expect(page.controller.handleSubmit()).resolves.toMatchObject({ status: 'runtime_error' });
 
-        expect(page.saveServerSettings).toHaveBeenCalledOnce();
+        expect(page.saveServerSettings).not.toHaveBeenCalled();
         expect(page.saveProviderSettings).not.toHaveBeenCalled();
         expect(page.runtime.saveMicrophoneDeviceSelection).not.toHaveBeenCalled();
         expect(page.actions.setError).toHaveBeenCalledWith('runtime bad');
     });
 
-    it('keeps already-persisted provider settings when microphone save fails', async () => {
+    it('does not persist provider settings when microphone save fails', async () => {
         const page = setup({
             runtime: {
                 saveMicrophoneDeviceSelection: vi.fn().mockResolvedValue({ ok: false, message: 'mic bad' }),
@@ -275,7 +275,8 @@ describe('SettingsSave direct mode', () => {
             status: 'microphone_error', mode: 'direct',
         });
 
-        expect(page.saveProviderSettings).toHaveBeenCalledOnce();
+        expect(page.saveServerSettings).not.toHaveBeenCalled();
+        expect(page.saveProviderSettings).not.toHaveBeenCalled();
         expect(page.setup.push).not.toHaveBeenCalled();
         expect(page.actions.setSaving.mock.calls).toEqual([[true], [false]]);
         expect(page.actions.setError).toHaveBeenLastCalledWith('mic bad');

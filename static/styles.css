@@ -624,12 +624,12 @@ body.dark-theme .language-tag {
 .empty-state {
     text-align: center;
     padding: 60px 20px;
-    color: #9ca3af;
+    color: #6b7280;
     font-size: 1.1em;
 }
 
 body.dark-theme .empty-state {
-    color: #6b7280;
+    color: #9ca3af;
 }
 
 body.chroma-theme .empty-state {
@@ -937,6 +937,10 @@ body.dark-theme .panel-close-button:hover {
 
 #providerFieldset .segmented-option {
     min-width: 0;
+}
+
+.quick-settings-card .segmented-control:has(> :nth-child(3)) {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
 }
 
 body.dark-theme .segmented-control {
@@ -1293,12 +1297,16 @@ body.dark-theme .checkbox-field {
 
 .settings-error {
     min-height: 18px;
-    color: #ef4444;
+    color: #dc2626;
     font-size: 13px;
     line-height: 1.45;
     margin: 0;
     overflow-wrap: anywhere;
     white-space: normal;
+}
+
+body.dark-theme .settings-error {
+    color: #f87171;
 }
 
 .settings-error:empty {
@@ -2202,8 +2210,12 @@ body.dark-theme .local-model-path-input {
 .local-model-dialog-warning {
     margin: 0;
     font-size: 13px;
-    color: #d97706;
+    color: #b45309;
     word-break: break-word;
+}
+
+body.dark-theme .local-model-dialog-warning {
+    color: #fbbf24;
 }
 
 /*
@@ -2788,7 +2800,7 @@ body.dark-theme .custom-select-divider {
     flex-shrink: 0;
     min-height: 34px;
     display: flex;
-    flex-wrap: nowrap;
+    flex-wrap: wrap;
     align-items: center;
     gap: 4px 12px;
     padding: 5px 12px;
@@ -2800,7 +2812,6 @@ body.dark-theme .custom-select-divider {
     border-bottom: 1px solid rgba(0, 0, 0, 0.08);
     user-select: none;
     cursor: default;
-    overflow: hidden;
 }
 
 .balance-bar #freePools:not(:empty)::before,
@@ -4178,7 +4189,7 @@ body.dark-theme .quick-settings-custom-badge {
 .quick-tier-grid {
     display: grid;
     grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 6px;
+    gap: 5px;
 }
 
 .quick-tier-btn {
@@ -4187,11 +4198,14 @@ body.dark-theme .quick-settings-custom-badge {
     align-items: center;
     justify-content: center;
     gap: 2px;
-    padding: 7px 4px;
+    min-width: 0;
+    padding: 6px 3px;
     border-radius: 8px;
     border: 1.5px solid rgba(15, 23, 42, 0.14);
     background: rgba(15, 23, 42, 0.03);
     color: #1f2937;
+    text-align: center;
+    overflow-wrap: break-word;
     cursor: pointer;
     transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
 }
@@ -4224,15 +4238,19 @@ body.dark-theme .quick-tier-btn.selected {
 }
 
 .quick-tier-name {
-    font-size: 12.5px;
+    max-width: 100%;
+    font-size: 11px;
     font-weight: 700;
     line-height: 1.2;
+    overflow-wrap: break-word;
 }
 
 .quick-tier-tag {
-    font-size: 10px;
+    max-width: 100%;
+    font-size: 9.5px;
     opacity: 0.78;
     line-height: 1.2;
+    overflow-wrap: break-word;
 }
 
 /* 5.x -> 6.0.0 Migration Dialog */
@@ -4572,7 +4590,11 @@ body.chroma-theme .speak-bar {
 }
 
 .speak-bar.is-error .speak-bar-status-text {
-    color: #ef4444;
+    color: #dc2626;
+}
+
+body.dark-theme .speak-bar.is-error .speak-bar-status-text {
+    color: #f87171;
 }
 
 /* Remote device read-only mode: keep only local appearance & display buttons */

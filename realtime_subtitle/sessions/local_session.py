@@ -376,7 +376,12 @@ class LocalInferenceSession(SonioxSession):
             if not normalize_server_url(self._server_url):
                 raise RuntimeError("远程推理服务器地址为空")
             if prepare_remote:
-                status = probe_remote_server(self._server_url)
+                try:
+                    status = probe_remote_server(self._server_url, timeout=self._remote_timeout)
+                except TypeError as exc:
+                    if "timeout" not in str(exc):
+                        raise
+                    status = probe_remote_server(self._server_url)
                 error = remote_readiness_error(status, translation_enabled=translation_enabled)
                 if error:
                     if "远程" not in error:

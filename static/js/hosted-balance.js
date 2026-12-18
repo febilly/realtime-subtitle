@@ -113,7 +113,9 @@
             expanded = !!value;
             if (balanceBar) {
                 balanceBar.classList.toggle('is-collapsed', !expanded);
-                for (const id of ['balanceItem', 'freePools', 'subscriptionPools', 'llmSubscriptionPools']) {
+                const balanceItem = documentRef.getElementById('balanceItem');
+                if (balanceItem) balanceItem.hidden = false;
+                for (const id of ['freePools', 'subscriptionPools', 'llmSubscriptionPools']) {
                     const item = documentRef.getElementById(id);
                     if (item) item.hidden = !expanded;
                 }

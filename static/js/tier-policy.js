@@ -138,6 +138,7 @@
             upgradeTier: Number(pool.upgrade_tier ?? 1),
             expiresAt: pool.expires_at || null,
         };
+        if (!quota.unlimited && !(quota.remaining > 0)) return { shouldPrompt: false };
         const listenIsPremium = listenProvider === 'soniox';
         const speakIsPremium = !!speakEnabled && speakProvider === 'qwen';
         if (!listenIsPremium && !speakIsPremium) return { shouldPrompt: false };
@@ -370,6 +371,7 @@
      */
     function detectV6Migration({
         storage = null,
+        hadPriorSettings = null,
         currentListenProvider = 'soniox',
         currentTranslationMode = 'hybrid',
         currentModel = '',
@@ -385,12 +387,14 @@
         if (read(MIGRATION_NOTICE_KEY) === '1') {
             return { shouldShow: false };
         }
-        const hadPriorSettings = !!(
-            read('providerSettings.v1')
-            || read('subtitleServer.v1')
-            || read('speakSettings.v1')
-        );
-        if (!hadPriorSettings) {
+        const hasPriorSettings = typeof hadPriorSettings === 'boolean'
+            ? hadPriorSettings
+            : !!(
+                read('providerSettings.v1')
+                || read('subtitleServer.v1')
+                || read('speakSettings.v1')
+            );
+        if (!hasPriorSettings) {
             try {
                 if (storage && typeof storage.setItem === 'function') {
                     storage.setItem(MIGRATION_NOTICE_KEY, '1');

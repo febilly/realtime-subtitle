@@ -168,6 +168,11 @@
                 renderSpeakSection();
                 syncDirtyState();
             },
+            onRemoteStatusChange: () => {
+                if (!draft) return;
+                renderListenLocalStatus();
+                renderSpeakSection();
+            },
         },
         elements: Object.fromEntries([
             'localInferenceBackend', 'localNativeControls', 'localRemoteControls',
@@ -421,12 +426,15 @@
     }
 
     function resolveRemoteAsrHost() {
-        const url = draft?.listen?.local_config?.server_url;
-        if (url) {
+        const raw = String(draft?.listen?.local_config?.server_url || '').trim();
+        if (raw) {
             try {
-                const parsed = new URL(url);
-                if (parsed.host) return parsed.host;
+                const parsed = new URL(raw);
+                if ((parsed.protocol === 'ws:' || parsed.protocol === 'wss:') && parsed.host) {
+                    return parsed.host;
+                }
             } catch (_) {}
+            return '';
         }
         return state.speak?.env?.remote_asr_host || '';
     }
@@ -498,14 +506,24 @@
         const remoteHost = resolveRemoteAsrHost();
         banner.replaceChildren();
         if (isRemote) {
+            const remoteStatus = typeof localInference.getRemoteStatus === 'function'
+                ? localInference.getRemoteStatus()
+                : null;
+            const probeFailed = !!(remoteStatus && remoteStatus.ready === false);
+            const probeReady = !!(remoteStatus && remoteStatus.ready === true);
+            const pillLabel = !remoteHost
+                ? t('speak_remote_not_configured')
+                : (probeFailed
+                    ? `${t('local_inference_remote')} · ${remoteHost} (${t('status_not_ready')})`
+                    : `${t('local_inference_remote')} · ${remoteHost}`);
+            const pillVariant = !remoteHost || probeFailed ? 'missing' : (probeReady ? 'ok' : 'info');
+            const pillIcon = !remoteHost || probeFailed ? 'alert' : 'server';
             banner.appendChild(createStatusPill(
-                remoteHost
-                    ? `${t('local_inference_remote')} · ${remoteHost}`
-                    : t('speak_remote_not_configured'),
-                remoteHost ? 'info' : 'missing',
-                { icon: remoteHost ? 'server' : 'alert', title: remoteHost },
+                pillLabel,
+                pillVariant,
+                { icon: pillIcon, title: (probeFailed && remoteStatus.error) || remoteHost },
             ));
-            if (!remoteHost) {
+            if (!remoteHost || probeFailed) {
                 banner.appendChild(createStatusActionButton(
                     t('status_goto_models'),
                     () => selectSection('models'),
@@ -912,57 +930,6 @@
             }
         };
 
-        // 1. Push centralized BYOK config first so LLM/DashScope/Gemini/Soniox overrides are live
-        if (byokChanged && !state.uiConfig?.offline_mode) {
-            await runStep(async () => {
-                const payload = {
-                    soniox_api_key: d.byok.soniox_api_key.trim(),
-                    soniox_region: d.byok.soniox_region,
-                    gemini_api_key: d.byok.gemini_api_key.trim(),
-                    dashscope_api_key: d.byok.dashscope_api_key.trim(),
-                    dashscope_ws_url: d.byok.dashscope_ws_url.trim(),
-                    dashscope_model: d.byok.dashscope_model.trim(),
-                    llm_api_key: d.byok.llm_api_key.trim(),
-                    llm_base_url: d.byok.llm_base_url.trim(),
-                    llm_model: d.byok.llm_model.trim(),
-                    llm_prompt_suffix: d.byok.llm_prompt_suffix.trim(),
-                    llm_temperature: String(d.byok.llm_temperature ?? '').trim(),
-                    llm_extra_headers: d.byok.llm_extra_headers.trim(),
-                    llm_extra_json: d.byok.llm_extra_json.trim(),
-                };
-                const res = await apiJson('/byok-config', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify(payload),
-                });
-                state.byok = res;
-                if (state.uiConfig && typeof res.llm_refine_available === 'boolean') {
-                    state.uiConfig.llm_refine_available = res.llm_refine_available;
-                }
-                const saved = settingsStore.loadProviderSettings();
-                if (payload.soniox_api_key) saved.keys.soniox = payload.soniox_api_key;
-                else delete saved.keys.soniox;
-                if (payload.gemini_api_key) saved.keys.gemini = payload.gemini_api_key;
-                else delete saved.keys.gemini;
-                saved.sonioxRegion = payload.soniox_region;
-                settingsStore.saveProviderSettings(saved);
-                try {
-                    localStorage.setItem(BYOK_STORAGE_KEY, JSON.stringify({
-                        dashscope_api_key: payload.dashscope_api_key,
-                        dashscope_ws_url: payload.dashscope_ws_url,
-                        dashscope_model: payload.dashscope_model,
-                        llm_api_key: payload.llm_api_key,
-                        llm_base_url: payload.llm_base_url,
-                        llm_model: payload.llm_model,
-                        llm_prompt_suffix: payload.llm_prompt_suffix,
-                        llm_temperature: payload.llm_temperature,
-                        llm_extra_headers: payload.llm_extra_headers,
-                        llm_extra_json: payload.llm_extra_json,
-                    }));
-                } catch (_) {}
-            });
-        }
-
         // Stop before applying changes (only in VRChat split mode where Listen has a switch).
         const applyListenSwitch = (enabled) => runStep(async () => {
             await apiJson('/listen/enabled', {
@@ -1069,6 +1036,57 @@
                 b.listen.model = d.listen.model;
                 b.listen.local_config = deepClone(d.listen.local_config);
                 b.account.mode = d.account.mode;
+            });
+        }
+
+        // Push centralized BYOK config only in direct mode and only after /setup validation succeeds.
+        if (!errors.length && byokChanged && !state.uiConfig?.offline_mode && d.account.mode === 'direct') {
+            await runStep(async () => {
+                const payload = {
+                    soniox_api_key: d.byok.soniox_api_key.trim(),
+                    soniox_region: d.byok.soniox_region,
+                    gemini_api_key: d.byok.gemini_api_key.trim(),
+                    dashscope_api_key: d.byok.dashscope_api_key.trim(),
+                    dashscope_ws_url: d.byok.dashscope_ws_url.trim(),
+                    dashscope_model: d.byok.dashscope_model.trim(),
+                    llm_api_key: d.byok.llm_api_key.trim(),
+                    llm_base_url: d.byok.llm_base_url.trim(),
+                    llm_model: d.byok.llm_model.trim(),
+                    llm_prompt_suffix: d.byok.llm_prompt_suffix.trim(),
+                    llm_temperature: String(d.byok.llm_temperature ?? '').trim(),
+                    llm_extra_headers: d.byok.llm_extra_headers.trim(),
+                    llm_extra_json: d.byok.llm_extra_json.trim(),
+                };
+                const res = await apiJson('/byok-config', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload),
+                });
+                state.byok = res;
+                if (state.uiConfig && typeof res.llm_refine_available === 'boolean') {
+                    state.uiConfig.llm_refine_available = res.llm_refine_available;
+                }
+                const saved = settingsStore.loadProviderSettings();
+                if (payload.soniox_api_key) saved.keys.soniox = payload.soniox_api_key;
+                else delete saved.keys.soniox;
+                if (payload.gemini_api_key) saved.keys.gemini = payload.gemini_api_key;
+                else delete saved.keys.gemini;
+                saved.sonioxRegion = payload.soniox_region;
+                settingsStore.saveProviderSettings(saved);
+                try {
+                    localStorage.setItem(BYOK_STORAGE_KEY, JSON.stringify({
+                        dashscope_api_key: payload.dashscope_api_key,
+                        dashscope_ws_url: payload.dashscope_ws_url,
+                        dashscope_model: payload.dashscope_model,
+                        llm_api_key: payload.llm_api_key,
+                        llm_base_url: payload.llm_base_url,
+                        llm_model: payload.llm_model,
+                        llm_prompt_suffix: payload.llm_prompt_suffix,
+                        llm_temperature: payload.llm_temperature,
+                        llm_extra_headers: payload.llm_extra_headers,
+                        llm_extra_json: payload.llm_extra_json,
+                    }));
+                } catch (_) {}
             });
         }
 
@@ -1262,11 +1280,16 @@
             }));
         }
         if (d.packs.vrchat && state.vrOverlayAvailable && d.output.vr_overlay !== b.output.vr_overlay) {
-            await runStep(() => apiJson('/vr-overlay', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ action: d.output.vr_overlay ? 'open' : 'close' }),
-            }));
+            await runStep(async () => {
+                await apiJson('/vr-overlay', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ action: d.output.vr_overlay ? 'open' : 'close' }),
+                });
+                try {
+                    localStorage.setItem('vrOverlayEnabled', String(!!d.output.vr_overlay));
+                } catch (_) {}
+            });
         }
         if (d.packs.vrchat && state.vrOverlayAvailable && d.output.vr_attach_mode !== b.output.vr_attach_mode) {
             await runStep(() => apiJson('/vr-overlay', {
@@ -1320,6 +1343,9 @@
 
         if (!d.packs.vrchat) {
             d.listen.osc_enabled = false;
+            if (d.output.vr_overlay || b.output.vr_overlay) {
+                try { localStorage.setItem('vrOverlayEnabled', 'false'); } catch (_) {}
+            }
             d.output.vr_overlay = false;
         }
         baseline = deepClone(d);
@@ -2014,6 +2040,17 @@
         $('listenAutoRestartToggle').checked = !!dl.auto_restart;
         $('listenOscToggle').checked = !!dl.osc_enabled;
         $('listenOscRow').hidden = !vrchatOn;
+        const displayCardTitle = $('listenDisplayCardTitle');
+        if (displayCardTitle) {
+            if (vrchatOn) {
+                displayCardTitle.textContent = t('settings_card_display_chatbox');
+            } else {
+                const translated = t('settings_card_display');
+                displayCardTitle.textContent = (translated && translated !== 'settings_card_display')
+                    ? translated
+                    : ((window.I18N && window.I18N.lang === 'zh') ? '显示' : 'Display');
+            }
+        }
 
         renderListenSourcePicker();
     }
@@ -2328,6 +2365,8 @@
         const byokSection = $('accountByokSection');
         byokSection.hidden = !!cfg.offline_mode || draft.account.mode === 'relay';
         if (byokSection.hidden) return;
+        const dashscopeCard = $('byokDashscopeTitle')?.closest('.byok-group-card');
+        if (dashscopeCard) dashscopeCard.hidden = !draft.packs.vrchat;
 
         const b = draft.byok;
         const env = state.byok?.env || {};
@@ -2499,6 +2538,7 @@
                 renderOutputSection();
                 renderObsSection();
                 renderTranscriptSection();
+                renderAccountSection();
                 syncDirtyState();
             });
             tile.append(textWrap, toggle);
@@ -3123,6 +3163,15 @@
             if ((ev.key === 'speakSettings.v1' || ev.key === 'listenEnabled') && !isDirty()) {
                 void loadAll({ preserveDraftIfDirty: true });
             }
+            if (ev.key === 'featurePacks.v1') {
+                try {
+                    const parsed = JSON.parse(ev.newValue || localStorage.getItem('featurePacks.v1') || '{}');
+                    const nextPacks = parsed && (parsed.enabled || parsed.packs);
+                    if (nextPacks && typeof nextPacks === 'object') {
+                        syncFeaturePacksFromExternal(nextPacks);
+                    }
+                } catch (_) {}
+            }
         });
         window.addEventListener('hashchange', () => {
             const hash = window.location.hash.replace(/^#/, '');
@@ -3145,6 +3194,29 @@
         syncDirtyState();
     }
 
+    function syncFeaturePacksFromExternal(nextPacks) {
+        if (!nextPacks || typeof nextPacks !== 'object') return;
+        const normalized = {
+            vrchat: !!nextPacks.vrchat,
+            learning: !!nextPacks.learning,
+            obs: !!nextPacks.obs,
+            transcript: !!nextPacks.transcript,
+        };
+        state.packs = normalized;
+        if (!baseline || !draft) return;
+        const packsEdited = JSON.stringify(draft.packs) !== JSON.stringify(baseline.packs);
+        baseline.packs = { ...normalized };
+        if (!packsEdited) {
+            draft.packs = { ...normalized };
+            renderAllSections();
+            renderPacksSection();
+            const activePage = document.querySelector('.settings-page.active');
+            const currentSection = activePage && activePage.dataset ? activePage.dataset.page : null;
+            if (currentSection) selectSection(currentSection);
+        }
+        syncDirtyState();
+    }
+
     function connectWs() {
         try {
             const proto = window.location.protocol === 'https:' ? 'wss' : 'ws';
@@ -3154,6 +3226,10 @@
                     const frame = JSON.parse(ev.data);
                     if (frame.type === 'settings_navigate' && frame.section) {
                         selectSection(frame.section);
+                        return;
+                    }
+                    if (frame.type === 'feature_packs' && frame.packs && !saving) {
+                        syncFeaturePacksFromExternal(frame.packs);
                         return;
                     }
                     if (frame.type === 'audio_source_changed' && !saving) {
@@ -3197,6 +3273,9 @@
                         renderOutputSection();
                     } else if (frame.type === 'vr_overlay_visibility') {
                         state.vrOverlayOpen = !!frame.visible;
+                        if (!state.vrOverlayOpen) {
+                            try { localStorage.setItem('vrOverlayEnabled', 'false'); } catch (_) {}
+                        }
                         baseline = buildSnapshotFromState();
                         draft = deepClone(baseline);
                         renderOutputSection();
