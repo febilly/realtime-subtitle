@@ -120,6 +120,12 @@ def test_process_recorder_linux_reads_parec_stream(monkeypatch):
         "Popen",
         lambda cmd, **kwargs: FakeProc(cmd),
     )
+    if os.name == "nt":
+        monkeypatch.setattr(
+            window_audio.select,
+            "select",
+            lambda r, w, x, timeout=None: (list(r), [], []),
+        )
 
     with window_audio.ProcessRecorder(target, sample_rate=16000) as recorder:
         data = recorder.record(800)

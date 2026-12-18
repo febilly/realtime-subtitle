@@ -1547,7 +1547,6 @@
             obsSettingsAutoHideLabel: 'obs_auto_hide',
 
             transcriptPageTitle: 'transcript_settings_section',
-            outputTranscriptCardTitle: 'transcript_settings_section',
             outputTranscriptAutoSaveLabel: 'transcript_auto_save',
             outputTranscriptFormatLabel: 'transcript_format',
             outputTranscriptFolderLabel: 'transcript_folder',
@@ -2275,8 +2274,10 @@
         }
         $('outputTranscriptAutoSaveToggle').checked = !!out.transcript_auto_save;
         $('outputTranscriptFormatSelect').value = out.transcript_format || 'srt';
-        $('outputTranscriptFolder').textContent = cfg.transcript_settings?.directory || '';
+        const transcriptDir = cfg.transcript_settings?.directory || '';
+        $('outputTranscriptFolder').textContent = transcriptDir;
         $('outputTranscriptFolderActions').hidden = !cfg.transcript_desktop_available;
+        $('outputTranscriptFolderField').hidden = !transcriptDir && !cfg.transcript_desktop_available;
     }
 
     function refreshVisibleBalance() {

@@ -1405,11 +1405,13 @@ body.dark-theme .local-model-summary-role {
 }
 
 .local-model-status.ready {
-    color: #16a34a;
+    color: var(--ok, #16a34a);
+    font-weight: 500;
 }
 
 .local-model-status.missing {
-    color: #dc2626;
+    color: var(--danger, #dc2626);
+    font-weight: 500;
 }
 
 /* Timing sliders: label + value on one line, a slim track drawn like the

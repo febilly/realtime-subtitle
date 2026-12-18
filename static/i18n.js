@@ -1291,7 +1291,7 @@
             settings_overlay_on: '已开启',
             settings_overlay_off: '未开启',
             settings_overlay_desktop_desc: '在桌面置顶显示透明字幕条',
-            settings_overlay_vr_desc: '在 SteamVR 内随视野或身体显示字幕',
+            settings_overlay_vr_desc: '在 SteamVR 中随视野或身体显示',
             restarting_session: '正在应用设置…',
             validation_api_key: 'API key 校验失败',
             validation_error: '保存设置失败',
@@ -1342,7 +1342,7 @@
             // ---- 字幕服务器托管模式 ----
             conn_mode: '连接方式',
             conn_mode_relay: '托管',
-            conn_mode_direct: '自带 key',
+            conn_mode_direct: '自带密钥',
             conn_mode_relay_desc: '登录字幕服务器，无需自备服务商密钥。',
             conn_mode_direct_desc: '使用你自己的 Soniox / Gemini API key 直连。',
             provider_relay_desc: '托管中转 · {price} credits/秒 ({minutePrice} credits/分钟)',
