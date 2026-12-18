@@ -1775,8 +1775,8 @@ body.has-unsaved-bar .settings-toast { bottom: 70px; }
 .seg-btn.is-disabled { opacity: 0.48; cursor: not-allowed; }
 
 @media (max-width: 760px) {
-    .settings-nav { width: 196px; padding-inline: 7px; }
-    .nav-item { gap: 6px; padding: 8px 7px; font-size: 12.5px; flex-wrap: wrap; overflow-wrap: break-word; word-break: normal; }
+    .settings-nav { width: 206px; padding-inline: 7px; }
+    .nav-item { gap: 6px; padding: 8px 7px; font-size: 12.5px; overflow-wrap: break-word; word-break: normal; }
     .nav-tier-badge { font-size: 9.5px; padding: 1.5px 4px; }
     .settings-content { padding: 16px 14px 24px; }
     .card { padding: 12px; }
