@@ -192,6 +192,131 @@
     }
 
     /**
+     * Resolves the single active subscription or free quota slice for one provider.
+     * Returns null when that provider has neither an active subscription nor a free pool.
+     */
+    function resolveProviderQuotaSlice(source, providerName, { nowMs = Date.now(), fallbackRate = DEFAULT_GEMINI_CREDITS_PER_SECOND } = {}) {
+        if (!source || typeof source !== 'object') return null;
+        const provider = String(providerName || source.provider || '').trim().toLowerCase() || null;
+        const rate = Number(source.price_per_second) > 0
+            ? Number(source.price_per_second)
+            : (Number(fallbackRate) > 0 ? Number(fallbackRate) : DEFAULT_GEMINI_CREDITS_PER_SECOND);
+
+        const activeSubs = (Array.isArray(source.subscriptions) ? source.subscriptions : [])
+            .filter((pool) => pool && !isPoolExpired(pool, nowMs));
+        if (activeSubs.length > 0) {
+            const daily = activeSubs.find((p) => p.period === 'daily') || activeSubs[0];
+            const unlimited = subscriptionPoolIsUnlimited(daily);
+            return {
+                provider,
+                kind: 'subscription',
+                period: daily.period || 'daily',
+                remaining: unlimited ? null : Math.max(0, Number(daily.remaining_credits || 0)),
+                quota: unlimited ? null : Math.max(0, Number(daily.quota_credits || 0)),
+                unlimited,
+                pricePerSecond: rate,
+                pool: daily,
+                upgradeTier: Number(daily.upgrade_tier ?? 1),
+                expiresAt: daily.expires_at || null,
+            };
+        }
+
+        const freePools = source.free && Array.isArray(source.free.pools) ? source.free.pools : [];
+        if (freePools.length > 0) {
+            const daily = freePools.find((p) => p.period === 'daily') || freePools[0];
+            const unlimited = !!daily.unlimited || daily.remaining === null || Number(daily.max_credits) < 0;
+            return {
+                provider,
+                kind: 'free',
+                period: daily.period || 'daily',
+                remaining: unlimited ? null : Math.max(0, Number(daily.remaining || 0)),
+                quota: unlimited ? null : Math.max(0, Number(daily.max_credits || 0)),
+                unlimited,
+                pricePerSecond: rate,
+                pool: daily,
+                upgradeTier: 0,
+                expiresAt: null,
+            };
+        }
+
+        return null;
+    }
+
+    /**
+     * Resolves 0, 1, or 2 active top-bar quota entries based on the APIs currently
+     * in use by Listen and Speak:
+     * - Neither uses an API with subscription/free pools -> { mode: 'none', entries: [] }
+     * - Only one uses such an API, or both use the same API -> { mode: 'single', entries: [one] }
+     * - Both use different APIs with subscription/free pools -> { mode: 'dual', entries: [listen, speak] }
+     */
+    function resolveActiveTopBarQuotas(view, {
+        nowMs = Date.now(),
+        listenEnabled = true,
+        listenProvider = null,
+        speakEnabled = false,
+        speakProvider = null,
+    } = {}) {
+        if (!view || typeof view !== 'object') return { mode: 'none', entries: [] };
+        const summaries = (view.provider_summaries && typeof view.provider_summaries === 'object')
+            ? view.provider_summaries
+            : null;
+        const viewProvider = String(view.provider || '').trim().toLowerCase() || null;
+
+        function sliceForProvider(name) {
+            const normalized = String(name || '').trim().toLowerCase();
+            if (!normalized) return view;
+            if (summaries && summaries[normalized] && typeof summaries[normalized] === 'object') {
+                return summaries[normalized];
+            }
+            if (normalized === 'gemini' && view.gemini_summary && typeof view.gemini_summary === 'object') {
+                return view.gemini_summary;
+            }
+            if (!viewProvider || viewProvider === normalized) {
+                return view;
+            }
+            return null;
+        }
+
+        const effectiveListenProvider = String(listenProvider || viewProvider || '').trim().toLowerCase() || null;
+        const listenQuota = listenEnabled
+            ? resolveProviderQuotaSlice(
+                sliceForProvider(effectiveListenProvider),
+                effectiveListenProvider,
+                { nowMs, fallbackRate: Number(view.price_per_second) || DEFAULT_GEMINI_CREDITS_PER_SECOND },
+            )
+            : null;
+
+        const effectiveSpeakProvider = String(speakProvider || '').trim().toLowerCase() || null;
+        const speakQuota = (speakEnabled && effectiveSpeakProvider)
+            ? resolveProviderQuotaSlice(
+                sliceForProvider(effectiveSpeakProvider),
+                effectiveSpeakProvider,
+                { nowMs, fallbackRate: DEFAULT_GEMINI_CREDITS_PER_SECOND },
+            )
+            : null;
+
+        if (!listenQuota && !speakQuota) {
+            return { mode: 'none', entries: [] };
+        }
+        if (listenQuota && speakQuota) {
+            if (listenQuota.provider && speakQuota.provider && listenQuota.provider === speakQuota.provider) {
+                return { mode: 'single', entries: [{ role: 'shared', quota: listenQuota }] };
+            }
+            return {
+                mode: 'dual',
+                entries: [
+                    { role: 'listen', quota: listenQuota },
+                    { role: 'speak', quota: speakQuota },
+                ],
+            };
+        }
+        return {
+            mode: 'single',
+            entries: [listenQuota ? { role: 'listen', quota: listenQuota } : { role: 'speak', quota: speakQuota }],
+        };
+    }
+
+    /**
      * Picks the single authoritative Gemini/subscription-or-free quota slice for
      * the top bar. Active paid subscription always replaces the free tier (never stacks).
      */
@@ -456,6 +581,8 @@
         markSubscriptionSwitchSeen,
         isPoolExpired,
         subscriptionPoolIsUnlimited,
+        resolveProviderQuotaSlice,
+        resolveActiveTopBarQuotas,
         resolveTopBarQuota,
         classifyGeminiTier,
         buildExhaustionPlan,

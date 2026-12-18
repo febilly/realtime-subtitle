@@ -808,33 +808,65 @@
             return diff <= 0 ? 0 : Math.max(1, Math.ceil(diff / 86_400_000));
         }
 
-        function buildBalanceTooltip(view, quota) {
-            const atMs = now();
-            const rate = effectivePricePerSecond();
-            const sttCost = estimatedSessionCost(atMs);
-            const displayRate = rate > 0 ? rate : sessionSegmentRate;
-            const listenTotal = sttCost + Math.max(0, sessionLlmCost);
-            const listenCostStr = (sessionHadLlmCost || sessionLlmCost > 0)
-                ? (Math.round(listenTotal * 100) / 100).toFixed(2)
-                : Billing.formatSessionCost(sttCost, displayRate);
-            const lines = [];
-            if (quota && quota.kind === 'subscription' && quota.pool) {
-                if (quota.pool.plan_name) {
-                    const localizedPlan = root.ContentI18n
+        function providerDisplayName(provider) {
+            const p = String(provider || '').trim().toLowerCase();
+            if (p === 'soniox') return 'Soniox';
+            if (p === 'gemini') return 'Gemini';
+            if (p === 'qwen') return 'Qwen';
+            if (p === 'local') return t('provider_local');
+            return provider ? String(provider) : '';
+        }
+
+        function resolveQuotaTierName(quota) {
+            if (!quota) return '';
+            if (quota.kind === 'subscription') {
+                if (quota.pool && quota.pool.plan_name) {
+                    return root.ContentI18n
                         ? root.ContentI18n.localizedField(quota.pool, 'plan_name', (root.I18N || {}).lang || 'en')
                         : quota.pool.plan_name;
-                    lines.push(t('balance_tooltip_sub_plan', { plan: localizedPlan }));
                 }
-                if (quota.unlimited) {
-                    lines.push(t('balance_tooltip_quota_total', { time: t('balance_free_unlimited') }));
-                } else {
-                    const totalCredits = Math.max(0, Number(quota.quota ?? quota.pool.quota_credits ?? 0));
-                    const remCredits = Math.max(0, Number(quota.remaining ?? 0));
-                    const usedCredits = Math.max(0, totalCredits - remCredits);
-                    lines.push(t('balance_tooltip_quota_total', { time: formatQuotaDuration(totalCredits, quota.pricePerSecond, false, { includeSeconds: true }) }));
-                    lines.push(t('balance_tooltip_quota_used', { time: formatQuotaDuration(usedCredits, quota.pricePerSecond, false, { includeSeconds: true }) }));
-                    lines.push(t('balance_tooltip_quota_remaining', { time: formatQuotaDuration(remCredits, quota.pricePerSecond, false, { includeSeconds: true }) }));
+                return topBarQuotaLabel(quota);
+            }
+            return t('balance_tooltip_free_tier');
+        }
+
+        function buildQuotaTooltipLines(entry, { isDual = false, atMs = now() } = {}) {
+            const quota = entry && entry.quota;
+            if (!quota) return [];
+            const lines = [];
+            const tierName = resolveQuotaTierName(quota);
+            const providerName = providerDisplayName(quota.provider);
+            if (isDual) {
+                const roleLabel = entry.role === 'speak'
+                    ? t('balance_quota_speak_short')
+                    : t('balance_quota_listen_short');
+                const providerPart = providerName ? ` (${providerName})` : '';
+                lines.push(`${roleLabel}${providerPart} · ${tierName}`);
+            } else if (quota.kind === 'subscription') {
+                if (tierName) {
+                    lines.push(t('balance_tooltip_sub_plan', { plan: tierName }));
                 }
+            } else {
+                const tierLabel = providerName ? `${tierName} (${providerName})` : tierName;
+                lines.push(t('balance_tooltip_tier', { tier: tierLabel }));
+            }
+
+            if (quota.unlimited) {
+                lines.push(t('balance_tooltip_quota_total', { time: t('balance_free_unlimited') }));
+            } else {
+                const totalCredits = Math.max(0, Number(
+                    quota.quota
+                    ?? (quota.pool && (quota.pool.quota_credits ?? quota.pool.max_credits))
+                    ?? 0
+                ));
+                const remCredits = Math.max(0, Number(quota.remaining ?? 0));
+                const usedCredits = Math.max(0, totalCredits - remCredits);
+                lines.push(t('balance_tooltip_quota_total', { time: formatQuotaDuration(totalCredits, quota.pricePerSecond, false, { includeSeconds: true }) }));
+                lines.push(t('balance_tooltip_quota_used', { time: formatQuotaDuration(usedCredits, quota.pricePerSecond, false, { includeSeconds: true }) }));
+                lines.push(t('balance_tooltip_quota_remaining', { time: formatQuotaDuration(remCredits, quota.pricePerSecond, false, { includeSeconds: true }) }));
+            }
+
+            if (quota.kind === 'subscription' && quota.pool) {
                 const expiryIso = quota.expiresAt || quota.pool.expires_at;
                 const expiry = formatExpiry(expiryIso);
                 const daysLeft = subscriptionDaysLeft(expiryIso, atMs);
@@ -843,27 +875,58 @@
                 } else if (expiry) {
                     lines.push(t('balance_tooltip_expires', { date: expiry }));
                 }
-                lines.push(resetHintForPeriod(quota.period));
-            } else if (quota && quota.kind === 'free') {
-                if (quota.unlimited) {
-                    lines.push(t('balance_tooltip_quota_total', { time: t('balance_free_unlimited') }));
-                } else {
-                    const totalCredits = Math.max(0, Number(quota.quota ?? (quota.pool && quota.pool.max_credits) ?? 0));
-                    const remCredits = Math.max(0, Number(quota.remaining ?? 0));
-                    const usedCredits = Math.max(0, totalCredits - remCredits);
-                    lines.push(t('balance_tooltip_quota_total', { time: formatQuotaDuration(totalCredits, quota.pricePerSecond, false, { includeSeconds: true }) }));
-                    lines.push(t('balance_tooltip_quota_used', { time: formatQuotaDuration(usedCredits, quota.pricePerSecond, false, { includeSeconds: true }) }));
-                    lines.push(t('balance_tooltip_quota_remaining', { time: formatQuotaDuration(remCredits, quota.pricePerSecond, false, { includeSeconds: true }) }));
-                }
-                lines.push(resetHintForPeriod(quota.period));
             }
-            lines.push(t('balance_tooltip_listen', { cost: listenCostStr }));
+            lines.push(resetHintForPeriod(quota.period));
+            return lines;
+        }
+
+        function buildBalanceTooltip(view, quotaResult) {
+            const atMs = now();
+            const rate = effectivePricePerSecond();
+            const sttCost = estimatedSessionCost(atMs);
+            const displayRate = rate > 0 ? rate : sessionSegmentRate;
+            const listenTotal = sttCost + Math.max(0, sessionLlmCost);
+            const listenCostStr = (sessionHadLlmCost || sessionLlmCost > 0)
+                ? (Math.round(listenTotal * 100) / 100).toFixed(2)
+                : Billing.formatSessionCost(sttCost, displayRate);
+            const sections = [];
+            const entries = quotaResult && Array.isArray(quotaResult.entries)
+                ? quotaResult.entries
+                : (quotaResult && quotaResult.kind ? [{ role: 'listen', quota: quotaResult }] : []);
+            const isDual = entries.length > 1;
+            for (const entry of entries) {
+                const block = buildQuotaTooltipLines(entry, { isDual, atMs });
+                if (block.length > 0) sections.push(block.join('\n'));
+            }
+            const costLines = [t('balance_tooltip_listen', { cost: listenCostStr })];
             const current = runtimeState();
             if (speakSessionTotalCost > 0 || current.vrchatPackEnabled) {
                 const speakStr = (Math.round(Math.max(0, speakSessionTotalCost) * 100) / 100).toFixed(2);
-                lines.push(t('balance_tooltip_speak', { cost: speakStr }));
+                costLines.push(t('balance_tooltip_speak', { cost: speakStr }));
             }
-            return lines.join('\n');
+            sections.push(costLines.join('\n'));
+            return sections.join('\n──────────\n');
+        }
+
+        function resolveActiveTopBarQuotas(view) {
+            const current = runtimeState();
+            const listenEnabled = current.listenEnabled !== false;
+            const listenProvider = current.translationProvider || (view && view.provider) || null;
+            const speakEnabled = !!current.speakEnabled;
+            const speakProvider = current.speakProvider || null;
+            if (root.TierPolicy && typeof root.TierPolicy.resolveActiveTopBarQuotas === 'function') {
+                return root.TierPolicy.resolveActiveTopBarQuotas(view, {
+                    nowMs: now(),
+                    listenEnabled,
+                    listenProvider,
+                    speakEnabled,
+                    speakProvider,
+                });
+            }
+            const single = resolveTopBarQuota(view);
+            return single
+                ? { mode: 'single', entries: [{ role: 'listen', quota: single }] }
+                : { mode: 'none', entries: [] };
         }
 
         function resolveTopBarQuota(view) {
@@ -924,31 +987,50 @@
             if (balanceActionItem) {
                 balanceActionItem.hidden = !expanded || !balanceIsLow();
             }
-            const quota = resolveTopBarQuota(view);
+            const activeQuotas = resolveActiveTopBarQuotas(view);
             const freeContainer = documentRef && documentRef.getElementById('freePools');
             const subContainer = documentRef && documentRef.getElementById('subscriptionPools');
             const llmContainer = documentRef && documentRef.getElementById('llmSubscriptionPools');
-            if (quota && quota.kind === 'subscription') {
-                renderBalanceItems(freeContainer, []);
-                renderBalanceItems(subContainer, [{
-                    label: topBarQuotaLabel(quota),
-                    ringRatio: quotaRingRatio(quota),
-                    value: formatQuotaDuration(quota.remaining, quota.pricePerSecond, quota.unlimited),
-                }]);
-            } else if (quota && quota.kind === 'free') {
-                renderBalanceItems(subContainer, []);
+            if (balanceBar) {
+                balanceBar.classList.toggle('is-dual-quota', activeQuotas.mode === 'dual');
+            }
+            if (activeQuotas.mode === 'dual' && activeQuotas.entries.length === 2) {
+                const listenQuota = activeQuotas.entries[0].quota;
+                const speakQuota = activeQuotas.entries[1].quota;
                 renderBalanceItems(freeContainer, [{
-                    label: topBarQuotaLabel(quota),
-                    ringRatio: quotaRingRatio(quota),
-                    value: formatQuotaDuration(quota.remaining, quota.pricePerSecond, quota.unlimited),
+                    label: t('balance_quota_listen_short'),
+                    ringRatio: quotaRingRatio(listenQuota),
+                    value: formatQuotaDuration(listenQuota.remaining, listenQuota.pricePerSecond, listenQuota.unlimited, { includeSeconds: true }),
                 }]);
+                renderBalanceItems(subContainer, [{
+                    label: t('balance_quota_speak_short'),
+                    ringRatio: quotaRingRatio(speakQuota),
+                    value: formatQuotaDuration(speakQuota.remaining, speakQuota.pricePerSecond, speakQuota.unlimited, { includeSeconds: true }),
+                }]);
+            } else if (activeQuotas.mode === 'single' && activeQuotas.entries.length === 1) {
+                const quota = activeQuotas.entries[0].quota;
+                if (quota.kind === 'subscription') {
+                    renderBalanceItems(freeContainer, []);
+                    renderBalanceItems(subContainer, [{
+                        label: topBarQuotaLabel(quota),
+                        ringRatio: quotaRingRatio(quota),
+                        value: formatQuotaDuration(quota.remaining, quota.pricePerSecond, quota.unlimited),
+                    }]);
+                } else {
+                    renderBalanceItems(subContainer, []);
+                    renderBalanceItems(freeContainer, [{
+                        label: topBarQuotaLabel(quota),
+                        ringRatio: quotaRingRatio(quota),
+                        value: formatQuotaDuration(quota.remaining, quota.pricePerSecond, quota.unlimited),
+                    }]);
+                }
             } else {
                 renderBalanceItems(freeContainer, []);
                 renderBalanceItems(subContainer, []);
             }
             renderBalanceItems(llmContainer, []);
             if (balanceBar) {
-                const tip = buildBalanceTooltip(view, quota);
+                const tip = buildBalanceTooltip(view, activeQuotas);
                 if (balanceBar.title !== tip) balanceBar.title = tip;
             }
             showToggleIfNeeded();

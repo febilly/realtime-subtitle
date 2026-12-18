@@ -163,4 +163,105 @@ describe('full-page hosted balance wiring', () => {
             page.close();
         }
     });
+
+    it('renders compact dual Listen|Speak quota items on one line with divider and tier names in hover tooltip, and hides quota when neither provider has one', async () => {
+        const providerSummaries = {
+            soniox: {
+                provider: 'soniox',
+                price_per_second: 1,
+                subscriptions: [],
+                free: { pools: [{ period: 'daily', unlimited: false, max_credits: 100, remaining: 40 }] },
+            },
+            gemini: {
+                provider: 'gemini',
+                price_per_second: 0.25,
+                subscriptions: [],
+                free: { pools: [{ period: 'daily', unlimited: false, max_credits: 100, remaining: 100 }] },
+            },
+            qwen: { provider: 'qwen', price_per_second: 0.5, subscriptions: [], free: null },
+            local: { provider: 'local', price_per_second: 0, subscriptions: [], free: null },
+        };
+
+        const dualPage = await createPageHarness({
+            uiConfig: {
+                provider: 'soniox',
+                relay_available: true,
+                server_url: 'https://relay.example',
+                mode: 'relay',
+                logged_in: true,
+                feature_packs: { vrchat: true },
+                speak: { config: { enabled: true, asr_provider: 'gemini' } },
+            },
+            featurePacks: { vrchat: true },
+            localStorage: {
+                'featurePacks.v1': JSON.stringify({ version: 1, confirmed: true, enabled: { vrchat: true } }),
+                'subtitleServer.v1': JSON.stringify({
+                    mode: 'relay',
+                    modeChosen: true,
+                    token: 'tok_dual',
+                }),
+            },
+            balancePayload: {
+                provider: 'soniox',
+                prepaid_balance: 9197.19,
+                price_per_second: 1,
+                subscriptions: [],
+                free: providerSummaries.soniox.free,
+                provider_summaries: providerSummaries,
+            },
+        });
+        try {
+            const bar = dualPage.document.getElementById('balanceBar');
+            expect(bar.classList.contains('is-dual-quota')).toBe(true);
+            expect(dualPage.document.querySelector('#freePools .balance-label').textContent).toBe('Listen');
+            expect(dualPage.document.querySelector('#freePools .balance-value').textContent).toBe('0m 40s');
+            expect(dualPage.document.querySelector('#subscriptionPools .balance-label').textContent).toBe('Speak');
+            expect(dualPage.document.querySelector('#subscriptionPools .balance-value').textContent).toBe('6m 40s');
+            expect(bar.title).toContain('Listen (Soniox) · Free tier');
+            expect(bar.title).toContain('Speak (Gemini) · Free tier');
+            expect(bar.title).toContain('──────────');
+            expect(bar.title).toContain('0m 40s');
+            expect(bar.title).toContain('6m 40s');
+        } finally {
+            dualPage.close();
+        }
+
+        const nonePage = await createPageHarness({
+            uiConfig: {
+                provider: 'local',
+                relay_available: true,
+                server_url: 'https://relay.example',
+                mode: 'relay',
+                logged_in: true,
+                feature_packs: { vrchat: true },
+                speak: { config: { enabled: true, asr_provider: 'qwen' } },
+            },
+            featurePacks: { vrchat: true },
+            localStorage: {
+                'featurePacks.v1': JSON.stringify({ version: 1, confirmed: true, enabled: { vrchat: true } }),
+                'subtitleServer.v1': JSON.stringify({
+                    mode: 'relay',
+                    modeChosen: true,
+                    token: 'tok_none',
+                }),
+            },
+            balancePayload: {
+                provider: 'local',
+                prepaid_balance: 9197.19,
+                price_per_second: 0,
+                subscriptions: [],
+                free: null,
+                provider_summaries: providerSummaries,
+            },
+        });
+        try {
+            const bar = nonePage.document.getElementById('balanceBar');
+            expect(bar.classList.contains('is-dual-quota')).toBe(false);
+            expect(nonePage.document.querySelectorAll('#freePools .balance-item')).toHaveLength(0);
+            expect(nonePage.document.querySelectorAll('#subscriptionPools .balance-item')).toHaveLength(0);
+            expect(bar.title).not.toContain('Free tier');
+        } finally {
+            nonePage.close();
+        }
+    });
 });

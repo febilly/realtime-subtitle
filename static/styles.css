@@ -2825,6 +2825,19 @@ body.dark-theme .custom-select-divider {
     margin-right: 4px;
 }
 
+.balance-bar.is-dual-quota {
+    flex-wrap: nowrap;
+    white-space: nowrap;
+    gap: 4px 8px;
+    overflow: hidden;
+}
+
+.balance-bar.is-dual-quota .balance-item,
+.balance-bar.is-dual-quota .balance-free-pools {
+    flex-shrink: 0;
+    white-space: nowrap;
+}
+
 .balance-bar[hidden] {
     display: none;
 }

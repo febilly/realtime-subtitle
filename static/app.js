@@ -821,6 +821,8 @@ function isBothSwitchesOff() {
     return !listenEnabled && !speakOn;
 }
 
+let hostedBalance = null;
+
 function syncSwitchIndicators() {
     const vrchatOn = isVrchatPackOn();
     if (audioSourceButton) {
@@ -836,6 +838,9 @@ function syncSwitchIndicators() {
     }
     if (subtitleSession.buildRenderTokens().length === 0) {
         subtitleRuntimeController.render();
+    }
+    if (typeof hostedBalance !== 'undefined' && hostedBalance && typeof hostedBalance.renderBalanceView === 'function') {
+        hostedBalance.renderBalanceView();
     }
 }
 
@@ -2315,7 +2320,7 @@ const balanceBar = document.getElementById('balanceBar');
 const balanceToggle = document.getElementById('balanceToggle');
 const balanceActionItem = document.getElementById('balanceActionItem');
 const balanceOpenSettingsButton = document.getElementById('balanceOpenSettingsButton');
-const hostedBalance = HostedBalance.create({
+hostedBalance = HostedBalance.create({
     Billing: Hosted.Billing,
     document,
     fetch,
@@ -2325,6 +2330,9 @@ const hostedBalance = HostedBalance.create({
         backendLoggedIn,
         hasToken: !!settingsPorts.loadServerSettings().token,
         translationProvider,
+        listenEnabled: !isVrchatPackOn() || listenEnabled,
+        speakEnabled: isVrchatPackOn() && !!(typeof speakUi !== 'undefined' && speakUi && speakUi.getConfig().enabled),
+        speakProvider: (typeof speakUi !== 'undefined' && speakUi && speakUi.getConfig().asr_provider) || 'qwen',
         uiTranslationMode,
         translationUiMode: translationModeController.getTranslationUiMode(),
         sonioxNoTranslationFactor,

@@ -67,6 +67,77 @@ describe('TierPolicy 6.0.0 core logic', () => {
         expect(TierPolicy.computeSubscriptionDaysLeft('2026-12-16T00:00:00Z', Date.parse('2026-12-17T00:00:00Z'))).toBe(0);
     });
 
+    it('resolves 0, 1, or 2 active top-bar quotas based on Listen and Speak active providers', () => {
+        const balanceView = {
+            provider: 'soniox',
+            prepaid_balance: 5000,
+            price_per_second: 1,
+            provider_summaries: {
+                soniox: {
+                    provider: 'soniox',
+                    price_per_second: 1,
+                    subscriptions: [],
+                    free: { pools: [{ period: 'daily', unlimited: false, max_credits: 100, remaining: 40 }] },
+                },
+                gemini: {
+                    provider: 'gemini',
+                    price_per_second: 0.25,
+                    subscriptions: [{
+                        plan_name: 'Gemini Medium Plan',
+                        period: 'daily',
+                        quota_credits: 7200,
+                        remaining_credits: 6975,
+                        expires_at: '2027-01-15T00:00:00Z',
+                    }],
+                    free: { pools: [{ period: 'daily', unlimited: false, max_credits: 100, remaining: 100 }] },
+                },
+                qwen: { provider: 'qwen', price_per_second: 0.5, subscriptions: [], free: null },
+                local: { provider: 'local', price_per_second: 0, subscriptions: [], free: null },
+            },
+        };
+
+        // Neither Listen nor Speak uses an API with subscription/free pools -> none
+        expect(TierPolicy.resolveActiveTopBarQuotas(balanceView, {
+            listenEnabled: true, listenProvider: 'local', speakEnabled: true, speakProvider: 'qwen',
+        })).toEqual({ mode: 'none', entries: [] });
+
+        // Only Listen uses an API with free pool -> single (soniox)
+        const onlyListen = TierPolicy.resolveActiveTopBarQuotas(balanceView, {
+            listenEnabled: true, listenProvider: 'soniox', speakEnabled: true, speakProvider: 'qwen',
+        });
+        expect(onlyListen.mode).toBe('single');
+        expect(onlyListen.entries).toHaveLength(1);
+        expect(onlyListen.entries[0].quota.provider).toBe('soniox');
+
+        // Only Speak uses an API with subscription -> single (gemini)
+        const onlySpeak = TierPolicy.resolveActiveTopBarQuotas(balanceView, {
+            listenEnabled: true, listenProvider: 'local', speakEnabled: true, speakProvider: 'gemini',
+        });
+        expect(onlySpeak.mode).toBe('single');
+        expect(onlySpeak.entries).toHaveLength(1);
+        expect(onlySpeak.entries[0].quota.provider).toBe('gemini');
+        expect(onlySpeak.entries[0].quota.kind).toBe('subscription');
+
+        // Both use the same API (gemini) -> single shared entry
+        const bothSame = TierPolicy.resolveActiveTopBarQuotas(balanceView, {
+            listenEnabled: true, listenProvider: 'gemini', speakEnabled: true, speakProvider: 'gemini',
+        });
+        expect(bothSame.mode).toBe('single');
+        expect(bothSame.entries).toHaveLength(1);
+        expect(bothSame.entries[0].role).toBe('shared');
+        expect(bothSame.entries[0].quota.provider).toBe('gemini');
+
+        // Both use different APIs with quotas (soniox + gemini) -> dual
+        const bothDiff = TierPolicy.resolveActiveTopBarQuotas(balanceView, {
+            listenEnabled: true, listenProvider: 'soniox', speakEnabled: true, speakProvider: 'gemini',
+        });
+        expect(bothDiff.mode).toBe('dual');
+        expect(bothDiff.entries.map((e) => [e.role, e.quota.provider])).toEqual([
+            ['listen', 'soniox'],
+            ['speak', 'gemini'],
+        ]);
+    });
+
     it('detects active Gemini subscription while on Premium tier and deduplicates per subscription cycle', () => {
         const mem = new Map();
         const storage = { getItem: (k) => (mem.has(k) ? mem.get(k) : null), setItem: (k, v) => mem.set(k, v) };

@@ -2256,6 +2256,22 @@ class WebServer:
         gemini_model = self._active_relay_model("gemini")
         gemini_found, _gp, gemini_subs, gemini_pps, gemini_free = _extract_provider_slice("gemini", gemini_model)
 
+        provider_summaries = {}
+        for api in summary.get("apis", []):
+            p_name = str(api.get("provider") or api.get("name") or "").strip().lower()
+            if not p_name or p_name in provider_summaries:
+                continue
+            p_model = self._active_relay_model(p_name)
+            p_found, _pp, p_subs, p_pps, p_free = _extract_provider_slice(p_name, p_model)
+            if p_found:
+                provider_summaries[p_name] = {
+                    "provider": p_name,
+                    "model": p_model,
+                    "subscriptions": p_subs,
+                    "free": p_free,
+                    "price_per_second": float(p_pps),
+                }
+
         payload = {
             "provider": provider,
             "model": model,
@@ -2267,6 +2283,8 @@ class WebServer:
             "first_redeem_bonus_credits": summary.get("first_redeem_bonus_credits") or 0,
             "first_redeem_bonus_eligible": bool(summary.get("first_redeem_bonus_eligible")),
         }
+        if provider_summaries:
+            payload["provider_summaries"] = provider_summaries
         if gemini_found:
             payload["gemini_summary"] = {
                 "provider": "gemini",
