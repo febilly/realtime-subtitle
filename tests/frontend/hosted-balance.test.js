@@ -216,7 +216,7 @@ describe('HostedBalance rendering and metering', () => {
         }));
         expect(page.document.querySelectorAll('#freePools .balance-item')).toHaveLength(0);
         expect(page.document.querySelectorAll('#subscriptionPools .balance-item')).toHaveLength(1);
-        expect(page.document.querySelector('#subscriptionPools .balance-value').textContent).toBe('8h');
+        expect(page.document.querySelector('#subscriptionPools .balance-value').textContent).toBe('8h 0m');
         expect(page.document.getElementById('balanceActionItem').hidden).toBe(true);
 
         // When unsubscribed, the free daily quota is rendered.
@@ -229,7 +229,7 @@ describe('HostedBalance rendering and metering', () => {
             subscriptions: [],
         }));
         expect(page.document.querySelectorAll('#freePools .balance-item')).toHaveLength(1);
-        expect(page.document.querySelector('#freePools .balance-value').textContent).toBe('30m');
+        expect(page.document.querySelector('#freePools .balance-value').textContent).toBe('30m 0s');
         expect(page.document.querySelectorAll('#subscriptionPools .balance-item')).toHaveLength(0);
 
         page.controller.renderBalance(balance({ prepaid_balance: 0 }));
@@ -687,14 +687,14 @@ describe('HostedBalance anti-flicker & server-synchronized accounting', () => {
         });
         await page.controller.fetchBalance({ force: true });
         const subNode = page.document.querySelector('#subscriptionPools .balance-item');
-        expect(subNode.querySelector('.balance-value').textContent).toBe('1h');
+        expect(subNode.querySelector('.balance-value').textContent).toBe('1h 0m');
 
         page.controller.sessionCostResume();
         page.advance(120_000);
         page.controller.renderBalanceView();
 
         expect(page.document.querySelector('#subscriptionPools .balance-item')).toBe(subNode);
-        expect(subNode.querySelector('.balance-value').textContent).toBe('58m');
+        expect(subNode.querySelector('.balance-value').textContent).toBe('58m 0s');
         page.dom.window.close();
     });
 });

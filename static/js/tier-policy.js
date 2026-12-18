@@ -68,13 +68,26 @@
         return translated;
     }
 
-    function formatQuotaDuration(remainingCredits, pricePerSecond, { unlimited = false, unlimitedLabel = '∞', t = null, includeSeconds = false } = {}) {
+    function formatQuotaDuration(remainingCredits, pricePerSecond, { unlimited = false, unlimitedLabel = '∞', t = null, includeSeconds = false, topTwoUnits = false } = {}) {
         if (unlimited || remainingCredits === null || remainingCredits === undefined) {
             return unlimitedLabel;
         }
         const rem = Math.max(0, Number(remainingCredits) || 0);
         const rate = Number(pricePerSecond);
         const effectiveRate = Number.isFinite(rate) && rate > 0 ? rate : DEFAULT_GEMINI_CREDITS_PER_SECOND;
+        if (topTwoUnits) {
+            const totalSeconds = rem <= 0 ? 0 : Math.floor(rem / effectiveRate + 1e-9);
+            const hours = Math.floor(totalSeconds / 3600);
+            const mins = Math.floor((totalSeconds % 3600) / 60);
+            const secs = totalSeconds % 60;
+            if (hours > 0) {
+                return translateDuration(t, 'duration_hm', { h: hours, m: mins }, `${hours}h ${mins}m`);
+            }
+            if (mins > 0) {
+                return translateDuration(t, 'duration_min_s', { m: mins, s: secs }, `${mins}m ${secs}s`);
+            }
+            return translateDuration(t, 'duration_s', { s: secs }, `${secs}s`);
+        }
         if (includeSeconds) {
             const totalSeconds = rem <= 0 ? 0 : Math.floor(rem / effectiveRate + 1e-9);
             const hours = Math.floor(totalSeconds / 3600);

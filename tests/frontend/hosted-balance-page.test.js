@@ -214,7 +214,7 @@ describe('full-page hosted balance wiring', () => {
             const bar = dualPage.document.getElementById('balanceBar');
             expect(bar.classList.contains('is-dual-quota')).toBe(true);
             expect(dualPage.document.querySelector('#freePools .balance-label').textContent).toBe('Listen');
-            expect(dualPage.document.querySelector('#freePools .balance-value').textContent).toBe('0m 40s');
+            expect(dualPage.document.querySelector('#freePools .balance-value').textContent).toBe('40s');
             expect(dualPage.document.querySelector('#subscriptionPools .balance-label').textContent).toBe('Speak');
             expect(dualPage.document.querySelector('#subscriptionPools .balance-value').textContent).toBe('6m 40s');
             expect(bar.title).toContain('Listen (Soniox) · Free tier');

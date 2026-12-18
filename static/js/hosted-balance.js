@@ -164,7 +164,7 @@
             return val && val !== key && !String(val).startsWith(`${key}:`) ? val : fallback;
         }
 
-        function formatQuotaDuration(remainingCredits, rate, unlimited, { includeSeconds = false } = {}) {
+        function formatQuotaDuration(remainingCredits, rate, unlimited, { includeSeconds = false, topTwoUnits = false } = {}) {
             const unlimitedLabel = t('balance_free_unlimited');
             if (root.TierPolicy && typeof root.TierPolicy.formatQuotaDuration === 'function') {
                 return root.TierPolicy.formatQuotaDuration(remainingCredits, rate, {
@@ -172,11 +172,21 @@
                     unlimitedLabel,
                     t,
                     includeSeconds,
+                    topTwoUnits,
                 });
             }
             if (unlimited || remainingCredits === null || remainingCredits === undefined) return unlimitedLabel;
             const rem = Math.max(0, Number(remainingCredits) || 0);
             const r = Number(rate) > 0 ? Number(rate) : 0.25;
+            if (topTwoUnits) {
+                const totalSeconds = rem <= 0 ? 0 : Math.floor(rem / r + 1e-9);
+                const h = Math.floor(totalSeconds / 3600);
+                const m = Math.floor((totalSeconds % 3600) / 60);
+                const s = totalSeconds % 60;
+                if (h > 0) return translateDurationFallback('duration_hm', { h, m }, `${h}h ${m}m`);
+                if (m > 0) return translateDurationFallback('duration_min_s', { m, s }, `${m}m ${s}s`);
+                return translateDurationFallback('duration_s', { s }, `${s}s`);
+            }
             if (includeSeconds) {
                 const totalSeconds = rem <= 0 ? 0 : Math.floor(rem / r + 1e-9);
                 const h = Math.floor(totalSeconds / 3600);
@@ -1000,12 +1010,12 @@
                 renderBalanceItems(freeContainer, [{
                     label: t('balance_quota_listen_short'),
                     ringRatio: quotaRingRatio(listenQuota),
-                    value: formatQuotaDuration(listenQuota.remaining, listenQuota.pricePerSecond, listenQuota.unlimited, { includeSeconds: true }),
+                    value: formatQuotaDuration(listenQuota.remaining, listenQuota.pricePerSecond, listenQuota.unlimited, { topTwoUnits: true }),
                 }]);
                 renderBalanceItems(subContainer, [{
                     label: t('balance_quota_speak_short'),
                     ringRatio: quotaRingRatio(speakQuota),
-                    value: formatQuotaDuration(speakQuota.remaining, speakQuota.pricePerSecond, speakQuota.unlimited, { includeSeconds: true }),
+                    value: formatQuotaDuration(speakQuota.remaining, speakQuota.pricePerSecond, speakQuota.unlimited, { topTwoUnits: true }),
                 }]);
             } else if (activeQuotas.mode === 'single' && activeQuotas.entries.length === 1) {
                 const quota = activeQuotas.entries[0].quota;
@@ -1014,14 +1024,14 @@
                     renderBalanceItems(subContainer, [{
                         label: topBarQuotaLabel(quota),
                         ringRatio: quotaRingRatio(quota),
-                        value: formatQuotaDuration(quota.remaining, quota.pricePerSecond, quota.unlimited),
+                        value: formatQuotaDuration(quota.remaining, quota.pricePerSecond, quota.unlimited, { topTwoUnits: true }),
                     }]);
                 } else {
                     renderBalanceItems(subContainer, []);
                     renderBalanceItems(freeContainer, [{
                         label: topBarQuotaLabel(quota),
                         ringRatio: quotaRingRatio(quota),
-                        value: formatQuotaDuration(quota.remaining, quota.pricePerSecond, quota.unlimited),
+                        value: formatQuotaDuration(quota.remaining, quota.pricePerSecond, quota.unlimited, { topTwoUnits: true }),
                     }]);
                 }
             } else {
