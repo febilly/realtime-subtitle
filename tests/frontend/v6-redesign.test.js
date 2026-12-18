@@ -2,6 +2,23 @@ const TierPolicy = require('../../static/js/tier-policy.js');
 const { createPageHarness, defaultFetchResponse } = require('./helpers/page-harness');
 
 describe('TierPolicy 6.0.0 core logic', () => {
+    it('shows the funded weekly pool once daily credits run out', () => {
+        const view = {
+            provider: 'gemini', price_per_second: 0.25,
+            subscriptions: [
+                { period: 'daily', remaining_credits: 0, quota_credits: 100 },
+                { period: 'weekly', remaining_credits: 40, quota_credits: 50 },
+            ],
+        };
+        const active = () => TierPolicy.resolveActiveTopBarQuotas(view).entries[0].quota;
+        expect(active()).toMatchObject({ period: 'weekly', remaining: 40 });
+        view.subscriptions[0].remaining_credits = null;
+        expect(active()).toMatchObject({ period: 'daily', unlimited: true });
+        view.subscriptions = [];
+        view.free = { pools: [{ period: 'daily', remaining: 0 }, { period: 'weekly', remaining: 20 }] };
+        expect(active()).toMatchObject({ period: 'weekly', remaining: 20 });
+    });
+
     it('maps Listen & Speak providers to unified tiers and tracks cloud customization', () => {
         expect(TierPolicy.tierForListenProvider('soniox')).toBe('premium');
         expect(TierPolicy.tierForListenProvider('gemini')).toBe('standard');

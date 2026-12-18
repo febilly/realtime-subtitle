@@ -1584,7 +1584,7 @@ function maybePromptSubscriptionSwitch() {
     if (toastHost && toastHost.querySelector('.toast.error')) return false;
     if (settingsPorts.getConnectionMode() !== 'relay' || !backendLoggedIn) return false;
     if (typeof TierPolicy === 'undefined' || typeof TierPolicy.detectSubscriptionSwitchPrompt !== 'function') return false;
-    const balance = hostedBalance.getLastBalanceData();
+    const balance = hostedBalance.currentBalanceView();
     if (!balance) return false;
     const speakCfg = speakUi ? speakUi.getConfig() : null;
     const speakEnabled = isVrchatPackOn() && !!(speakCfg && speakCfg.enabled);
@@ -2275,6 +2275,7 @@ const balanceToggle = document.getElementById('balanceToggle');
 const balanceActionItem = document.getElementById('balanceActionItem');
 const balanceOpenSettingsButton = document.getElementById('balanceOpenSettingsButton');
 hostedBalance = HostedBalance.create({
+    balanceChannel: isRemoteClient ? null : HostedBalance.openBalanceChannel(),
     Billing: Hosted.Billing,
     document,
     fetch,

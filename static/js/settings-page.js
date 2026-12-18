@@ -185,6 +185,8 @@
     });
     const learningLanguages = LearningLanguages.create({ storage: localStorage, getUiLanguage: () => I18N.lang });
     const hostedBalance = HostedBalance.create({
+        settingsOnly: true,
+        balanceChannel: HostedBalance.openBalanceChannel(),
         t,
         getRuntimeState: () => ({
             connectionMode: state.uiConfig?.mode,
@@ -1410,6 +1412,7 @@
         const contentEl = document.querySelector('.settings-content');
         if (contentEl) contentEl.scrollTop = 0;
         if (target === 'account') refreshVisibleBalance();
+        else hostedBalance.showAccountBalance(false);
         if (target === 'obs') ensureObsPreviewLoaded();
         if (target === 'announcements') void loadAnnouncementsTab({ force: !announcementsLoadedOnce });
     }
@@ -2327,9 +2330,8 @@
     }
 
     function refreshVisibleBalance() {
-        if (!state.uiConfig?.offline_mode && draft?.account.mode === 'relay' && hostedAccount.isSignedIn()) {
-            void hostedBalance.fetchBalance({ force: true });
-        }
+        hostedBalance.showAccountBalance(!state.uiConfig?.offline_mode
+            && draft?.account.mode === 'relay' && hostedAccount.isSignedIn());
     }
 
     function renderByokStatusBadge(hostId, ready, hasUiOverride, hasEnv) {
@@ -3324,6 +3326,7 @@
     document.addEventListener('DOMContentLoaded', () => {
         if (customTooltip) customTooltip.init();
         hostedAccount.init();
+        window.addEventListener('pagehide', () => hostedBalance.showAccountBalance(false));
         localInference.init();
         localInference.applyI18n();
         applyThemeVisual(localStorage.getItem('theme') || 'dark');

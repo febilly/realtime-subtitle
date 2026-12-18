@@ -68,6 +68,8 @@ function setup(overrides = {}) {
             ? `${key}:${vars.remaining ?? ''}/${vars.cap ?? ''}`
             : key,
         now: () => clock,
+        balanceChannel: overrides.channel,
+        settingsOnly: overrides.settingsOnly,
         setInterval,
         clearInterval,
         setTimeout,
@@ -469,6 +471,220 @@ describe('HostedBalance anti-flicker & server-synchronized accounting', () => {
         page.dom.window.close();
     });
 
+    it('coalesces settlement hints for short remote sessions between two sync ticks', async () => {
+        const page = setup({ fetch: vi.fn().mockResolvedValue(response(balance({
+            prepaid_balance: 95, unsettled_session_ids: ['mine'],
+        }))) });
+        const c = page.controller;
+        c.renderBalance(balance({ unsettled_session_ids: ['mine'] }));
+        c.sessionCostResume({ session_id: 'mine' });
+        const frame = { session_id: 'mine', peer_usage: [], settled_session_id: 'remote' };
+        c.handleRelayBillingState(frame);
+        c.handleRelayBillingState(frame);
+        expect(page.timeouts.size).toBe(1);
+        expect(page.fetch).not.toHaveBeenCalled();
+        const retry = [...page.timeouts.values()][0];
+        page.timeouts.clear();
+        retry.callback();
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(c.currentBalanceView().prepaid_balance).toBe(95);
+        c.handleRelayBillingState(frame);
+        expect(page.timeouts.size).toBe(0);
+        expect(page.fetch).toHaveBeenCalledTimes(1);
+        page.dom.window.close();
+    });
+
+    it('deduplicates peer reports, promotes local sockets and reconciles a remote close', async () => {
+        const page = setup({ fetch: vi.fn().mockResolvedValue(response(balance({
+            prepaid_balance: 93, unsettled_session_ids: ['mine', 'mic'],
+        }))) });
+        const c = page.controller;
+        c.renderBalance(balance({ unsettled_session_ids: ['mine', 'other', 'mic'] }));
+        c.sessionCostResume({ session_id: 'mine' });
+        const peer = { session_id: 'other', provider: 'soniox', stt_prepaid_credits: 5,
+            llm_credits: 2, llm_prepaid_credits: 2 };
+        const sync = { session_id: 'mine', stt_credits: 3, stt_prepaid_credits: 3,
+            peer_usage: [peer, { ...peer, session_id: 'mic' }] };
+        c.handleRelayBillingState(sync);
+        c.handleRelayBillingState(sync);
+        expect(c.currentBalanceView().prepaid_balance).toBe(83);
+        c.handleSpeakBillingState({ session_id: 'mic', provider: 'qwen', stream: {
+            stt_credits: 1, stt_prepaid_credits: 1, peer_usage: [peer] } });
+        expect(c.currentBalanceView().prepaid_balance).toBe(89);
+        expect(page.fetch).not.toHaveBeenCalled();
+        c.handleSpeakBillingState({ session_id: 'mic', provider: 'qwen', stream: {
+            stt_credits: 1, stt_prepaid_credits: 1, peer_usage: [] } });
+        expect(page.timeouts.size).toBe(1);
+        expect(c.currentBalanceView().prepaid_balance).toBe(89);
+        await c.fetchBalance();
+        expect(c.currentBalanceView().prepaid_balance).toBe(89);
+        expect(page.timeouts.size).toBe(0);
+        page.dom.window.close();
+    });
+
+    it('defers a poll that spans the close even when its snapshot already includes the debit', async () => {
+        let resolve;
+        const fetch = vi.fn().mockReturnValueOnce(new Promise(done => { resolve = done; }));
+        const page = setup({ fetch });
+        const c = page.controller;
+        c.renderBalance(balance({ unsettled_session_ids: ['one'] }));
+        c.sessionCostResume({ session_id: 'one' });
+        const poll = c.fetchBalance();
+        page.advance(5000);
+        c.handleRelayStreamEnded({ session_id: 'one' });
+        const settled = balance({ prepaid_balance: 95, unsettled_session_ids: [] });
+        resolve(response(settled));
+        await poll;
+        expect(c.currentBalanceView().prepaid_balance).toBe(95);
+        expect(page.timeouts.size).toBe(1);
+        c.renderBalance(settled);
+        expect(c.getDebugState().trackedStreamCount).toBe(0);
+        expect(c.currentBalanceView().prepaid_balance).toBe(95);
+        page.dom.window.close();
+    });
+
+    it('releases closed streams on legacy servers after the settlement grace period', () => {
+        const page = setup();
+        const c = page.controller;
+        c.renderBalance(balance());
+        c.sessionCostResume({ session_id: 'one' });
+        page.advance(3000);
+        c.handleRelayStreamEnded({ session_id: 'one' });
+        c.renderBalance(balance({ prepaid_balance: 97 }));
+        expect(c.currentBalanceView().prepaid_balance).toBe(97);
+        page.advance(HostedBalance.LEGACY_SETTLE_GRACE_MS);
+        c.renderBalance(balance({ prepaid_balance: 97 }));
+        expect(c.getDebugState().trackedStreamCount).toBe(0);
+        expect(c.currentBalanceView().prepaid_balance).toBe(97);
+        page.dom.window.close();
+    });
+
+    it('counts a delayed LLM event only once even if the cumulative sync arrived first', () => {
+        const page = setup();
+        const c = page.controller;
+        c.renderBalance(balance({ unsettled_session_ids: ['one'] }));
+        c.sessionCostResume({ session_id: 'one' });
+        c.handleRelayBillingState({ session_id: 'one', llm_credits: 2, llm_prepaid_credits: 2 });
+        c.addLlmCost(2, { sessionId: 'one', prepaidCredits: 2, subscriptionCredits: 0 });
+        expect(c.getDebugState().sessionLlmCost).toBe(2);
+        expect(c.currentBalanceView().prepaid_balance).toBe(98);
+        c.sessionCostReset();
+        c.addLlmCost(1, { sessionId: 'one', prepaidCredits: 1, subscriptionCredits: 0 });
+        expect(c.getDebugState().sessionLlmCost).toBe(0);
+        expect(c.currentBalanceView().prepaid_balance).toBe(97);
+        page.dom.window.close();
+    });
+
+    it('freezes the tail since the last sync across restart and accepts a late final exactly once', () => {
+        const page = setup();
+        const c = page.controller;
+        c.renderBalance(balance({ unsettled_session_ids: ['one'] }));
+        c.sessionCostResume({ session_id: 'one' });
+        const sync = { session_id: 'one', price_per_second: 0.67, stt_credits: 10, stt_prepaid_credits: 10 };
+        c.handleRelayBillingState(sync);
+        page.advance(5000);
+        const before = c.currentBalanceView().prepaid_balance;
+        expect(before).toBeCloseTo(86.65);
+        c.sessionCostReset();
+        expect(c.currentBalanceView().prepaid_balance).toBe(before);
+        page.advance(2000);
+        c.sessionCostResume({ session_id: 'two' });
+        expect(c.handleRelayBillingState(sync)).toBe(false);
+        c.renderBalance(balance({ unsettled_session_ids: ['one', 'two'] }));
+        expect(c.currentBalanceView().prepaid_balance).toBe(before);
+        const final = { ...sync, final: true, stt_credits: 13.5, stt_prepaid_credits: 13.5 };
+        c.handleRelayBillingState(final);
+        page.advance(3000);
+        expect(c.currentBalanceView().prepaid_balance).toBeCloseTo(83.5);
+        c.renderBalance(balance({ prepaid_balance: 86.5, unsettled_session_ids: ['two'] }));
+        expect(c.handleRelayBillingState(final)).toBe(false);
+        expect(c.currentBalanceView().prepaid_balance).toBeCloseTo(83.5);
+        page.dom.window.close();
+    });
+
+    it('meters Speak audio and LLM per socket through idle, Listen reset, polling and settlement', () => {
+        const page = setup();
+        const c = page.controller;
+        const snapshot = (remaining, ids, prepaid = 100) => balance({
+            provider: 'soniox', prepaid_balance: prepaid, unsettled_session_ids: ids,
+            provider_summaries: { qwen: { price_per_second: 0.5,
+                subscriptions: [{ period: 'daily', remaining_credits: remaining, quota_credits: 10 }] } },
+        });
+        const speak = (id, stream) => c.handleSpeakBillingState({
+            session_id: id, provider: 'qwen', billing_run: 1, stream,
+        });
+        const remaining = () => c.currentBalanceView().provider_summaries.qwen.subscriptions[0].remaining_credits;
+        c.renderBalance(snapshot(10, []));
+        speak('a', { type: 'local.progress', sent_seconds: 4 });
+        expect(remaining()).toBe(8);
+        page.advance(45000);
+        c.renderBalance(snapshot(10, ['a']));
+        expect(remaining()).toBe(8);
+        speak('a', { stt_credits: 2, stt_subscription_credits: 2, price_per_second: 0.5,
+            sent_seconds: 4, llm_credits: 0 });
+        speak('a', { type: 'local.llm', credits: 1, prepaid_credits: 1, subscription_credits: 0 });
+        c.sessionCostReset();
+        speak('a', { type: 'local.progress', sent_seconds: 6 });
+        expect(remaining()).toBe(7);
+        expect(c.currentBalanceView().prepaid_balance).toBe(99);
+        speak('a', { stt_credits: 3, stt_subscription_credits: 3, price_per_second: 0.5,
+            sent_seconds: 6, llm_credits: 1, llm_prepaid_credits: 1, final: true });
+        speak('b', { type: 'local.progress', sent_seconds: 2 });
+        expect(remaining()).toBe(6);
+        c.renderBalance(snapshot(7, ['b'], 99));
+        expect(remaining()).toBe(6);
+        expect(c.currentBalanceView().prepaid_balance).toBe(99);
+        expect(c.getDebugState().speakSessionTotalCost).toBe(5);
+        page.dom.window.close();
+    });
+
+    it('keeps Gemini Speak ticking across Listen pause and retries a failed settlement read', async () => {
+        const fetch = vi.fn().mockRejectedValueOnce(new Error('offline'))
+            .mockResolvedValueOnce(response(balance({ prepaid_balance: 97, unsettled_session_ids: [] })));
+        const page = setup({ fetch });
+        const c = page.controller;
+        c.renderBalance(balance({ unsettled_session_ids: ['mic'] }));
+        const speak = (stream) => c.handleSpeakBillingState({ provider: 'gemini', session_id: 'mic', stream });
+        speak({ price_per_second: 0.25, stt_credits: 1, stt_prepaid_credits: 1 });
+        c.sessionCostPause({ type: 'recognition_paused' });
+        page.advance(8000);
+        expect(c.currentBalanceView().prepaid_balance).toBe(97);
+        speak({ type: 'local.progress', closed: true });
+        for (let i = 0; i < 2; i++) {
+            const timer = [...page.timeouts.values()][0];
+            page.timeouts.clear();
+            timer.callback();
+            await Promise.resolve();
+            await Promise.resolve();
+            expect(c.currentBalanceView().prepaid_balance).toBe(97);
+        }
+        expect(c.getDebugState().trackedStreamCount).toBe(0);
+        page.dom.window.close();
+    });
+
+    it('shares live estimates with Settings and coalesces concurrent automatic reads', async () => {
+        const main = {}, settings = {};
+        main.postMessage = data => settings.onmessage({ data });
+        settings.postMessage = data => main.onmessage({ data });
+        const page = setup({ channel: main });
+        const panel = setup({ channel: settings, settingsOnly: true });
+        page.controller.renderBalance(balance({ unsettled_session_ids: ['one'] }));
+        page.controller.sessionCostResume({ session_id: 'one' });
+        page.advance(10000);
+        panel.controller.showAccountBalance(true);
+        await page.controller.fetchBalance();
+        expect(page.fetch).toHaveBeenCalledTimes(1);
+        expect(panel.fetch).not.toHaveBeenCalled();
+        expect(panel.controller.currentBalanceView().prepaid_balance).toBe(90);
+        page.advance(1000);
+        page.controller.renderBalanceView();
+        expect(panel.controller.currentBalanceView().prepaid_balance).toBe(89);
+        panel.controller.showAccountBalance(false);
+        page.dom.window.close();
+        panel.dom.window.close();
+    });
+
     it('tracks rollover warmup overlap and authoritative billing.state frames cleanly', async () => {
         const fetch = vi.fn()
             .mockResolvedValueOnce(response(balance({ prepaid_balance: 100, price_per_second: 1, unsettled_session_ids: [] })))
@@ -517,7 +733,11 @@ describe('HostedBalance anti-flicker & server-synchronized accounting', () => {
         // Immediate render stays at 70 (no bounce to 100), session counter resets to 0
         expect(newPage.document.getElementById('sessionValue').textContent).toBe('0');
         expect(newPage.controller.currentBalanceView().prepaid_balance).toBe(70);
-        // Immediate fetch returns stale D1 (100, session_1 still unsettled) -> still 70
+        // Skip the known-stale pre-close request. The first retry is still unsettled.
+        expect(fetchNew).toHaveBeenCalledTimes(1);
+        const firstRetry = [...newPage.timeouts.values()][0];
+        newPage.timeouts.clear();
+        firstRetry.callback();
         await Promise.resolve();
         await Promise.resolve();
         expect(newPage.controller.currentBalanceView().prepaid_balance).toBe(70);

@@ -1,8 +1,8 @@
 (function (root) {
     'use strict';
 
-    const ACTIVE_POLL_MS = 45 * 1000;
-    const IDLE_POLL_MS = 5 * 60 * 1000;
+    const ACTIVE_POLL_MS = 120 * 1000;
+    const IDLE_POLL_MS = 10 * 60 * 1000;
     // Short backoff sequence after a relay stream closes so D1 finalization is
     // reflected promptly without hammering the server.
     const SETTLEMENT_RETRY_DELAYS_MS = Object.freeze([500, 1500, 3000, 5000, 8000, 12000]);
@@ -55,6 +55,46 @@
         let sessionCostTimer = null;
         let fetchSeq = 0;
         let latestAppliedFetchSeq = 0;
+        let pendingPoll = null;
+        // The settings window has no stream history. Share the projected view
+        // locally so opening it mid-session doesn't show the pre-settlement total.
+        const channel = options.balanceChannel;
+        let sharing = false;
+        let fallbackTimer = null;
+        if (channel) {
+            channel.onmessage = ({ data }) => {
+                if (options.settingsOnly) {
+                    if (!sharing || !data?.view || !balanceBarShouldShow()) return;
+                    if (fallbackTimer) clearTimeoutRef(fallbackTimer);
+                    fallbackTimer = null;
+                    latestAppliedFetchSeq = ++fetchSeq;
+                    firstRedeemBonusCredits = data.view.first_redeem_bonus_credits || 0;
+                    firstRedeemBonusEligible = !!data.view.first_redeem_bonus_eligible;
+                    renderBalance(data.view);
+                    onAccountSectionChanged();
+                } else if (data?.type === 'subscribe' && balanceBarShouldShow()) {
+                    sharing = true;
+                    const view = currentBalanceView();
+                    if (view) channel.postMessage({ view });
+                    void fetchBalance();
+                } else if (data?.type === 'unsubscribe') {
+                    sharing = false;
+                }
+            };
+        }
+
+        function showAccountBalance(visible) {
+            if (!visible && !sharing) return;
+            if (!channel || (visible && !balanceBarShouldShow())) {
+                if (visible) void fetchBalance({ force: true });
+                return;
+            }
+            sharing = visible;
+            if (fallbackTimer) clearTimeoutRef(fallbackTimer);
+            // Standalone settings can also run without a main window.
+            if (visible) fallbackTimer = setTimeoutRef(() => void fetchBalance({ force: true }), 500);
+            channel.postMessage({ type: visible ? 'subscribe' : 'unsubscribe' });
+        }
 
         // Run-level ("This session") display state, accumulated piecewise so
         // switching translation mode or rate never rewrites historical cost.
@@ -69,6 +109,8 @@
         let speakSessionSttCost = 0;
         let speakSessionLlmCost = 0;
         let speakSessionTotalCost = 0;
+        let speakRun = null;
+        let settledSpeakCost = 0;
         let speakBaselineSttCost = 0;
         let speakBillingProvider = '';
         let speakBillingSessionId = '';
@@ -88,6 +130,54 @@
         // Keyed by server public session_id: every open or closing-unsettled
         // relay stream owned by this client.
         const trackedStreams = new Map();
+        const peers = new Map();
+        let lastReadAt = -Infinity;
+
+        function refreshOnFocus() {
+            if (now() - lastReadAt >= 60000) void fetchBalance();
+        }
+
+        // Each relay reports cumulative amounts, not deltas. Never extrapolate
+        // a remote socket after it stops sending updates.
+        function updatePeers(reporter, snapshots) {
+            if (!Array.isArray(snapshots)) return;
+            const seen = new Set();
+            for (const item of snapshots) {
+                const id = item?.session_id;
+                if (!id || id === reporter || trackedStreams.has(id) || settledIds.has(id)) continue;
+                seen.add(id);
+                peers.set(id, { item, reporter, seenAt: now(), closing: false });
+            }
+            for (const [id, peer] of peers) {
+                if (peer.reporter === reporter && !peer.closing && !seen.has(id)) {
+                    peer.closing = true;
+                    scheduleSettlementPoll(true);
+                }
+            }
+        }
+
+        function applyPeers(view, atMs) {
+            for (const { item } of peers.values()) {
+                if (!item) continue;
+                view = Billing.applyEstimatedDeduction(view, 0, {
+                    nowMs: atMs, provider: item.provider,
+                    breakdown: {
+                        freeCredits: item.stt_free_credits,
+                        subscriptionCredits: item.stt_subscription_credits,
+                        prepaidCredits: item.stt_prepaid_credits,
+                    },
+                });
+                view = Billing.applyEstimatedLlmDeduction(view, item.llm_credits, {
+                    nowMs: atMs, breakdown: {
+                        prepaidCredits: item.llm_prepaid_credits,
+                        subscriptionCredits: item.llm_subscription_credits,
+                    },
+                });
+            }
+            return view;
+        }
+        // Late frames from a socket that has already settled must never reopen it.
+        const settledIds = new Set();
         let activePrimaryStreamId = null;
 
         let firstRedeemBonusCredits = 0;
@@ -222,6 +312,7 @@
         }
 
         function hasClosingTrackedStream() {
+            for (const peer of peers.values()) if (peer.closing) return true;
             for (const stream of trackedStreams.values()) {
                 if (!stream.active) return true;
             }
@@ -542,6 +633,11 @@
                 return Math.max(0, stream.serverPricePerSecond);
             }
             if (stream.provider === 'local') return 0;
+            if (stream.speak) {
+                const slice = balanceBaseline?.provider_summaries?.[stream.provider]
+                    || (balanceBaseline?.provider === stream.provider ? balanceBaseline : null);
+                return Math.max(0, Number(slice?.price_per_second) || 0);
+            }
             const factor = Number.isFinite(stream.billingFactor) && stream.billingFactor >= 0
                 ? stream.billingFactor
                 : sttRateMultiplier();
@@ -591,16 +687,20 @@
         }
 
         function streamSttCost(stream, atMs = now()) {
+            // Qwen meters audio actually sent. Silence on an open socket costs nothing.
+            if (stream.provider === 'qwen') {
+                const extra = stream.final ? 0 : Math.max(0, stream.audioSeconds - stream.syncedAudioSeconds);
+                return (stream.serverSttCost || 0) + extra * streamRate(stream);
+            }
             if (stream.serverSyncedAt != null && stream.serverSttCost != null) {
-                if (!stream.active || stream.final) {
-                    return Math.max(0, stream.serverSttCost);
-                }
-                const deltaSec = Math.max(0, Math.round((atMs - stream.serverSyncedAt) / 1000));
-                return Math.max(0, stream.serverSttCost + deltaSec * streamRate(stream));
+                // A local close freezes the estimate until the final frame or settlement.
+                const end = stream.closedAt ?? atMs;
+                const seconds = stream.final ? 0 : Math.floor(Math.max(0, end - stream.serverSyncedAt) / 100) / 10;
+                return stream.serverSttCost + seconds * streamRate(stream);
             }
             let total = Math.max(0, stream.accruedSttCost);
             if (stream.active && stream.segmentStartMs != null) {
-                const deltaSec = Math.max(0, Math.round((atMs - stream.segmentStartMs) / 1000));
+                const deltaSec = Math.floor(Math.max(0, atMs - stream.segmentStartMs) / 100) / 10;
                 total += deltaSec * Math.max(0, stream.segmentRate);
             }
             return total;
@@ -613,7 +713,8 @@
                     breakdown: {
                         prepaidCredits: Math.max(0, stream.serverLlmPrepaid || 0),
                         subscriptionCredits: Math.max(0, stream.serverLlmSubscription || 0),
-                        unclassifiedCredits: 0,
+                        unclassifiedCredits: Math.max(0, stream.serverLlmTotal
+                            - (stream.serverLlmPrepaid || 0) - (stream.serverLlmSubscription || 0)),
                     },
                 };
             }
@@ -746,10 +847,10 @@
         }
 
         function applySpeakBillingDelta(view, atMs = now()) {
-            if (!view) return view;
+            if (!view || speakRun != null) return view;
             const speakDelta = Math.max(0, speakSessionSttCost - speakBaselineSttCost);
             if (speakDelta <= 0) return view;
-            if (speakBillingSessionId && trackedStreams.has(speakBillingSessionId)) return view;
+            if (speakBillingSessionId && (trackedStreams.has(speakBillingSessionId) || settledIds.has(speakBillingSessionId))) return view;
             const targetProvider = String(speakBillingProvider || runtimeState().speakProvider || '').trim().toLowerCase();
             return Billing.applyEstimatedDeduction(view, speakDelta, {
                 nowMs: atMs,
@@ -763,7 +864,7 @@
             if (trackedStreams.size > 0) {
                 const base = balanceBaseline || lastBalanceData;
                 if (!base) return null;
-                return applySpeakBillingDelta(applyTrackedStreamsToSnapshot(base, atMs), atMs);
+                return applySpeakBillingDelta(applyTrackedStreamsToSnapshot(applyPeers(base, atMs), atMs), atMs);
             }
             if (legacyPendingHold && atMs < legacyPendingHold.expiresAt) {
                 return legacyPendingHold.viewSnapshot;
@@ -776,7 +877,7 @@
                 llmBreakdown: legacyLlmBreakdown(),
                 nowMs: atMs,
             });
-            return applySpeakBillingDelta(view, atMs);
+            return applySpeakBillingDelta(applyPeers(view, atMs), atMs);
         }
 
         function reanchorBalance(data) {
@@ -792,19 +893,16 @@
 
         function updateSessionCostDisplay() {
             const atMs = now();
-            const rate = effectivePricePerSecond();
             const sttCost = estimatedSessionCost(atMs);
-            const displayRate = rate > 0 ? rate : sessionSegmentRate;
+            const sttString = formatCredits(sttCost);
             if (sessionHadLlmCost || sessionLlmCost > 0) {
-                const sttString = Billing.formatSessionCost(sttCost, displayRate);
-                const sttRounded = Number(sttString);
                 const llmCost = Math.max(0, sessionLlmCost);
-                const total = (Number.isFinite(sttRounded) ? sttRounded : 0) + llmCost;
+                const total = sttCost + llmCost;
                 const totalString = (Math.round(total * 100) / 100).toFixed(2);
                 const llmString = (Math.round(llmCost * 100) / 100).toFixed(2);
                 setText('sessionValue', `${totalString} (${sttString} + LLM ${llmString})`);
             } else {
-                setText('sessionValue', Billing.formatSessionCost(sttCost, displayRate));
+                setText('sessionValue', sttString);
             }
         }
 
@@ -924,13 +1022,11 @@
 
         function buildBalanceTooltip(view, quotaResult) {
             const atMs = now();
-            const rate = effectivePricePerSecond();
             const sttCost = estimatedSessionCost(atMs);
-            const displayRate = rate > 0 ? rate : sessionSegmentRate;
             const listenTotal = sttCost + Math.max(0, sessionLlmCost);
             const listenCostStr = (sessionHadLlmCost || sessionLlmCost > 0)
                 ? (Math.round(listenTotal * 100) / 100).toFixed(2)
-                : Billing.formatSessionCost(sttCost, displayRate);
+                : formatCredits(sttCost);
             const sections = [];
             const entries = quotaResult && Array.isArray(quotaResult.entries)
                 ? quotaResult.entries
@@ -940,10 +1036,13 @@
                 const block = buildQuotaTooltipLines(entry, { isDual, atMs });
                 if (block.length > 0) sections.push(block.join('\n'));
             }
-            const costLines = [t('balance_tooltip_listen', { cost: listenCostStr })];
+            const costLines = [
+                t('account_balance', { balance: formatCredits(view.prepaid_balance) }),
+                t('balance_tooltip_listen', { cost: listenCostStr }),
+            ];
             const current = runtimeState();
             if (speakSessionTotalCost > 0 || current.vrchatPackEnabled) {
-                const speakStr = (Math.round(Math.max(0, speakSessionTotalCost) * 100) / 100).toFixed(2);
+                const speakStr = speakSessionTotalCost.toFixed(2);
                 costLines.push(t('balance_tooltip_speak', { cost: speakStr }));
             }
             sections.push(costLines.join('\n'));
@@ -957,13 +1056,22 @@
             const speakEnabled = !!current.speakEnabled;
             const speakProvider = current.speakProvider || null;
             if (root.TierPolicy && typeof root.TierPolicy.resolveActiveTopBarQuotas === 'function') {
-                return root.TierPolicy.resolveActiveTopBarQuotas(view, {
+                const result = root.TierPolicy.resolveActiveTopBarQuotas(view, {
                     nowMs: now(),
                     listenEnabled,
                     listenProvider,
                     speakEnabled,
                     speakProvider,
                 });
+                // Duration must use the same discounted rate charged to this socket.
+                for (const { role, quota } of result.entries) {
+                    if (role !== 'speak' && quota.provider === 'soniox') {
+                        const active = trackedStreams.get(activePrimaryStreamId);
+                        quota.pricePerSecond = active?.serverPricePerSecond
+                            || quota.pricePerSecond * sttRateMultiplier();
+                    }
+                }
+                return result;
             }
             const single = resolveTopBarQuota(view);
             return single
@@ -1010,6 +1118,14 @@
         }
 
         function renderBalanceView() {
+            if (speakRun != null) {
+                speakSessionTotalCost = settledSpeakCost;
+                for (const stream of trackedStreams.values()) {
+                    if (stream.speak && stream.run === speakRun) {
+                        speakSessionTotalCost += streamSttCost(stream) + streamLlmSpend(stream).total;
+                    }
+                }
+            }
             updateSessionCostDisplay();
             const view = currentBalanceView();
             if (!view) return;
@@ -1076,6 +1192,7 @@
                 if (balanceBar.title !== tip) balanceBar.title = tip;
             }
             showToggleIfNeeded();
+            if (sharing && !options.settingsOnly && balanceBarShouldShow()) channel.postMessage({ view });
             onAccountBalanceChanged();
         }
 
@@ -1100,6 +1217,16 @@
             const requestStartedAt = Number.isFinite(Number(meta.requestStartedAt))
                 ? Number(meta.requestStartedAt)
                 : atMs;
+            const hasSessionIds = Array.isArray(data?.unsettled_session_ids);
+            const closing = [...trackedStreams.values()].filter(stream => !stream.active);
+            // A read spanning a close may already include its debit. Applying it
+            // while retaining that stream would briefly subtract the cost twice.
+            // On older servers, allow a bounded grace period for finalization.
+            const cutoff = requestStartedAt - (hasSessionIds ? 0 : LEGACY_SETTLE_GRACE_MS);
+            if (balanceBaseline && closing.some(stream => stream.closedAt > cutoff)) {
+                scheduleSettlementPoll(false);
+                return;
+            }
             if (data && data.price_per_second !== undefined) {
                 syncPiecewiseRate(atMs);
                 pricePerSecond = Number(data.price_per_second) || 0;
@@ -1112,13 +1239,26 @@
             // Prune any closed tracked streams that D1 has already settled, then
             // always accept the fresh D1 snapshot as the baseline because every
             // still-unsettled stream remains accounted for in `trackedStreams`.
-            if (data && Array.isArray(data.unsettled_session_ids) && (trackedStreams.size > 0 || !legacyPendingHold)) {
-                const unsettledSet = new Set(data.unsettled_session_ids.map((id) => String(id)));
-                for (const [id, stream] of trackedStreams.entries()) {
-                    if (!stream.active && !unsettledSet.has(id) && stream.startedAt <= requestStartedAt) {
+            if ((hasSessionIds && (trackedStreams.size > 0 || !legacyPendingHold)) || closing.length) {
+                const unsettledSet = new Set(hasSessionIds ? data.unsettled_session_ids.map(String) : []);
+                for (const [id, peer] of peers) {
+                    if (hasSessionIds && !unsettledSet.has(id) && peer.seenAt <= requestStartedAt) {
+                        peers.delete(id);
+                        settledIds.add(id);
+                        if (settledIds.size > 64) settledIds.delete(settledIds.values().next().value);
+                    }
+                }
+                for (const stream of closing) {
+                    const id = stream.id;
+                    if (!unsettledSet.has(id) && stream.closedAt <= cutoff) {
+                        settledIds.add(id);
+                        if (settledIds.size > 64) settledIds.delete(settledIds.values().next().value);
                         if (runStreamIds.has(id)) {
                             runSettledSttCost += streamSttCost(stream, atMs);
                             runStreamIds.delete(id);
+                        }
+                        if (stream.speak && stream.run === speakRun) {
+                            settledSpeakCost += streamSttCost(stream, atMs) + streamLlmSpend(stream).total;
                         }
                         trackedStreams.delete(id);
                     }
@@ -1196,6 +1336,17 @@
 
         async function fetchBalance({ provider = null, force = false } = {}) {
             if (!force && !balanceBarShouldShow()) return false;
+            const isPoll = !provider && !force;
+            const current = runtimeState().translationProvider;
+            if (isPoll && pendingPoll && pendingPoll.provider === current) return pendingPoll.request;
+            const poll = isPoll ? { provider: current } : null;
+            if (poll) pendingPoll = poll;
+            const request = requestBalance(provider, poll);
+            if (poll) poll.request = request;
+            return request;
+        }
+
+        async function requestBalance(provider, poll) {
             const currentProvider = runtimeState().translationProvider;
             const previewOnly = !!provider
                 && !!currentProvider
@@ -1210,8 +1361,9 @@
                 const response = await fetchRef(url);
                 if (!response.ok) return false;
                 const data = await response.json();
-                if (seq < latestAppliedFetchSeq) return false;
+                if (seq < latestAppliedFetchSeq || currentProvider !== runtimeState().translationProvider) return false;
                 latestAppliedFetchSeq = seq;
+                if (!previewOnly) lastReadAt = now();
                 firstRedeemBonusCredits = Math.max(
                     0,
                     Number(data.first_redeem_bonus_credits) || firstRedeemBonusCredits || 0,
@@ -1225,6 +1377,11 @@
                 return true;
             } catch (error) {
                 return false;
+            } finally {
+                if (poll && pendingPoll === poll) {
+                    pendingPoll = null;
+                    if (hasClosingTrackedStream() || legacyPendingHold) scheduleSettlementPoll(false);
+                }
             }
         }
 
@@ -1241,6 +1398,39 @@
 
         function handleSpeakBillingState(frame = {}) {
             if (!frame || typeof frame !== 'object') return false;
+            if (frame.stream && frame.session_id && frame.session_id !== 'default') {
+                if (runtimeState().connectionMode !== 'relay') return false;
+                const update = frame.stream;
+                const id = frame.session_id;
+                const run = frame.billing_run ?? 0;
+                const existing = trackedStreams.get(id);
+                if (settledIds.has(id) || existing?.final || (existing && !existing.speak)) return false;
+                if (speakRun == null || run > speakRun) {
+                    speakRun = run;
+                    settledSpeakCost = 0;
+                }
+                const stream = ensureTrackedStream(id, {
+                    provider: frame.provider, speak: true, includeInRun: false,
+                    active: existing ? existing.active : true,
+                });
+                if (!stream) return false;
+                stream.run = run;
+                stream.audioSeconds = Math.max(stream.audioSeconds, Number(update.sent_seconds) || 0);
+                if (update.type === 'local.llm') {
+                    recordLlmCost(stream, Number(update.credits) || 0, {
+                        prepaidCredits: update.prepaid_credits, subscriptionCredits: update.subscription_credits,
+                    });
+                } else if (update.type !== 'local.progress') {
+                    return handleRelayBillingState({
+                        ...update, session_id: id, provider: frame.provider, side: 'speak',
+                    });
+                }
+                if (update.closed) return handleRelayStreamEnded({ session_id: id });
+                ensureSessionCostTimer();
+                scheduleBalancePolling();
+                renderBalanceView();
+                return true;
+            }
             const stt = Number(frame.stt_credits);
             const llm = Number(frame.llm_credits);
             const total = Number(frame.total_credits);
@@ -1266,21 +1456,23 @@
             billingFactor = null,
             active = true,
             includeInRun = true,
+            speak = false,
         } = {}) {
             const id = typeof sessionId === 'string' && sessionId.trim() ? sessionId.trim() : '';
-            if (!id) return null;
+            if (!id || settledIds.has(id)) return null;
             const atMs = now();
             let stream = trackedStreams.get(id);
             const resolvedProvider = provider || runtimeState().translationProvider || '';
-            const resolvedFactor = Number.isFinite(Number(billingFactor)) && Number(billingFactor) >= 0
+            const resolvedFactor = billingFactor != null && Number.isFinite(Number(billingFactor)) && Number(billingFactor) >= 0
                 ? Number(billingFactor)
                 : (resolvedProvider === 'local' ? 0 : sttRateMultiplier());
             if (!stream) {
-                const initialRate = resolvedProvider === 'local'
-                    ? 0
-                    : Math.max(0, Billing.effectivePricePerSecond(pricePerSecond, resolvedFactor));
+                const initialRate = streamRate({ provider: resolvedProvider, billingFactor: resolvedFactor, speak });
                 stream = {
                     id,
+                    speak,
+                    audioSeconds: 0,
+                    syncedAudioSeconds: 0,
                     provider: resolvedProvider,
                     billingFactor: resolvedFactor,
                     active: !!active,
@@ -1303,13 +1495,14 @@
                     llmExactSubscription: 0,
                     llmUnclassified: 0,
                 };
+                peers.delete(id);
                 trackedStreams.set(id, stream);
             } else {
                 if (provider) stream.provider = provider;
-                if (Number.isFinite(Number(billingFactor)) && Number(billingFactor) >= 0) {
+                if (billingFactor != null && Number.isFinite(Number(billingFactor)) && Number(billingFactor) >= 0) {
                     stream.billingFactor = Number(billingFactor);
                 }
-                if (active && !stream.active) {
+                if (active && !stream.active && !stream.final) {
                     stream.active = true;
                     stream.closedAt = null;
                     stream.segmentStartMs = atMs;
@@ -1374,11 +1567,27 @@
             const sessionId = (frame && frame.session_id) || activePrimaryStreamId;
             if (!sessionId) return false;
             const isFinal = !!frame.final;
+            const existing = trackedStreams.get(sessionId);
+            if (existing?.final || (existing && !existing.active && !isFinal)) return false;
+            const speak = frame.side === 'speak';
             const stream = ensureTrackedStream(sessionId, {
+                provider: frame.provider,
+                speak,
                 active: !isFinal,
-                includeInRun: sessionRunSince != null || runStreamIds.has(sessionId),
+                includeInRun: !speak && (sessionRunSince != null || runStreamIds.has(sessionId)),
             });
             if (!stream) return false;
+            updatePeers(sessionId, frame.peer_usage);
+            const settled = frame.settled_session_id;
+            if (settled && !trackedStreams.has(settled) && !settledIds.has(settled)) {
+                // Even a short session entirely between ticks must trigger a read.
+                if (!peers.has(settled)) {
+                    peers.set(settled, { item: null, seenAt: atMs, closing: true });
+                } else {
+                    peers.get(settled).closing = true;
+                }
+                scheduleSettlementPoll(true);
+            }
             const pps = Number(frame.price_per_second);
             if (Number.isFinite(pps) && pps >= 0) {
                 stream.serverPricePerSecond = pps;
@@ -1389,7 +1598,10 @@
             if (Number.isFinite(sttCredits) && sttCredits >= 0) {
                 stream.serverSttCost = sttCredits;
                 stream.serverSyncedAt = atMs;
-                stream.serverSttBreakdown = {
+                stream.syncedAudioSeconds = Number(frame.duration_seconds ?? frame.sent_seconds) || 0;
+                const hasSplit = frame.stt_free_credits != null || frame.stt_subscription_credits != null
+                    || frame.stt_prepaid_credits != null;
+                stream.serverSttBreakdown = !hasSplit ? null : {
                     freeCredits: frame.stt_free_credits && typeof frame.stt_free_credits === 'object'
                         ? { ...frame.stt_free_credits }
                         : {},
@@ -1414,6 +1626,7 @@
                 scheduleSettlementPoll(true);
             }
             ensureSessionCostTimer();
+            scheduleBalancePolling();
             renderBalanceView();
             return true;
         }
@@ -1454,7 +1667,7 @@
                 closedAny = closeTrackedStream(frame.session_id, atMs);
             } else if (frame && (frame.type === 'recognition_paused' || frame.type === 'session_idle' || frame.type === 'session_disconnected')) {
                 for (const stream of trackedStreams.values()) {
-                    if (stream.active) {
+                    if (stream.active && !stream.speak) {
                         closeTrackedStream(stream.id, atMs);
                         closedAny = true;
                     }
@@ -1481,7 +1694,7 @@
             // Freeze any still-open streams as closing-unsettled so balance
             // never bounces back up to stale D1 before server finalize lands.
             for (const stream of trackedStreams.values()) {
-                if (stream.active) {
+                if (stream.active && !stream.speak) {
                     closeTrackedStream(stream.id, atMs);
                 }
             }
@@ -1496,11 +1709,7 @@
             runStreamIds.clear();
             runSettledSttCost = 0;
 
-            if (sessionCostTimer) {
-                clearIntervalRef(sessionCostTimer);
-                sessionCostTimer = null;
-            }
-
+            ensureSessionCostTimer();
             if (hadTrackedStreams) {
                 // Keep balanceBaseline + trackedStreams intact until server
                 // confirms settlement via `unsettled_session_ids`.
@@ -1524,18 +1733,29 @@
 
             renderBalanceView();
             scheduleBalancePolling();
-            if (hadTrackedStreams || hadLegacyUnsettled) {
+            if (hasClosingTrackedStream() || hadLegacyUnsettled) {
                 scheduleSettlementPoll(true);
             }
-            void fetchBalance();
+            // Reset precedes socket shutdown. Let the first settlement retry do
+            // the read instead of also asking for the known-stale open session.
+            if (!hasClosingTrackedStream()) void fetchBalance();
+        }
+
+        function recordLlmCost(stream, amount, info) {
+            stream.llmTotal += amount;
+            if (Number.isFinite(info?.prepaidCredits) && Number.isFinite(info?.subscriptionCredits)) {
+                stream.llmExactPrepaid += Math.max(0, info.prepaidCredits);
+                stream.llmExactSubscription += Math.max(0, info.subscriptionCredits);
+            } else {
+                stream.llmUnclassified += amount;
+            }
         }
 
         function addLlmCost(credits, details = null) {
             const amount = Number(credits);
             if (!Number.isFinite(amount) || amount <= 0) return false;
+            if (settledIds.has(details?.sessionId)) return false;
             legacyPendingHold = null;
-            sessionLlmCost += amount;
-            sessionHadLlmCost = true;
             const info = details && typeof details === 'object' ? details : null;
             const hasBreakdown = !!(info
                 && Number.isFinite(Number(info.prepaidCredits))
@@ -1545,19 +1765,20 @@
 
             const targetId = (info && info.sessionId) || activePrimaryStreamId;
             const stream = targetId ? trackedStreams.get(targetId) : null;
+            // A cumulative sync can reach the UI before the per-request event.
+            // Only count the increase, and never bill a late response to a new run.
+            const before = stream ? streamLlmSpend(stream).total : 0;
             if (stream) {
-                stream.llmTotal += amount;
-                if (hasBreakdown) {
-                    stream.llmExactPrepaid += prepaidPart;
-                    stream.llmExactSubscription += subscriptionPart;
-                } else {
-                    stream.llmUnclassified += amount;
-                }
+                recordLlmCost(stream, amount, info);
             } else if (hasBreakdown) {
                 legacyLlmPrepaid += prepaidPart;
                 legacyLlmSubscription += subscriptionPart;
             } else {
                 legacyLlmUnclassified += amount;
+            }
+            if (!stream || runStreamIds.has(stream.id)) {
+                sessionLlmCost += stream ? Math.max(0, streamLlmSpend(stream).total - before) : amount;
+                sessionHadLlmCost = true;
             }
 
             renderBalanceView();
@@ -1620,6 +1841,7 @@
             }
             if (documentRef && documentRef.defaultView) {
                 documentRef.defaultView.addEventListener('resize', showToggleIfNeeded);
+                documentRef.defaultView.addEventListener('focus', refreshOnFocus);
             }
             if (balanceOpenSettingsButton) {
                 balanceOpenSettingsButton.addEventListener('click', handleBalanceAction);
@@ -1629,9 +1851,16 @@
 
         function destroy() {
             stopBalancePolling();
+            if (channel) {
+                if (sharing && options.settingsOnly) channel.postMessage({ type: 'unsubscribe' });
+                channel.close();
+                sharing = false;
+            }
+            if (fallbackTimer) clearTimeoutRef(fallbackTimer);
             if (balanceToggle) balanceToggle.removeEventListener('click', toggleExpanded);
             if (documentRef && documentRef.defaultView) {
                 documentRef.defaultView.removeEventListener('resize', showToggleIfNeeded);
+                documentRef.defaultView.removeEventListener('focus', refreshOnFocus);
             }
             if (sessionCostTimer) {
                 clearIntervalRef(sessionCostTimer);
@@ -1668,6 +1897,7 @@
             renderSubscriptionPools,
             resetFirstRedeemBonus,
             scheduleBalancePolling,
+            showAccountBalance,
             sessionCostPause,
             sessionCostReset,
             sessionCostResume,
@@ -1677,7 +1907,17 @@
         };
     }
 
+    function openBalanceChannel() {
+        try {
+            return typeof root.BroadcastChannel === 'function'
+                ? new root.BroadcastChannel('subtitle-balance-v1') : null;
+        } catch {
+            return null;
+        }
+    }
+
     const api = {
+        openBalanceChannel,
         ACTIVE_POLL_MS,
         IDLE_POLL_MS,
         SETTLEMENT_RETRY_DELAYS_MS,

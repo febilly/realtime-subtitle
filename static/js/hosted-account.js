@@ -254,9 +254,8 @@
             const view = balanceCall('currentBalanceView');
             if (balanceHint) {
                 if (signedIn && view && view.prepaid_balance != null) {
-                    const whole = balanceCall('formatWholeCredits', view.prepaid_balance);
                     balanceHint.textContent = t('account_balance', {
-                        balance: whole != null ? whole : formatCredits(view.prepaid_balance),
+                        balance: formatCredits(view.prepaid_balance),
                     });
                     balanceHint.hidden = false;
                 } else {

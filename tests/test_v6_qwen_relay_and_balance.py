@@ -202,7 +202,7 @@ def test_web_server_account_balance_includes_gemini_summary_and_redeem_preview(m
     }
 
     async def fake_server_request(method, path, json_body=None, token=None):
-        if method == "GET" and path == "/billing/summary":
+        if method == "GET" and path == "/billing/summary?view=desktop":
             return 200, summary_payload
         if method == "POST" and path == "/redeem/preview":
             return 200, {"kind": "subscription", "conversion": {"mode": "upgrade", "converted_days": 12}}
@@ -366,7 +366,9 @@ def test_qwen_hosted_idle_park_pipelined_wake_and_pause_reuse_single_ws(monkeypa
         endpoint_resolver=fake_resolver,
         use_opus=True,
         idle_park_seconds=0.2,
+        on_billing_state=lambda frame: progress.append(frame),
     )
+    progress = []
 
     async def run_check():
         client._loop = asyncio.get_running_loop()
@@ -400,6 +402,12 @@ def test_qwen_hosted_idle_park_pipelined_wake_and_pause_reuse_single_ws(monkeypa
     assert errors == []
     assert resolver_count == 1
     assert connect_count == 1
+    # First utterance sends 80ms plus a 40ms Opus tail on pause.
+    assert progress[0]["sent_seconds"] == 0.08
+    assert progress[1]["sent_seconds"] == 0.12
+    assert progress[-1] == {
+        "type": "local.progress", "session_id": "sess_park_1", "sent_seconds": 0.24, "closed": True,
+    }
 
     text_actions = [
         json.loads(f).get("header", {}).get("action")
@@ -532,6 +540,8 @@ def test_speak_session_parses_canonical_billing_state_frame():
     assert emitted[0]["stt_credits"] == 9.34
     assert emitted[0]["llm_credits"] == 5.3244
     assert emitted[0]["total_credits"] == 14.6644
+    assert emitted[0]["stream"]["stt_prepaid_credits"] == 9.34
+    assert emitted[0]["stream"]["llm_prepaid_credits"] == 5.3244
 
 
 def test_mic_gate_sink_pads_clean_silence_and_stops_early_on_final():

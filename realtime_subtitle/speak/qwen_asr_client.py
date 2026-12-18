@@ -542,16 +542,18 @@ class QwenAudio3WsClient:
                     opus_encoder = None
 
             async def park_active_task(*, send_finish: bool) -> None:
-                nonlocal opus_encoder, task_active
+                nonlocal opus_encoder, task_active, sent_samples
                 if not task_active:
                     return
                 had_audio = self._audio_sent_in_task
                 try:
                     if had_audio and opus_encoder is not None:
+                        before = opus_encoder.encoded_samples
                         eos = opus_encoder.finish()
-                        opus_encoder = None
                         if eos:
                             await ws.send(eos)
+                            sent_samples += opus_encoder.encoded_samples - before
+                        opus_encoder = None
                     else:
                         close_encoder()
                     if send_finish and (had_audio or endpoint.hosted):
@@ -562,6 +564,8 @@ class QwenAudio3WsClient:
                     close_encoder()
                 task_active = False
                 self._audio_sent_in_task = False
+                if had_audio:
+                    report_audio(flush=True)
 
             async def start_new_task_pipelined() -> None:
                 nonlocal opus_encoder, task_active
@@ -575,13 +579,39 @@ class QwenAudio3WsClient:
                 await ws.send(json.dumps(next_run, ensure_ascii=False))
                 task_active = True
 
+            # Match the relay's audio meter, including VAD padding but excluding
+            # parked time. These progress events stay on the desktop.
+            sent_samples = 0
+            next_report = 0.0
+
+            def report_audio(*, closed: bool = False, flush: bool = False) -> None:
+                nonlocal next_report
+                if not endpoint.session_id or not callable(self._on_billing_state):
+                    return
+                now = time.monotonic()
+                if not closed and not flush and now < next_report:
+                    return
+                next_report = now + 1.0
+                try:
+                    self._on_billing_state({
+                        "type": "local.progress", "session_id": endpoint.session_id,
+                        "sent_seconds": sent_samples / self._sample_rate, "closed": closed,
+                    })
+                except Exception:
+                    logger.debug("Could not publish local audio progress")
+
             async def send_audio_pcm(pcm: bytes) -> None:
+                nonlocal sent_samples
                 if opus_encoder is not None:
+                    before = opus_encoder.encoded_samples
                     for page in opus_encoder.encode_pages(pcm):
                         await ws.send(page)
+                    sent_samples += opus_encoder.encoded_samples - before
                 else:
                     await ws.send(pcm)
+                    sent_samples += len(pcm) // 2
                 self._audio_sent_in_task = True
+                report_audio()
 
             async def receiver() -> None:
                 nonlocal task_active
@@ -600,7 +630,9 @@ class QwenAudio3WsClient:
                         if frame.get("type") == "billing.state":
                             if callable(self._on_billing_state):
                                 try:
-                                    self._on_billing_state(frame)
+                                    self._on_billing_state({
+                                        **frame, "sent_seconds": sent_samples / self._sample_rate,
+                                    })
                                 except Exception:
                                     pass
                             continue
@@ -821,6 +853,7 @@ class QwenAudio3WsClient:
             finally:
                 self._ws = None
                 close_encoder()
+                report_audio(closed=True)
                 if not recv_task.done():
                     recv_task.cancel()
                     try:

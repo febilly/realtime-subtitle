@@ -1336,6 +1336,8 @@ class RealtimeSessionBase:
             if target_loop is not None and not target_loop.is_closed():
                 frame = {
                     "type": "relay_billing_state",
+                    "peer_usage": data.get("peer_usage"),
+                    "settled_session_id": data.get("settled_session_id"),
                     "session_id": data.get("session_id") or self._active_relay_session_id,
                     "duration_seconds": data.get("duration_seconds", 0),
                     "price_per_second": data.get("price_per_second", 0),

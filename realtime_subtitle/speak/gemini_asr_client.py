@@ -200,3 +200,6 @@ class GeminiMicClient:
                         stream.close("mic_stop" if self._stop.is_set() else "mic_reconnect")
                     except Exception:
                         logger.debug("Failed to close Gemini microphone stream", exc_info=True)
+                    sid = getattr(stream, "relay_session_id", None)
+                    if sid and callable(self._on_billing_state):
+                        self._on_billing_state({"type": "local.progress", "session_id": sid, "closed": True})

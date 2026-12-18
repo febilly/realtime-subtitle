@@ -86,6 +86,11 @@ class OggOpusEncoder:
         )
         self._headers_sent = False
 
+    @property
+    def encoded_samples(self):
+        """Samples carried by Opus packets, including padding before decoder trimming."""
+        return self._toc_samples
+
     def _headers(self):
         if self._headers_sent:
             return b""
@@ -140,6 +145,7 @@ class OggOpusEncoder:
             rate_ratio = _OPUS_RATE // self.sample_rate
             if (self._toc_samples - self._samples) * rate_ratio <= self._preskip:
                 packets.append(self._encoder.encode(bytes(FRAME_SAMPLES * 2), FRAME_SAMPLES))
+                self._toc_samples += FRAME_SAMPLES
             eos_granule = self._preskip + self._samples * rate_ratio
             data += self._muxer.page(0x04, eos_granule, packets)  # EOS
             return bytes(data)

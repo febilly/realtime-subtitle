@@ -145,7 +145,7 @@
         const activeSubs = (Array.isArray(geminiSource.subscriptions) ? geminiSource.subscriptions : [])
             .filter((pool) => pool && !isPoolExpired(pool, nowMs));
         if (!activeSubs.length) return { shouldPrompt: false };
-        const pool = activeSubs.find((p) => p.period === 'daily') || activeSubs[0];
+        const pool = currentPool(activeSubs, true);
         const unlimited = subscriptionPoolIsUnlimited(pool);
         const rate = Number(geminiSource.price_per_second) > 0
             ? Number(geminiSource.price_per_second)
@@ -196,6 +196,15 @@
         return Number.isFinite(expiryMs) && expiryMs <= nowMs;
     }
 
+    // The relay spends pools in sequence. Follow the next funded period
+    // instead of pinning the bar to an exhausted daily allocation.
+    function currentPool(pools, subscription) {
+        const available = pools.find(pool => subscription
+            ? subscriptionPoolIsUnlimited(pool) || Number(pool.remaining_credits) > 1e-9
+            : pool.unlimited || pool.remaining === null || Number(pool.max_credits) < 0 || Number(pool.remaining) > 1e-9);
+        return available || pools[0];
+    }
+
     function subscriptionPoolIsUnlimited(pool) {
         return !!pool && (
             pool.remaining_credits === null
@@ -218,7 +227,7 @@
         const activeSubs = (Array.isArray(source.subscriptions) ? source.subscriptions : [])
             .filter((pool) => pool && !isPoolExpired(pool, nowMs));
         if (activeSubs.length > 0) {
-            const daily = activeSubs.find((p) => p.period === 'daily') || activeSubs[0];
+            const daily = currentPool(activeSubs, true);
             const unlimited = subscriptionPoolIsUnlimited(daily);
             return {
                 provider,
@@ -236,7 +245,7 @@
 
         const freePools = source.free && Array.isArray(source.free.pools) ? source.free.pools : [];
         if (freePools.length > 0) {
-            const daily = freePools.find((p) => p.period === 'daily') || freePools[0];
+            const daily = currentPool(freePools, false);
             const unlimited = !!daily.unlimited || daily.remaining === null || Number(daily.max_credits) < 0;
             return {
                 provider,
@@ -346,7 +355,7 @@
         const activeSubs = (Array.isArray(source.subscriptions) ? source.subscriptions : [])
             .filter((pool) => pool && !isPoolExpired(pool, nowMs));
         if (activeSubs.length > 0) {
-            const daily = activeSubs.find((p) => p.period === 'daily') || activeSubs[0];
+            const daily = currentPool(activeSubs, true);
             const unlimited = subscriptionPoolIsUnlimited(daily);
             return {
                 kind: 'subscription',
@@ -363,7 +372,7 @@
 
         const freePools = source.free && Array.isArray(source.free.pools) ? source.free.pools : [];
         if (freePools.length > 0) {
-            const daily = freePools.find((p) => p.period === 'daily') || freePools[0];
+            const daily = currentPool(freePools, false);
             const unlimited = !!daily.unlimited || daily.remaining === null || Number(daily.max_credits) < 0;
             return {
                 kind: 'free',
@@ -383,7 +392,7 @@
             const fallbackSubs = (Array.isArray(view.subscriptions) ? view.subscriptions : [])
                 .filter((pool) => pool && !isPoolExpired(pool, nowMs));
             if (fallbackSubs.length > 0) {
-                const daily = fallbackSubs.find((p) => p.period === 'daily') || fallbackSubs[0];
+                const daily = currentPool(fallbackSubs, true);
                 const unlimited = subscriptionPoolIsUnlimited(daily);
                 return {
                     kind: 'subscription',
@@ -399,7 +408,7 @@
             }
             const fallbackFree = view.free && Array.isArray(view.free.pools) ? view.free.pools : [];
             if (fallbackFree.length > 0) {
-                const daily = fallbackFree.find((p) => p.period === 'daily') || fallbackFree[0];
+                const daily = currentPool(fallbackFree, false);
                 const unlimited = !!daily.unlimited || daily.remaining === null || Number(daily.max_credits) < 0;
                 return {
                     kind: 'free',
