@@ -843,3 +843,14 @@ async def test_remote_mic_uses_bundled_translation_without_local_model(monkeypat
         session._translator.translate.assert_not_awaited()
     finally:
         await session.stop()
+
+
+def test_deepseek_system_prompt_ja_short_fragment_copula_rule():
+    ja_prompt = DeepSeekStreamingTranslator._build_system_prompt("ja", "medium")
+    assert "do not expand it into a full sentence" in ja_prompt
+    assert "do not add です/だ to standalone 1-2 word fragments or noun phrases" in ja_prompt
+    assert "apply the formality guide as usual" in ja_prompt
+
+    en_prompt = DeepSeekStreamingTranslator._build_system_prompt("en", "medium")
+    assert "do not expand it into a full sentence" in en_prompt
+    assert "do not add です/だ" not in en_prompt

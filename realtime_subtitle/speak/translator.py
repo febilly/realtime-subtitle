@@ -208,6 +208,14 @@ class DeepSeekStreamingTranslator(SpeakTranslator):
         lang_key = "ja" if norm_target.startswith("ja") else ("ko" if norm_target.startswith("ko") else "default")
         form_guides = FORMALITY_GUIDES[lang_key]
         formality_guide = form_guides.get(formality, form_guides["medium"])
+        ja_fragment_rule = (
+            "- For Japanese, do not add です/だ to standalone 1-2 word fragments or noun phrases "
+            "(e.g., '明天' -> '明日', '黑猫' -> '黒い猫', not '明日です'/'黒い猫です'). "
+            "If the source is an actual sentence—even a short one—apply the formality guide as usual "
+            "(e.g., '今天很冷' -> '今日は寒いです' in polite speech).\n"
+            if lang_key == "ja"
+            else ""
+        )
         return (
             f"You are a VRChat voice chat translator. Translate the user's message into {descriptor}.\n\n"
             f"- Output the translation in {descriptor}.\n"
@@ -230,7 +238,9 @@ class DeepSeekStreamingTranslator(SpeakTranslator):
             "- Use friendly spoken style. Avoid robotic or textbook phrasing.\n"
             f"- Formality guide: {formality_guide}\n"
             "- For idioms/slang: translate the meaning naturally.\n"
-            "- If the source is a single word or short phrase, keep the translation short too.\n"
+            "- If the source is a single word or short phrase, keep the translation a word or phrase too; "
+            "do not expand it into a full sentence.\n"
+            f"{ja_fragment_rule}"
             "- Output the translation only. No labels, notes, or commentary."
         )
 
