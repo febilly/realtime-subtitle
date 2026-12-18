@@ -2627,6 +2627,13 @@ class OverlayWindow(QWidget):
                 self._refined_lang_by_sid.clear()
                 self._spec_by_source.clear()
                 self._spec_pending_by_source.clear()
+                speak_orders = getattr(self, "_speak_orders", None)
+                if isinstance(speak_orders, dict):
+                    speak_orders.clear()
+                if hasattr(self, "_speak_order_seq"):
+                    self._speak_order_seq = 0
+                if hasattr(self, "_speak_order"):
+                    self._speak_order = 0
             self._last_html = None
             self._render()
         elif mtype == "overlay_visibility":

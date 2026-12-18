@@ -854,3 +854,58 @@ def test_deepseek_system_prompt_ja_short_fragment_copula_rule():
     en_prompt = DeepSeekStreamingTranslator._build_system_prompt("en", "medium")
     assert "do not expand it into a full sentence" in en_prompt
     assert "do not add です/だ" not in en_prompt
+
+
+@pytest.mark.asyncio
+async def test_manual_restart_clears_speak_recent_utterances(monkeypatch):
+    from realtime_subtitle.web import web_server as web_server_mod
+
+    monkeypatch.setattr(web_server_mod.local_store, "load", lambda: {})
+    monkeypatch.setattr(web_server_mod.local_store, "merge", lambda updates=None, removals=None: {})
+
+    dummy_session = MagicMock()
+    dummy_session.is_paused = False
+    dummy_session.get_translation_target_lang.return_value = "zh"
+    dummy_session.get_target_langs.return_value = ("en", "ja")
+    dummy_session.start.return_value = True
+
+    ws_srv = WebServer(dummy_session, MagicMock())
+    ws_srv.get_api_key = MagicMock(return_value="test-key")
+    broadcasts = []
+
+    async def fake_broadcast(msg):
+        broadcasts.append(msg)
+
+    ws_srv.broadcast_to_clients = fake_broadcast
+    app = ws_srv.create_app()
+
+    sample_frame = {
+        "type": "speak_update",
+        "utterance_id": "spk-1",
+        "source": "测试",
+        "translation": "test",
+        "is_final": True,
+    }
+
+    async with TestClient(TestServer(app)) as client:
+        # Auto restart preserves Speak recent utterances
+        ws_srv.speak_session._recent_utterances.append(sample_frame)
+        res_auto = await client.post("/restart", json={"auto": True})
+        assert res_auto.status == 200
+        assert len(ws_srv.speak_session._recent_utterances) == 1
+
+        # Manual restart with Listen enabled clears Speak recent utterances and broadcasts clear
+        broadcasts.clear()
+        res_manual = await client.post("/restart", json={"auto": False})
+        assert res_manual.status == 200
+        assert len(ws_srv.speak_session._recent_utterances) == 0
+        assert any(m.get("type") == "clear" and not m.get("preserve_existing") for m in broadcasts)
+
+        # Manual restart when Listen is disabled (Speak-only) still clears Speak recent utterances and broadcasts clear
+        ws_srv.listen_enabled = False
+        ws_srv.speak_session._recent_utterances.append(sample_frame)
+        broadcasts.clear()
+        res_speak_only = await client.post("/restart", json={"auto": False})
+        assert res_speak_only.status == 200
+        assert len(ws_srv.speak_session._recent_utterances) == 0
+        assert any(m.get("type") == "clear" and not m.get("preserve_existing") for m in broadcasts)

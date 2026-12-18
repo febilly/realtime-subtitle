@@ -245,6 +245,7 @@ class SpeakSession:
         self._partial_flush_grace_s = 1.5
         self._fallback_finalized: deque[Tuple[float, str, str]] = deque(maxlen=16)
         self._session_billing_by_id: Dict[str, Tuple[float, float]] = {}
+        self._billing_run = 0
         self._context_pairs: deque[Tuple[str, str]] = deque(maxlen=8)
         self._secondary_context = deque(maxlen=8)
         self._asr_context_lines: deque[Tuple[float, str]] = deque(maxlen=12)
@@ -267,6 +268,10 @@ class SpeakSession:
         cutoff = time.monotonic() - 120.0
         kept = [line for ts, line in self._asr_context_lines if ts >= cutoff]
         return kept[-5:]
+
+    def clear_recent_utterances(self) -> None:
+        """Clear cached recent Speak utterances so WS reconnects do not replay cleared subtitles."""
+        self._recent_utterances.clear()
 
     # ── Status & snapshots ────────────────────────────────────────────
 
@@ -469,6 +474,8 @@ class SpeakSession:
             # Gemini Live supplies the fixed primary translation itself. Only
             # extra/dynamic targets need text translation on this same relay.
             self._gemini_transport = HostedLlmTransport() if config.RELAY_MODE else None
+            if self._gemini_transport:
+                self._gemini_transport.on_llm_cost = self._on_speak_llm_cost
             self._translator = DeepSeekStreamingTranslator(hosted_transport=self._gemini_transport)
             self._secondary_translator = DeepSeekStreamingTranslator(hosted_transport=self._gemini_transport)
         elif wanted == "local":
@@ -479,6 +486,8 @@ class SpeakSession:
             from realtime_subtitle.hosted.hosted_llm import HostedLlmTransport
 
             self._qwen_transport = HostedLlmTransport() if config.RELAY_MODE else None
+            if self._qwen_transport:
+                self._qwen_transport.on_llm_cost = self._on_speak_llm_cost
             self._translator = DeepSeekStreamingTranslator(hosted_transport=self._qwen_transport)
             self._secondary_translator = DeepSeekStreamingTranslator(hosted_transport=self._qwen_transport)
         self._translator_backend = wanted
@@ -513,6 +522,7 @@ class SpeakSession:
         self._session_llm_credits = 0.0
         self._session_billed_credits = 0.0
         self._session_billing_by_id.clear()
+        self._billing_run += 1
         self._fallback_finalized.clear()
         self._reset_utterance()
         self._remote_order = float("-inf")
@@ -833,8 +843,28 @@ class SpeakSession:
     def _on_qwen_asr_result(self, text: str, is_final: bool, raw: Dict[str, Any]) -> None:
         self._handle_asr_result(text, is_final, raw)
 
+    def _on_speak_llm_cost(self, cost: Dict[str, Any]) -> None:
+        sid = getattr(self._asr_client, "relay_session_id", None)
+        if sid:
+            self._on_speak_billing_state({"type": "local.llm", "session_id": sid, **cost})
+
     def _on_speak_billing_state(self, frame: Dict[str, Any]) -> None:
         if not isinstance(frame, dict):
+            return
+
+        sid = str(
+            frame.get("session_id")
+            or frame.get("sessionId")
+            or getattr(self._asr_client, "relay_session_id", None)
+            or "default"
+        )
+        envelope = {
+            "type": "speak_billing_state", "side": "speak",
+            "provider": self.config.asr_provider, "session_id": sid,
+            "billing_run": self._billing_run,
+        }
+        if frame.get("type") in ("local.progress", "local.llm"):
+            self._broadcast_async({**envelope, "stream": frame})
             return
 
         def _nonneg_float(value: Any) -> Optional[float]:
@@ -887,12 +917,6 @@ class SpeakSession:
                                 llm_sub += parsed_amount
             llm_credits = max(0.0, llm_prepaid + llm_sub)
 
-        sid = str(
-            frame.get("session_id")
-            or frame.get("sessionId")
-            or getattr(self._asr_client, "relay_session_id", None)
-            or "default"
-        )
         self._session_billing_by_id[sid] = (stt_credits, llm_credits)
         total_stt = sum(item[0] for item in self._session_billing_by_id.values())
         total_llm = sum(item[1] for item in self._session_billing_by_id.values())
@@ -900,10 +924,16 @@ class SpeakSession:
         self._session_llm_credits = total_llm
         self._session_billed_credits = total_stt + total_llm
         self._broadcast_async({
-            "type": "speak_billing_state",
-            "side": "speak",
-            "provider": self.config.asr_provider,
-            "session_id": sid,
+            **envelope,
+            # Keep the run totals for older pages. Settlement is per socket.
+            "stream": {
+                "stt_credits": stt_credits, "llm_credits": llm_credits,
+                **{key: frame[key] for key in (
+                    "duration_seconds", "sent_seconds", "price_per_second", "peer_usage", "settled_session_id",
+                    "stt_free_credits", "stt_subscription_credits", "stt_prepaid_credits",
+                    "llm_subscription_credits", "llm_prepaid_credits", "final",
+                ) if key in frame},
+            },
             "stt_credits": round(total_stt, 4),
             "llm_credits": round(total_llm, 4),
             "total_credits": round(self._session_billed_credits, 4),

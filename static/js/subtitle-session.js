@@ -498,6 +498,10 @@
             return result;
         }
 
+        const speakOrders = new Map();
+        const speakRevisions = new Map();
+        let speakOrderCounter = 0;
+
         function clear({ translateMode = false, translationUiMode = 'fast' } = {}) {
             allFinalTokens = [];
             currentNonFinalTokens = [];
@@ -505,6 +509,9 @@
             localSegmentOrder = [];
             localTombstones.clear();
             localOrderCounter = 0;
+            speakOrders.clear();
+            speakRevisions.clear();
+            speakOrderCounter = 0;
             ordinaryDisplayPositions.clear();
             displayPositionCounter = 0;
             lastArrivalKind = null;
@@ -568,10 +575,6 @@
                 buildLocalRenderGroups(),
             );
         }
-
-        const speakOrders = new Map();
-        const speakRevisions = new Map();
-        let speakOrderCounter = 0;
 
         function applySpeakUpdate(frame = {}) {
             if (!frame || typeof frame !== 'object') return { changed: false, arrived: false };

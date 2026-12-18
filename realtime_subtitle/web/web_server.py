@@ -2217,7 +2217,7 @@ class WebServer:
 
         # /billing/summary gives prepaid balance + subscription used/remaining +
         # free used-today/remaining in one call.
-        s_sum, summary = await self._server_request("GET", "/billing/summary", token=token)
+        s_sum, summary = await self._server_request("GET", "/billing/summary?view=desktop", token=token)
         if s_sum != 200:
             return web.json_response(summary, status=s_sum)
 
@@ -2852,6 +2852,18 @@ class WebServer:
             # restarts must never turn an explicitly disabled input back on.
             if not self.effective_listen_enabled() or self._global_paused:
                 self.session.translation = translation_mode
+                if not is_auto:
+                    speak = getattr(self, "speak_session", None)
+                    if speak is not None:
+                        clear_recent = getattr(speak, "clear_recent_utterances", None)
+                        if callable(clear_recent):
+                            clear_recent()
+                        elif hasattr(speak, "_recent_utterances"):
+                            speak._recent_utterances.clear()
+                    await self.broadcast_to_clients({
+                        "type": "clear",
+                        "message": "Recognition restarting...",
+                    })
                 return web.json_response({"status": "ok", "paused": self._recognition_paused()})
 
             if (is_auto and config.TRANSLATION_PROVIDER == "local"
@@ -2876,6 +2888,13 @@ class WebServer:
                     "preserve_existing": True,
                 })
             else:
+                speak = getattr(self, "speak_session", None)
+                if speak is not None:
+                    clear_recent = getattr(speak, "clear_recent_utterances", None)
+                    if callable(clear_recent):
+                        clear_recent()
+                    elif hasattr(speak, "_recent_utterances"):
+                        speak._recent_utterances.clear()
                 # 向所有客户端发送清空指令
                 await self.broadcast_to_clients({
                     "type": "clear",

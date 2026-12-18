@@ -192,6 +192,23 @@ describe('SpeakUI single-line status bar and symmetric popover', () => {
         expect(container.textContent).toContain('いいですね、すぐ行きます！');
         // Finalized own speech is NOT greyed out by Listen's hybrid interim class
         expect(container.querySelector('.subtitle-line--stt-interim')).toBeNull();
+
+        // Clearing the session removes Speak rows and resets speak order/revision tracking
+        session.clear();
+        renderer.clearSession();
+        expect(session.buildRenderTokens()).toEqual([]);
+        expect(session.getDebugState().localSegments).toEqual([]);
+
+        const reapplied = session.applySpeakUpdate({
+            utterance_id: 'spk-99',
+            source: '重启后的新发言',
+            source_language: 'zh',
+            translation: 'New line after restart',
+            target_language: 'en',
+            is_final: true,
+        });
+        expect(reapplied.changed).toBe(true);
+        expect(session.getDebugState().localSegments[0].revision).toBe(1);
         dom.window.close();
     });
 });
