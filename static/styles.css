@@ -4375,9 +4375,8 @@ body.dark-theme .popover-more-row {
 }
 
 /* Hidden sidebar controls stay completely out of layout.
- * Translation language and Listen OSC live inside the Listen popover now. */
+ * Listen OSC lives inside the Listen popover now. */
 .control-button[hidden],
-#translationLangButton,
 #oscTranslationButton {
     display: none !important;
 }
@@ -4506,6 +4505,66 @@ body.dark-theme .speak-field-label {
 .listen-lang-mode-seg {
     grid-template-columns: repeat(auto-fit, minmax(60px, 1fr));
     margin-bottom: 8px;
+}
+
+/* Standalone Language popover in dual (Listen + Speak) mode */
+.lang-popover--dual {
+    width: min(320px, calc(100vw - 64px));
+    max-height: calc(100vh - var(--lang-popover-top, 40px) - 12px);
+    padding: 13px 14px 12px;
+}
+
+.lang-popover--dual .lang-popover-title {
+    margin-bottom: 10px;
+}
+
+.lang-section-card {
+    padding: 10px 11px;
+    margin-bottom: 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.lang-section-card.is-disabled {
+    opacity: 0.65;
+}
+
+.lang-section-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+
+.lang-provider-badge {
+    font-size: 10.5px;
+    font-weight: 600;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: rgba(99, 102, 241, 0.12);
+    color: #4f46e5;
+    white-space: nowrap;
+}
+
+body.dark-theme .lang-provider-badge {
+    background: rgba(129, 140, 248, 0.18);
+    color: #c7d2fe;
+}
+
+.lang-section-card .translation-mode-control,
+.lang-section-card .speak-lang-mode-seg {
+    margin-bottom: 0;
+}
+
+.lang-section-card .lang-popover-oneway,
+.lang-section-card .lang-popover-twoway {
+    margin-top: 0;
+}
+
+.lang-section-disabled-hint {
+    margin: 2px 0 0;
+    font-size: 11px;
 }
 
 .popover-osc-row {

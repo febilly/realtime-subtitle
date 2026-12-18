@@ -26,8 +26,6 @@
         const locked = () => options.isLocked && options.isLocked();
         const vrchatPackEnabled = () => (typeof options.isVrchatPackEnabled === 'function' ? !!options.isVrchatPackEnabled() : false);
         const listenOnly = () => !!options.listenOnly && (typeof options.isVrchatPackEnabled !== 'function' || vrchatPackEnabled());
-        const languageUI = options.languageUI || null;
-        let langDraft = null;
         let oscDraft = false;
         let oscInitial = false;
         let listenActiveDraft = true;
@@ -100,9 +98,6 @@
         function closePickers() {
             pickers.forEach((picker) => picker.close());
             pickers = [];
-            if (languageUI && typeof languageUI.closeSelectMenu === 'function') {
-                languageUI.closeSelectMenu();
-            }
         }
 
         function hide() {
@@ -113,7 +108,6 @@
             panel = null;
             view = null;
             draft = null;
-            langDraft = null;
             document.removeEventListener('mousedown', outside, true);
             document.removeEventListener('keydown', escape, true);
             window.removeEventListener('resize', position, true);
@@ -427,76 +421,6 @@
                 scrollBody.appendChild(mixHint);
             }
 
-            // Merged Translation language section (replaces standalone sidebar translation button)
-            let langControls = null;
-            if (languageUI && langDraft) {
-                const langState = typeof options.getLanguageState === 'function' ? (options.getLanguageState() || {}) : {};
-                const langDisabled = !!langState.translationDisabled;
-                const twoWaySupported = !!langState.twoWaySupported;
-                const langBox = node('section', 'settings-card audio-source-section listen-lang-section');
-                const langTitle = node('div', 'speak-field-label', t('translation_section_title'));
-                langBox.appendChild(langTitle);
-
-                const modeSeg = node('div', 'segmented-control listen-lang-mode-seg');
-                const modeEntries = twoWaySupported
-                    ? [['none', 'translation_mode_off'], ['one_way', 'one_way_short'], ['two_way', 'two_way_short']]
-                    : [['none', 'translation_mode_off'], ['one_way', 'one_way_short']];
-                const modeBtns = [];
-                const oneWayWrap = node('div', 'lang-popover-oneway');
-                const twoWayWrap = node('div', 'lang-popover-twoway');
-
-                const syncLangModeUi = () => {
-                    modeBtns.forEach((btn) => {
-                        const sel = btn.dataset.mode === langDraft.mode;
-                        btn.classList.toggle('selected', sel);
-                        btn.setAttribute('aria-pressed', String(sel));
-                    });
-                    oneWayWrap.hidden = langDraft.mode !== 'one_way';
-                    twoWayWrap.hidden = langDraft.mode !== 'two_way';
-                };
-
-                modeEntries.forEach(([modeVal, key]) => {
-                    const btn = node('button', 'segmented-option', t(key));
-                    btn.type = 'button';
-                    btn.dataset.mode = modeVal;
-                    btn.disabled = langDisabled;
-                    btn.addEventListener('click', () => {
-                        langDraft.mode = modeVal;
-                        syncLangModeUi();
-                        clearError();
-                    });
-                    modeBtns.push(btn);
-                    modeSeg.appendChild(btn);
-                });
-                langBox.appendChild(modeSeg);
-
-                const targetPicker = languageUI.buildPicker(langDraft.targetLang, langState.defaultTranslationTargetLang || 'zh');
-                targetPicker.dataset.role = 'listenTarget';
-                targetPicker.addEventListener('change', () => {
-                    langDraft.targetLang = targetPicker.value;
-                    clearError();
-                });
-                oneWayWrap.appendChild(targetPicker);
-
-                const langAPicker = languageUI.buildPicker(langDraft.targetLang1, 'en');
-                langAPicker.dataset.role = 'listenLangA';
-                langAPicker.addEventListener('change', () => {
-                    langDraft.targetLang1 = langAPicker.value;
-                    clearError();
-                });
-                const langBPicker = languageUI.buildPicker(langDraft.targetLang2, 'ja');
-                langBPicker.dataset.role = 'listenLangB';
-                langBPicker.addEventListener('change', () => {
-                    langDraft.targetLang2 = langBPicker.value;
-                    clearError();
-                });
-                twoWayWrap.append(langAPicker, langBPicker);
-                langBox.append(oneWayWrap, twoWayWrap);
-                syncLangModeUi();
-                scrollBody.appendChild(langBox);
-                langControls = { modeBtns, targetPicker, langAPicker, langBPicker };
-            }
-
             // VRChat chatbox switch belonging exclusively to "Translate others"
             let oscSwitch = null;
             if (isListenMode && typeof options.getOscEnabled === 'function' && typeof options.setOscEnabled === 'function') {
@@ -519,7 +443,6 @@
             const rememberSwitch = ui.buildToggleSwitch({ value: String(draft.remember),
                 onChange: (value) => {
                     draft.remember = value === 'true';
-                    if (langDraft) langDraft.remember = draft.remember;
                 } });
             rememberSwitch.id = 'rememberAudioSettings';
             rememberSwitch.setAttribute('aria-labelledby', rememberText.id);
@@ -577,7 +500,6 @@
                 followRow: null,
                 followToggle: null,
                 oscSwitch,
-                langControls,
                 rememberSwitch,
             };
             renderDesktopPicker();
@@ -609,8 +531,6 @@
             const token = ++generation;
             if (!await fetchState() || token !== generation || locked()) return false;
             draft = clone(settings);
-            langDraft = languageUI && typeof languageUI.createDraft === 'function' ? languageUI.createDraft() : null;
-            if (langDraft && draft.remember) langDraft.remember = true;
             oscInitial = typeof options.getOscEnabled === 'function' ? !!options.getOscEnabled() : false;
             oscDraft = oscInitial;
             listenActiveInitial = listenOnly() && typeof options.isListenActive === 'function'
@@ -645,10 +565,6 @@
                 error('audio_window_required');
                 return false;
             }
-            if (langDraft && langDraft.mode === 'two_way' && langDraft.targetLang1 === langDraft.targetLang2) {
-                error('two_way_same_language');
-                return false;
-            }
             busy = true;
             stateRequest += 1;
             syncControlsEnabled(true);
@@ -665,20 +581,6 @@
                     accept(await request('/audio-source', {
                         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ settings: draft }),
                     }));
-                }
-                if (languageUI && langDraft && typeof languageUI.setDraft === 'function' && typeof languageUI.applyDraft === 'function') {
-                    const prev = languageUI.createDraft();
-                    const langChanged = (
-                        prev.mode !== langDraft.mode
-                        || prev.targetLang !== langDraft.targetLang
-                        || prev.targetLang1 !== langDraft.targetLang1
-                        || prev.targetLang2 !== langDraft.targetLang2
-                        || prev.remember !== langDraft.remember
-                    );
-                    if (langChanged) {
-                        languageUI.setDraft(langDraft);
-                        await languageUI.applyDraft();
-                    }
                 }
                 if (typeof options.setOscEnabled === 'function' && oscDraft !== oscInitial) {
                     await options.setOscEnabled(oscDraft);

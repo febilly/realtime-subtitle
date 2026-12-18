@@ -35,8 +35,11 @@
         effective_translation_backend: 'cloud',
     };
 
-    function buildSpeakLanguageList() {
+    function buildSpeakLanguageList(provider = 'qwen', providerLanguages = null) {
         const catalogApi = root.LanguageCatalog;
+        if (catalogApi && typeof catalogApi.getSpeakLanguages === 'function') {
+            return catalogApi.getSpeakLanguages(provider, providerLanguages);
+        }
         if (catalogApi && typeof catalogApi.buildLanguageList === 'function') {
             return catalogApi.buildLanguageList(SPEAK_LANGUAGES);
         }
@@ -376,56 +379,6 @@
             activePickers.push(micPicker);
             micCard.appendChild(micPicker);
             scrollBody.appendChild(micCard);
-
-            // Card 2: Languages (Mode + Target + Fallback with starred pickers)
-            const langCard = node('section', 'settings-card speak-popover-card');
-            const modeSeg = node('div', 'segmented-control');
-            for (const [mVal, mKey] of [['translate', 'speak_mode_translate'], ['asr_only', 'speak_mode_asr_only']]) {
-                const btn = node('button', 'segmented-option', t(mKey));
-                btn.type = 'button';
-                btn.classList.toggle('selected', draft.mode === mVal);
-                btn.setAttribute('aria-pressed', String(draft.mode === mVal));
-                btn.disabled = busy;
-                btn.addEventListener('click', () => {
-                    if (draft.mode === mVal) return;
-                    draft.mode = mVal;
-                    draftTouched = true;
-                    renderPopoverBody();
-                });
-                modeSeg.appendChild(btn);
-            }
-            langCard.appendChild(modeSeg);
-
-            if (draft.mode !== 'asr_only') {
-                const targetVal = draft.smart_target_primary ? '__smart__' : draft.target_language;
-                const targetField = buildLangField(t('speak_target_lang_label'), targetVal, {
-                    specialOptions: [{
-                        value: '__smart__',
-                        label: `✨ ${t('speak_lang_smart_primary')}`,
-                        desc: t('speak_lang_smart_primary_desc'),
-                    }],
-                    onChange: (val) => {
-                        draftTouched = true;
-                        if (val === '__smart__') {
-                            draft.smart_target_primary = true;
-                        } else {
-                            draft.smart_target_primary = false;
-                            draft.target_language = val;
-                        }
-                        renderPopoverBody();
-                    },
-                });
-                targetField.picker.id = 'speakTargetLangPicker';
-                const fallbackLabel = root.LanguageCatalog?.fallbackLabel?.({ ...config, ...draft }, t)
-                    || t('speak_fallback_lang_label');
-                const fallbackField = buildLangField(fallbackLabel, draft.fallback_language, {
-                    emptyLabel: t('speak_fallback_none'),
-                    onChange: (val) => { draft.fallback_language = val; draftTouched = true; },
-                });
-                fallbackField.picker.id = 'speakFallbackLangPicker';
-                langCard.append(targetField.wrap, fallbackField.wrap);
-            }
-            scrollBody.appendChild(langCard);
             popover.appendChild(scrollBody);
 
             // Sticky footer: Refresh / Cancel / Apply + More settings ->
@@ -455,10 +408,6 @@
                 const res = await pushPatch({
                     enabled: !!draft.enabled,
                     microphone_device_id: draft.microphone_device_id,
-                    mode: draft.mode,
-                    target_language: draft.target_language,
-                    fallback_language: draft.fallback_language,
-                    smart_target_primary: !!draft.smart_target_primary,
                 });
                 if (res) hidePopover();
             });
@@ -488,10 +437,6 @@
             draft = {
                 enabled: !!config.enabled,
                 microphone_device_id: config.microphone_device_id || '',
-                mode: config.mode || 'translate',
-                target_language: config.target_language || 'en',
-                fallback_language: config.fallback_language || '',
-                smart_target_primary: !!config.smart_target_primary,
             };
             popover = node('div', 'lang-popover speak-popover popover-flex-dialog');
             popover.setAttribute('role', 'dialog');
@@ -513,10 +458,6 @@
                 draft = {
                     enabled: !!c.enabled,
                     microphone_device_id: c.microphone_device_id || '',
-                    mode: c.mode || 'translate',
-                    target_language: c.target_language || 'en',
-                    fallback_language: c.fallback_language || '',
-                    smart_target_primary: !!c.smart_target_primary,
                 };
             }
             if (micRes.status === 'fulfilled' && micRes.value) {

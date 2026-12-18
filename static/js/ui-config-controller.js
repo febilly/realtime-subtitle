@@ -83,6 +83,9 @@
                 translationProvider = data.provider.trim().toLowerCase();
                 providerPatch.translationProvider = translationProvider;
             }
+            if (data.provider_languages && typeof data.provider_languages === 'object') {
+                providerPatch.providerLanguages = data.provider_languages;
+            }
             updateState(providerPatch);
             if (typeof data.recognition_paused === 'boolean') {
                 call('syncPauseState', data.recognition_paused);

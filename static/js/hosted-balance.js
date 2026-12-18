@@ -164,19 +164,28 @@
             return val && val !== key && !String(val).startsWith(`${key}:`) ? val : fallback;
         }
 
-        function formatQuotaDuration(remainingCredits, rate, unlimited) {
+        function formatQuotaDuration(remainingCredits, rate, unlimited, { includeSeconds = false } = {}) {
             const unlimitedLabel = t('balance_free_unlimited');
             if (root.TierPolicy && typeof root.TierPolicy.formatQuotaDuration === 'function') {
                 return root.TierPolicy.formatQuotaDuration(remainingCredits, rate, {
                     unlimited,
                     unlimitedLabel,
                     t,
+                    includeSeconds,
                 });
             }
             if (unlimited || remainingCredits === null || remainingCredits === undefined) return unlimitedLabel;
             const rem = Math.max(0, Number(remainingCredits) || 0);
-            if (rem <= 0) return translateDurationFallback('duration_zero', {}, '0m');
             const r = Number(rate) > 0 ? Number(rate) : 0.25;
+            if (includeSeconds) {
+                const totalSeconds = rem <= 0 ? 0 : Math.floor(rem / r + 1e-9);
+                const h = Math.floor(totalSeconds / 3600);
+                const m = Math.floor((totalSeconds % 3600) / 60);
+                const s = totalSeconds % 60;
+                if (h > 0) return translateDurationFallback('duration_hms', { h, m, s }, `${h}h ${m}m ${s}s`);
+                return translateDurationFallback('duration_ms', { m, s }, `${m}m ${s}s`);
+            }
+            if (rem <= 0) return translateDurationFallback('duration_zero', {}, '0m');
             const mins = Math.floor(rem / (r * 60));
             if (mins <= 0) return translateDurationFallback('duration_lt1m', {}, '<1m');
             const h = Math.floor(mins / 60);
@@ -285,6 +294,9 @@
         function updateBalanceBarVisibility() {
             if (!balanceBar) return;
             if (balanceBarShouldShow()) {
+                setText('balanceLabel', t('balance_label'));
+                const sessionItemEl = documentRef && documentRef.getElementById('sessionItem');
+                if (sessionItemEl) sessionItemEl.hidden = true;
                 balanceBar.hidden = false;
                 showToggleIfNeeded();
                 startBalancePolling();
@@ -819,9 +831,9 @@
                     const totalCredits = Math.max(0, Number(quota.quota ?? quota.pool.quota_credits ?? 0));
                     const remCredits = Math.max(0, Number(quota.remaining ?? 0));
                     const usedCredits = Math.max(0, totalCredits - remCredits);
-                    lines.push(t('balance_tooltip_quota_total', { time: formatQuotaDuration(totalCredits, quota.pricePerSecond, false) }));
-                    lines.push(t('balance_tooltip_quota_used', { time: formatQuotaDuration(usedCredits, quota.pricePerSecond, false) }));
-                    lines.push(t('balance_tooltip_quota_remaining', { time: formatQuotaDuration(remCredits, quota.pricePerSecond, false) }));
+                    lines.push(t('balance_tooltip_quota_total', { time: formatQuotaDuration(totalCredits, quota.pricePerSecond, false, { includeSeconds: true }) }));
+                    lines.push(t('balance_tooltip_quota_used', { time: formatQuotaDuration(usedCredits, quota.pricePerSecond, false, { includeSeconds: true }) }));
+                    lines.push(t('balance_tooltip_quota_remaining', { time: formatQuotaDuration(remCredits, quota.pricePerSecond, false, { includeSeconds: true }) }));
                 }
                 const expiryIso = quota.expiresAt || quota.pool.expires_at;
                 const expiry = formatExpiry(expiryIso);
@@ -839,9 +851,9 @@
                     const totalCredits = Math.max(0, Number(quota.quota ?? (quota.pool && quota.pool.max_credits) ?? 0));
                     const remCredits = Math.max(0, Number(quota.remaining ?? 0));
                     const usedCredits = Math.max(0, totalCredits - remCredits);
-                    lines.push(t('balance_tooltip_quota_total', { time: formatQuotaDuration(totalCredits, quota.pricePerSecond, false) }));
-                    lines.push(t('balance_tooltip_quota_used', { time: formatQuotaDuration(usedCredits, quota.pricePerSecond, false) }));
-                    lines.push(t('balance_tooltip_quota_remaining', { time: formatQuotaDuration(remCredits, quota.pricePerSecond, false) }));
+                    lines.push(t('balance_tooltip_quota_total', { time: formatQuotaDuration(totalCredits, quota.pricePerSecond, false, { includeSeconds: true }) }));
+                    lines.push(t('balance_tooltip_quota_used', { time: formatQuotaDuration(usedCredits, quota.pricePerSecond, false, { includeSeconds: true }) }));
+                    lines.push(t('balance_tooltip_quota_remaining', { time: formatQuotaDuration(remCredits, quota.pricePerSecond, false, { includeSeconds: true }) }));
                 }
                 lines.push(resetHintForPeriod(quota.period));
             }

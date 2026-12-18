@@ -248,7 +248,7 @@ describe('AudioSourceUI merged listen popover', () => {
         await ui.show();
         expect(document.getElementById('listenMasterToggle')).not.toBeNull();
         expect(document.getElementById('audio-microphone_enabled')).toBeNull();
-        expect(document.querySelector('.listen-lang-section')).not.toBeNull();
+        expect(document.querySelector('.listen-lang-section')).toBeNull();
         expect(document.getElementById('listenOscPopoverToggle')).not.toBeNull();
         expect(document.getElementById('listenMoreSettingsButton')).not.toBeNull();
 

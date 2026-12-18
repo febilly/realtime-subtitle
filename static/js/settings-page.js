@@ -2135,8 +2135,12 @@
 
         setSegActive('speakModeSeg', c.mode || 'translate');
 
+        const activeSpeakLangList = (typeof LanguageCatalog !== 'undefined' && typeof LanguageCatalog.getSpeakLanguages === 'function')
+            ? LanguageCatalog.getSpeakLanguages(provider, state.uiConfig?.provider_languages)
+            : speakLangList;
+
         mountStarredLangPicker('speakSourceLangHost', c.source_language || 'auto', {
-            customLanguages: speakLangList,
+            customLanguages: activeSpeakLangList,
             fallback: 'auto',
             specialOptions: [{ value: 'auto', label: t('speak_lang_auto') }],
             onChange: (val) => { draft.speak.source_language = val; syncDirtyState(); },
@@ -2144,7 +2148,7 @@
 
         const primaryVal = c.smart_target_primary ? SMART_VALUE : (c.target_language || 'en');
         mountStarredLangPicker('speakTargetLangHost', primaryVal, {
-            customLanguages: speakLangList,
+            customLanguages: activeSpeakLangList,
             fallback: 'en',
             specialOptions: [{
                 value: SMART_VALUE,
@@ -2172,7 +2176,7 @@
 
         $('speakFallbackLangLabel').textContent = LanguageCatalog.fallbackLabel(c, t);
         mountStarredLangPicker('speakFallbackLangHost', c.fallback_language || '', {
-            customLanguages: speakLangList,
+            customLanguages: activeSpeakLangList,
             fallback: '',
             specialOptions: [{ value: '', label: t('speak_fallback_none') }],
             onChange: (val) => { draft.speak.fallback_language = val; renderSpeakSection(); syncDirtyState(); },
@@ -2180,7 +2184,7 @@
 
         const secondaryVal = c.smart_target_secondary ? SMART_VALUE : (c.secondary_target_language || '');
         mountStarredLangPicker('speakSecondaryLangHost', secondaryVal, {
-            customLanguages: speakLangList,
+            customLanguages: activeSpeakLangList,
             fallback: '',
             specialOptions: [
                 { value: '', label: t('speak_lang_none') },

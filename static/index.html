@@ -31,7 +31,7 @@
                 <span class="balance-free-pools" id="freePools"></span>
                 <span class="balance-free-pools" id="subscriptionPools"></span>
                 <span class="balance-free-pools" id="llmSubscriptionPools"></span>
-                <span class="balance-item" id="sessionItem">
+                <span class="balance-item" id="sessionItem" hidden>
                     <span class="balance-label" id="sessionLabel">This session</span>
                     <span class="balance-value" id="sessionValue">0</span>
                 </span>
@@ -109,13 +109,13 @@
                 </svg>
             </button>
 
-            <!-- Translation language & Listen OSC controls are merged into the Listen popover -->
-            <button class="control-button" id="translationLangButton" type="button" title="Translation language" hidden>
+            <button class="control-button" id="translationLangButton" type="button" title="Translation language">
                 <svg class="control-icon" id="translationLangIcon" aria-hidden="true">
                     <use href="icons/lucide-sprite.svg#languages"></use>
                 </svg>
             </button>
 
+            <!-- Listen OSC control is merged into the Listen popover -->
             <button class="control-button" id="oscTranslationButton" type="button" title="Send translation to VRChat via OSC" hidden>
                 <svg class="control-icon" id="oscTranslationIcon" aria-hidden="true">
                     <use href="icons/lucide-sprite.svg#send-horizontal"></use>

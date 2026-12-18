@@ -45,9 +45,9 @@ describe('full-page hosted balance wiring', () => {
             expect(bar.title).toContain('1.25');
             expect(bar.title).toContain('3.00');
             expect(bar.title).toContain('Gemini Medium Plan');
-            expect(bar.title).toContain('8h');
-            expect(bar.title).toContain('15m');
-            expect(bar.title).toContain('7h 45m');
+            expect(bar.title).toContain('8h 0m 0s');
+            expect(bar.title).toContain('15m 0s');
+            expect(bar.title).toContain('7h 45m 0s');
         } finally {
             page.close();
         }

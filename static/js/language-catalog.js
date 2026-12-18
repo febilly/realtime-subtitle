@@ -166,7 +166,37 @@
         return { setCodes, getLanguages, displayName, first, coerce };
     }
 
-    const api = { LANGUAGE_NAME_MAP, localizedName, fallbackLabel, buildLanguageList, create };
+    const SPEAK_QWEN_LANGUAGES = [
+        'zh', 'zh-Hant', 'en', 'ja', 'ko',
+        'fr', 'de', 'es', 'ru', 'pt', 'it',
+        'th', 'vi', 'id', 'ar', 'tr', 'nl', 'pl', 'uk',
+    ];
+
+    function getSpeakLanguageCodes(provider = 'qwen', providerLanguages = null) {
+        const key = String(provider || 'qwen').trim().toLowerCase();
+        if (key === 'gemini' && Array.isArray(providerLanguages?.gemini) && providerLanguages.gemini.length > 0) {
+            return providerLanguages.gemini;
+        }
+        if ((key === 'local' || key === 'remote') && Array.isArray(providerLanguages?.local) && providerLanguages.local.length > 0) {
+            return providerLanguages.local;
+        }
+        return SPEAK_QWEN_LANGUAGES;
+    }
+
+    function getSpeakLanguages(provider = 'qwen', providerLanguages = null) {
+        return buildLanguageList(getSpeakLanguageCodes(provider, providerLanguages));
+    }
+
+    const api = {
+        LANGUAGE_NAME_MAP,
+        SPEAK_QWEN_LANGUAGES,
+        localizedName,
+        fallbackLabel,
+        buildLanguageList,
+        getSpeakLanguageCodes,
+        getSpeakLanguages,
+        create,
+    };
     root.LanguageCatalog = api;
     if (typeof module !== 'undefined') {
         module.exports = api;

@@ -45,6 +45,21 @@ describe('TierPolicy 6.0.0 core logic', () => {
         expect(TierPolicy.formatQuotaDuration(0, 0.25, { t: tZh })).toBe('0分');
         expect(TierPolicy.formatQuotaDuration(6975, 0.25, { t: makeT('ja') })).toBe('7時間45分');
 
+        // Exact-to-second tooltip formatting (zero minutes/seconds always written, never omitted)
+        expect(TierPolicy.formatQuotaDuration(100, 0.25, { includeSeconds: true })).toBe('6m 40s');
+        expect(TierPolicy.formatQuotaDuration(0, 0.25, { includeSeconds: true })).toBe('0m 0s');
+        expect(TierPolicy.formatQuotaDuration(5, 0.25, { includeSeconds: true })).toBe('0m 20s');
+        expect(TierPolicy.formatQuotaDuration(75, 0.25, { includeSeconds: true })).toBe('5m 0s');
+        expect(TierPolicy.formatQuotaDuration(900, 0.25, { includeSeconds: true })).toBe('1h 0m 0s');
+        expect(TierPolicy.formatQuotaDuration(905, 0.25, { includeSeconds: true })).toBe('1h 0m 20s');
+        expect(TierPolicy.formatQuotaDuration(1050, 0.25, { includeSeconds: true })).toBe('1h 10m 0s');
+        expect(TierPolicy.formatQuotaDuration(100, 0.25, { t: tZh, includeSeconds: true })).toBe('6分40秒');
+        expect(TierPolicy.formatQuotaDuration(0, 0.25, { t: tZh, includeSeconds: true })).toBe('0分0秒');
+        expect(TierPolicy.formatQuotaDuration(5, 0.25, { t: tZh, includeSeconds: true })).toBe('0分20秒');
+        expect(TierPolicy.formatQuotaDuration(75, 0.25, { t: tZh, includeSeconds: true })).toBe('5分0秒');
+        expect(TierPolicy.formatQuotaDuration(900, 0.25, { t: tZh, includeSeconds: true })).toBe('1小时0分0秒');
+        expect(TierPolicy.formatQuotaDuration(99.99999999999994, 1.0, { t: tZh, includeSeconds: true })).toBe('1分40秒');
+
         // Ring ratio & subscription days left
         expect(TierPolicy.computeQuotaRingRatio({ remaining: 3600, quota: 7200, unlimited: false })).toBe(0.5);
         expect(TierPolicy.computeQuotaRingRatio({ remaining: null, quota: null, unlimited: true })).toBe(1);

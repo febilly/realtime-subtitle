@@ -28,15 +28,43 @@
         }
         const getState = typeof options.getState === 'function' ? options.getState : () => ({});
         const updateState = typeof options.updateState === 'function' ? options.updateState : () => {};
+        const isVrchatPackEnabled = typeof options.isVrchatPackEnabled === 'function' ? options.isVrchatPackEnabled : () => false;
+        const getSpeakConfig = typeof options.getSpeakConfig === 'function' ? options.getSpeakConfig : () => null;
+        const getSpeakLanguages = typeof options.getSpeakLanguages === 'function'
+            ? options.getSpeakLanguages
+            : (provider) => (root.LanguageCatalog?.getSpeakLanguages?.(provider) || []);
+        const applySpeakPatch = typeof options.applySpeakPatch === 'function' ? options.applySpeakPatch : null;
         const button = options.button || null;
         let popover = null;
+        let popoverDual = false;
         let popoverOpen = false;
         let popoverCleanup = null;
         let draft = null;
+        let speakDraft = null;
         let selectMenu = null;
         let activePicker = null;
         let initialized = false;
         let buttonHandler = null;
+
+        function formatProviderLabel(provider) {
+            const key = String(provider || '').trim().toLowerCase();
+            if (key === 'soniox') return 'Soniox';
+            if (key === 'gemini') return 'Gemini';
+            if (key === 'qwen') return 'Qwen';
+            if (key === 'local' || key === 'remote') return t('provider_local');
+            return key ? key.toUpperCase() : '';
+        }
+
+        function createSpeakDraft() {
+            const c = getSpeakConfig() || {};
+            return {
+                asr_provider: c.asr_provider || 'qwen',
+                mode: c.mode || 'translate',
+                target_language: c.target_language || 'en',
+                fallback_language: c.fallback_language || '',
+                smart_target_primary: !!c.smart_target_primary,
+            };
+        }
 
         function savedPreferences() {
             try {
@@ -430,6 +458,16 @@
             if (!popover) return;
             const state = getState();
             const value = currentDraft();
+            const listenDisabled = !!state.translationDisabled;
+            const listenCard = popover.querySelector('.listen-lang-section');
+            if (listenCard) listenCard.classList.toggle('is-disabled', listenDisabled);
+            const listenBadge = popover.querySelector('[data-role="listenProviderBadge"]');
+            if (listenBadge) listenBadge.textContent = formatProviderLabel(state.translationProvider || 'soniox');
+            const disabledHint = popover.querySelector('.lang-section-disabled-hint');
+            if (disabledHint) disabledHint.hidden = !listenDisabled;
+            for (const modeBtn of popover.querySelectorAll('.translation-mode-control .segmented-option')) {
+                modeBtn.disabled = listenDisabled;
+            }
             const twoWayOption = popover.querySelector('[data-mode="two_way"]');
             if (twoWayOption) twoWayOption.hidden = !state.twoWaySupported;
             const mode = value.mode === 'two_way' && !state.twoWaySupported ? 'one_way' : value.mode;
@@ -438,19 +476,133 @@
             if (oneWayBox) oneWayBox.hidden = mode !== 'one_way';
             if (twoWayBox) twoWayBox.hidden = mode !== 'two_way';
             const target = popover.querySelector('.custom-select[data-role="target"]');
-            if (target) target.value = coerceSupportedLanguageCode(value.targetLang, state.defaultTranslationTargetLang);
+            if (target) {
+                target.value = coerceSupportedLanguageCode(value.targetLang, state.defaultTranslationTargetLang);
+                const btn = target.querySelector('.custom-select-button');
+                if (btn) btn.disabled = listenDisabled;
+            }
             const first = popover.querySelector('.custom-select[data-role="langA"]');
             const [primary, secondary] = twoWayLanguages(value.targetLang1, value.targetLang2);
-            if (first) first.value = primary;
+            if (first) {
+                first.value = primary;
+                const btn = first.querySelector('.custom-select-button');
+                if (btn) btn.disabled = listenDisabled;
+            }
             const second = popover.querySelector('.custom-select[data-role="langB"]');
-            if (second) second.value = secondary;
+            if (second) {
+                second.value = secondary;
+                const btn = second.querySelector('.custom-select-button');
+                if (btn) btn.disabled = listenDisabled;
+            }
         }
 
-        function ensurePopover() {
-            if (popover) return popover;
+        function renderSpeakSection() {
+            if (!popover || !popoverDual || !speakDraft) return;
+            const section = popover.querySelector('[data-role="speakSection"]');
+            if (!section) return;
+            closeSelectMenu();
+            section.replaceChildren();
+
+            const provider = String(speakDraft.asr_provider || 'qwen').toLowerCase();
+            const isGemini = provider === 'gemini';
+            const langList = getSpeakLanguages(provider);
+
+            const header = documentRef.createElement('div');
+            header.className = 'lang-section-header';
+            const label = documentRef.createElement('span');
+            label.className = 'speak-field-label';
+            label.textContent = t('settings_nav_speak');
+            const badge = documentRef.createElement('span');
+            badge.className = 'lang-provider-badge';
+            badge.dataset.role = 'speakProviderBadge';
+            badge.textContent = formatProviderLabel(provider);
+            header.append(label, badge);
+            section.appendChild(header);
+
+            const modeSeg = documentRef.createElement('div');
+            modeSeg.className = 'segmented-control speak-lang-mode-seg';
+            for (const [mVal, mKey] of [['translate', 'speak_mode_translate'], ['asr_only', 'speak_mode_asr_only']]) {
+                const btn = documentRef.createElement('button');
+                btn.type = 'button';
+                btn.className = 'segmented-option';
+                btn.dataset.speakMode = mVal;
+                btn.textContent = t(mKey);
+                btn.classList.toggle('selected', speakDraft.mode === mVal);
+                btn.setAttribute('aria-pressed', String(speakDraft.mode === mVal));
+                btn.addEventListener('click', () => {
+                    if (speakDraft.mode === mVal) return;
+                    speakDraft.mode = mVal;
+                    renderSpeakSection();
+                });
+                modeSeg.appendChild(btn);
+            }
+            section.appendChild(modeSeg);
+
+            if (speakDraft.mode !== 'asr_only') {
+                const targetWrap = documentRef.createElement('div');
+                targetWrap.className = 'speak-field';
+                const targetLabel = documentRef.createElement('div');
+                targetLabel.className = 'speak-field-label';
+                targetLabel.textContent = t('speak_target_lang_label');
+                const targetVal = (!isGemini && speakDraft.smart_target_primary) ? '__smart__' : speakDraft.target_language;
+                const targetPicker = buildPicker(targetVal, 'en', {
+                    customLanguages: langList,
+                    specialOptions: isGemini ? null : [{
+                        value: '__smart__',
+                        label: `✨ ${t('speak_lang_smart_primary')}`,
+                        desc: t('speak_lang_smart_primary_desc'),
+                    }],
+                });
+                targetPicker.id = 'speakTargetLangPicker';
+                targetPicker.dataset.role = 'speakTarget';
+                targetPicker.addEventListener('change', () => {
+                    if (!isGemini && targetPicker.value === '__smart__') {
+                        speakDraft.smart_target_primary = true;
+                    } else {
+                        speakDraft.smart_target_primary = false;
+                        speakDraft.target_language = targetPicker.value;
+                    }
+                    renderSpeakSection();
+                });
+                targetWrap.append(targetLabel, targetPicker);
+                section.appendChild(targetWrap);
+
+                if (!isGemini) {
+                    const fallbackWrap = documentRef.createElement('div');
+                    fallbackWrap.className = 'speak-field';
+                    const fallbackLabelEl = documentRef.createElement('div');
+                    fallbackLabelEl.className = 'speak-field-label';
+                    fallbackLabelEl.textContent = root.LanguageCatalog?.fallbackLabel?.(
+                        { ...(getSpeakConfig() || {}), ...speakDraft },
+                        t,
+                    ) || t('speak_fallback_lang_label');
+                    const fallbackPicker = buildPicker(speakDraft.fallback_language || '', '', {
+                        customLanguages: langList,
+                        emptyOption: { value: '', label: t('speak_fallback_none') },
+                    });
+                    fallbackPicker.id = 'speakFallbackLangPicker';
+                    fallbackPicker.dataset.role = 'speakFallback';
+                    fallbackPicker.addEventListener('change', () => {
+                        speakDraft.fallback_language = fallbackPicker.value;
+                    });
+                    fallbackWrap.append(fallbackLabelEl, fallbackPicker);
+                    section.appendChild(fallbackWrap);
+                }
+            }
+        }
+
+        function ensurePopover(dual = false) {
+            if (popover && popoverDual === dual) return popover;
+            if (popover) {
+                popover.remove();
+                popover = null;
+            }
+            popoverDual = !!dual;
             const state = getState();
             popover = documentRef.createElement('div');
-            popover.className = 'lang-popover';
+            popover.className = popoverDual
+                ? 'lang-popover lang-popover--dual popover-flex-dialog'
+                : 'lang-popover';
             popover.setAttribute('role', 'dialog');
             popover.setAttribute('aria-label', t('translation_panel_title'));
             popover.style.display = 'none';
@@ -458,6 +610,7 @@
             title.className = 'lang-popover-title';
             title.textContent = t('translation_panel_title');
             popover.appendChild(title);
+
             const modeControl = documentRef.createElement('div');
             modeControl.className = 'segmented-control translation-mode-control';
             [['none', 'translate_mode_none'], ['one_way', 'translate_mode_one_way'], ['two_way', 'translate_mode_two_way']]
@@ -472,7 +625,7 @@
                     option.addEventListener('click', () => selectMode(mode));
                     modeControl.appendChild(option);
                 });
-            popover.appendChild(modeControl);
+
             const oneWayBox = documentRef.createElement('div');
             oneWayBox.className = 'lang-popover-oneway';
             const targetField = documentRef.createElement('label');
@@ -484,7 +637,7 @@
             target.addEventListener('change', () => { currentDraft().targetLang = target.value; });
             targetField.append(targetLabel, target);
             oneWayBox.appendChild(targetField);
-            popover.appendChild(oneWayBox);
+
             const twoWayBox = documentRef.createElement('div');
             twoWayBox.className = 'lang-popover-twoway';
             const makeField = (labelKey, role, fallback, key) => {
@@ -503,7 +656,7 @@
                 makeField('language_a', 'langA', primary, 'targetLang1'),
                 makeField('language_b', 'langB', secondary, 'targetLang2'),
             );
-            popover.appendChild(twoWayBox);
+
             const rememberLabel = documentRef.createElement('label');
             rememberLabel.className = 'settings-row popover-remember';
             const rememberText = documentRef.createElement('span');
@@ -515,7 +668,7 @@
             remember.id = 'rememberLanguageSettings';
             remember.setAttribute('aria-labelledby', rememberText.id);
             rememberLabel.append(rememberText, remember);
-            popover.appendChild(rememberLabel);
+
             const actions = documentRef.createElement('div');
             actions.className = 'lang-popover-actions';
             const cancel = documentRef.createElement('button');
@@ -529,7 +682,44 @@
             apply.textContent = t('apply');
             apply.addEventListener('click', applyDraft);
             actions.append(cancel, apply);
-            popover.appendChild(actions);
+
+            if (popoverDual) {
+                const scrollBody = documentRef.createElement('div');
+                scrollBody.className = 'popover-scroll-body';
+
+                const listenCard = documentRef.createElement('section');
+                listenCard.className = 'settings-card lang-section-card listen-lang-section';
+                const listenHeader = documentRef.createElement('div');
+                listenHeader.className = 'lang-section-header';
+                const listenLabel = documentRef.createElement('span');
+                listenLabel.className = 'speak-field-label';
+                listenLabel.textContent = t('settings_nav_listen');
+                const listenBadge = documentRef.createElement('span');
+                listenBadge.className = 'lang-provider-badge';
+                listenBadge.dataset.role = 'listenProviderBadge';
+                listenBadge.textContent = formatProviderLabel(state.translationProvider || 'soniox');
+                listenHeader.append(listenLabel, listenBadge);
+                const disabledHint = documentRef.createElement('p');
+                disabledHint.className = 'field-hint lang-section-disabled-hint';
+                disabledHint.textContent = t('translation_disabled_hint');
+                disabledHint.hidden = true;
+                listenCard.append(listenHeader, modeControl, oneWayBox, twoWayBox, disabledHint);
+
+                const speakCard = documentRef.createElement('section');
+                speakCard.className = 'settings-card lang-section-card speak-lang-section';
+                speakCard.dataset.role = 'speakSection';
+
+                scrollBody.append(listenCard, speakCard);
+                popover.appendChild(scrollBody);
+
+                const stickyFooter = documentRef.createElement('div');
+                stickyFooter.className = 'popover-sticky-footer';
+                stickyFooter.append(rememberLabel, actions);
+                popover.appendChild(stickyFooter);
+            } else {
+                popover.append(modeControl, oneWayBox, twoWayBox, rememberLabel, actions);
+            }
+
             documentRef.body.appendChild(popover);
             return popover;
         }
@@ -571,9 +761,36 @@
             });
         }
 
+        function applySpeakDraftIfChanged() {
+            if (!popoverDual || !speakDraft || !applySpeakPatch) return;
+            const prev = getSpeakConfig() || {};
+            const isGemini = String(speakDraft.asr_provider || 'qwen').toLowerCase() === 'gemini';
+            const patch = {};
+            if (speakDraft.mode !== (prev.mode || 'translate')) patch.mode = speakDraft.mode;
+            if (speakDraft.target_language !== (prev.target_language || 'en')) {
+                patch.target_language = speakDraft.target_language;
+            }
+            if (!isGemini) {
+                if ((speakDraft.fallback_language || '') !== (prev.fallback_language || '')) {
+                    patch.fallback_language = speakDraft.fallback_language || '';
+                }
+                if (!!speakDraft.smart_target_primary !== !!prev.smart_target_primary) {
+                    patch.smart_target_primary = !!speakDraft.smart_target_primary;
+                }
+            }
+            if (Object.keys(patch).length > 0) {
+                void applySpeakPatch(patch);
+            }
+        }
+
         function applyDraft() {
             const value = currentDraft();
             const state = getState();
+            if (popoverDual && state.translationDisabled) {
+                applySpeakDraftIfChanged();
+                hide();
+                return true;
+            }
             const nextMode = value.mode === 'two_way' && !state.twoWaySupported ? 'one_way' : value.mode;
             if (nextMode === 'none') {
                 const changed = state.uiTranslationMode !== 'none'
@@ -581,6 +798,7 @@
                     || backendDiffers(state, 'none');
                 options.setUiTranslationMode('none');
                 persistDraft();
+                applySpeakDraftIfChanged();
                 hide();
                 if (state.translationProvider === 'gemini') options.renderSubtitles();
                 else if (changed) void restartWithMode({ translationMode: 'none' });
@@ -596,6 +814,7 @@
                     || second !== state.backendTargetLang2;
                 options.setUiTranslationMode('two_way');
                 persistDraft();
+                applySpeakDraftIfChanged();
                 hide();
                 if (changed) void restartWithMode({
                     translationMode: 'two_way', targetLang1: first, targetLang2: second,
@@ -610,6 +829,7 @@
             updateState({ currentTranslationTargetLang: selected });
             options.setUiTranslationMode('one_way');
             persistDraft();
+            applySpeakDraftIfChanged();
             hide();
             if (changed) void restartWithMode({ translationMode: 'one_way', targetLang: selected });
             return true;
@@ -660,6 +880,10 @@
 
         function position() {
             if (!popoverOpen) return;
+            if (popoverDual) {
+                ui.positionPopoverAtBaseline(popover, () => {}, { verticalRatio: 0.12, minTop: 12 });
+                return;
+            }
             ui.positionPopoverAtBaseline(popover, (baseline) => {
                 baseline.querySelector('.lang-popover-oneway').hidden = false;
                 baseline.querySelector('.lang-popover-twoway').hidden = true;
@@ -668,11 +892,18 @@
 
         function show() {
             if (!button) return false;
-            if (getState().translationDisabled) return false;
+            const dual = !!isVrchatPackEnabled();
+            const state = getState();
+            const allDisabled = dual
+                ? (!!state.translationDisabled && !!state.speakTranslationDisabled)
+                : !!state.translationDisabled;
+            if (allDisabled) return false;
             if (popoverOpen) return true;
-            const element = ensurePopover();
+            const element = ensurePopover(dual);
             draft = createDraft();
+            speakDraft = dual ? createSpeakDraft() : null;
             updateSelection();
+            if (dual) renderSpeakSection();
             element.style.display = 'block';
             popoverOpen = true;
             position();
@@ -704,6 +935,7 @@
             if (popover) popover.style.display = 'none';
             closeSelectMenu();
             draft = null;
+            speakDraft = null;
             if (popoverCleanup) popoverCleanup();
             popoverCleanup = null;
             return true;
@@ -723,7 +955,11 @@
 
         function updateAvailability() {
             if (!button) return;
-            const disabled = !!getState().translationDisabled;
+            const dual = !!isVrchatPackEnabled();
+            const state = getState();
+            const disabled = dual
+                ? (!!state.translationDisabled && !!state.speakTranslationDisabled)
+                : !!state.translationDisabled;
             button.setAttribute('aria-disabled', String(disabled));
             button.classList.toggle('translation-disabled', disabled);
             button.title = t(disabled ? 'translation_disabled_hint' : 'translation_language');

@@ -484,6 +484,7 @@ const subtitleSession = SubtitleSession.create({
 // 由后端下发：默认翻译目标语言（ISO 639-1）
 let defaultTranslationTargetLang = 'en';
 let currentTranslationTargetLang = 'en';
+let providerLanguages = null;
 
 // Language metadata and transient selector UI live outside the application
 // coordinator. The backend remains authoritative for the provider-specific list.
@@ -510,6 +511,7 @@ const languageUi = LanguageUI.create({
         setupRequired,
         backendBootId,
         translationDisabled: translationProvider === 'local' && translationModeController.getTranslationUiMode() === 'off',
+        speakTranslationDisabled: !!(offlineMode && offlineModels && offlineModels.translation === false),
     }),
     updateState: (patch) => {
         if (Object.prototype.hasOwnProperty.call(patch, 'currentTranslationTargetLang')) {
@@ -528,6 +530,14 @@ const languageUi = LanguageUI.create({
     setUiTranslationMode,
     restartRecognition: controlPorts.restartRecognition,
     renderSubtitles: () => subtitleRuntimeController.render(),
+    isVrchatPackEnabled: () => isVrchatPackOn(),
+    getSpeakConfig: () => (typeof speakUi !== 'undefined' && speakUi && typeof speakUi.getConfig === 'function'
+        ? speakUi.getConfig()
+        : null),
+    getSpeakLanguages: (provider) => LanguageCatalog.getSpeakLanguages(provider, providerLanguages),
+    applySpeakPatch: (patch) => (typeof speakUi !== 'undefined' && speakUi && typeof speakUi.pushPatch === 'function'
+        ? speakUi.pushPatch(patch)
+        : Promise.resolve(null)),
 });
 languageUi.init();
 
@@ -1716,6 +1726,8 @@ featurePacks = FeaturePacks.create({
                 }
                 if (speakUi) speakUi.setVrchatPackEnabled(false);
                 if (quickSettingsUi) quickSettingsUi.refresh();
+                languageUi.invalidate();
+                languageUi.updateAvailability();
                 audioSourceUi.refreshView();
                 runtimeControls.updateAudioSourceButton();
                 syncSwitchIndicators();
@@ -1728,6 +1740,8 @@ featurePacks = FeaturePacks.create({
                 }
                 if (speakUi) speakUi.setVrchatPackEnabled(true);
                 if (quickSettingsUi) quickSettingsUi.refresh();
+                languageUi.invalidate();
+                languageUi.updateAvailability();
                 audioSourceUi.refreshView();
                 runtimeControls.updateAudioSourceButton();
                 syncSwitchIndicators();
@@ -1804,6 +1818,7 @@ function updateUiConfigState(patch) {
             case 'defaultTranslationTargetLang': defaultTranslationTargetLang = value; break;
             case 'currentTranslationTargetLang': currentTranslationTargetLang = value; break;
             case 'translationProvider': translationProvider = value; break;
+            case 'providerLanguages': providerLanguages = value; break;
             case 'segmentModeSupported': segmentModeSupported = value; break;
             case 'interruptRepairSupported': interruptRepairSupported = value; break;
             case 'interruptRepairEnabled': interruptRepairEnabled = value; break;
