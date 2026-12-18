@@ -102,10 +102,12 @@
             tooltipElement.textContent = text;
             tooltipElement.classList.add('visible');
             positionTooltip(target);
-            hideTimer = setTimeoutRef(() => {
-                hideTimer = null;
-                tooltipElement.classList.remove('visible');
-            }, 5000);
+            if (!target.hasAttribute('data-tooltip-persist')) {
+                hideTimer = setTimeoutRef(() => {
+                    hideTimer = null;
+                    tooltipElement.classList.remove('visible');
+                }, 5000);
+            }
         }
 
         function handleMouseOver(event) {

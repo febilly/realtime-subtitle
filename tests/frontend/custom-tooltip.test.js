@@ -196,4 +196,30 @@ describe('CustomTooltip interactions', () => {
         expect(clearTimeout).toHaveBeenCalledWith(12);
         page.dom.window.close();
     });
+
+    it('keeps data-tooltip-persist tooltips open indefinitely until mouseout', () => {
+        vi.useFakeTimers();
+        const page = setup({ setTimeout, clearTimeout });
+        try {
+            page.target.setAttribute('data-tooltip-persist', '');
+            page.controller.init();
+            const tooltip = () => page.document.querySelector('.custom-tooltip');
+
+            page.target.dispatchEvent(new page.dom.window.MouseEvent('mouseover', { bubbles: true }));
+            expect(tooltip().classList.contains('visible')).toBe(true);
+
+            vi.advanceTimersByTime(60000);
+            expect(tooltip().classList.contains('visible')).toBe(true);
+
+            page.target.dispatchEvent(new page.dom.window.MouseEvent('mouseout', {
+                bubbles: true,
+                relatedTarget: page.document.getElementById('plain'),
+            }));
+            expect(tooltip().classList.contains('visible')).toBe(false);
+        } finally {
+            page.controller.destroy();
+            page.dom.window.close();
+            vi.useRealTimers();
+        }
+    });
 });
