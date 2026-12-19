@@ -44,6 +44,7 @@ describe('full-page hosted balance wiring', () => {
             expect(bar.title).toContain('8h 0m 0s');
             expect(bar.title).toContain('15m 0s');
             expect(bar.title).toContain('7h 45m 0s');
+            expect(bar.title).not.toContain('Other subscriptions:');
 
             await page.emitFrame({ type: 'llm_cost', credits: 1.25 });
             await page.emitFrame({ type: 'speak_billing_state', stt_credits: 2.5, llm_credits: 0.5, total_credits: 3.0 });
@@ -268,6 +269,90 @@ describe('full-page hosted balance wiring', () => {
             expect(bar.title).not.toContain('Free tier');
         } finally {
             nonePage.close();
+        }
+    });
+
+    it('lists unused provider and LLM subscriptions at the bottom of the balance tooltip', async () => {
+        const providerSummaries = {
+            soniox: {
+                provider: 'soniox',
+                price_per_second: 1,
+                subscriptions: [],
+                free: { pools: [{ period: 'daily', unlimited: false, max_credits: 100, remaining: 40 }] },
+            },
+            gemini: {
+                provider: 'gemini',
+                price_per_second: 0.25,
+                subscriptions: [{
+                    subscription_id: 'sub_gemini',
+                    plan_name: 'Gemini Medium Plan',
+                    period: 'daily',
+                    quota_credits: 7200,
+                    remaining_credits: 6000,
+                    expires_at: '2027-01-15T00:00:00Z',
+                }],
+                free: null,
+            },
+            qwen: { provider: 'qwen', price_per_second: 0.5, subscriptions: [], free: null },
+            local: { provider: 'local', price_per_second: 0, subscriptions: [], free: null },
+        };
+        const page = await createPageHarness({
+            uiConfig: {
+                provider: 'soniox',
+                relay_available: true,
+                server_url: 'https://relay.example',
+                mode: 'relay',
+                logged_in: true,
+                feature_packs: { vrchat: true },
+                speak: { config: { enabled: true, asr_provider: 'qwen' } },
+            },
+            featurePacks: { vrchat: true },
+            localStorage: {
+                'featurePacks.v1': JSON.stringify({ version: 1, confirmed: true, enabled: { vrchat: true } }),
+                'subtitleServer.v1': JSON.stringify({
+                    mode: 'relay',
+                    modeChosen: true,
+                    token: 'tok_other_subs',
+                }),
+            },
+            balancePayload: {
+                provider: 'soniox',
+                prepaid_balance: 100,
+                price_per_second: 1,
+                subscriptions: [],
+                free: providerSummaries.soniox.free,
+                provider_summaries: providerSummaries,
+                llm_subscription: {
+                    pools: [{
+                        subscription_id: 'sub_llm',
+                        plan_name: 'Monthly',
+                        period: 'monthly',
+                        used: 120,
+                        max_credits: 3000,
+                        remaining: 2880,
+                        expires_at: '2027-01-15T00:00:00Z',
+                    }],
+                },
+            },
+        });
+        try {
+            const bar = page.document.getElementById('balanceBar');
+            const title = bar.title;
+            expect(title).toContain('Other subscriptions:');
+            expect(title).toContain('Gemini · Gemini Medium Plan · Plan (day)');
+            expect(title).toContain('Total: 8h 0m 0s');
+            expect(title).toContain('Used: 1h 20m 0s');
+            expect(title).toContain('Left: 6h 40m 0s');
+            expect(title).toContain('LLM · Monthly · Plan (30d)');
+            expect(title).toContain('Total: 3000');
+            expect(title).toContain('Used: 120');
+            expect(title).toContain('Left: 2880');
+            // The other-subscriptions block is the last section, after the divider.
+            expect(title.lastIndexOf('Other subscriptions:')).toBeGreaterThan(title.lastIndexOf('──────────'));
+            // The active Soniox free quota is not repeated under other subscriptions.
+            expect(title.indexOf('Soniox ·')).toBe(-1);
+        } finally {
+            page.close();
         }
     });
 });

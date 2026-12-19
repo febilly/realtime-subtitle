@@ -18,6 +18,9 @@
     --accent-border: rgba(79, 70, 229, 0.42);
     --speak-accent: #7c3aed;
     --speak-soft: rgba(124, 58, 237, 0.12);
+    --focus-ring: var(--accent);
+    --focus-ring-soft: var(--accent-soft);
+    --focus-ring-strong: var(--accent-border);
     --danger: #dc2626;
     --danger-soft: rgba(220, 38, 38, 0.1);
     --ok: #15803d;
@@ -49,6 +52,9 @@
     --accent-border: rgba(129, 140, 248, 0.56);
     --speak-accent: #a78bfa;
     --speak-soft: rgba(167, 139, 250, 0.18);
+    --focus-ring: var(--accent);
+    --focus-ring-soft: var(--accent-soft);
+    --focus-ring-strong: var(--accent-border);
     --danger: #f87171;
     --danger-soft: rgba(248, 113, 113, 0.16);
     --ok: #4ade80;
@@ -61,6 +67,18 @@
 }
 
 * { box-sizing: border-box; margin: 0; padding: 0; }
+
+/* Keyboard focus rings follow the active theme accent color. */
+:where(button, a, input, select, textarea, [tabindex]):focus-visible {
+    outline: 2px solid var(--focus-ring, var(--accent));
+    outline-offset: 2px;
+}
+
+.select-input:focus-visible,
+.text-input:focus-visible,
+.textarea-input:focus-visible {
+    outline: none;
+}
 
 html, body {
     height: 100%;

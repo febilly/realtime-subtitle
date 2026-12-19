@@ -1005,7 +1005,7 @@
     function setSavingUi(isSaving) {
         saving = !!isSaving;
         document.querySelector('.settings-shell').inert = saving;
-        ['unsavedDiscardBtn', 'unsavedConfirmBtn', 'unsavedCloseBackBtn', 'unsavedCloseDiscardBtn', 'unsavedCloseSaveBtn'].forEach((id) => {
+        ['unsavedDiscardBtn', 'unsavedSaveBtn', 'unsavedConfirmBtn', 'unsavedCloseBackBtn', 'unsavedCloseDiscardBtn', 'unsavedCloseSaveBtn'].forEach((id) => {
             const btn = $(id);
             if (btn) btn.disabled = saving;
         });
@@ -1833,6 +1833,7 @@
 
             unsavedBarText: 'settings_unsaved_banner',
             unsavedDiscardBtn: 'settings_discard_changes',
+            unsavedSaveBtn: 'save',
             unsavedConfirmBtn: 'settings_confirm_btn',
             unsavedCloseTitle: 'settings_close_unsaved_title',
             unsavedCloseDesc: 'settings_unsaved_confirm',
@@ -2897,6 +2898,7 @@
 
         // Bottom unsaved bar
         $('unsavedDiscardBtn').addEventListener('click', () => discardChanges());
+        $('unsavedSaveBtn').addEventListener('click', () => { void saveAllChanges({ closeOnSuccess: false }); });
         $('unsavedConfirmBtn').addEventListener('click', () => { void saveAllChanges({ closeOnSuccess: true }); });
 
         // Unsaved close modal

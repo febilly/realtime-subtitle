@@ -954,6 +954,7 @@
             if (p === 'gemini') return 'Gemini';
             if (p === 'qwen') return 'Qwen';
             if (p === 'local') return t('provider_local');
+            if (p === 'llm') return 'LLM';
             return provider ? String(provider) : '';
         }
 
@@ -1020,6 +1021,157 @@
             return lines;
         }
 
+        function subscriptionIdentity(provider, pool) {
+            const p = String(provider || '').trim().toLowerCase();
+            if (!pool) return p;
+            if (pool.subscription_id) return `${p}|id:${pool.subscription_id}`;
+            return `${p}|plan:${pool.plan_name || ''}|${pool.expires_at || ''}|${pool.model_name || ''}`;
+        }
+
+        function subscriptionPoolIdentity(provider, pool) {
+            return `${subscriptionIdentity(provider, pool)}|period:${(pool && pool.period) || ''}`;
+        }
+
+        function resolvePoolPlanName(pool) {
+            if (!pool || !pool.plan_name) return '';
+            return root.ContentI18n
+                ? root.ContentI18n.localizedField(pool, 'plan_name', (root.I18N || {}).lang || 'en')
+                : pool.plan_name;
+        }
+
+        function activeSubscriptionIdentities(quotaResult) {
+            const ids = new Set();
+            const entries = quotaResult && Array.isArray(quotaResult.entries)
+                ? quotaResult.entries
+                : (quotaResult && quotaResult.kind ? [{ role: 'listen', quota: quotaResult }] : []);
+            for (const entry of entries) {
+                const quota = entry && entry.quota;
+                if (!quota || quota.kind !== 'subscription' || !quota.pool) continue;
+                ids.add(subscriptionIdentity(quota.provider, quota.pool));
+            }
+            return ids;
+        }
+
+        function collectOtherSubscriptionGroups(view, quotaResult, atMs) {
+            const used = activeSubscriptionIdentities(quotaResult);
+            const groups = [];
+            const groupByKey = new Map();
+            const seenPools = new Set();
+            const runtime = runtimeState();
+            const fallbackProvider = view && view.provider ? view.provider : runtime.translationProvider;
+            const fallbackRate = Number(view && view.price_per_second) || 0;
+
+            function add(provider, pools, rate, isLlm) {
+                if (!Array.isArray(pools) || !pools.length) return;
+                const providerName = String(provider || '').trim().toLowerCase() || (isLlm ? 'llm' : '');
+                const resolvedRate = Number(rate) > 0 ? Number(rate) : fallbackRate;
+                for (const pool of pools) {
+                    if (!pool || typeof pool !== 'object') continue;
+                    if (Billing.isPoolExpired(pool, atMs)) continue;
+                    const identity = subscriptionIdentity(providerName, pool);
+                    if (used.has(identity)) continue;
+                    const poolKey = subscriptionPoolIdentity(providerName, pool);
+                    if (seenPools.has(poolKey)) continue;
+                    seenPools.add(poolKey);
+                    let group = groupByKey.get(identity);
+                    if (!group) {
+                        group = { identity, provider: providerName, isLlm: !!isLlm, rate: resolvedRate, pools: [] };
+                        groupByKey.set(identity, group);
+                        groups.push(group);
+                    } else if (!group.isLlm && resolvedRate > 0) {
+                        group.rate = resolvedRate;
+                    }
+                    group.pools.push(pool);
+                }
+            }
+
+            const summaries = view && view.provider_summaries && typeof view.provider_summaries === 'object'
+                ? view.provider_summaries
+                : null;
+            if (summaries) {
+                for (const [name, summary] of Object.entries(summaries)) {
+                    if (!summary || typeof summary !== 'object') continue;
+                    add(summary.provider || name, summary.subscriptions, summary.price_per_second, false);
+                }
+            }
+            if (view && view.gemini_summary && typeof view.gemini_summary === 'object') {
+                add('gemini', view.gemini_summary.subscriptions, view.gemini_summary.price_per_second, false);
+            }
+            if (view && Array.isArray(view.subscriptions) && view.subscriptions.length) {
+                add(fallbackProvider, view.subscriptions, fallbackRate, false);
+            }
+            if (view && view.llm_subscription && Array.isArray(view.llm_subscription.pools)) {
+                add('llm', view.llm_subscription.pools, 0, true);
+            }
+            return groups;
+        }
+
+        function buildOtherSubscriptionLines(view, quotaResult, atMs = now()) {
+            const groups = collectOtherSubscriptionGroups(view, quotaResult, atMs);
+            if (!groups.length) return [];
+            const lines = [];
+            for (const group of groups) {
+                const planName = resolvePoolPlanName(group.pools[0]);
+                const headerParts = [];
+                if (group.isLlm) {
+                    headerParts.push('LLM');
+                } else {
+                    const providerName = providerDisplayName(group.provider);
+                    if (providerName) headerParts.push(providerName);
+                }
+                if (planName) headerParts.push(planName);
+                if (group.pools.length === 1) {
+                    const periodLabel = subscriptionPoolLabel(group.pools[0].period);
+                    if (periodLabel) headerParts.push(periodLabel);
+                }
+                if (headerParts.length) lines.push(headerParts.join(' · '));
+
+                for (const pool of group.pools) {
+                    if (group.pools.length > 1) {
+                        lines.push(subscriptionPoolLabel(pool.period));
+                    }
+                    if (group.isLlm) {
+                        const unlimited = Billing.llmSubscriptionIsUnlimited
+                            ? Billing.llmSubscriptionIsUnlimited(pool)
+                            : (pool.unlimited === true || pool.remaining === null || Number(pool.max_credits) < 0);
+                        if (unlimited) {
+                            lines.push(t('balance_tooltip_quota_total', { time: t('balance_free_unlimited') }));
+                        } else {
+                            const total = Math.max(0, Number(pool.max_credits) || 0);
+                            const rem = Math.max(0, Number(pool.remaining) || 0);
+                            const used = Number.isFinite(Number(pool.used))
+                                ? Math.max(0, Number(pool.used))
+                                : Math.max(0, total - rem);
+                            lines.push(t('balance_tooltip_quota_total', { time: formatCredits(total) }));
+                            lines.push(t('balance_tooltip_quota_used', { time: formatCredits(used) }));
+                            lines.push(t('balance_tooltip_quota_remaining', { time: formatCredits(rem) }));
+                        }
+                    } else {
+                        const unlimited = Billing.subscriptionIsUnlimited(pool);
+                        if (unlimited) {
+                            lines.push(t('balance_tooltip_quota_total', { time: t('balance_free_unlimited') }));
+                        } else {
+                            const total = Math.max(0, Number(pool.quota_credits) || 0);
+                            const rem = Math.max(0, Number(pool.remaining_credits) || 0);
+                            const used = Math.max(0, total - rem);
+                            lines.push(t('balance_tooltip_quota_total', { time: formatQuotaDuration(total, group.rate, false, { includeSeconds: true }) }));
+                            lines.push(t('balance_tooltip_quota_used', { time: formatQuotaDuration(used, group.rate, false, { includeSeconds: true }) }));
+                            lines.push(t('balance_tooltip_quota_remaining', { time: formatQuotaDuration(rem, group.rate, false, { includeSeconds: true }) }));
+                        }
+                    }
+                    const expiry = formatExpiry(pool.expires_at);
+                    const daysLeft = subscriptionDaysLeft(pool.expires_at, atMs);
+                    if (daysLeft !== null && expiry) {
+                        lines.push(t('balance_tooltip_days_left', { days: daysLeft, date: expiry }));
+                    } else if (expiry) {
+                        lines.push(t('balance_tooltip_expires', { date: expiry }));
+                    }
+                    lines.push(resetHintForPeriod(pool.period));
+                }
+            }
+            return lines;
+        }
+
         function buildBalanceTooltip(view, quotaResult) {
             const atMs = now();
             const sttCost = estimatedSessionCost(atMs);
@@ -1046,6 +1198,13 @@
                 costLines.push(t('balance_tooltip_speak', { cost: speakStr }));
             }
             sections.push(costLines.join('\n'));
+            const otherSubLines = buildOtherSubscriptionLines(view, quotaResult, atMs);
+            if (otherSubLines.length > 0) {
+                sections.push([
+                    t('balance_tooltip_other_subscriptions'),
+                    ...otherSubLines,
+                ].join('\n'));
+            }
             return sections.join('\n──────────\n');
         }
 

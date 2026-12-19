@@ -66,6 +66,34 @@ describe('Shared audio input without VRChat', () => {
         } finally { p.close(); }
     });
 
+    it('saves without closing from the Save button while Confirm saves and closes', async () => {
+        const p = await openSettings();
+        const close = vi.spyOn(p.window, 'close').mockImplementation(() => {});
+        try {
+            p.choose('microphone');
+            p.select('listenMicSelect', mic.id);
+            expect(p.get('unsavedBar').hidden).toBe(false);
+            expect(p.get('unsavedSaveBtn').textContent).toBe('Save');
+
+            p.get('unsavedSaveBtn').click();
+            await p.flush();
+
+            expect(p.writes()).toEqual(['/audio-source']);
+            expect(close).not.toHaveBeenCalled();
+            expect(p.get('unsavedBar').hidden).toBe(true);
+
+            p.get('listenRememberToggle').click();
+            expect(p.get('unsavedBar').hidden).toBe(false);
+            p.get('unsavedConfirmBtn').click();
+            await p.flush();
+
+            expect(close).toHaveBeenCalledOnce();
+        } finally {
+            close.mockRestore();
+            p.close();
+        }
+    });
+
     it.each(['soniox', 'gemini', 'local'])('uses the selected mic on %s only after confirmation', async (provider) => {
         const p = await openSettings({ provider });
         try {

@@ -13,6 +13,9 @@ textarea {
 
 :root {
     --audio-warning-color: #c2410c;
+    --focus-ring: #60a5fa;
+    --focus-ring-soft: rgba(96, 165, 250, 0.20);
+    --focus-ring-strong: rgba(96, 165, 250, 0.45);
     --app-font-stack: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Roboto', 'Helvetica', 'Arial', sans-serif;
     --subtitle-font-stack: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Roboto', 'Helvetica', 'Arial', sans-serif;
     --subtitle-font-sc: 'Noto Sans CJK SC', 'Noto Sans CJK JP', 'Noto Sans CJK KR', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Roboto', 'Helvetica', 'Arial', sans-serif;
@@ -229,7 +232,7 @@ body.chroma-theme .subtitle-container {
 }
 
 .control-button:focus-visible {
-    outline: 2px solid #60a5fa;
+    outline: 2px solid var(--focus-ring);
     outline-offset: 2px;
 }
 
@@ -913,7 +916,7 @@ body.dark-theme .settings-section-label {
 }
 
 .panel-close-button:focus-visible {
-    outline: 2px solid #60a5fa;
+    outline: 2px solid var(--focus-ring);
     outline-offset: 2px;
 }
 
@@ -1004,7 +1007,7 @@ body.dark-theme .segmented-option.selected {
 
 .segmented-option:has(input:focus-visible),
 button.segmented-option:focus-visible {
-    outline: 2px solid #60a5fa;
+    outline: 2px solid var(--focus-ring);
     outline-offset: 2px;
 }
 
@@ -1155,7 +1158,7 @@ body.dark-theme .settings-switch[aria-checked="true"]:hover:not(:disabled) {
 }
 
 .settings-switch:focus-visible {
-    outline: 2px solid #60a5fa;
+    outline: 2px solid var(--focus-ring);
     outline-offset: 2px;
 }
 
@@ -1226,8 +1229,8 @@ body.dark-theme .form-field input::placeholder {
 
 .form-field input:focus,
 .form-field select:focus {
-    border-color: #60a5fa;
-    box-shadow: 0 0 0 3px rgba(96, 165, 250, 0.20);
+    border-color: var(--focus-ring);
+    box-shadow: 0 0 0 3px var(--focus-ring-soft);
 }
 
 .checkbox-field {
@@ -1255,7 +1258,7 @@ body.dark-theme .checkbox-field {
 
 .form-field.checkbox-field input[type="checkbox"]:focus-visible,
 .feature-pack-checkbox:focus-visible {
-    outline: 2px solid #60a5fa;
+    outline: 2px solid var(--focus-ring);
     outline-offset: 2px;
 }
 
@@ -1530,11 +1533,11 @@ body.dark-theme .form-field .range-track input[type="range"] {
 }
 
 .range-track input[type="range"]:focus-visible::-webkit-slider-thumb {
-    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35), 0 0 0 3px rgba(96, 165, 250, 0.45);
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35), 0 0 0 3px var(--focus-ring-strong);
 }
 
 .range-track input[type="range"]:focus-visible::-moz-range-thumb {
-    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35), 0 0 0 3px rgba(96, 165, 250, 0.45);
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35), 0 0 0 3px var(--focus-ring-strong);
 }
 
 .range-default-mark {
@@ -1784,7 +1787,7 @@ body.dark-theme .danger-button:active:not(:disabled) {
 .primary-button:focus-visible,
 .secondary-button:focus-visible,
 .danger-button:focus-visible {
-    outline: 2px solid #60a5fa;
+    outline: 2px solid var(--focus-ring);
     outline-offset: 2px;
 }
 
@@ -2553,8 +2556,8 @@ body.dark-theme .custom-select-button:hover:not(:disabled) {
 
 .custom-select-button:focus-visible,
 .custom-select.open .custom-select-button {
-    border-color: #60a5fa;
-    box-shadow: 0 0 0 3px rgba(96, 165, 250, 0.20);
+    border-color: var(--focus-ring);
+    box-shadow: 0 0 0 3px var(--focus-ring-soft);
 }
 
 .custom-select.disabled .custom-select-button {
@@ -2909,7 +2912,7 @@ body.dark-theme .custom-select-divider {
 }
 
 .balance-toggle:focus-visible {
-    outline: 2px solid currentColor;
+    outline: 2px solid var(--focus-ring);
     outline-offset: -3px;
 }
 
@@ -3509,7 +3512,7 @@ body.dark-theme .link-button {
 }
 
 .link-button:focus-visible {
-    outline: 2px solid #60a5fa;
+    outline: 2px solid var(--focus-ring);
     outline-offset: 2px;
     border-radius: 3px;
 }
@@ -4064,8 +4067,8 @@ body.dark-theme .obs-color-hex {
 
 .obs-color-input:focus-visible {
     outline: none;
-    border-color: #60a5fa;
-    box-shadow: 0 0 0 3px rgba(96, 165, 250, 0.20);
+    border-color: var(--focus-ring);
+    box-shadow: 0 0 0 3px var(--focus-ring-soft);
 }
 
 body.dark-theme .obs-color-input {
