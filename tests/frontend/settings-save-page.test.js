@@ -9,6 +9,68 @@ function selectOption(page, id, value) {
 }
 
 describe('full-page settings save orchestration', () => {
+    it('retries transient restart conflicts during save and restores the settings UI', async () => {
+        const page = await createPageHarness({
+            page: 'settings',
+            uiConfig: {
+                provider: 'soniox',
+                env_key_present: { soniox: true, gemini: false },
+                key_source: 'env',
+                mode: 'direct',
+                setup_required: false,
+            },
+            featurePacks: { vrchat: true },
+        });
+        const originalFetch = page.window.fetch;
+        let listenPosts = 0;
+        page.window.fetch = async (url, request = {}) => {
+            if (pathOf(url) === '/listen/enabled' && request.method === 'POST') {
+                listenPosts += 1;
+                if (listenPosts === 1) {
+                    return {
+                        ok: false,
+                        status: 503,
+                        statusText: 'Service Unavailable',
+                        json: async () => ({
+                            status: 'error',
+                            message: 'Recognition session is still shutting down; please retry.',
+                        }),
+                        text: async () => '',
+                    };
+                }
+                return {
+                    ok: true,
+                    status: 200,
+                    statusText: 'OK',
+                    json: async () => ({ status: 'ok', enabled: false }),
+                    text: async () => JSON.stringify({ status: 'ok', enabled: false }),
+                };
+            }
+            return originalFetch(url, request);
+        };
+        const close = vi.spyOn(page.window, 'close').mockImplementation(() => {});
+        try {
+            const toggle = page.document.getElementById('listenEnabledToggle');
+            toggle.checked = false;
+            toggle.dispatchEvent(new page.window.Event('change'));
+            page.document.getElementById('unsavedSaveBtn').click();
+            await new Promise((resolve) => setTimeout(resolve, 120));
+            await page.flush(12);
+
+            expect(listenPosts).toBe(2);
+            expect(close).not.toHaveBeenCalled();
+            const toast = page.document.getElementById('settingsPageToast');
+            expect(toast.hidden).toBe(false);
+            expect(toast.textContent).not.toMatch(/shutting down|ignored|retry/i);
+            expect(toast.classList.contains('error')).toBe(false);
+            expect(page.document.getElementById('unsavedSaveBtn').disabled).toBe(false);
+            expect(page.document.querySelector('.settings-shell').inert).toBe(false);
+        } finally {
+            close.mockRestore();
+            page.close();
+        }
+    });
+
     it('saves a trimmed Gemini key in direct mode', async () => {
         const page = await createPageHarness({
             page: 'settings',

@@ -323,13 +323,30 @@
         toastTimer = setTimeout(() => { el.hidden = true; }, isError ? 4500 : 2200);
     }
 
+    // A save can overlap an automatic/manual recognition restart. The server
+    // now waits for draining sessions, but if a very slow finalization still
+    // yields a transient "please retry" response, retry a few times instead
+    // of surfacing an error and leaving the user staring at the settings page.
+    const TRANSIENT_RESTART_MESSAGE = /(?:still (?:stopping|shutting down)|start request was ignored|please retry)/i;
+    const TRANSIENT_RESTART_RETRY_DELAYS_MS = [50, 100, 200];
+
     async function apiJson(url, init) {
-        const resp = await fetch(url, init);
-        const data = await resp.json().catch(() => ({}));
-        if (!resp.ok || data.status === 'error') {
-            throw new Error(data.message || `HTTP ${resp.status}`);
+        for (let attempt = 0; ; attempt += 1) {
+            const resp = await fetch(url, init);
+            const data = await resp.json().catch(() => ({}));
+            if (!resp.ok || data.status === 'error') {
+                const message = data.message || `HTTP ${resp.status}`;
+                const transient = (resp.status === 409 || resp.status === 503)
+                    && TRANSIENT_RESTART_MESSAGE.test(message);
+                const delay = TRANSIENT_RESTART_RETRY_DELAYS_MS[attempt];
+                if (transient && delay !== undefined) {
+                    await new Promise((resolve) => setTimeout(resolve, delay));
+                    continue;
+                }
+                throw new Error(message);
+            }
+            return data;
         }
-        return data;
     }
 
     async function openHostedLogin() {
@@ -1023,7 +1040,7 @@
         return false;
     }
 
-    async function saveAllChanges({ closeOnSuccess = true } = {}) {
+    async function performSaveAllChanges({ closeOnSuccess = true } = {}) {
         if (!baseline || !draft || saving) return false;
         if (!isDirty()) {
             if (closeOnSuccess) closeWindowNow();
@@ -1555,6 +1572,20 @@
             showToast(t('settings_saved'));
         }
         return true;
+    }
+
+    async function saveAllChanges(options = {}) {
+        if (saving) return false;
+        try {
+            return await performSaveAllChanges(options);
+        } catch (error) {
+            showToast((error && error.message) || String(error), true);
+            return false;
+        } finally {
+            // Unexpected failures (for example a thrown dialog or aborted
+            // request) must never leave the whole settings shell inert.
+            if (saving) setSavingUi(false);
+        }
     }
 
     // ── Unsaved close confirmation modal ─────────────────────────────

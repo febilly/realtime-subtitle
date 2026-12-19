@@ -41,6 +41,12 @@ import realtime_subtitle.core.local_store as local_store
 import realtime_subtitle.core.timed_notifications as timed_notifications
 import realtime_subtitle.core.desktop_shortcut as desktop_shortcut
 from realtime_subtitle.core.transcript_recorder import TranscriptRecorder
+from realtime_subtitle.sessions.lifecycle import (
+    resume_session_when_stopped,
+    session_thread_is_alive,
+    start_session_when_stopped,
+    stop_session,
+)
 from realtime_subtitle.hosted.feature_usage import (
     FeatureUsageReporter,
     READING_LANG_TO_FEATURE,
@@ -907,6 +913,7 @@ class WebServer:
         # delivered by the server; refresh it so the fields below reflect it.
         if config.RELAY_MODE:
             await self._refresh_hosted_llm_config()
+        speak_state = await self._speak_full_state_async()
         payload = {
             "offline_mode": bool(getattr(self, "offline_mode", False)),
             "recognition_paused": self._recognition_paused(),
@@ -997,12 +1004,12 @@ class WebServer:
             ),
             "window_on_top": bool(getattr(self, "window_on_top_state", True)),
             "feature_packs": self.get_feature_packs_state(),
-            "speak": self.speak_session.get_full_state() if getattr(self, "speak_session", None) is not None else None,
+            "speak": speak_state,
         }
 
         if getattr(self, "offline_mode", False):
             from realtime_subtitle.local_inference.model_manager import get_all_local_models_status
-            models = get_all_local_models_status()
+            models = await asyncio.to_thread(get_all_local_models_status)
             payload["offline_models"] = {
                 "asr": bool(models["asr"]["qwen3-asr"]["ready"]),
                 "translation": bool(self._selected_translation_status(models).get("ready")),
@@ -1014,7 +1021,7 @@ class WebServer:
             payload["hosted_reachable"] = status == 200
             if status != 200:
                 from realtime_subtitle.local_inference.model_manager import get_all_local_models_status
-                models = get_all_local_models_status()
+                models = await asyncio.to_thread(get_all_local_models_status)
                 payload["offline_models"] = {
                     "asr": bool(models["asr"]["qwen3-asr"]["ready"]),
                     "translation": bool(self._selected_translation_status(models).get("ready")),
@@ -1138,7 +1145,7 @@ class WebServer:
                 return web.json_response({"status": "error", "message": "Offline mode requires local recognition"}, status=409)
             if not getattr(self, "offline_mode", False):
                 from realtime_subtitle.local_inference.model_manager import get_all_local_models_status
-                models = get_all_local_models_status()
+                models = await asyncio.to_thread(get_all_local_models_status)
                 if not models["asr"]["qwen3-asr"]["ready"]:
                     return web.json_response({"status": "error", "message": "Local ASR model unavailable"}, status=400)
                 manager.ui_translation_mode = (
@@ -1214,7 +1221,7 @@ class WebServer:
                     )
                 if not ok and payload.get("startup") is True:
                     from realtime_subtitle.local_inference.model_manager import get_all_local_models_status
-                    models = get_all_local_models_status()
+                    models = await asyncio.to_thread(get_all_local_models_status)
                     return web.json_response(
                         {"status": "error", "message": error or "Hosted server unavailable", "hosted_unreachable": True,
                          "offline_models": {"asr": bool(models["asr"]["qwen3-asr"]["ready"]),
@@ -1368,11 +1375,12 @@ class WebServer:
             return False, str(error)
 
     def _is_local_session_running(self) -> bool:
+        if config.TRANSLATION_PROVIDER != "local":
+            return False
+        session = self.session
         return bool(
-            config.TRANSLATION_PROVIDER == "local"
-            and getattr(self.session, "thread", None)
-            and self.session.thread.is_alive()
-            and not getattr(self.session, "is_paused", False)
+            session_thread_is_alive(session)
+            and not getattr(session, "is_paused", False)
         )
 
     @staticmethod
@@ -1437,15 +1445,27 @@ class WebServer:
         selected_device = None
         if n_gpu_layers:
             selected_device = next((d for d in devices if int(d["index"]) == main_gpu), None)
+        # Model status walks the model directory and runtime status takes the
+        # engine registry lock; keep both off the event loop while a session
+        # is starting/stopping.
+        try:
+            models_status = await asyncio.to_thread(get_all_local_models_status)
+            runtime_status = await asyncio.to_thread(get_local_engine_runtime_status)
+        except Exception as error:
+            logger.warning("Local inference status unavailable: %s: %s", type(error).__name__, error)
+            return web.json_response(
+                {"status": "error", "message": "Local inference status unavailable"},
+                status=503,
+            )
         return web.json_response({
             "status": "ok",
-            "models": get_all_local_models_status(),
+            "models": models_status,
             "desktop_folder_picker_available": bool(
                 self._is_loopback_request(request)
                 and callable(getattr(self, "transcript_folder_dialog_callback", None))
             ),
             "runtime": {
-                "translation": get_local_engine_runtime_status(),
+                "translation": runtime_status,
                 "session_running": self._is_local_session_running(),
             },
             "devices": devices,
@@ -2881,7 +2901,15 @@ class WebServer:
             # 停滞），因此放到线程池里等待。
             if is_auto and hasattr(self.session, "mark_preserve_transcript_run_once"):
                 self.session.mark_preserve_transcript_run_once()
-            await asyncio.to_thread(self.session.stop)
+            try:
+                stopped = await stop_session(self.session)
+            except Exception as error:
+                print(f"[Server] Failed to stop recognition session: {error}")
+                return web.json_response({"status": "error", "message": str(error)}, status=500)
+            if not stopped:
+                message = "Recognition session is still shutting down; please retry."
+                print(f"[Server] Failed to restart: {message}")
+                return web.json_response({"status": "error", "message": message}, status=503)
 
             # 关闭当前日志文件（同步文件 IO，同样移出事件循环）
             await asyncio.to_thread(self.logger.close_log_file)
@@ -2926,17 +2954,21 @@ class WebServer:
                 audio_format = "pcm_s16le"
 
                 loop = asyncio.get_event_loop()
-                started = self.session.start(
+                # start() may run local model readiness checks or race with the
+                # previous run thread finishing its drain; keep both off the
+                # event loop and retry while that thread exits.
+                started = await start_session_when_stopped(
+                    self.session,
                     api_key,
                     audio_format,
                     translation_mode,
                     loop,
                     translation_target_lang=self.session.get_translation_target_lang(),
                 )
-                if started is False:
-                    message = "Recognition session is still stopping; start request was ignored"
+                if not started:
+                    message = "Recognition session could not start; please retry."
                     print(f"[Server] Failed to restart: {message}")
-                    return web.json_response({"status": "error", "message": message}, status=409)
+                    return web.json_response({"status": "error", "message": message}, status=503)
 
                 # Translation may have been toggled on/off; keep IPC in sync.
                 if self.provider_manager is not None:
@@ -3135,12 +3167,17 @@ class WebServer:
                 resume_translation = self.provider_manager.translation_mode
             else:
                 resume_translation = getattr(self.session, "translation", None) or TRANSLATION_MODE
-            resumed = self.session.resume(
-                api_key=api_key,
-                audio_format="pcm_s16le",
-                translation=resume_translation,
-                loop=loop
-            )
+            try:
+                resumed = await resume_session_when_stopped(
+                    self.session,
+                    api_key=api_key,
+                    audio_format="pcm_s16le",
+                    translation=resume_translation,
+                    loop=loop,
+                )
+            except Exception as error:
+                print(f"[Server] Resume failed: {error}")
+                return web.json_response({"status": "error", "message": str(error)}, status=500)
             if resumed and self.provider_manager is not None:
                 await self.provider_manager._sync_ipc(True)
 
@@ -3180,7 +3217,8 @@ class WebServer:
                     await self.provider_manager._sync_ipc(False)
             elif not self._global_paused and self.session.is_paused:
                 try:
-                    resumed = self.session.resume(
+                    resumed = await resume_session_when_stopped(
+                        self.session,
                         api_key=self.get_api_key(),
                         audio_format="pcm_s16le",
                         translation=(self.provider_manager.translation_mode if self.provider_manager is not None
@@ -3219,7 +3257,11 @@ class WebServer:
                     and settings.get("desktop_mode") == "window" and settings.get("window")):
                 # Report a missing saved target even before recognition starts.
                 import realtime_subtitle.audio.window_audio as window_audio
-                target = await asyncio.to_thread(window_audio.resolve_window, settings["window"], restore=True)
+                try:
+                    target = await asyncio.to_thread(window_audio.resolve_window, settings["window"], restore=True)
+                except Exception as error:
+                    logger.warning("Failed to resolve saved audio window: %s: %s", type(error).__name__, error)
+                    target = None
                 if not target:
                     payload["capture_error"] = "Selected audio window is unavailable"
         return web.json_response(payload)
@@ -3228,8 +3270,12 @@ class WebServer:
         if not self._is_loopback_request(request):
             return web.json_response({"status": "error", "message": "localhost only"}, status=403)
         import realtime_subtitle.audio.window_audio as window_audio
-        return web.json_response({"available": window_audio.supported(),
-                                  "windows": await asyncio.to_thread(window_audio.list_windows)})
+        try:
+            windows = await asyncio.to_thread(window_audio.list_windows)
+        except Exception as error:
+            logger.warning("Failed to enumerate audio windows: %s: %s", type(error).__name__, error)
+            windows = []
+        return web.json_response({"available": window_audio.supported(), "windows": windows})
 
     async def set_audio_source_handler(self, request):
         """切换音频源"""
@@ -3526,7 +3572,8 @@ class WebServer:
     async def speak_config_get_handler(self, request):
         if getattr(self, "speak_session", None) is None:
             return web.json_response({"status": "error", "message": "Speak session unavailable"}, status=503)
-        return web.json_response({"status": "ok", **self.speak_session.get_full_state()})
+        state = await self._speak_full_state_async()
+        return web.json_response({"status": "ok", **state})
 
     @staticmethod
     def _vrchat_disabled_response():
@@ -3618,7 +3665,8 @@ class WebServer:
     async def speak_status_handler(self, request):
         if getattr(self, "speak_session", None) is None:
             return web.json_response({"status": "error", "message": "Speak session unavailable"}, status=503)
-        return web.json_response({"status": "ok", **self.speak_session.get_full_state()})
+        state = await self._speak_full_state_async()
+        return web.json_response({"status": "ok", **state})
 
     async def desktop_shortcut_get_handler(self, request):
         if not self._is_loopback_request(request):
@@ -3870,7 +3918,8 @@ class WebServer:
             ):
                 async with self._session_lifecycle_lock():
                     try:
-                        resumed = self.session.resume(
+                        resumed = await resume_session_when_stopped(
+                            self.session,
                             api_key=self.get_api_key(),
                             audio_format="pcm_s16le",
                             translation=(
@@ -5269,9 +5318,19 @@ class WebServer:
 
         return web.json_response({"status": "error", "message": "Unknown service"}, status=400)
 
-    def _build_fast_settings_initial_data(self, request) -> dict:
-        """Build an instantaneous in-memory snapshot for settings.html so the
-        first paint already renders the final tabs and controls with zero flicker."""
+    async def _speak_full_state_async(self):
+        speak = getattr(self, "speak_session", None)
+        if speak is None:
+            return None
+        # get_full_state() computes local-model readiness by walking the model
+        # directory; keep that off the event loop so the app stays responsive.
+        return await asyncio.to_thread(speak.get_full_state)
+
+    async def _build_fast_settings_initial_data(self, request) -> dict:
+        """Build an in-memory snapshot for settings.html so the first paint
+        already renders the final tabs and controls. Blocking readiness probes
+        run in a worker thread."""
+        speak_state = await self._speak_full_state_async()
         provider = config.TRANSLATION_PROVIDER
         manager = self.provider_manager
         ui_cfg = {
@@ -5345,7 +5404,7 @@ class WebServer:
         return {
             "uiConfig": ui_cfg,
             "audioSource": audio_source,
-            "speak": self.speak_session.get_full_state() if getattr(self, "speak_session", None) is not None else None,
+            "speak": speak_state,
             "packs": self.get_feature_packs_state(),
             "oscEnabled": bool(
                 self.session.get_osc_translation_enabled()
@@ -5382,12 +5441,23 @@ class WebServer:
             "lock_manual_controls": bool(LOCK_MANUAL_CONTROLS),
             "is_remote_client": False,
         }
-        initial_settings = self._build_fast_settings_initial_data(request)
+        try:
+            initial_settings = await self._build_fast_settings_initial_data(request)
+            initial_settings_json = json.dumps(initial_settings, ensure_ascii=False)
+        except Exception as error:
+            # Never fail the Settings page itself with HTTP 500 while a session
+            # lifecycle or config update is in flight: serve the shell and let
+            # the page hydrate from the regular JSON endpoints instead.
+            logger.warning(
+                "Settings initial data unavailable (%s: %s); serving shell without it",
+                type(error).__name__, error,
+            )
+            initial_settings_json = "null"
         boot_script = (
             "<script>window.__INITIAL_UI_CONFIG__="
             + json.dumps(initial_config, ensure_ascii=False)
             + ";window.__INITIAL_SETTINGS_DATA__="
-            + json.dumps(initial_settings, ensure_ascii=False)
+            + initial_settings_json
             + ";</script>"
         )
         if "</head>" in html:

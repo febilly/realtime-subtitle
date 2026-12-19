@@ -1,6 +1,8 @@
 import asyncio
 import sys
 import importlib.util
+import threading
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -267,6 +269,69 @@ async def test_restoring_soniox_can_stay_paused(monkeypatch):
     assert manager.web_server.session.started is False
     assert manager.web_server.session.is_paused is True
     manager._sync_ipc.assert_awaited_once_with(False)
+
+
+@pytest.mark.asyncio
+async def test_provider_hot_switch_waits_for_old_drain_and_keeps_loop_responsive(monkeypatch):
+    monkeypatch_module(monkeypatch, "realtime_subtitle.core.config", _get_real_config())
+    manager = ProviderManager(MagicMock(), MagicMock(), MagicMock(), AsyncMock())
+    manager.loop = asyncio.get_running_loop()
+    manager._sync_ipc = AsyncMock()
+
+    class DrainingOldSession(FakeSession):
+        def stop(self):
+            super().stop()
+            self.thread = None
+
+            def drain():
+                time.sleep(0.2)
+                self.thread = None
+
+            thread = threading.Thread(target=drain, daemon=True)
+            self.thread = thread
+            thread.start()
+
+    old_session = DrainingOldSession(MagicMock(), AsyncMock())
+    manager.web_server = SimpleNamespace(session=old_session)
+    old_drained_before_new_session = {}
+
+    class SlowStartNewSession(FakeSession):
+        def __init__(self, logger, broadcast_callback):
+            super().__init__(logger, broadcast_callback)
+            thread = old_session.thread
+            old_drained_before_new_session["value"] = not (
+                thread is not None and thread.is_alive()
+            )
+
+        def start(self, api_key, audio_format, translation_mode, loop, translation_target_lang=None):
+            time.sleep(0.15)
+            return super().start(
+                api_key, audio_format, translation_mode, loop,
+                translation_target_lang=translation_target_lang,
+            )
+
+    monkeypatch.setattr(manager, "_provider_modules", lambda _: (
+        SimpleNamespace(), SlowStartNewSession, lambda: "env-key",
+    ))
+
+    ticks = 0
+
+    async def heartbeat():
+        nonlocal ticks
+        while True:
+            await asyncio.sleep(0.01)
+            ticks += 1
+
+    heartbeat_task = asyncio.create_task(heartbeat())
+    try:
+        result = await manager.apply_provider("soniox", api_key="runtime-key")
+    finally:
+        heartbeat_task.cancel()
+
+    assert result["started"] is True
+    assert old_session.stopped is True
+    assert old_drained_before_new_session["value"] is True
+    assert ticks >= 5
 
 
 @pytest.mark.asyncio

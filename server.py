@@ -532,7 +532,8 @@ class ProviderManager:
         self._capture_audio_preferences(old_session)
         if old_session is not None:
             try:
-                await asyncio.to_thread(old_session.stop)
+                from realtime_subtitle.sessions.lifecycle import stop_session
+                await stop_session(old_session)
             except Exception as e:
                 print(f"⚠️  Error stopping previous session: {e}")
         try:
@@ -608,13 +609,16 @@ class ProviderManager:
         started = False
         if key and not start_paused:
             try:
-                new_session.start(
+                started_ok = await asyncio.to_thread(
+                    new_session.start,
                     key,
                     "pcm_s16le",
                     self.translation_mode,
                     self.loop,
                     translation_target_lang=self.target_lang,
                 )
+                if started_ok is False:
+                    raise RuntimeError("Recognition session failed to start")
                 started = True
                 self.setup_required = False
             except Exception as e:

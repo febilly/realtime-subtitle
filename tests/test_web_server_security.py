@@ -442,7 +442,7 @@ class TestWebServerSecurity:
             ws.provider_manager.apply_provider.assert_not_called()
 
     @async_test
-    async def test_restart_reports_conflict_when_session_start_is_ignored(self):
+    async def test_restart_reports_error_without_ignoring_when_session_start_fails(self):
         with patch_modules({
             "aiohttp": MagicMock(),
             "aiohttp.web": MagicMock(),
@@ -472,11 +472,9 @@ class TestWebServerSecurity:
 
             response_data, status = await ws.restart_handler(request)
 
-            assert status == 409
-            assert response_data == {
-                "status": "error",
-                "message": "Recognition session is still stopping; start request was ignored",
-            }
+            assert status == 503
+            assert response_data["message"] == "Recognition session could not start; please retry."
+            assert "ignored" not in response_data["message"]
             session.stop.assert_called_once_with()
             session.start.assert_called_once()
             ws.provider_manager._sync_ipc.assert_not_awaited()

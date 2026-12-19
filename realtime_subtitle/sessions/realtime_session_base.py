@@ -292,7 +292,8 @@ class RealtimeSessionBase:
         translation_target_lang: Optional[str] = None,
     ):
         """启动新的识别会话"""
-        if self.thread and self.thread.is_alive():
+        thread = self.thread
+        if thread is not None and thread.is_alive():
             print(f"⚠️  {self.PROVIDER_NAME} session already running, start request ignored")
             return False
 

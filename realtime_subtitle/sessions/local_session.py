@@ -653,7 +653,8 @@ class LocalInferenceSession(SonioxSession):
         loop: asyncio.AbstractEventLoop,
         translation_target_lang: Optional[str] = None,
     ) -> bool:
-        if self.thread and self.thread.is_alive():
+        thread = self.thread
+        if thread is not None and thread.is_alive():
             return False
         self._inference_backend = getattr(config, "LOCAL_INFERENCE_BACKEND", "local")
         self._server_url = getattr(config, "LOCAL_INFERENCE_SERVER_URL", "")
