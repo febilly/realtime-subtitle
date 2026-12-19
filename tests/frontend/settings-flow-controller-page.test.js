@@ -222,7 +222,8 @@ describe('Listen and Speak preferences', () => {
             expect(doc.getElementById('speakVadSilenceRange').disabled).toBe(false);
             doc.getElementById('speakAsrSelfHostedBtn').click();
             expect(doc.querySelector('#speakMoreDetails .slider-grid').hidden).toBe(true);
-            expect(doc.getElementById('speakHotwordsInput').closest('[hidden]')).toBeNull();
+            expect(doc.getElementById('speakHotwordsEnabledToggle').closest('[hidden]')).not.toBeNull();
+            expect(doc.getElementById('speakHotwordsInput').closest('[hidden]')).not.toBeNull();
         } finally {
             page.close();
         }

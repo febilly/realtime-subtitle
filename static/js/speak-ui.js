@@ -30,6 +30,7 @@
         vad_silence_duration: 0.8,
         tail_protection_ms: 200,
         formality: 'medium',
+        hotwords_enabled: true,
         hotwords: '',
         use_international_endpoint: false,
         effective_translation_backend: 'cloud',

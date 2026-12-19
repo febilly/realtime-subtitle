@@ -18,6 +18,7 @@ import numpy as np
 from realtime_subtitle.audio.audio_capture import AudioStreamer
 from realtime_subtitle.outputs.osc_manager import osc_manager
 from .config import SpeakConfig, get_speak_env_status, parse_hotwords_entries
+from .hot_words import load_hotword_entries
 from .qwen_asr_client import QwenAudio3WsClient, QwenEndpointInfo
 from .translator import (
     DeepSeekStreamingTranslator,
@@ -336,6 +337,14 @@ class SpeakSession:
             and (bool(core_config.RELAY_MODE) or self.config.vad_enabled)
         )
 
+    def _qwen_hotword_entries(self) -> List[Dict[str, Any]]:
+        """Bundled + manual hotwords, enabled only for the Qwen ASR + LLM path."""
+        if self.config.asr_provider != "qwen" or not self.config.hotwords_enabled:
+            return []
+        # Manual entries first so an explicit `term:weight` can override the
+        # bundled default weight for the same term.
+        return parse_hotwords_entries(self.config.hotwords) + load_hotword_entries()
+
     async def apply_config(self, patch: Dict[str, Any]) -> Dict[str, Any]:
         async with self._lifecycle_lock:
             was_enabled = self.config.enabled
@@ -360,9 +369,7 @@ class SpeakSession:
                 )
 
             if isinstance(self._asr_client, QwenAudio3WsClient):
-                self._asr_client.set_hotwords(parse_hotwords_entries(self.config.hotwords))
-            elif self._asr_client is not None and hasattr(self._asr_client, "set_corpus_text"):
-                self._asr_client.set_corpus_text(self.config.hotwords or None)
+                self._asr_client.set_hotwords(self._qwen_hotword_entries())
 
             if self.config.enabled and not was_enabled:
                 await self._start_locked()
@@ -476,8 +483,12 @@ class SpeakSession:
             self._gemini_transport = HostedLlmTransport() if config.RELAY_MODE else None
             if self._gemini_transport:
                 self._gemini_transport.on_llm_cost = self._on_speak_llm_cost
-            self._translator = DeepSeekStreamingTranslator(hosted_transport=self._gemini_transport)
-            self._secondary_translator = DeepSeekStreamingTranslator(hosted_transport=self._gemini_transport)
+            self._translator = DeepSeekStreamingTranslator(
+                hosted_transport=self._gemini_transport, terminology_enabled=False,
+            )
+            self._secondary_translator = DeepSeekStreamingTranslator(
+                hosted_transport=self._gemini_transport, terminology_enabled=False,
+            )
         elif wanted == "local":
             self._translator = LocalSpeakTranslator()
             self._secondary_translator = LocalSpeakTranslator()
@@ -488,8 +499,12 @@ class SpeakSession:
             self._qwen_transport = HostedLlmTransport() if config.RELAY_MODE else None
             if self._qwen_transport:
                 self._qwen_transport.on_llm_cost = self._on_speak_llm_cost
-            self._translator = DeepSeekStreamingTranslator(hosted_transport=self._qwen_transport)
-            self._secondary_translator = DeepSeekStreamingTranslator(hosted_transport=self._qwen_transport)
+            self._translator = DeepSeekStreamingTranslator(
+                hosted_transport=self._qwen_transport, terminology_enabled=True,
+            )
+            self._secondary_translator = DeepSeekStreamingTranslator(
+                hosted_transport=self._qwen_transport, terminology_enabled=True,
+            )
         self._translator_backend = wanted
 
     async def _close_translators_locked(self) -> None:
@@ -559,7 +574,7 @@ class SpeakSession:
                     self._on_local_asr_result,
                     self._on_local_asr_error,
                     source_language=self.config.source_language or "auto",
-                    corpus_text=self.config.hotwords or None,
+                    corpus_text=None,
                     enable_boundary_scout=False,
                 )
                 await asyncio.to_thread(asr.start)
@@ -588,7 +603,7 @@ class SpeakSession:
                     init_config={
                         "segmentation_mode": "sentence",
                         "source_language": self.config.source_language or "auto",
-                        "corpus_text": self.config.hotwords or "",
+                        "corpus_text": "",
                         "translation": translation if self._remote_bundled else "none",
                         "translation_enabled": self._remote_bundled,
                         "machine_translation": self._remote_bundled,
@@ -617,7 +632,7 @@ class SpeakSession:
                     transport=self._qwen_transport,
                     source_language=self.config.source_language or "auto",
                     max_sentence_silence_ms=int(round(self.config.vad_silence_duration * 1000)),
-                    hot_words=parse_hotwords_entries(self.config.hotwords),
+                    hot_words=self._qwen_hotword_entries(),
                     context_provider=self._get_asr_context_snapshot,
                     use_international=self.config.use_international_endpoint,
                     use_opus=True,

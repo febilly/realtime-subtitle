@@ -105,6 +105,8 @@ class RealtimeSessionBase:
     CHUNK_SIZE = 1600
     # Whether the live OSC preview is kept per speaker.
     OSC_PREVIEW_BY_SPEAKER = False
+    # Only the Qwen ASR + LLM path uses Yakutan's translation terminology.
+    TERMINOLOGY_ENABLED = False
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -1258,6 +1260,7 @@ class RealtimeSessionBase:
             context_items,
             target_lang=target_lang if (isinstance(target_lang, str) and target_lang.strip())
             else self.get_translation_target_lang(),
+            terminology_enabled=bool(self.TERMINOLOGY_ENABLED),
         )
 
     async def _perform_translate(self, source: str, context_items: list, target_lang: str | None = None) -> dict:
@@ -1269,6 +1272,7 @@ class RealtimeSessionBase:
             context_items,
             target_lang=target_lang if (isinstance(target_lang, str) and target_lang.strip())
             else self.get_translation_target_lang(),
+            terminology_enabled=bool(self.TERMINOLOGY_ENABLED),
         )
 
     @staticmethod

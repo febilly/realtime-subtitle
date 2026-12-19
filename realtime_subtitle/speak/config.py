@@ -311,6 +311,7 @@ class SpeakConfig:
     vad_silence_duration: float = 0.8
     tail_protection_ms: int = 200
     formality: str = "medium"
+    hotwords_enabled: bool = True
     hotwords: str = ""
     use_international_endpoint: bool = False
 
@@ -384,6 +385,7 @@ class SpeakConfig:
             "show_self_in_overlay",
             "follow_vrchat_mute",
             "vad_enabled",
+            "hotwords_enabled",
             "use_international_endpoint",
         ):
             if bool_field in patch and isinstance(patch[bool_field], bool):

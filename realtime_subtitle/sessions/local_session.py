@@ -37,6 +37,9 @@ class LocalInferenceSession(SonioxSession):
     with one revision chain per row and one shared local model.
     """
 
+    # Qwen3-ASR + LLM is the only Listen path that applies terminology hints.
+    TERMINOLOGY_ENABLED = True
+
     def __init__(self, logger_obj, broadcast_callback):
         super().__init__(logger_obj, broadcast_callback)
         self.target_lang_1 = config.canonicalize_target_lang(config.TARGET_LANG_1, "local") or "en"

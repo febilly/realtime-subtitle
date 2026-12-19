@@ -17,6 +17,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import aiohttp
 
 from .config import normalize_speak_lang, resolve_speak_cloud_llm_config
+from realtime_subtitle.llm.terminology import get_terminology_manager
 
 logger = logging.getLogger(__name__)
 
@@ -173,6 +174,7 @@ class DeepSeekStreamingTranslator(SpeakTranslator):
         extra_json: Optional[Dict[str, Any]] = None,
         timeout_seconds: float = 20.0,
         hosted_transport=None,
+        terminology_enabled: bool = False,
     ) -> None:
         cfg = resolve_speak_cloud_llm_config()
         self.api_key = (api_key if api_key is not None else cfg["api_key"]).strip()
@@ -182,6 +184,7 @@ class DeepSeekStreamingTranslator(SpeakTranslator):
         self.extra_json = extra_json if extra_json is not None else cfg.get("extra_json")
         self.timeout_seconds = float(timeout_seconds)
         self._hosted_transport = hosted_transport
+        self._terminology_enabled = bool(terminology_enabled)
         self._session: Optional[aiohttp.ClientSession] = None
 
     def _endpoint_url(self) -> str:
@@ -322,6 +325,9 @@ class DeepSeekStreamingTranslator(SpeakTranslator):
             return SpeakTranslationResult(text="", is_partial=is_partial, backend=self.backend_name)
 
         system_prompt = self._build_system_prompt(target_language, formality)
+        hints = ""
+        if self._terminology_enabled:
+            hints = get_terminology_manager().get_terminology_hints(source, target_language) or ""
         parts: List[str] = []
         if context_pairs:
             history_lines = ["Previous completed translations:"]
@@ -330,6 +336,9 @@ class DeepSeekStreamingTranslator(SpeakTranslator):
                     history_lines.append(f"- Source: {src}\n  Translation: {tgt}")
             if len(history_lines) > 1:
                 parts.append("\n".join(history_lines))
+
+        if hints:
+            parts.append(hints)
 
         if previous_translation and previous_source:
             prefix = draft_source_tokens(previous_source)
@@ -362,6 +371,8 @@ class DeepSeekStreamingTranslator(SpeakTranslator):
                 source, translated, previous_translation, previous_source, source_language, target_language
             ):
                 rescue_parts = [p for p in parts[:1] if p.startswith("Previous completed")]
+                if hints:
+                    rescue_parts.append(hints)
                 rescue_parts.append(f"Translate this: {source}")
                 fresh = await self._call_chat([
                     {"role": "system", "content": system_prompt},

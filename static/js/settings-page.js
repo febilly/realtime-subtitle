@@ -111,6 +111,27 @@
         if (speakBadge) {
             speakBadge.textContent = tierLabelForSpeak(draft.speak.asr_provider);
         }
+        renderTierBillingTags();
+    }
+
+    function isHostedMode() {
+        return !!state.uiConfig?.relay_available && draft?.account?.mode === 'relay';
+    }
+
+    function renderTierBillingTags() {
+        if (!draft) return;
+        // BYOK (including builds with no relay server URL) has no hosted
+        // pay-as-you-go/subscription plans, so hide those tags and keep only
+        // the Local "Free" tag. Hosted mode keeps all tags unchanged.
+        const hosted = isHostedMode();
+        for (const id of ['listenTierTagPremium', 'listenTierTagStandard', 'speakTierTagPremium', 'speakTierTagStandard']) {
+            const el = $(id);
+            if (el) el.hidden = !hosted;
+        }
+        for (const id of ['listenTierTagLocal', 'speakTierTagLocal']) {
+            const el = $(id);
+            if (el) el.hidden = false;
+        }
     }
 
     const isSelfHosted = (value) => value === 'local' || value === 'remote';
@@ -756,6 +777,7 @@
                 tail_protection_ms: Number(sp.tail_protection_ms ?? 200),
                 formality: sp.formality || 'medium',
                 use_international_endpoint: !!sp.use_international_endpoint,
+                hotwords_enabled: sp.hotwords_enabled !== false,
                 hotwords: sp.hotwords || '',
             },
             shared: {
@@ -1516,6 +1538,7 @@
             speakFormalityLowBtn: 'speak_formality_low',
             speakFormalityMediumBtn: 'speak_formality_medium',
             speakFormalityHighBtn: 'speak_formality_high',
+            speakHotwordsEnabledLabel: 'settings_speak_hotwords_enabled',
             speakHotwordsLabel: 'settings_speak_hotwords',
             speakHotwordsHint: 'settings_speak_hotwords_hint',
 
@@ -2222,6 +2245,7 @@
         $('sharedSensitiveNoticeToggle').checked = !!draft.shared.sensitive_notice_disabled;
 
         $('speakVadEnabledToggle').checked = !!c.vad_enabled;
+        $('speakHotwordsEnabledToggle').checked = c.hotwords_enabled !== false;
         syncVadControls();
         $('speakVadThresholdRange').value = String(c.vad_threshold ?? 0.5);
         $('speakVadThresholdOut').textContent = Number(c.vad_threshold ?? 0.5).toFixed(2);
@@ -2967,6 +2991,11 @@
         bindSeg('speakFormalitySeg', (val) => {
             if (!draft) return;
             draft.speak.formality = val;
+            syncDirtyState();
+        });
+        $('speakHotwordsEnabledToggle').addEventListener('change', (e) => {
+            if (!draft) return;
+            draft.speak.hotwords_enabled = !!e.target.checked;
             syncDirtyState();
         });
         $('speakHotwordsInput').addEventListener('input', (e) => {
