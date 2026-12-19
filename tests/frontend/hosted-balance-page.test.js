@@ -272,6 +272,43 @@ describe('full-page hosted balance wiring', () => {
         }
     });
 
+    it('explains double consumption when Listen and Speak share the same quota', async () => {
+        const page = await createPageHarness({
+            uiConfig: {
+                provider: 'gemini',
+                relay_available: true,
+                server_url: 'https://relay.example',
+                mode: 'relay',
+                logged_in: true,
+                feature_packs: { vrchat: true },
+                speak: { config: { enabled: true, asr_provider: 'gemini' } },
+            },
+            featurePacks: { vrchat: true },
+            localStorage: {
+                'featurePacks.v1': JSON.stringify({ version: 1, confirmed: true, enabled: { vrchat: true } }),
+                'subtitleServer.v1': JSON.stringify({
+                    mode: 'relay', modeChosen: true, token: 'tok_shared_quota',
+                }),
+            },
+            balancePayload: {
+                provider: 'gemini',
+                prepaid_balance: 7216,
+                price_per_second: 0.25,
+                subscriptions: [],
+                free: { pools: [{ period: 'daily', unlimited: false, max_credits: 400, remaining: 287 }] },
+            },
+        });
+        try {
+            const title = page.document.getElementById('balanceBar').title;
+            expect(title).toContain('Tier: Free tier (Gemini)');
+            expect(title).toContain(
+                'Two recognition streams are active at the same time; consumption is twice the single-stream rate.',
+            );
+        } finally {
+            page.close();
+        }
+    });
+
     it('lists unused provider and LLM subscriptions at the bottom of the balance tooltip', async () => {
         const providerSummaries = {
             soniox: {

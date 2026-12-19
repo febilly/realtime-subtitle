@@ -992,6 +992,10 @@
                 lines.push(t('balance_tooltip_tier', { tier: tierLabel }));
             }
 
+            if (entry.role === 'shared') {
+                lines.push(t('balance_tooltip_shared_streams'));
+            }
+
             if (quota.unlimited) {
                 lines.push(t('balance_tooltip_quota_total', { time: t('balance_free_unlimited') }));
             } else {
