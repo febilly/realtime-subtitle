@@ -48,6 +48,7 @@
     let obsPreviewLoadedUrl = '';
     let obsPreviewObserver = null;
     let announcementsLoadedOnce = false;
+    let fontDownloadFlow = null;
 
     const LOCAL_TRANS_MODE_KEY = (typeof TierPolicy !== 'undefined' && TierPolicy.LOCAL_TRANSLATION_MODE_KEY)
         ? TierPolicy.LOCAL_TRANSLATION_MODE_KEY
@@ -339,6 +340,176 @@
         } catch (error) {
             showToast(error.message, true);
         }
+    }
+
+    function updateFontDownloadModal(mode, { error = '', progress = null } = {}) {
+        const modal = $('fontDownloadModal');
+        const title = $('fontDownloadTitle');
+        const desc = $('fontDownloadDesc');
+        const progressBox = $('fontDownloadProgress');
+        const fill = $('fontDownloadProgressFill');
+        const progressText = $('fontDownloadProgressText');
+        const cancelBtn = $('fontDownloadCancelBtn');
+        const confirmBtn = $('fontDownloadConfirmBtn');
+        if (fontDownloadFlow) fontDownloadFlow.phase = mode;
+        if (title) title.textContent = t('font_download_title');
+        if (mode === 'prompt') {
+            if (desc) {
+                desc.hidden = false;
+                desc.textContent = t('font_download_prompt');
+            }
+            if (progressBox) progressBox.hidden = true;
+            if (cancelBtn) {
+                cancelBtn.textContent = t('cancel');
+                cancelBtn.disabled = false;
+            }
+            if (confirmBtn) {
+                confirmBtn.hidden = false;
+                confirmBtn.disabled = false;
+                confirmBtn.textContent = t('local_dialog_download');
+            }
+        } else if (mode === 'downloading') {
+            if (desc) desc.hidden = true;
+            if (progressBox) progressBox.hidden = false;
+            if (fill) fill.style.width = '0%';
+            if (progressText) progressText.textContent = t('local_download_preparing');
+            if (cancelBtn) {
+                cancelBtn.textContent = t('local_dialog_cancel_download');
+                cancelBtn.disabled = false;
+            }
+            if (confirmBtn) {
+                confirmBtn.hidden = false;
+                confirmBtn.disabled = true;
+                confirmBtn.textContent = t('local_model_downloading');
+            }
+            if (progress) renderFontDownloadProgress(progress);
+        } else if (mode === 'error') {
+            if (desc) {
+                desc.hidden = false;
+                desc.textContent = t('local_dialog_failed', { error });
+            }
+            if (progressBox) progressBox.hidden = true;
+            if (cancelBtn) {
+                cancelBtn.textContent = t('cancel');
+                cancelBtn.disabled = false;
+            }
+            if (confirmBtn) {
+                confirmBtn.hidden = false;
+                confirmBtn.disabled = false;
+                confirmBtn.textContent = t('local_dialog_retry');
+            }
+        }
+        if (modal) modal.hidden = false;
+    }
+
+    function renderFontDownloadProgress(download) {
+        const fill = $('fontDownloadProgressFill');
+        const text = $('fontDownloadProgressText');
+        const stage = String(download.stage || '');
+        const done = Number(download.done) || 0;
+        const total = Number(download.total) || 0;
+        const pct = total > 0 ? Math.min(100, Math.round((done * 100) / total)) : 0;
+        if (fill) fill.style.width = `${pct}%`;
+        if (!text) return;
+        if (stage === 'source-probe') {
+            text.textContent = t('local_download_stage_source_probe');
+        } else if (download.retrying) {
+            text.textContent = t('local_download_retrying');
+        } else if (total > 0) {
+            const doneMb = (done / 1048576).toFixed(1);
+            const totalMb = (total / 1048576).toFixed(1);
+            text.textContent = `${doneMb} / ${totalMb} MB (${pct}%)`;
+        } else {
+            text.textContent = t('local_model_downloading');
+        }
+    }
+
+    function finishFontDownloadPrompt(result) {
+        const flow = fontDownloadFlow;
+        if (!flow) return;
+        fontDownloadFlow = null;
+        const modal = $('fontDownloadModal');
+        if (modal) modal.hidden = true;
+        flow.resolve(!!result);
+    }
+
+    function waitMs(ms) {
+        return new Promise((resolve) => setTimeout(resolve, ms));
+    }
+
+    async function runFontDownloadFlow(flow) {
+        let first = {};
+        try {
+            const startData = await apiJson('/subtitle-font/download', { method: 'POST' });
+            first = startData.download || {};
+        } catch (error) {
+            const status = await apiJson('/subtitle-font/download/progress', { cache: 'no-store' }).catch(() => null);
+            const progress = (status && status.download) || {};
+            if (!progress.active && progress.stage !== 'done' && !progress.available) throw error;
+            first = progress;
+        }
+        if (flow.cancelled || fontDownloadFlow !== flow) return;
+        if (first.available || (!first.active && first.stage === 'done')) {
+            finishFontDownloadPrompt(true);
+            return;
+        }
+        updateFontDownloadModal('downloading', { progress: first });
+        while (fontDownloadFlow === flow && !flow.cancelled) {
+            const data = await apiJson('/subtitle-font/download/progress', { cache: 'no-store' });
+            if (flow.cancelled || fontDownloadFlow !== flow) return;
+            const download = data.download || {};
+            if (download.available || (!download.active && download.stage === 'done')) {
+                finishFontDownloadPrompt(true);
+                return;
+            }
+            if (!download.active) {
+                if (download.stage === 'cancelled') {
+                    finishFontDownloadPrompt(false);
+                    return;
+                }
+                updateFontDownloadModal('error', { error: download.error || 'download failed' });
+                return;
+            }
+            renderFontDownloadProgress(download);
+            await waitMs(400);
+        }
+    }
+
+    function startFontDownloadFromPrompt() {
+        const flow = fontDownloadFlow;
+        if (!flow || flow.phase === 'downloading') return;
+        flow.cancelled = false;
+        updateFontDownloadModal('downloading');
+        void runFontDownloadFlow(flow).catch((error) => {
+            if (flow.cancelled || fontDownloadFlow !== flow) return;
+            updateFontDownloadModal('error', { error: error.message || String(error) });
+        });
+    }
+
+    async function confirmAndDownloadFont() {
+        try {
+            const status = await apiJson('/subtitle-font/download/progress', { cache: 'no-store' });
+            if (status.download && status.download.available) return true;
+        } catch (_) {}
+        if (fontDownloadFlow) return false;
+        if (!$('fontDownloadModal')) {
+            if (!window.confirm(t('font_download_prompt'))) return false;
+            try {
+                await apiJson('/subtitle-font/download', { method: 'POST' });
+            } catch (error) {
+                showToast(t('local_dialog_failed', { error: error.message }), true);
+                return false;
+            }
+            return new Promise((resolve) => {
+                const flow = { resolve, cancelled: false, phase: 'downloading' };
+                fontDownloadFlow = flow;
+                void runFontDownloadFlow(flow).catch(() => finishFontDownloadPrompt(false));
+            });
+        }
+        return new Promise((resolve) => {
+            fontDownloadFlow = { resolve, cancelled: false, phase: 'prompt' };
+            updateFontDownloadModal('prompt');
+        });
     }
 
     function applyThemeVisual(theme) {
@@ -2281,12 +2452,7 @@
         applyThemeVisual(out.theme);
         $('outputAlwaysOnTopToggle').checked = !!out.always_on_top;
         $('outputCjkFontToggle').checked = !!out.cjk_font;
-        setTileDisabledState(
-            $('outputCjkFontTile'),
-            $('outputCjkFontToggle'),
-            !cfg.custom_font_available,
-            t('disabled_reason_cjk_font_missing'),
-        );
+        setTileDisabledState($('outputCjkFontTile'), $('outputCjkFontToggle'), false, '');
 
         $('outputListenOverlayToggle').checked = !!out.listen_overlay;
         setTileDisabledState(
@@ -3030,9 +3196,50 @@
         });
         $('outputCjkFontToggle').addEventListener('change', (e) => {
             if (!draft) return;
-            draft.output.cjk_font = e.target.checked;
+            const checked = !!e.target.checked;
+            if (!checked) {
+                draft.output.cjk_font = false;
+                syncDirtyState();
+                return;
+            }
+            if (state.uiConfig && state.uiConfig.custom_font_available) {
+                draft.output.cjk_font = true;
+                syncDirtyState();
+                return;
+            }
+            e.target.checked = false;
+            draft.output.cjk_font = false;
             syncDirtyState();
+            void (async () => {
+                const downloaded = await confirmAndDownloadFont();
+                if (!draft || !downloaded) return;
+                state.uiConfig = { ...(state.uiConfig || {}), custom_font_available: true };
+                draft.output.cjk_font = true;
+                const toggle = $('outputCjkFontToggle');
+                if (toggle) toggle.checked = true;
+                syncDirtyState();
+                showToast(t('font_download_done'));
+            })();
         });
+        const fontDownloadConfirmBtn = $('fontDownloadConfirmBtn');
+        if (fontDownloadConfirmBtn) {
+            fontDownloadConfirmBtn.addEventListener('click', () => {
+                if (!fontDownloadFlow || fontDownloadFlow.phase === 'downloading') return;
+                startFontDownloadFromPrompt();
+            });
+        }
+        const fontDownloadCancelBtn = $('fontDownloadCancelBtn');
+        if (fontDownloadCancelBtn) {
+            fontDownloadCancelBtn.addEventListener('click', () => {
+                const flow = fontDownloadFlow;
+                if (!flow) return;
+                flow.cancelled = true;
+                if (flow.phase === 'downloading') {
+                    void fetch('/subtitle-font/download/cancel', { method: 'POST' }).catch(() => {});
+                }
+                finishFontDownloadPrompt(false);
+            });
+        }
         $('outputListenOverlayToggle').addEventListener('change', (e) => {
             if (!draft) return;
             draft.output.listen_overlay = e.target.checked;

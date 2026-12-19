@@ -960,6 +960,8 @@ class TestWebServerSecurity:
             ("/speaker-labels", ws.speaker_labels_set_handler),
             ("/llm-refine", ws.llm_refine_set_handler),
             ("/subtitle-font", ws.subtitle_font_post_handler),
+            ("/subtitle-font/download", ws.subtitle_font_download_handler),
+            ("/subtitle-font/download/cancel", ws.subtitle_font_download_cancel_handler),
             ("/window-on-top", ws.window_on_top_handler),
             ("/window-theme", ws.window_theme_handler),
             # account / credential status

@@ -3702,6 +3702,52 @@ class WebServer:
         })
         return web.json_response({"status": "ok", "use_bundled_cjk_fonts": enabled})
 
+    async def subtitle_font_download_handler(self, request):
+        """Start downloading Noto Sans CJK when the local font file is missing."""
+        if not self._is_loopback_request(request):
+            remote = getattr(request, "remote", None)
+            path = getattr(request, "path", "<unknown>")
+            logger.warning(f"Rejected non-loopback request to {path} from remote: {remote}")
+            return web.json_response({"status": "error", "message": "localhost only"}, status=403)
+        from realtime_subtitle.core import font_download as font_downloader
+
+        try:
+            outcome = font_downloader.start_download(self.get_custom_font_path())
+        except font_downloader.FontDownloadBusy as error:
+            return web.json_response(
+                {"status": "error", "code": "download_busy", "message": str(error)},
+                status=409,
+            )
+        except Exception as error:
+            return web.json_response({"status": "error", "message": str(error)}, status=500)
+        progress = font_downloader.get_progress()
+        progress["available"] = self.check_custom_font_exists()
+        return web.json_response({
+            "status": "ok",
+            "already": outcome == "already",
+            "download": progress,
+        })
+
+    async def subtitle_font_download_progress_handler(self, request):
+        from realtime_subtitle.core import font_download as font_downloader
+
+        progress = font_downloader.get_progress()
+        progress["available"] = self.check_custom_font_exists()
+        return web.json_response({"status": "ok", "download": progress})
+
+    async def subtitle_font_download_cancel_handler(self, request):
+        if not self._is_loopback_request(request):
+            remote = getattr(request, "remote", None)
+            path = getattr(request, "path", "<unknown>")
+            logger.warning(f"Rejected non-loopback request to {path} from remote: {remote}")
+            return web.json_response({"status": "error", "message": "localhost only"}, status=403)
+        from realtime_subtitle.core import font_download as font_downloader
+
+        return web.json_response({
+            "status": "ok",
+            "cancelled": font_downloader.cancel_download(),
+        })
+
     def _load_initial_feature_packs(self, stored_settings):
         default_upgrade = {
             "vrchat": True,
@@ -5531,6 +5577,9 @@ class WebServer:
         app.router.add_post('/microphone-device', self.microphone_device_set_handler)
         app.router.add_get('/subtitle-font', self.subtitle_font_get_handler)
         app.router.add_post('/subtitle-font', self.subtitle_font_post_handler)
+        app.router.add_post('/subtitle-font/download', self.subtitle_font_download_handler)
+        app.router.add_get('/subtitle-font/download/progress', self.subtitle_font_download_progress_handler)
+        app.router.add_post('/subtitle-font/download/cancel', self.subtitle_font_download_cancel_handler)
         app.router.add_get('/feature-packs', self.feature_packs_get_handler)
         app.router.add_post('/feature-packs', self.feature_packs_post_handler)
         app.router.add_get('/learning-languages', self.learning_languages_get_handler)

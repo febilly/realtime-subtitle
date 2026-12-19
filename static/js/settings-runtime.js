@@ -512,21 +512,6 @@
             }
             host.innerHTML = '';
             const current = state();
-            if (!current.customFontAvailable) {
-                pickers.bundledCjkFont = null;
-                setInitialAndDraft({ useBundledCjkFont: false });
-                const status = documentRef.createElement('span');
-                status.className = 'font-not-detected-status';
-                status.style.color = '#ef4444';
-                status.style.fontSize = '0.95em';
-                status.style.fontWeight = '500';
-                status.textContent = t('custom_font_not_detected') || 'Not detected';
-                host.appendChild(status);
-                if (elements.bundledCjkFontHint) {
-                    elements.bundledCjkFontHint.textContent = t('custom_font_missing_hint');
-                }
-                return null;
-            }
             const enabled = !!current.useBundledCjkFont;
             setInitialAndDraft({ useBundledCjkFont: enabled });
             const picker = replaceSwitchHost(host, 'bundledCjkFont', {
@@ -575,9 +560,7 @@
         }
 
         function applyBundledCjkFontDraft() {
-            const current = state();
-            const enabled = !!current.customFontAvailable
-                && !!pickers.bundledCjkFont
+            const enabled = !!pickers.bundledCjkFont
                 && getDraft().useBundledCjkFont;
             return applyBundledCjkFontPreference(enabled, { persist: true, sync: true });
         }

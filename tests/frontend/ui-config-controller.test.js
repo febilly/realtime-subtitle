@@ -217,9 +217,7 @@ describe('UiConfigController state mapping and action order', () => {
         expect(page.translationModeController.applyBackendConfig)
             .toHaveBeenCalledWith(data, { currentBootId: 'boot-old' });
         expect(page.normalizeSonioxRegion).toHaveBeenCalledWith(' EU ');
-        expect(page.actions.applyBundledCjkFontPreference).toHaveBeenCalledWith(
-            false, { persist: false, sync: false },
-        );
+        expect(page.actions.applyBundledCjkFontPreference).not.toHaveBeenCalled();
         expect(page.events.map(([name]) => name)).toEqual([
             'translation',
             'sessionCostReset',
@@ -229,7 +227,6 @@ describe('UiConfigController state mapping and action order', () => {
             'account',
             'settings',
             'segment',
-            'disableFont',
             'renderFont',
             'speakerConfig',
             'sleepConfig',

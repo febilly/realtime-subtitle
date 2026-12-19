@@ -197,7 +197,8 @@ describe('SettingsRuntime picker state', () => {
         expect(pickers.translationMode).toBeNull();
         expect(page.document.getElementById('segmentField').hidden).toBe(true);
         expect(pickers.segmentMode).toBeNull();
-        expect(page.document.querySelector('.font-not-detected-status').textContent).toBe('custom_font_not_detected');
+        expect(pickers.bundledCjkFont).not.toBeNull();
+        expect(page.document.querySelector('.font-not-detected-status')).toBeNull();
         page.dom.window.close();
     });
 

@@ -186,12 +186,6 @@
 
             if (typeof data.custom_font_available === 'boolean') {
                 updateState({ customFontAvailable: data.custom_font_available });
-                if (!data.custom_font_available) {
-                    call('applyBundledCjkFontPreference', false, {
-                        persist: false,
-                        sync: false,
-                    });
-                }
             }
             call('renderBundledCjkFontPicker');
 

@@ -1183,6 +1183,22 @@
         </div>
     </div>
 
+    <!-- Modal for downloading the optional Noto Sans CJK font -->
+    <div class="modal-backdrop" id="fontDownloadModal" hidden>
+        <div class="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="fontDownloadTitle">
+            <h2 class="modal-title" id="fontDownloadTitle">Download Noto Sans CJK font</h2>
+            <p class="modal-body" id="fontDownloadDesc"></p>
+            <div class="modal-progress" id="fontDownloadProgress" hidden>
+                <div class="modal-progress-bar"><div class="modal-progress-fill" id="fontDownloadProgressFill"></div></div>
+                <div class="modal-progress-text" id="fontDownloadProgressText"></div>
+            </div>
+            <div class="modal-actions">
+                <button class="btn btn-secondary" type="button" id="fontDownloadCancelBtn">Cancel</button>
+                <button class="btn btn-primary" type="button" id="fontDownloadConfirmBtn">Download</button>
+            </div>
+        </div>
+    </div>
+
     <!-- Modal for missing local ASR/MT models when selecting Local -->
     <div class="modal-backdrop" id="localMissingModal" hidden>
         <div class="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="localMissingTitle">
