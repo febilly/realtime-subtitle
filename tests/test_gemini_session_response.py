@@ -1432,6 +1432,56 @@ def test_gemini_translation_mode_maps_onto_internal_llm_mode(monkeypatch):
     assert session.set_translation_mode("nonsense")[0] is False
 
 
+def test_gemini_smart_osc_sends_source_when_same_language_without_translation(monkeypatch):
+    _install_gemini_session_import_mocks(monkeypatch)
+    import realtime_subtitle.sessions.gemini_session as module
+
+    async def broadcast(data):
+        pass
+
+    monkeypatch.setattr(module.asyncio, "run_coroutine_threadsafe", _run_immediately_factory())
+
+    session = module.GeminiSession(MagicMock(), broadcast)
+    session.translation = "one_way"
+    session.translation_target_lang = "zh"
+    session.loop = object()
+    session.set_osc_translation_enabled(True)
+
+    original_tokens = [{"text": "你好。", "translation_status": "original",
+                        "language": "zh", "is_final": True, "speaker": "1"}]
+    asyncio.run(session._finalize_sentence_async("1", original_tokens, [], "sid-same"))
+
+    module.osc_manager.add_message_and_send.assert_called_once()
+    args, kwargs = module.osc_manager.add_message_and_send.call_args
+    assert args[0] == "你好。"
+
+
+def test_gemini_smart_osc_prefers_translation_when_present(monkeypatch):
+    _install_gemini_session_import_mocks(monkeypatch)
+    import realtime_subtitle.sessions.gemini_session as module
+
+    async def broadcast(data):
+        pass
+
+    monkeypatch.setattr(module.asyncio, "run_coroutine_threadsafe", _run_immediately_factory())
+
+    session = module.GeminiSession(MagicMock(), broadcast)
+    session.translation = "one_way"
+    session.translation_target_lang = "zh"
+    session.loop = object()
+    session.set_osc_translation_enabled(True)
+
+    original_tokens = [{"text": "Hello.", "translation_status": "original",
+                        "language": "en", "is_final": True, "speaker": "1"}]
+    translation_tokens = [{"text": "你好。", "translation_status": "translation",
+                           "language": "zh", "is_final": True, "speaker": "1"}]
+    asyncio.run(session._finalize_sentence_async("1", original_tokens, translation_tokens, "sid-tr"))
+
+    module.osc_manager.add_message_and_send.assert_called_once()
+    args, kwargs = module.osc_manager.add_message_and_send.call_args
+    assert args[0] == "你好。"
+
+
 def test_gemini_hybrid_finalize_refines_draft_and_updates_osc(monkeypatch):
     _install_gemini_session_import_mocks(monkeypatch)
     import realtime_subtitle.sessions.gemini_session as module

@@ -102,7 +102,7 @@ def get_setup_message(translation: str, translation_target_lang: str | None = No
     - "one_way": 翻译到 translation_target_lang
     - "two_way": Gemini Live Translation 仅支持单一目标语言；打印一次性警告后
       降级为 one_way，目标语言取 TARGET_LANG_1，其余行为与 one_way 一致
-      （echo 跟随 GEMINI_ECHO_TARGET_LANGUAGE）
+      （echo 恒为 false，见 GEMINI_ECHO_TARGET_LANGUAGE）
     """
     from realtime_subtitle.core.config import (
         TRANSLATION_TARGET_LANG,
@@ -123,7 +123,7 @@ def get_setup_message(translation: str, translation_target_lang: str | None = No
         # Gemini Live Translation supports only a single target language. For
         # two_way we print a one-time warning and then fall back to one-way into
         # TARGET_LANG_1; apart from the warning and the fixed target, behavior is
-        # identical to one_way (echo follows GEMINI_ECHO_TARGET_LANGUAGE).
+        # identical to one_way (echo is fixed off via GEMINI_ECHO_TARGET_LANGUAGE).
         if translation == "two_way":
             if not _warned_two_way:
                 print(

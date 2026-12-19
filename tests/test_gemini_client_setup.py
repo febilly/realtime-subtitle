@@ -45,6 +45,11 @@ def test_one_way_uses_translation_target_lang_param(gemini_client):
     assert config["targetLanguageCode"] == _gemini_lang("zh-hans")
 
 
+def test_default_setup_disables_echo_target_language(gemini_client):
+    config = _translation_config(gemini_client.get_setup_message("one_way", "zh-hans"))
+    assert config["echoTargetLanguage"] is False
+
+
 def test_two_way_falls_back_to_target_lang_1(gemini_client, monkeypatch):
     monkeypatch.setattr(gemini_client, "TARGET_LANG_1", "ja")
     monkeypatch.setattr(gemini_client, "GEMINI_ECHO_TARGET_LANGUAGE", True)

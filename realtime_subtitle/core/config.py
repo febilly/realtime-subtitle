@@ -801,8 +801,8 @@ _ENV_GEMINI_MODEL = GEMINI_MODEL
 GEMINI_TEMP_KEY_URL = os.environ.get("GEMINI_TEMP_KEY_URL")
 GEMINI_USES_TEMP_API_KEY = not bool(os.environ.get("GEMINI_API_KEY", "").strip())
 
-# GEMINI_ECHO_TARGET_LANGUAGE is derived from OSC_SEND_TEXT_MODE further below
-# (it depends on that value), see the definition after the OSC mode block.
+# GEMINI_ECHO_TARGET_LANGUAGE is fixed off; see its definition after the OSC
+# mode block below.
 
 # Optional stream rollover: proactively start a fresh Live API stream before the
 # configured lifetime is reached (Gemini Live sessions also have hard limits).
@@ -927,15 +927,11 @@ if OSC_SEND_TEXT_MODE not in ("smart", "translation_only", "source_only"):
     OSC_SEND_TEXT_MODE = "smart"
 
 # Whether Gemini should echo (parrot) audio that is already in the target
-# language. Derived strictly from OSC_SEND_TEXT_MODE: true iff "smart" or
-# "source_only".
-# - smart / source_only need a transcript even for same-language speech so the
-#   sentence-finalization gates (which require a translation token or a
-#   source-as-translation fallback) always fire and the chosen text can be sent
-#   as the final OSC message; without echo, same-language sentences would be
-#   dropped before reaching OSC output.
-# - translation_only wants genuine translations only, so echoes are suppressed.
-GEMINI_ECHO_TARGET_LANGUAGE = OSC_SEND_TEXT_MODE in ("smart", "source_only")
+# language. Disabled: Gemini stays silent for speech already in the target
+# language and only emits the input transcription. OSC "smart" mode still
+# sends the source transcript for that speech via the source-as-translation
+# fallback (see RealtimeSessionBase._can_use_source_as_translation).
+GEMINI_ECHO_TARGET_LANGUAGE = False
 
 # Auto-open built-in WebView (enabled by default)
 # True: create embedded webview window on startup
