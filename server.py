@@ -1107,6 +1107,17 @@ def main():
         except Exception:
             return False
 
+    def set_window_theme(dark: bool) -> bool:
+        """请求切换主窗口原生标题栏的深/浅色外观。"""
+        if not AUTO_OPEN_WEBVIEW or window is None:
+            return False
+
+        try:
+            window_commands.put_nowait(("theme", bool(dark)))
+            return True
+        except Exception:
+            return False
+
     def open_settings_window(section: str = "listen") -> bool:
         """请求打开或聚焦独立设置大窗口。"""
         if not AUTO_OPEN_WEBVIEW:
@@ -1127,6 +1138,7 @@ def main():
         )
 
     web_server.set_window_on_top_callback(set_window_on_top)
+    web_server.set_window_theme_callback(set_window_theme)
     if AUTO_OPEN_WEBVIEW:
         web_server.set_open_settings_callback(open_settings_window)
 
@@ -1326,6 +1338,7 @@ def main():
                 os._exit(0)
         from realtime_subtitle.core import local_store as _local_store
         _stored_ui = _local_store.load()
+        web_server.window_theme_dark = str(_stored_ui.get("theme", "")).strip().lower() != "light"
         if "windowAlwaysOnTop" in _stored_ui:
             initial_on_top = str(_stored_ui.get("windowAlwaysOnTop", "false")).strip().lower() == "true"
         else:
@@ -1442,6 +1455,7 @@ def main():
                 "env": None,
                 "section": "listen",
                 "main_on_top": bool(initial_on_top),
+                "theme_dark": bool(getattr(web_server, "window_theme_dark", True)),
             }
 
             _win32_zorder = _get_win32_zorder_api() if os.name == "nt" else None
@@ -1462,8 +1476,33 @@ def main():
                     # DWMWA_USE_IMMERSIVE_DARK_MODE = 20 (Win10 2004+/Win11), fallback 19
                     if dwm.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(val), ctypes.sizeof(val)) != 0:
                         dwm.DwmSetWindowAttribute(hwnd, 19, ctypes.byref(val), ctypes.sizeof(val))
+                    # Repaint the non-client frame so a live light/dark switch takes effect immediately.
+                    user32 = ctypes.windll.user32
+                    flags = 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020
+                    user32.SetWindowPos(hwnd, 0, 0, 0, 0, 0, flags)
                 except Exception:
                     pass
+
+            def _main_window_hwnd() -> int:
+                if os.name != "nt":
+                    return 0
+                host_form = direct_settings.get("host_form")
+                if host_form is not None:
+                    try:
+                        if not host_form.IsDisposed:
+                            return int(host_form.Handle.ToInt64())
+                    except Exception:
+                        pass
+                try:
+                    import ctypes
+
+                    return int(ctypes.windll.user32.FindWindowW(None, window_title) or 0)
+                except Exception:
+                    return 0
+
+            def _apply_main_window_theme(dark: bool) -> None:
+                direct_settings["theme_dark"] = bool(dark)
+                _apply_dwm_dark_titlebar(_main_window_hwnd(), bool(dark))
 
             def _open_direct_settings_on_sta(section: str) -> None:
                 """Open or focus a lightweight WinForms + shared-Env WebView2 Settings window (~4ms show, <1ms close)."""
@@ -1501,13 +1540,7 @@ def main():
                 from Microsoft.Web.WebView2.WinForms import WebView2
 
                 scale = float(getattr(host_form, "_scale", 1.0) or 1.0)
-                is_dark = True
-                try:
-                    saved_theme = str(_local_store.load().get("theme", "")).strip().lower()
-                    if saved_theme == "light":
-                        is_dark = False
-                except Exception:
-                    pass
+                is_dark = bool(direct_settings.get("theme_dark", True))
 
                 cf = WinForms.Form()
                 cf.Text = "Realtime Subtitle - Settings"
@@ -1712,6 +1745,7 @@ def main():
                     _install_direct_settings_bridge()
                 else:
                     web_server.settings_popup_mode = "subprocess"
+                _apply_main_window_theme(bool(direct_settings.get("theme_dark", True)))
 
             while True:
                 cmd = window_commands.get()
@@ -1728,6 +1762,22 @@ def main():
                             host_form.BeginInvoke(Action(lambda s=sec: _open_direct_settings_on_sta(s)))
                         except Exception:
                             pass
+                    continue
+                if kind == "theme":
+                    dark_now = bool(payload)
+                    direct_settings["theme_dark"] = dark_now
+                    host_form = direct_settings.get("host_form")
+                    applied = False
+                    if os.name == "nt" and host_form is not None and not host_form.IsDisposed:
+                        try:
+                            from System import Action
+
+                            host_form.BeginInvoke(Action(lambda v=dark_now: _apply_main_window_theme(v)))
+                            applied = True
+                        except Exception:
+                            applied = False
+                    if not applied:
+                        _apply_main_window_theme(dark_now)
                     continue
                 if kind == "on_top":
                     requested = bool(payload)

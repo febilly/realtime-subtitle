@@ -62,6 +62,26 @@ def _set_window_on_top_nt(on_top: bool, title: str = WINDOW_TITLE) -> bool:
         return False
 
 
+def _apply_dwm_dark_titlebar_nt(is_dark: bool, title: str = WINDOW_TITLE) -> None:
+    """Match the native Settings title bar to the selected theme."""
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+
+        hwnd = ctypes.windll.user32.FindWindowW(None, title)
+        if not hwnd:
+            return
+        val = ctypes.c_int(1 if is_dark else 0)
+        dwm = ctypes.windll.dwmapi
+        if dwm.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(val), ctypes.sizeof(val)) != 0:
+            dwm.DwmSetWindowAttribute(hwnd, 19, ctypes.byref(val), ctypes.sizeof(val))
+        flags = 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020
+        ctypes.windll.user32.SetWindowPos(hwnd, 0, 0, 0, 0, 0, flags)
+    except Exception:
+        pass
+
+
 class SettingsWindowManager:
     """Manages the dedicated Settings pywebview child process."""
 
@@ -197,6 +217,8 @@ class SettingsWindowApi:
             self._dirty = True
         elif message == "dirty:0":
             self._dirty = False
+        elif message.startswith("theme:"):
+            _apply_dwm_dark_titlebar_nt(message == "theme:dark")
         elif message == "close_now":
             self._dirty = False
             self._window.destroy()
@@ -263,6 +285,17 @@ def main(argv: list[str] | None = None) -> int:
 
     win.events.closing += _on_closing
     win.events.closed += _on_closed
+
+    def _on_loaded():
+        try:
+            from realtime_subtitle.core import local_store
+
+            is_dark = str(local_store.load().get("theme", "")).strip().lower() != "light"
+        except Exception:
+            is_dark = True
+        _apply_dwm_dark_titlebar_nt(is_dark)
+
+    win.events.loaded += _on_loaded
 
     start_kwargs: dict = {
         "debug": bool(args.debug),

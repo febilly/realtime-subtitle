@@ -202,9 +202,11 @@ class WebServer:
         self.app_runner = None
         self.api_key_error_message = None # 新增属性
         self.window_on_top_callback = None
+        self.window_theme_callback = None
         self.shutdown_callback = None
         self.open_settings_callback = None
         self.window_on_top_state = True
+        self.window_theme_dark = True
         self.transcript_save_dialog_callback = None
         self.transcript_folder_dialog_callback = None
         self.transcript_open_folder_callback = None
@@ -376,6 +378,9 @@ class WebServer:
 
     def set_window_on_top_callback(self, callback):
         self.window_on_top_callback = callback
+
+    def set_window_theme_callback(self, callback):
+        self.window_theme_callback = callback
 
     def _is_others_sending_osc(self) -> bool:
         """True when Listen is actively sending others' subtitles to VRChat chatbox."""
@@ -3449,6 +3454,43 @@ class WebServer:
         except Exception as error:
             return web.json_response({"status": "error", "message": str(error)}, status=500)
 
+    async def window_theme_get_handler(self, request):
+        return web.json_response({
+            "status": "ok",
+            "dark": bool(getattr(self, "window_theme_dark", True)),
+        })
+
+    async def window_theme_handler(self, request):
+        """Toggle the native main-window title bar between dark and light."""
+        if not self._is_loopback_request(request):
+            remote = getattr(request, "remote", None)
+            path = getattr(request, "path", "<unknown>")
+            logger.warning(f"Rejected non-loopback request to {path} from remote: {remote}")
+            return web.json_response({"status": "error", "message": "localhost only"}, status=403)
+
+        try:
+            payload = await request.json()
+        except Exception:
+            return web.json_response({"status": "error", "message": "Invalid JSON payload"}, status=400)
+
+        if not isinstance(payload, dict):
+            return web.json_response({"status": "error", "message": "Invalid JSON payload"}, status=400)
+        if "dark" in payload:
+            dark = bool(payload.get("dark"))
+        elif isinstance(payload.get("theme"), str):
+            dark = payload.get("theme").strip().lower() != "light"
+        else:
+            return web.json_response({"status": "error", "message": "Missing 'dark' field"}, status=400)
+
+        self.window_theme_dark = dark
+        if not callable(getattr(self, "window_theme_callback", None)):
+            return web.json_response({"status": "ignored", "dark": dark})
+        try:
+            applied = bool(self.window_theme_callback(dark))
+            return web.json_response({"status": "ok", "dark": dark, "applied": applied})
+        except Exception as error:
+            return web.json_response({"status": "error", "message": str(error)}, status=500)
+
     async def open_settings_handler(self, request):
         """Open or focus the dedicated desktop Settings window (loopback only)."""
         if not self._is_loopback_request(request):
@@ -5505,6 +5547,8 @@ class WebServer:
         app.router.add_post('/transcript/open-folder', self.transcript_open_folder_handler)
         app.router.add_get('/window-on-top', self.window_on_top_get_handler)
         app.router.add_post('/window-on-top', self.window_on_top_handler)
+        app.router.add_get('/window-theme', self.window_theme_get_handler)
+        app.router.add_post('/window-theme', self.window_theme_handler)
         app.router.add_get('/speak/config', self.speak_config_get_handler)
         app.router.add_post('/speak/config', self.speak_config_post_handler)
         app.router.add_post('/speak/toggle', self.speak_toggle_handler)

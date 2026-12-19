@@ -961,6 +961,7 @@ class TestWebServerSecurity:
             ("/llm-refine", ws.llm_refine_set_handler),
             ("/subtitle-font", ws.subtitle_font_post_handler),
             ("/window-on-top", ws.window_on_top_handler),
+            ("/window-theme", ws.window_theme_handler),
             # account / credential status
             ("/api-key-status", ws.api_key_status_handler),
             ("/api/ipc_status", ws.ipc_status_handler),

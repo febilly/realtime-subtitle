@@ -30,6 +30,7 @@
 
         let currentTheme = 'dark';
         let lastWindowOnTopState = null;
+        let lastWindowThemeDark = null;
         let chromaEnabled = false;
         let initialized = false;
 
@@ -55,12 +56,29 @@
             return true;
         }
 
+        async function syncWindowTheme(theme) {
+            const dark = theme !== 'light';
+            if (lastWindowThemeDark === dark) return false;
+            lastWindowThemeDark = dark;
+            try {
+                await fetchImpl('/window-theme', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ dark }),
+                });
+            } catch (error) {
+                // Browser mode and older backends may not expose this endpoint.
+            }
+            return true;
+        }
+
         function apply(theme) {
             currentTheme = settingsUi.applyTheme(theme, {
                 enableChromaTheme: chromaEnabled,
                 themeIcon,
                 setControlIcon,
             });
+            void syncWindowTheme(currentTheme);
             if (chromaEnabled) void syncWindowOnTop(currentTheme);
             return currentTheme;
         }
@@ -109,7 +127,7 @@
         }
 
         function getDebugState() {
-            return { currentTheme, lastWindowOnTopState, chromaEnabled, initialized };
+            return { currentTheme, lastWindowOnTopState, lastWindowThemeDark, chromaEnabled, initialized };
         }
 
         return {
@@ -122,6 +140,7 @@
             init,
             setChromaEnabled,
             syncWindowOnTop,
+            syncWindowTheme,
         };
     }
 
