@@ -160,7 +160,9 @@
 
     <div class="confirm-overlay" id="confirmOverlay" hidden></div>
     <div class="confirm-dialog" id="confirmDialog" role="dialog" aria-modal="true" aria-labelledby="confirmMessage" hidden>
-        <p class="confirm-message" id="confirmMessage"></p>
+        <div class="dialog-scroll-body">
+            <p class="confirm-message" id="confirmMessage"></p>
+        </div>
         <div class="confirm-actions">
             <button class="secondary-button" id="confirmCancelButton" type="button"></button>
             <button class="secondary-button" id="confirmAltButton" type="button" hidden></button>
@@ -171,23 +173,25 @@
     <!-- 5.x -> 6.0.0 first-launch migration card -->
     <div class="confirm-overlay" id="v6MigrationOverlay" hidden></div>
     <div class="confirm-dialog v6-migration-dialog" id="v6MigrationDialog" role="dialog" aria-modal="true" aria-labelledby="v6MigrationTitle" hidden>
-        <h1 class="v6-migration-title" id="v6MigrationTitle">Welcome to 6.0.0</h1>
-        <p class="field-hint v6-migration-intro" id="v6MigrationIntro"></p>
-        <div class="v6-migration-list">
-            <div class="v6-migration-row">
-                <span class="v6-migration-tier v6-migration-tier--premium" id="v6MigrationTierPremium">Premium</span>
-                <span class="v6-migration-desc" id="v6MigrationDescPremium"></span>
+        <div class="dialog-scroll-body">
+            <h1 class="v6-migration-title" id="v6MigrationTitle">Welcome to 6.0.0</h1>
+            <p class="field-hint v6-migration-intro" id="v6MigrationIntro"></p>
+            <div class="v6-migration-list">
+                <div class="v6-migration-row">
+                    <span class="v6-migration-tier v6-migration-tier--premium" id="v6MigrationTierPremium">Premium</span>
+                    <span class="v6-migration-desc" id="v6MigrationDescPremium"></span>
+                </div>
+                <div class="v6-migration-row">
+                    <span class="v6-migration-tier v6-migration-tier--standard" id="v6MigrationTierStandard">Standard</span>
+                    <span class="v6-migration-desc" id="v6MigrationDescStandard"></span>
+                </div>
+                <div class="v6-migration-row">
+                    <span class="v6-migration-tier v6-migration-tier--local" id="v6MigrationTierLocal">Local</span>
+                    <span class="v6-migration-desc" id="v6MigrationDescLocal"></span>
+                </div>
             </div>
-            <div class="v6-migration-row">
-                <span class="v6-migration-tier v6-migration-tier--standard" id="v6MigrationTierStandard">Standard</span>
-                <span class="v6-migration-desc" id="v6MigrationDescStandard"></span>
-            </div>
-            <div class="v6-migration-row">
-                <span class="v6-migration-tier v6-migration-tier--local" id="v6MigrationTierLocal">Local</span>
-                <span class="v6-migration-desc" id="v6MigrationDescLocal"></span>
-            </div>
+            <p class="v6-migration-mapped" id="v6MigrationMapped"></p>
         </div>
-        <p class="v6-migration-mapped" id="v6MigrationMapped"></p>
         <div class="confirm-actions">
             <button class="secondary-button" id="v6MigrationSettingsBtn" type="button">Settings</button>
             <button class="primary-button" id="v6MigrationOkBtn" type="button">Got it</button>
@@ -196,15 +200,17 @@
 
     <div class="confirm-overlay" id="clientUpdateOverlay" hidden></div>
     <div class="client-update-dialog" id="clientUpdateDialog" role="dialog" aria-modal="true" aria-labelledby="clientUpdateTitle" hidden>
-        <h1 id="clientUpdateTitle">Update required</h1>
-        <p class="field-hint" id="clientUpdateBody"></p>
-        <div class="client-update-meta">
-            <div><span id="clientUpdateCurrentLabel">Current</span><strong id="clientUpdateCurrent">—</strong></div>
-            <div><span id="clientUpdateLatestLabel">Latest</span><strong id="clientUpdateLatest">—</strong></div>
-            <div><span id="clientUpdateMinimumLabel">Minimum</span><strong id="clientUpdateMinimum">—</strong></div>
+        <div class="dialog-scroll-body">
+            <h1 id="clientUpdateTitle">Update required</h1>
+            <p class="field-hint" id="clientUpdateBody"></p>
+            <div class="client-update-meta">
+                <div><span id="clientUpdateCurrentLabel">Current</span><strong id="clientUpdateCurrent">—</strong></div>
+                <div><span id="clientUpdateLatestLabel">Latest</span><strong id="clientUpdateLatest">—</strong></div>
+                <div><span id="clientUpdateMinimumLabel">Minimum</span><strong id="clientUpdateMinimum">—</strong></div>
+            </div>
+            <div class="client-update-notes" id="clientUpdateNotes" hidden></div>
+            <p class="field-hint field-hint-warn" id="clientUpdateNoUrl" hidden></p>
         </div>
-        <div class="client-update-notes" id="clientUpdateNotes" hidden></div>
-        <p class="field-hint field-hint-warn" id="clientUpdateNoUrl" hidden></p>
         <div class="client-update-actions">
             <button class="link-button client-update-direct-link" id="clientUpdateDirectButton" type="button">Switch to own key mode</button>
             <button class="secondary-button" id="clientUpdateLaterButton" type="button">Later</button>
@@ -215,9 +221,11 @@
     <!-- Feature packs picker dialog -->
     <div class="confirm-overlay" id="featurePackOverlay" hidden></div>
     <div class="feature-pack-dialog" id="featurePackDialog" role="dialog" aria-modal="true" aria-labelledby="featurePackTitle" hidden>
-        <h1 id="featurePackTitle">Choose feature packs</h1>
-        <p class="field-hint" id="featurePackHint">You can change these anytime in Settings.</p>
-        <div class="feature-pack-list" id="featurePackList"></div>
+        <div class="dialog-scroll-body">
+            <h1 id="featurePackTitle">Choose feature packs</h1>
+            <p class="field-hint" id="featurePackHint">You can change these anytime in Settings.</p>
+            <div class="feature-pack-list" id="featurePackList"></div>
+        </div>
         <div class="feature-pack-actions">
             <button class="secondary-button" id="featurePackCancelButton" type="button" hidden>Cancel</button>
             <button class="primary-button" id="featurePackConfirmButton" type="button">Confirm</button>
@@ -334,37 +342,39 @@
     <div class="confirm-overlay own-key-overlay" id="ownKeyOverlay" hidden></div>
     <div class="confirm-dialog own-key-dialog" id="ownKeyDialog" role="dialog" aria-modal="true" aria-labelledby="ownKeyTitle" hidden>
         <form class="own-key-form" id="ownKeyForm" novalidate>
-            <h1 class="own-key-title" id="ownKeyTitle">Own API key</h1>
-            <section class="auth-section">
-                <div class="settings-item-label" id="ownKeyProviderLabel">API selection</div>
-                <fieldset class="segmented-control own-key-provider-fieldset" id="ownKeyProviderFieldset" aria-label="Translation provider">
-                    <label class="segmented-option">
-                        <input type="radio" name="ownKeyProvider" value="soniox" id="ownKeyProviderSoniox" checked>
-                        <span id="ownKeyProviderSonioxLabel">Soniox</span>
+            <div class="dialog-scroll-body own-key-scroll">
+                <h1 class="own-key-title" id="ownKeyTitle">Own API key</h1>
+                <section class="auth-section">
+                    <div class="settings-item-label" id="ownKeyProviderLabel">API selection</div>
+                    <fieldset class="segmented-control own-key-provider-fieldset" id="ownKeyProviderFieldset" aria-label="Translation provider">
+                        <label class="segmented-option">
+                            <input type="radio" name="ownKeyProvider" value="soniox" id="ownKeyProviderSoniox" checked>
+                            <span id="ownKeyProviderSonioxLabel">Soniox</span>
+                        </label>
+                        <label class="segmented-option">
+                            <input type="radio" name="ownKeyProvider" value="gemini" id="ownKeyProviderGemini">
+                            <span id="ownKeyProviderGeminiLabel">Gemini</span>
+                        </label>
+                    </fieldset>
+                </section>
+                <section class="auth-section own-key-region-section" id="ownKeyRegionSection">
+                    <div class="form-field">
+                        <span id="ownKeyRegionLabel">API region</span>
+                        <div id="ownKeySonioxRegionPicker"></div>
+                    </div>
+                </section>
+                <section class="auth-section">
+                    <label class="form-field" for="ownKeyApiKeyInput">
+                        <span id="ownKeyApiKeyLabel">Soniox API Key</span>
+                        <input id="ownKeyApiKeyInput" name="ownKeyApiKey" type="password" autocomplete="off" spellcheck="false">
                     </label>
-                    <label class="segmented-option">
-                        <input type="radio" name="ownKeyProvider" value="gemini" id="ownKeyProviderGemini">
-                        <span id="ownKeyProviderGeminiLabel">Gemini</span>
-                    </label>
-                </fieldset>
-            </section>
-            <section class="auth-section own-key-region-section" id="ownKeyRegionSection">
-                <div class="form-field">
-                    <span id="ownKeyRegionLabel">API region</span>
-                    <div id="ownKeySonioxRegionPicker"></div>
-                </div>
-            </section>
-            <section class="auth-section">
-                <label class="form-field" for="ownKeyApiKeyInput">
-                    <span id="ownKeyApiKeyLabel">Soniox API Key</span>
-                    <input id="ownKeyApiKeyInput" name="ownKeyApiKey" type="password" autocomplete="off" spellcheck="false">
+                    <p class="own-key-warning" id="ownKeyError" role="alert"></p>
+                </section>
+                <label class="form-field checkbox-field own-key-shortcut-field" id="ownKeyDesktopShortcutField" for="ownKeyDesktopShortcutCheckbox" hidden>
+                    <input id="ownKeyDesktopShortcutCheckbox" type="checkbox" checked>
+                    <span id="ownKeyDesktopShortcutLabel">Create desktop shortcut</span>
                 </label>
-                <p class="own-key-warning" id="ownKeyError" role="alert"></p>
-            </section>
-            <label class="form-field checkbox-field own-key-shortcut-field" id="ownKeyDesktopShortcutField" for="ownKeyDesktopShortcutCheckbox" hidden>
-                <input id="ownKeyDesktopShortcutCheckbox" type="checkbox" checked>
-                <span id="ownKeyDesktopShortcutLabel">Create desktop shortcut</span>
-            </label>
+            </div>
             <div class="own-key-actions">
                 <button class="secondary-button" id="ownKeyBackButton" type="button">Back</button>
                 <button class="primary-button" id="ownKeyConfirmButton" type="submit">Confirm</button>

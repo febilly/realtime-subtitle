@@ -12,7 +12,7 @@ describe('full-page settings and controls smoke', () => {
             translationButton.click();
             const languagePopover = page.document.querySelector('.lang-popover');
             expect(languagePopover).not.toBeNull();
-            expect(languagePopover.style.display).toBe('block');
+            expect(languagePopover.style.display).toBe('flex');
             expect(languagePopover.querySelectorAll('.translation-mode-control .segmented-option')).toHaveLength(3);
             languagePopover.querySelector('.custom-select[data-role="target"] .custom-select-button').click();
             const providerLanguages = [...page.document.querySelectorAll(

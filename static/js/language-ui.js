@@ -602,7 +602,7 @@
             popover = documentRef.createElement('div');
             popover.className = popoverDual
                 ? 'lang-popover lang-popover--dual popover-flex-dialog'
-                : 'lang-popover';
+                : 'lang-popover popover-flex-dialog';
             popover.setAttribute('role', 'dialog');
             popover.setAttribute('aria-label', t('translation_panel_title'));
             popover.style.display = 'none';
@@ -683,10 +683,9 @@
             apply.addEventListener('click', applyDraft);
             actions.append(cancel, apply);
 
+            const scrollBody = documentRef.createElement('div');
+            scrollBody.className = 'popover-scroll-body';
             if (popoverDual) {
-                const scrollBody = documentRef.createElement('div');
-                scrollBody.className = 'popover-scroll-body';
-
                 const listenCard = documentRef.createElement('section');
                 listenCard.className = 'settings-card lang-section-card listen-lang-section';
                 const listenHeader = documentRef.createElement('div');
@@ -710,15 +709,15 @@
                 speakCard.dataset.role = 'speakSection';
 
                 scrollBody.append(listenCard, speakCard);
-                popover.appendChild(scrollBody);
-
-                const stickyFooter = documentRef.createElement('div');
-                stickyFooter.className = 'popover-sticky-footer';
-                stickyFooter.append(rememberLabel, actions);
-                popover.appendChild(stickyFooter);
             } else {
-                popover.append(modeControl, oneWayBox, twoWayBox, rememberLabel, actions);
+                scrollBody.append(modeControl, oneWayBox, twoWayBox);
             }
+            popover.appendChild(scrollBody);
+
+            const stickyFooter = documentRef.createElement('div');
+            stickyFooter.className = 'popover-sticky-footer';
+            stickyFooter.append(rememberLabel, actions);
+            popover.appendChild(stickyFooter);
 
             documentRef.body.appendChild(popover);
             return popover;
@@ -904,7 +903,7 @@
             speakDraft = dual ? createSpeakDraft() : null;
             updateSelection();
             if (dual) renderSpeakSection();
-            element.style.display = 'block';
+            element.style.display = 'flex';
             popoverOpen = true;
             position();
             const onMouseDown = (event) => {
