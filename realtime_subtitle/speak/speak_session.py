@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 import time
 import uuid
 from collections import deque
@@ -51,7 +52,9 @@ def _join_fragment(previous: str, current: str) -> str:
 
 
 class _MicMeterAndGateSink:
-    """AudioStreamer sink that computes live mic RMS level and optional VAD gating."""
+    """AudioStreamer sink that computes live mic RMS level and optional FireRedVAD gating."""
+
+    _VAD_HOP_SAMPLES = 512
 
     def __init__(
         self,
@@ -65,6 +68,7 @@ class _MicMeterAndGateSink:
         pre_roll_ms: int = 400,
         final_silence_s: float = 0.5,
         sample_rate: int = 16000,
+        vad_detector: Optional[Any] = None,
     ) -> None:
         self._downstream_send = downstream_send
         self._on_level = on_level
@@ -83,6 +87,74 @@ class _MicMeterAndGateSink:
         self._muted = False
         self._speech_epoch = 0
         self._last_loud_at = 0.0
+        self._vad_lock = threading.Lock()
+        self._vad_backend: Optional[Any] = vad_detector
+        self._vad_unavailable = False
+        self._vad_hop_bytes = self._VAD_HOP_SAMPLES * 2
+        self._vad_pending = bytearray()
+        self._last_vad_speech = False
+
+    def _ensure_vad_locked(self) -> Optional[Any]:
+        if self._vad_backend is not None:
+            return self._vad_backend
+        if self._vad_unavailable:
+            return None
+        try:
+            if int(self._sample_rate) != 16000:
+                raise RuntimeError(f"FireRed VAD expects 16 kHz audio, got {self._sample_rate}")
+            from realtime_subtitle.local_inference.model_manager import (
+                firered_vad_cmvn_path,
+                firered_vad_onnx_path,
+            )
+            from realtime_subtitle.local_inference.vad_processor import FireRedStreamVAD
+
+            self._vad_backend = FireRedStreamVAD(
+                str(firered_vad_onnx_path()),
+                str(firered_vad_cmvn_path()),
+            )
+            return self._vad_backend
+        except Exception as exc:
+            logger.warning(
+                "[Speak] FireRed VAD unavailable for mic gate, falling back to RMS threshold: %s",
+                exc,
+            )
+            self._vad_unavailable = True
+            return None
+
+    def preload_vad(self) -> bool:
+        """Eagerly load FireRedVAD off the audio capture thread when gating is enabled."""
+        with self._vad_lock:
+            if not self._vad_gate_enabled:
+                return False
+            return self._ensure_vad_locked() is not None
+
+    def _reset_vad_stream_locked(self) -> None:
+        self._vad_pending.clear()
+        self._last_vad_speech = False
+        if self._vad_backend is not None and hasattr(self._vad_backend, "reset_states"):
+            self._vad_backend.reset_states()
+
+    def _detect_speech_locked(self, data: bytes, rms: float) -> bool:
+        vad = self._ensure_vad_locked()
+        if vad is None:
+            # Fallback when FireRedVAD cannot be loaded (e.g. non-16kHz or missing runtime/model).
+            rms_thresh = 0.004 + (self._vad_threshold ** 2) * 0.045
+            return rms >= rms_thresh
+
+        self._vad_pending.extend(data)
+        processed_any = False
+        saw_speech = False
+        while len(self._vad_pending) >= self._vad_hop_bytes:
+            frame = bytes(self._vad_pending[: self._vad_hop_bytes])
+            del self._vad_pending[: self._vad_hop_bytes]
+            float_frame = np.frombuffer(frame, dtype=np.int16).astype(np.float32) / 32768.0
+            prob = float(vad.probability(float_frame, self._sample_rate))
+            processed_any = True
+            if prob >= self._vad_threshold:
+                saw_speech = True
+        if processed_any:
+            self._last_vad_speech = saw_speech
+        return self._last_vad_speech
 
     @property
     def in_speech(self) -> bool:
@@ -102,23 +174,35 @@ class _MicMeterAndGateSink:
 
     def mark_utterance_finalized(self) -> None:
         """Stop forwarding remaining tail silence once ASR has already finalized the utterance."""
-        if self._in_speech and self._quiet_samples > 0:
-            self._in_speech = False
-            self._quiet_samples = 0
+        with self._vad_lock:
+            if self._in_speech and self._quiet_samples > 0:
+                self._in_speech = False
+                self._quiet_samples = 0
 
     def set_muted(self, muted: bool) -> None:
-        self._muted = bool(muted)
-        if self._muted:
-            self._in_speech = False
-            self._quiet_samples = 0
-            self._pre_roll.clear()
-            self._pre_roll_size = 0
+        with self._vad_lock:
+            self._muted = bool(muted)
+            if self._muted:
+                self._in_speech = False
+                self._quiet_samples = 0
+                self._pre_roll.clear()
+                self._pre_roll_size = 0
+                self._reset_vad_stream_locked()
+        if muted:
             self._on_level(0.0)
 
     def update_vad(self, *, enabled: bool, threshold: float, tail_protection_ms: int) -> None:
-        self._vad_gate_enabled = bool(enabled)
-        self._vad_threshold = float(threshold)
-        self._tail_s = max(0.0, float(tail_protection_ms) / 1000.0)
+        with self._vad_lock:
+            new_enabled = bool(enabled)
+            if new_enabled != self._vad_gate_enabled:
+                self._in_speech = False
+                self._quiet_samples = 0
+                self._pre_roll.clear()
+                self._pre_roll_size = 0
+                self._reset_vad_stream_locked()
+            self._vad_gate_enabled = new_enabled
+            self._vad_threshold = float(threshold)
+            self._tail_s = max(0.0, float(tail_protection_ms) / 1000.0)
 
     def send(self, data: bytes) -> None:
         if not data or self._muted:
@@ -133,48 +217,58 @@ class _MicMeterAndGateSink:
             self._last_level_emit = now
             self._on_level(level)
 
-        if not self._vad_gate_enabled:
-            self._downstream_send(data)
-            return
-
-        # Map 0.1..0.95 UI threshold onto an intuitive RMS speech threshold.
-        rms_thresh = 0.004 + (self._vad_threshold ** 2) * 0.045
-        if rms >= rms_thresh:
-            self._quiet_samples = 0
-            self._last_loud_at = now
-            if not self._in_speech:
-                self._in_speech = True
-                self._speech_epoch += 1
-                while self._pre_roll:
-                    self._downstream_send(self._pre_roll.popleft())
-                self._pre_roll_size = 0
-            self._downstream_send(data)
-            return
-
-        if self._in_speech:
-            # DashScope measures silence in received audio, not wall time.
-            # Keep raw mic audio during tail protection so quiet trailing
-            # consonants are not clipped, then feed clean digital silence so
-            # ambient room/fan noise cannot stall DashScope's endpoint VAD.
-            real_tail_samples = int(self._sample_rate * max(0.35, self._tail_s))
-            total_tail_samples = int(self._sample_rate * max(self._final_silence_s + 0.8, self._tail_s))
-            if self._quiet_samples < total_tail_samples:
-                use_silence = self._quiet_samples >= real_tail_samples
-                self._quiet_samples += samples.size
-                self._downstream_send(b"\x00" * len(data) if use_silence else data)
+        to_send: list[bytes] = []
+        gate_closed = False
+        with self._vad_lock:
+            if self._muted:
                 return
-            self._in_speech = False
-            self._quiet_samples = 0
-            if callable(self._on_gate_closed):
-                try:
-                    self._on_gate_closed()
-                except Exception:
-                    pass
+            if not self._vad_gate_enabled:
+                to_send.append(data)
+            else:
+                if self._detect_speech_locked(data, rms):
+                    self._quiet_samples = 0
+                    self._last_loud_at = now
+                    if not self._in_speech:
+                        self._in_speech = True
+                        self._speech_epoch += 1
+                        while self._pre_roll:
+                            to_send.append(self._pre_roll.popleft())
+                        self._pre_roll_size = 0
+                    to_send.append(data)
+                elif self._in_speech:
+                    # DashScope measures silence in received audio, not wall time.
+                    # Keep raw mic audio during tail protection so quiet trailing
+                    # consonants are not clipped, then feed clean digital silence so
+                    # ambient room/fan noise cannot stall DashScope's endpoint VAD.
+                    real_tail_samples = int(self._sample_rate * max(0.35, self._tail_s))
+                    total_tail_samples = int(
+                        self._sample_rate * max(self._final_silence_s + 0.8, self._tail_s)
+                    )
+                    if self._quiet_samples < total_tail_samples:
+                        use_silence = self._quiet_samples >= real_tail_samples
+                        self._quiet_samples += samples.size
+                        to_send.append(b"\x00" * len(data) if use_silence else data)
+                    else:
+                        self._in_speech = False
+                        self._quiet_samples = 0
+                        gate_closed = True
+                        self._pre_roll.append(data)
+                        self._pre_roll_size += len(data)
+                        while self._pre_roll and self._pre_roll_size > self._pre_roll_bytes:
+                            self._pre_roll_size -= len(self._pre_roll.popleft())
+                else:
+                    self._pre_roll.append(data)
+                    self._pre_roll_size += len(data)
+                    while self._pre_roll and self._pre_roll_size > self._pre_roll_bytes:
+                        self._pre_roll_size -= len(self._pre_roll.popleft())
 
-        self._pre_roll.append(data)
-        self._pre_roll_size += len(data)
-        while self._pre_roll and self._pre_roll_size > self._pre_roll_bytes:
-            self._pre_roll_size -= len(self._pre_roll.popleft())
+        for chunk in to_send:
+            self._downstream_send(chunk)
+        if gate_closed and callable(self._on_gate_closed):
+            try:
+                self._on_gate_closed()
+            except Exception:
+                pass
 
 
 class SpeakSession:
@@ -330,7 +424,7 @@ class SpeakSession:
     # ── Lifecycle & config ────────────────────────────────────────────
 
     def _should_enable_vad_gate(self) -> bool:
-        """Local mic RMS VAD gate is only used for Qwen ASR; Gemini Live handles its own endpointing."""
+        """Local mic FireRedVAD gate is only used for Qwen ASR; Gemini Live handles its own endpointing."""
         from realtime_subtitle.core import config as core_config
         return (
             self.config.asr_provider == "qwen"
@@ -653,6 +747,8 @@ class SpeakSession:
                 tail_protection_ms=self.config.tail_protection_ms,
             )
             self._audio_sink = sink
+            if effective_vad_enabled:
+                await asyncio.to_thread(sink.preload_vad)
 
             streamer = AudioStreamer(
                 sink,

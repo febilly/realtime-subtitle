@@ -549,6 +549,14 @@ def test_mic_gate_sink_pads_clean_silence_and_stops_early_on_final():
     import numpy as np
     from realtime_subtitle.speak.speak_session import _MicMeterAndGateSink
 
+    class _StubVad:
+        def probability(self, frame, sample_rate):
+            assert sample_rate == 16000
+            return 0.85 if float(np.abs(frame).mean()) > 0.05 else 0.05
+
+        def reset_states(self):
+            pass
+
     forwarded = []
     gate_closed = []
     sink = _MicMeterAndGateSink(
@@ -560,6 +568,7 @@ def test_mic_gate_sink_pads_clean_silence_and_stops_early_on_final():
         tail_protection_ms=200,
         final_silence_s=0.8,
         sample_rate=16000,
+        vad_detector=_StubVad(),
     )
 
     loud = (np.full(1024, 6000, dtype=np.int16)).tobytes()
@@ -586,6 +595,53 @@ def test_mic_gate_sink_pads_clean_silence_and_stops_early_on_final():
     before = len(forwarded)
     sink.send(quiet_noise)
     assert len(forwarded) == before
+
+
+def test_mic_gate_sink_uses_real_firered_vad_not_rms():
+    """Real FireRedStreamVAD rejects constant DC offset despite high RMS."""
+    import numpy as np
+    from realtime_subtitle.speak.speak_session import _MicMeterAndGateSink
+
+    forwarded = []
+    sink = _MicMeterAndGateSink(
+        forwarded.append,
+        on_level=lambda _lvl: None,
+        vad_gate_enabled=True,
+        vad_threshold=0.5,
+        sample_rate=16000,
+    )
+    assert sink.preload_vad() is True
+    dc_loud = (np.full(1024, 6000, dtype=np.int16)).tobytes()
+    for _ in range(5):
+        sink.send(dc_loud)
+    assert sink.in_speech is False
+    assert forwarded == []
+
+
+def test_mic_gate_sink_falls_back_to_rms_when_firered_unavailable(monkeypatch):
+    """If FireRedVAD cannot initialize, _MicMeterAndGateSink falls back to RMS thresholding."""
+    import numpy as np
+    from realtime_subtitle.local_inference import vad_processor
+    from realtime_subtitle.speak.speak_session import _MicMeterAndGateSink
+
+    def _boom(*_args, **_kwargs):
+        raise RuntimeError("missing onnx")
+
+    monkeypatch.setattr(vad_processor, "FireRedStreamVAD", _boom)
+
+    forwarded = []
+    sink = _MicMeterAndGateSink(
+        forwarded.append,
+        on_level=lambda _lvl: None,
+        vad_gate_enabled=True,
+        vad_threshold=0.5,
+        sample_rate=16000,
+    )
+    assert sink.preload_vad() is False
+    loud = (np.full(1024, 6000, dtype=np.int16)).tobytes()
+    sink.send(loud)
+    assert sink.in_speech is True
+    assert forwarded == [loud]
 
 
 def test_speak_session_watchdog_flushes_and_finalizes_stuck_partial():

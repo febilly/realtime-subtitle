@@ -713,9 +713,26 @@ def test_qwen_gate_sends_enough_quiet_audio_even_when_capture_stalls(monkeypatch
 
     now = 1.0
     monkeypatch.setattr(speak_session, "time", SimpleNamespace(monotonic=lambda: now))
+
+    class _StubVad:
+        def __init__(self):
+            self.resets = 0
+
+        def probability(self, frame, sample_rate):
+            assert sample_rate == 16000
+            return 0.9 if float(abs(frame).mean()) > 0.1 else 0.05
+
+        def reset_states(self):
+            self.resets += 1
+
     sent = []
+    vad = _StubVad()
     gate = speak_session._MicMeterAndGateSink(
-        sent.append, on_level=lambda level: None, vad_gate_enabled=True, final_silence_s=0.8,
+        sent.append,
+        on_level=lambda level: None,
+        vad_gate_enabled=True,
+        final_silence_s=0.8,
+        vad_detector=vad,
     )
     voice = b"\x00\x40" * 1024
     quiet = bytes(len(voice))
@@ -727,6 +744,7 @@ def test_qwen_gate_sends_enough_quiet_audio_even_when_capture_stalls(monkeypatch
     gate.send(voice)
     assert sent[-1] == voice
     gate.set_muted(True)
+    assert vad.resets == 1
     count = len(sent)
     gate.send(quiet)
     assert len(sent) == count
