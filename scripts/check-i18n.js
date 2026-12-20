@@ -30,9 +30,11 @@ const SAME_AS_ENGLISH = {
         speak_asr_qwen: 'Qwen Audio',
         speak_formality_high: 'Formal',
         speak_status_error_fmt: 'Error: {error}',
+        usage_protection_minutes_value: '{value} min',
     },
     pt: {
         provider_local: 'Local', login_method_status: 'Status', speak_formality_high: 'Formal',
+        usage_protection_minutes_value: '{value} min',
     },
 };
 

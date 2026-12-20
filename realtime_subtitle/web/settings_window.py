@@ -100,7 +100,13 @@ class SettingsWindowManager:
     def is_open(self) -> bool:
         return self._proc is not None and self._proc.poll() is None
 
-    def _build_command(self, section: str = "listen", on_top: bool = False, debug: bool = False) -> list[str]:
+    def _build_command(
+        self,
+        section: str = "listen",
+        focus: str = "",
+        on_top: bool = False,
+        debug: bool = False,
+    ) -> list[str]:
         args = [
             self.RUN_FLAG,
             "--url",
@@ -110,6 +116,8 @@ class SettingsWindowManager:
             "--parent-pid",
             str(os.getpid()),
         ]
+        if focus:
+            args.extend(["--focus", str(focus)])
         if on_top:
             args.append("--on-top")
         if debug:
@@ -118,8 +126,15 @@ class SettingsWindowManager:
             return [sys.executable, *args]
         return [sys.executable, "-m", self.MODULE, *args]
 
-    def open(self, section: str = "listen", on_top: bool = False, debug: bool = False) -> bool:
+    def open(
+        self,
+        section: str = "listen",
+        focus: str = "",
+        on_top: bool = False,
+        debug: bool = False,
+    ) -> bool:
         sec = str(section or "listen").strip().lower() or "listen"
+        foc = str(focus or "").strip().lower()
         with self._lock:
             if self.is_open():
                 _focus_existing_window_nt(WINDOW_TITLE)
@@ -131,7 +146,7 @@ class SettingsWindowManager:
             kwargs["cwd"] = self.repo_root
             try:
                 self._proc = subprocess.Popen(
-                    self._build_command(section=sec, on_top=on_top, debug=debug),
+                    self._build_command(section=sec, focus=foc, on_top=on_top, debug=debug),
                     **kwargs,
                 )
             except Exception as error:
@@ -229,6 +244,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(RUN_FLAG, action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--url", required=True, help="Local server URL")
     parser.add_argument("--section", default="listen", help="Initial settings section")
+    parser.add_argument("--focus", default="", help="Optional setting to highlight")
     parser.add_argument("--parent-pid", type=int, default=None, help="Main server PID")
     parser.add_argument("--on-top", action="store_true", help="Keep window always on top")
     parser.add_argument("--debug", action="store_true", help="Enable WebView DevTools")
@@ -242,7 +258,10 @@ def main(argv: list[str] | None = None) -> int:
 
     import webview
 
-    target_url = f"{args.url.rstrip('/')}/settings#{args.section or 'listen'}"
+    section_slug = str(args.section or "listen").strip().lower() or "listen"
+    focus_slug = str(args.focus or "").strip().lower()
+    hash_fragment = f"{section_slug}?focus={focus_slug}" if focus_slug else section_slug
+    target_url = f"{args.url.rstrip('/')}/settings#{hash_fragment}"
     api = SettingsWindowApi()
     win = webview.create_window(
         WINDOW_TITLE,

@@ -293,6 +293,36 @@
                         </label>
                     </div>
                 </div>
+
+                <!-- Usage protection (Soniox only) -->
+                <div class="card" id="listenUsageProtectionCard" hidden>
+                    <div class="card-title-block">
+                        <div class="card-title" id="listenUsageProtectionTitle">Usage protection</div>
+                        <p class="card-desc" id="listenUsageProtectionDesc">Automatically pauses recognition when a single-session limit is reached to prevent wasting quota.</p>
+                    </div>
+                    <label class="form-field range-field" id="listenMaxSessionDurationCard" for="listenMaxSessionDurationRange">
+                        <span class="range-field-header">
+                            <span id="listenMaxSessionDurationLabel">Max recognition duration per session</span>
+                            <output id="listenMaxSessionDurationOut" for="listenMaxSessionDurationRange">180 min</output>
+                        </span>
+                        <p class="range-field-desc" id="listenMaxSessionDurationHint">Cumulative recognition time for this session; auto-sleep does not reset it.</p>
+                        <span class="range-track" style="--default-frac: 0.622222">
+                            <input type="range" id="listenMaxSessionDurationRange" min="0" max="1350" step="1" value="840" data-default="840">
+                            <span class="range-default-mark is-current" id="listenMaxSessionDurationDefaultMark" aria-hidden="true"></span>
+                        </span>
+                    </label>
+                    <label class="form-field range-field" id="listenMaxSameLangDurationCard" for="listenMaxSameLangDurationRange">
+                        <span class="range-field-header">
+                            <span id="listenMaxSameLangDurationLabel">Max duration when speech matches target language</span>
+                            <output id="listenMaxSameLangDurationOut" for="listenMaxSameLangDurationRange">30 min</output>
+                        </span>
+                        <p class="range-field-desc" id="listenMaxSameLangDurationHint">Only when translation is enabled. Pauses after prolonged speech already in the target language; resets when switching back to another language.</p>
+                        <span class="range-track" style="--default-frac: 0.133333">
+                            <input type="range" id="listenMaxSameLangDurationRange" min="0" max="1350" step="1" value="180" data-default="180">
+                            <span class="range-default-mark is-current" id="listenMaxSameLangDurationDefaultMark" aria-hidden="true"></span>
+                        </span>
+                    </label>
+                </div>
             </section>
 
             <!-- ===================== 2. SPEAK (翻译自己声音) ===================== -->

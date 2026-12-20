@@ -1046,6 +1046,148 @@ DEFAULT_SEGMENT_MODE = _env_str("DEFAULT_SEGMENT_MODE", "punctuation")
 # timestamps prove B was brief and A resumes quickly, the UI retracts A1 and the
 # LLM receives A1+A2 as one source sentence.
 SONIOX_INTERRUPT_REPAIR_ENABLED = _env_bool("SONIOX_INTERRUPT_REPAIR_ENABLED", True)
+
+# Soniox usage protection limits (seconds). 0 means unlimited; 15s is the
+# leftmost testing stop. Both hosted and own-key modes share these limits.
+SONIOX_USAGE_LIMIT_TEST_SECONDS = 15
+SONIOX_MAX_SESSION_MIN_MINUTES = 5
+SONIOX_MAX_SAME_LANG_MIN_MINUTES = 5
+SONIOX_USAGE_LIMIT_MIN_MINUTES = 5
+SONIOX_USAGE_LIMIT_MAX_MINUTES = 600
+SONIOX_USAGE_LIMIT_STEP_MINUTES = 5
+SONIOX_MAX_SESSION_DEFAULT_MINUTES = 180
+SONIOX_MAX_SAME_LANG_DEFAULT_MINUTES = 30
+SONIOX_MAX_SESSION_DEFAULT_SECONDS = SONIOX_MAX_SESSION_DEFAULT_MINUTES * 60
+SONIOX_MAX_SAME_LANG_DEFAULT_SECONDS = SONIOX_MAX_SAME_LANG_DEFAULT_MINUTES * 60
+SONIOX_SAME_LANG_RESET_SECONDS = 60.0
+
+
+def validate_soniox_usage_limit_seconds(
+    value,
+    *,
+    min_minutes: int = SONIOX_USAGE_LIMIT_MIN_MINUTES,
+) -> int:
+    """Validate and normalize a Soniox usage-protection limit in seconds.
+
+    Allowed values:
+    - 0 (unlimited)
+    - 15 (testing stop)
+    - integer minutes in [min_minutes, 600] (in seconds; supports 1-min Ctrl fine adjustment)
+    """
+    if isinstance(value, bool):
+        raise ValueError("Usage limit must be a number of seconds")
+    if isinstance(value, str):
+        stripped = value.strip().lower()
+        if stripped in ("0", "unlimited", "off", "none"):
+            return 0
+        try:
+            number = float(stripped)
+        except ValueError as exc:
+            raise ValueError("Usage limit must be a number of seconds") from exc
+    elif isinstance(value, (int, float)):
+        number = float(value)
+    else:
+        raise ValueError("Usage limit must be a number of seconds")
+    if number != number or number in (float("inf"), float("-inf")):
+        raise ValueError("Usage limit must be a finite number")
+    if number < 0:
+        raise ValueError("Usage limit cannot be negative")
+    if number == 0:
+        return 0
+    if round(number) == SONIOX_USAGE_LIMIT_TEST_SECONDS:
+        return SONIOX_USAGE_LIMIT_TEST_SECONDS
+    minutes = int(round(number / 60.0))
+    clamped_minutes = max(int(min_minutes), min(SONIOX_USAGE_LIMIT_MAX_MINUTES, minutes))
+    return clamped_minutes * 60
+
+
+def normalize_soniox_usage_limit_seconds(
+    value,
+    default: int,
+    *,
+    min_minutes: int = SONIOX_MAX_SESSION_MIN_MINUTES,
+) -> int:
+    """Parse a usage-protection limit (seconds) from env/storage, falling back to default."""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return int(default)
+    try:
+        return validate_soniox_usage_limit_seconds(value, min_minutes=min_minutes)
+    except ValueError:
+        return int(default)
+
+
+def _env_usage_limit_seconds(
+    seconds_env: str,
+    legacy_minutes_env: str,
+    default_seconds: int,
+    *,
+    min_minutes: int,
+) -> int:
+    raw_seconds = os.environ.get(seconds_env)
+    if raw_seconds is not None and str(raw_seconds).strip():
+        return normalize_soniox_usage_limit_seconds(
+            raw_seconds, default_seconds, min_minutes=min_minutes
+        )
+    raw_minutes = os.environ.get(legacy_minutes_env)
+    if raw_minutes is not None and str(raw_minutes).strip():
+        try:
+            mins = float(str(raw_minutes).strip())
+            if mins <= 0:
+                return 0 if mins == 0 else int(default_seconds)
+            return normalize_soniox_usage_limit_seconds(
+                mins * 60.0, default_seconds, min_minutes=min_minutes
+            )
+        except ValueError:
+            return int(default_seconds)
+    return int(default_seconds)
+
+
+SONIOX_MAX_SESSION_SECONDS = _env_usage_limit_seconds(
+    "SONIOX_MAX_SESSION_SECONDS",
+    "SONIOX_MAX_SESSION_MINUTES",
+    SONIOX_MAX_SESSION_DEFAULT_SECONDS,
+    min_minutes=SONIOX_MAX_SESSION_MIN_MINUTES,
+)
+SONIOX_MAX_SAME_LANG_SECONDS = _env_usage_limit_seconds(
+    "SONIOX_MAX_SAME_LANG_SECONDS",
+    "SONIOX_MAX_SAME_LANG_MINUTES",
+    SONIOX_MAX_SAME_LANG_DEFAULT_SECONDS,
+    min_minutes=SONIOX_MAX_SAME_LANG_MIN_MINUTES,
+)
+
+
+def get_soniox_usage_protection_config() -> dict[str, int]:
+    """Return current Soniox usage-protection limits in seconds (0 = unlimited)."""
+    return {
+        "max_session_seconds": int(SONIOX_MAX_SESSION_SECONDS),
+        "max_same_lang_seconds": int(SONIOX_MAX_SAME_LANG_SECONDS),
+    }
+
+
+def set_soniox_usage_protection_config(
+    *,
+    max_session_seconds=None,
+    max_same_lang_seconds=None,
+) -> dict[str, int]:
+    """Validate and hot-apply Soniox usage-protection limits (in seconds)."""
+    global SONIOX_MAX_SESSION_SECONDS, SONIOX_MAX_SAME_LANG_SECONDS
+    next_session = (
+        SONIOX_MAX_SESSION_SECONDS
+        if max_session_seconds is None
+        else validate_soniox_usage_limit_seconds(
+            max_session_seconds, min_minutes=SONIOX_MAX_SESSION_MIN_MINUTES
+        )
+    )
+    next_same_lang = (
+        SONIOX_MAX_SAME_LANG_SECONDS
+        if max_same_lang_seconds is None
+        else validate_soniox_usage_limit_seconds(
+            max_same_lang_seconds, min_minutes=SONIOX_MAX_SAME_LANG_MIN_MINUTES
+        )
+    )
+    SONIOX_MAX_SESSION_SECONDS = next_session
+    SONIOX_MAX_SAME_LANG_SECONDS = next_same_lang
+    return get_soniox_usage_protection_config()
 # Keep the timing gates bounded: this repair retracts a sentence that may
 # already be visible, so duration, adjacency, overlap, and whitelist evidence
 # are evaluated together. Deployments can still override either time window.

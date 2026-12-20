@@ -273,6 +273,9 @@ def run_stream_session(
             return
 
         session._start_audio_streamer(audio_router)
+        on_stream_active = getattr(session, "_on_stream_became_active", None)
+        if callable(on_stream_active):
+            on_stream_active()
 
         while True:
             if session.stop_event and session.stop_event.is_set():
@@ -280,6 +283,11 @@ def run_stream_session(
                 break
 
             if active_stream is not None:
+                check_usage_limit = getattr(session, "_check_usage_limit", None)
+                if callable(check_usage_limit) and check_usage_limit(loop):
+                    notify_disconnect = False
+                    disconnect_reason = "usage_limit"
+                    break
                 record_usage = getattr(session, "_record_star_usage", None)
                 if record_usage is not None:
                     record_usage()
@@ -322,6 +330,9 @@ def run_stream_session(
                                 session_id=active_stream.relay_session_id,
                                 billing_factor=active_stream.relay_billing_factor,
                             )
+                            on_stream_active = getattr(session, "_on_stream_became_active", None)
+                            if callable(on_stream_active):
+                                on_stream_active()
                             disconnect_reason = "silence sleep resumed"
                             if resume_because_disabled:
                                 print(
@@ -386,6 +397,9 @@ def run_stream_session(
                 active_stream = None
                 session.ws = None
                 dormant_for_silence = True
+                on_stream_inactive = getattr(session, "_on_stream_became_inactive", None)
+                if callable(on_stream_inactive):
+                    on_stream_inactive()
                 session._detach_relay_feature_usage(sleeping_stream.ws)
                 session._notify_relay_stream_event(loop, "relay_stream_ended", sleeping_stream)
                 session._notify_relay_session(
@@ -684,6 +698,9 @@ def run_stream_session(
                 break
 
     finally:
+        on_stream_inactive = getattr(session, "_on_stream_became_inactive", None)
+        if callable(on_stream_inactive):
+            on_stream_inactive()
         # Clean up background warmup future
         if warmup_future is not None:
             if warmup_future.done() and not warmup_future.cancelled():

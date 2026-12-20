@@ -583,6 +583,12 @@ class ProviderManager:
         )
         if feature_usage is not None and hasattr(new_session, "set_feature_usage_reporter"):
             new_session.set_feature_usage_reporter(feature_usage)
+        if (
+            self.web_server is not None
+            and hasattr(self.web_server, "handle_usage_limit_pause")
+            and hasattr(new_session, "set_usage_limit_callback")
+        ):
+            new_session.set_usage_limit_callback(self.web_server.handle_usage_limit_pause)
         self.ipc_server.set_session(new_session)
         import realtime_subtitle.sessions.realtime_session_base as realtime_session_base
         realtime_session_base.ipc_server = self.ipc_server
@@ -1125,13 +1131,15 @@ def main():
         except Exception:
             return False
 
-    def open_settings_window(section: str = "listen") -> bool:
+    def open_settings_window(section: str = "listen", focus: str = "") -> bool:
         """请求打开或聚焦独立设置大窗口。"""
         if not AUTO_OPEN_WEBVIEW:
             return False
+        sec = str(section or "listen")
+        foc = str(focus or "")
         if os.name == "nt" and getattr(web_server, "settings_popup_mode", "") == "webview_direct":
             try:
-                window_commands.put_nowait(("open_settings_direct", str(section or "listen")))
+                window_commands.put_nowait(("open_settings_direct", (sec, foc)))
                 return True
             except Exception:
                 pass
@@ -1139,7 +1147,8 @@ def main():
         if mgr is None:
             return False
         return mgr.open(
-            section=str(section or "listen"),
+            section=sec,
+            focus=foc,
             on_top=False,
             debug=bool(args.debug),
         )
@@ -1511,15 +1520,19 @@ def main():
                 direct_settings["theme_dark"] = bool(dark)
                 _apply_dwm_dark_titlebar(_main_window_hwnd(), bool(dark))
 
-            def _open_direct_settings_on_sta(section: str) -> None:
+            def _open_direct_settings_on_sta(section: str, focus: str = "") -> None:
                 """Open or focus a lightweight WinForms + shared-Env WebView2 Settings window (~4ms show, <1ms close)."""
+                import json as _json
+
                 sec = str(section or "listen").strip().lower() or "listen"
+                foc = str(focus or "").strip().lower()
                 host_form = direct_settings["host_form"]
                 env = direct_settings["env"]
                 if host_form is None or env is None:
                     return
 
                 direct_settings["section"] = sec
+                direct_settings["focus"] = foc
                 existing = direct_settings["form"]
                 existing_wv = direct_settings["wv"]
                 if existing is not None and not existing.IsDisposed:
@@ -1532,8 +1545,9 @@ def main():
                         existing.Show()
                         existing.Activate()
                         if existing_wv is not None and existing_wv.CoreWebView2 is not None:
+                            nav_opts = _json.dumps({"focus": foc}) if foc else "{}"
                             existing_wv.CoreWebView2.ExecuteScriptAsync(
-                                f"window.SettingsApp && window.SettingsApp.selectSection({sec!r});"
+                                f"window.SettingsApp && window.SettingsApp.selectSection({_json.dumps(sec)}, {nav_opts});"
                             )
                         return
                     except Exception:
@@ -1588,7 +1602,10 @@ def main():
                         cf.Close()
                         web_server.settings_popup_mode = "subprocess"
                         web_server.settings_window_manager.open(
-                            section=direct_settings["section"], on_top=False, debug=debug
+                            section=direct_settings["section"],
+                            focus=direct_settings.get("focus", ""),
+                            on_top=False,
+                            debug=debug,
                         )
                         return
                     core2 = cwv.CoreWebView2
@@ -1650,14 +1667,18 @@ def main():
                     def _show_loaded_page(_sender, _args):
                         core2.NavigationCompleted -= _show_loaded_page
                         latest_section = direct_settings["section"]
+                        latest_focus = direct_settings.get("focus", "")
+                        nav_opts = _json.dumps({"focus": latest_focus}) if latest_focus else "{}"
                         core2.ExecuteScriptAsync(
-                            f"window.SettingsApp?.selectSection({_json.dumps(latest_section)});"
+                            f"window.SettingsApp?.selectSection({_json.dumps(latest_section)}, {nav_opts});"
                         )
                         cwv.Visible = True
 
                     core2.NavigationCompleted += _show_loaded_page
                     cf._show_loaded_page = _show_loaded_page
-                    core2.Navigate(f"{server_url.rstrip('/')}/settings#{direct_settings['section']}")
+                    initial_focus = direct_settings.get("focus", "")
+                    hash_frag = f"{direct_settings['section']}?focus={initial_focus}" if initial_focus else direct_settings["section"]
+                    core2.Navigate(f"{server_url.rstrip('/')}/settings#{hash_frag}")
 
                 def _on_closing(_sender, ev_args):
                     if direct_settings["dirty"] and not direct_settings["force_close"]:
@@ -1765,8 +1786,13 @@ def main():
                         try:
                             from System import Action
 
-                            sec = str(payload or "listen")
-                            host_form.BeginInvoke(Action(lambda s=sec: _open_direct_settings_on_sta(s)))
+                            if isinstance(payload, tuple):
+                                sec = str(payload[0] or "listen")
+                                foc = str(payload[1] or "")
+                            else:
+                                sec = str(payload or "listen")
+                                foc = ""
+                            host_form.BeginInvoke(Action(lambda s=sec, f=foc: _open_direct_settings_on_sta(s, f)))
                         except Exception:
                             pass
                     continue

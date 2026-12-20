@@ -43,6 +43,7 @@
         'subtitleServer.v1': true,
         'translationUiMode': true,
         'sleepOnSilenceEnabled': true,
+        'sonioxUsageProtection.v1': true,
         'oscSensitiveFilterEnabled': true,
         'oscSensitiveFilterNoticeDisabled': true,
         'hymt3UpgradePromptShown': true,

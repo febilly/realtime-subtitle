@@ -32,6 +32,11 @@
             if (frame.type === 'recognition_paused') {
                 call('syncPauseState', frame.paused);
                 call('handleHostedSessionFrame', frame);
+                if (frame.paused && frame.reason === 'usage_limit') {
+                    call('handleUsageLimitPaused', frame);
+                } else if (!frame.paused) {
+                    call('dismissUsageLimitToast');
+                }
                 return true;
             }
 

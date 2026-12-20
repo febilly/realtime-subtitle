@@ -73,15 +73,23 @@ if (typeof window !== 'undefined' && typeof window.addEventListener === 'functio
     });
 }
 
-function openSettingsPopupSync(section = 'listen') {
+function formatSettingsHash(section = 'listen', focus = '') {
+    const sec = encodeURIComponent(String(section || 'listen'));
+    const foc = String(focus || '').trim().toLowerCase();
+    return foc ? `${sec}?focus=${encodeURIComponent(foc)}` : sec;
+}
+
+function openSettingsPopupSync(section = 'listen', options = {}) {
     if (typeof window === 'undefined' || typeof window.open !== 'function') return false;
+    const focus = options && options.focus ? String(options.focus).trim().toLowerCase() : '';
+    const hashFragment = formatSettingsHash(section, focus);
     try {
         if (settingsPopupRef && !settingsPopupRef.closed) {
             try {
                 if (settingsPopupRef.SettingsApp && typeof settingsPopupRef.SettingsApp.selectSection === 'function') {
-                    settingsPopupRef.SettingsApp.selectSection(section);
+                    settingsPopupRef.SettingsApp.selectSection(section, focus ? { focus } : {});
                 } else {
-                    settingsPopupRef.location.hash = encodeURIComponent(section);
+                    settingsPopupRef.location.hash = hashFragment;
                 }
             } catch (_) {}
             try { settingsPopupRef.focus(); } catch (_) {}
@@ -99,7 +107,7 @@ function openSettingsPopupSync(section = 'listen') {
     const left = Math.max(availL, Math.round(availL + (availW - w) / 2));
     const top = Math.max(availT, Math.round(availT + (availH - h) / 2));
     const features = `popup=yes,width=${w},height=${h},left=${left},top=${top},resizable=yes,scrollbars=yes`;
-    const popup = window.open(`/settings#${encodeURIComponent(section)}`, 'realtime-subtitle-settings', features);
+    const popup = window.open(`/settings#${hashFragment}`, 'realtime-subtitle-settings', features);
     if (popup) {
         settingsPopupRef = popup;
         try { popup.focus(); } catch (_) {}
@@ -108,14 +116,16 @@ function openSettingsPopupSync(section = 'listen') {
     return false;
 }
 
-async function openDedicatedSettingsWindow(section = 'listen') {
+async function openDedicatedSettingsWindow(section = 'listen', options = {}) {
     if (lockManualControls || isRemoteClient) return;
+    const focus = options && options.focus ? String(options.focus).trim().toLowerCase() : '';
     if (settingsWindowAvailable !== false) {
         try {
+            const body = focus ? { section, focus } : { section };
             const response = await fetch('/open-settings', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ section }),
+                body: JSON.stringify(body),
             });
             if (response.status === 403) return;
             if (response.ok && (await response.json()).opened) return;
@@ -123,11 +133,11 @@ async function openDedicatedSettingsWindow(section = 'listen') {
             // A local browser can still open the standalone page directly.
         }
     }
-    if (!openSettingsPopupSync(section)) {
+    if (!openSettingsPopupSync(section, { focus })) {
         // Automatic opens can be blocked by a browser's popup policy.
         showToast(t('settings'), false, {
             actionLabel: t('open_settings'),
-            onAction: () => openSettingsPopupSync(section),
+            onAction: () => openSettingsPopupSync(section, { focus }),
         });
     }
 }
@@ -1368,6 +1378,24 @@ async function handleBillingExhausted(frame = null, { stream = 'listen' } = {}) 
     });
 }
 
+function handleUsageLimitPaused(frame = {}) {
+    const focus = frame.limit_kind === 'max_same_lang' ? 'max_same_lang' : 'max_session';
+    const canOpenSettings = !lockManualControls && !isRemoteClient;
+    showToast(t('usage_protection_paused_notice'), false, {
+        persistent: true,
+        ...(canOpenSettings ? {
+            actionLabel: t('usage_protection_paused_action'),
+            onAction: () => { void openDedicatedSettingsWindow('listen', { focus }); },
+        } : {}),
+    });
+}
+
+function dismissUsageLimitToast() {
+    if (typeof uiFeedbackController.dismissToast === 'function') {
+        uiFeedbackController.dismissToast(t('usage_protection_paused_notice'));
+    }
+}
+
 const sessionFrameController = SessionFrameController.create({
     t,
     console,
@@ -1380,6 +1408,8 @@ const sessionFrameController = SessionFrameController.create({
     actions: {
         syncPauseState: runtimeControls.syncPauseState,
         handleHostedSessionFrame: (frame) => hostedController.handleSessionFrame(frame),
+        handleUsageLimitPaused,
+        dismissUsageLimitToast,
         showToast,
         openSettings: () => { void openDedicatedSettingsWindow(); },
         loadServerSettings: settingsPorts.loadServerSettings,

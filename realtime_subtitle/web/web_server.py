@@ -285,6 +285,9 @@ class WebServer:
             session.set_transcript_recorder(self.transcript_recorder)
         if session is not None and hasattr(session, "set_feature_usage_reporter"):
             session.set_feature_usage_reporter(self.feature_usage)
+        if session is not None and hasattr(session, "set_usage_limit_callback"):
+            session.set_usage_limit_callback(self.handle_usage_limit_pause)
+        self._load_initial_soniox_usage_protection(stored_settings)
         self.learning_languages, self._learning_languages_initialized = (
             self._load_initial_learning_languages(stored_settings)
         )
@@ -312,6 +315,7 @@ class WebServer:
             (stored_settings or {}).get("vrchatSpeakEnabled", "false")
         ).strip().lower() == "true"
         self._global_paused = False
+        self._usage_limit_pause_kind: str | None = None
         # A cloud Listen provider never submits local_config at startup.
         # Restore the shared deployment before Speak can open its microphone.
         try:
@@ -710,11 +714,17 @@ class WebServer:
                     await ws.send_str(json.dumps(recent_frame))
 
             # 发送当前识别暂停状态给新连入的客户端
-            await ws.send_str(json.dumps({
-                "type": "recognition_paused", "paused": self._recognition_paused(),
+            paused_now = self._recognition_paused()
+            pause_frame = {
+                "type": "recognition_paused",
+                "paused": paused_now,
                 "listen_enabled": self.listen_enabled,
                 "speak_enabled": self.speak_session.config.enabled,
-            }))
+            }
+            if paused_now and self._usage_limit_pause_kind:
+                pause_frame["reason"] = "usage_limit"
+                pause_frame["limit_kind"] = self._usage_limit_pause_kind
+            await ws.send_str(json.dumps(pause_frame))
 
             await ws.send_str(json.dumps({
                 "type": "subtitle_font_preference",
@@ -966,6 +976,8 @@ class WebServer:
             ),
             "interrupt_repair_enabled": bool(config.SONIOX_INTERRUPT_REPAIR_ENABLED),
             "sleep_on_silence_enabled": config.get_sleep_on_silence_enabled(provider),
+            "soniox_max_session_seconds": int(config.SONIOX_MAX_SESSION_SECONDS),
+            "soniox_max_same_lang_seconds": int(config.SONIOX_MAX_SAME_LANG_SECONDS),
             "osc_sensitive_filter_enabled": osc_manager.get_sensitive_filter_enabled(),
             "osc_sensitive_filter_notice_disabled": (
                 not osc_manager.get_sensitive_filter_notice_enabled()
@@ -2719,6 +2731,126 @@ class WebServer:
             "enabled": bool(config.SONIOX_INTERRUPT_REPAIR_ENABLED),
         })
 
+    def _load_initial_soniox_usage_protection(self, stored_settings: dict | None) -> None:
+        if LOCK_MANUAL_CONTROLS or not isinstance(stored_settings, dict):
+            return
+        raw = stored_settings.get("sonioxUsageProtection.v1")
+        if not isinstance(raw, str) or not raw.strip():
+            return
+        try:
+            parsed = json.loads(raw)
+        except Exception:
+            logger.warning("Ignoring invalid saved Soniox usage-protection settings")
+            return
+        if not isinstance(parsed, dict):
+            return
+        raw_session = parsed.get("max_session_seconds")
+        if raw_session is None and "max_session_minutes" in parsed:
+            mins = parsed.get("max_session_minutes")
+            raw_session = mins * 60 if isinstance(mins, (int, float)) and not isinstance(mins, bool) else mins
+        raw_same_lang = parsed.get("max_same_lang_seconds")
+        if raw_same_lang is None and "max_same_lang_minutes" in parsed:
+            mins = parsed.get("max_same_lang_minutes")
+            raw_same_lang = mins * 60 if isinstance(mins, (int, float)) and not isinstance(mins, bool) else mins
+        max_session = config.normalize_soniox_usage_limit_seconds(
+            raw_session,
+            config.SONIOX_MAX_SESSION_SECONDS,
+            min_minutes=config.SONIOX_MAX_SESSION_MIN_MINUTES,
+        )
+        max_same_lang = config.normalize_soniox_usage_limit_seconds(
+            raw_same_lang,
+            config.SONIOX_MAX_SAME_LANG_SECONDS,
+            min_minutes=config.SONIOX_MAX_SAME_LANG_MIN_MINUTES,
+        )
+        config.set_soniox_usage_protection_config(
+            max_session_seconds=max_session,
+            max_same_lang_seconds=max_same_lang,
+        )
+
+    async def soniox_usage_protection_get_handler(self, request):
+        """Return Soniox usage-protection limits in seconds (0 = unlimited)."""
+        return web.json_response({
+            "status": "ok",
+            **config.get_soniox_usage_protection_config(),
+        })
+
+    async def soniox_usage_protection_set_handler(self, request):
+        """Hot-apply and persist Soniox usage-protection limits."""
+        if not self._is_loopback_request(request):
+            return web.json_response({"status": "error", "message": "localhost only"}, status=403)
+        if LOCK_MANUAL_CONTROLS:
+            return web.json_response(
+                {"status": "error", "message": "Usage protection settings are disabled by server config"},
+                status=403,
+            )
+        try:
+            payload = await request.json()
+        except Exception:
+            return web.json_response({"status": "error", "message": "Invalid JSON"}, status=400)
+        if not isinstance(payload, dict):
+            return web.json_response({"status": "error", "message": "Invalid payload"}, status=400)
+
+        has_session = "max_session_seconds" in payload or "max_session_minutes" in payload
+        has_same_lang = "max_same_lang_seconds" in payload or "max_same_lang_minutes" in payload
+        if not has_session and not has_same_lang:
+            return web.json_response(
+                {"status": "error", "message": "Missing usage protection fields"},
+                status=400,
+            )
+        session_val = None
+        if "max_session_seconds" in payload:
+            session_val = payload.get("max_session_seconds")
+        elif "max_session_minutes" in payload:
+            raw_m = payload.get("max_session_minutes")
+            session_val = raw_m * 60 if isinstance(raw_m, (int, float)) and not isinstance(raw_m, bool) else raw_m
+
+        same_lang_val = None
+        if "max_same_lang_seconds" in payload:
+            same_lang_val = payload.get("max_same_lang_seconds")
+        elif "max_same_lang_minutes" in payload:
+            raw_m = payload.get("max_same_lang_minutes")
+            same_lang_val = raw_m * 60 if isinstance(raw_m, (int, float)) and not isinstance(raw_m, bool) else raw_m
+
+        try:
+            updated = config.set_soniox_usage_protection_config(
+                max_session_seconds=session_val if has_session else None,
+                max_same_lang_seconds=same_lang_val if has_same_lang else None,
+            )
+        except ValueError as error:
+            return web.json_response({"status": "error", "message": str(error)}, status=400)
+
+        try:
+            local_store.merge(updates={"sonioxUsageProtection.v1": json.dumps(updated)})
+        except Exception as error:
+            logger.warning("Failed to persist Soniox usage-protection settings: %s", error)
+
+        return web.json_response({"status": "ok", **updated})
+
+    async def handle_usage_limit_pause(self, limit_kind: str) -> None:
+        """Globally pause recognition when a Soniox usage-protection limit is hit."""
+        kind = str(limit_kind or "max_session").strip().lower()
+        if kind not in ("max_session", "max_same_lang"):
+            kind = "max_session"
+        async with self._session_lifecycle_lock():
+            self._global_paused = True
+            self._usage_limit_pause_kind = kind
+            if self.session is not None:
+                self.session.is_paused = True
+                await stop_session(self.session)
+                if hasattr(self.session, "reset_usage_protection"):
+                    self.session.reset_usage_protection()
+            if getattr(self, "speak_session", None) is not None and self.speak_session.config.enabled:
+                await self.speak_session.set_paused(True)
+
+        await self.broadcast_to_clients({
+            "type": "recognition_paused",
+            "paused": True,
+            "reason": "usage_limit",
+            "limit_kind": kind,
+            "listen_enabled": bool(self.listen_enabled),
+            "speak_enabled": bool(getattr(self, "speak_session", None) and self.speak_session.config.enabled),
+        })
+
     async def llm_refine_get_handler(self, request):
         """获取 LLM 改进开关状态"""
         mode = self.session.get_llm_refine_mode()
@@ -3128,6 +3260,7 @@ class WebServer:
         # 移出事件循环避免阻塞其他请求。
         async with self._session_lifecycle_lock():
             self._global_paused = True
+            self._usage_limit_pause_kind = None
             paused = await asyncio.to_thread(self.session.pause)
             if getattr(self, "speak_session", None) is not None and self.speak_session.config.enabled:
                 await self.speak_session.set_paused(True)
@@ -3172,6 +3305,7 @@ class WebServer:
         print("\n[Server] Received resume request...")
         async with self._session_lifecycle_lock():
             self._global_paused = False
+            self._usage_limit_pause_kind = None
             if speak_on:
                 await self.speak_session.set_paused(False)
 
@@ -3594,16 +3728,41 @@ class WebServer:
         section = str((payload.get("section") if isinstance(payload, dict) else "") or "listen").strip().lower()
         if section not in ("listen", "speak", "output", "obs", "transcript", "models", "packs", "account", "announcements", "about"):
             section = "listen"
+        focus = str((payload.get("focus") if isinstance(payload, dict) else "") or "").strip().lower()
+        if focus not in ("max_session", "max_same_lang"):
+            focus = ""
+        target_hash = f"{section}?focus={focus}" if focus else section
         cb = getattr(self, "open_settings_callback", None)
         if callable(cb):
             try:
-                opened = bool(cb(section))
+                if focus:
+                    try:
+                        opened = bool(cb(section, focus=focus))
+                    except TypeError:
+                        opened = bool(cb(section))
+                else:
+                    opened = bool(cb(section))
                 if opened:
-                    await self.broadcast_to_clients({"type": "settings_navigate", "section": section})
-                return web.json_response({"status": "ok", "opened": opened, "section": section, "url": f"/settings#{section}"})
+                    nav_frame = {"type": "settings_navigate", "section": section}
+                    if focus:
+                        nav_frame["focus"] = focus
+                    await self.broadcast_to_clients(nav_frame)
+                return web.json_response({
+                    "status": "ok",
+                    "opened": opened,
+                    "section": section,
+                    "focus": focus,
+                    "url": f"/settings#{target_hash}",
+                })
             except Exception as error:
                 logger.warning("Failed to open native settings window: %s", error)
-        return web.json_response({"status": "ok", "opened": False, "section": section, "url": f"/settings#{section}"})
+        return web.json_response({
+            "status": "ok",
+            "opened": False,
+            "section": section,
+            "focus": focus,
+            "url": f"/settings#{target_hash}",
+        })
 
     async def settings_open_login_handler(self, request):
         if LOCK_MANUAL_CONTROLS or not self._is_loopback_request(request):
@@ -5403,6 +5562,8 @@ class WebServer:
             "interrupt_repair_supported": bool(provider == "soniox" and config.ENABLE_SPEAKER_DIARIZATION),
             "interrupt_repair_enabled": bool(config.SONIOX_INTERRUPT_REPAIR_ENABLED),
             "sleep_on_silence_enabled": config.get_sleep_on_silence_enabled(provider),
+            "soniox_max_session_seconds": int(config.SONIOX_MAX_SESSION_SECONDS),
+            "soniox_max_same_lang_seconds": int(config.SONIOX_MAX_SAME_LANG_SECONDS),
             "osc_sensitive_filter_enabled": osc_manager.get_sensitive_filter_enabled(),
             "osc_sensitive_filter_notice_disabled": not osc_manager.get_sensitive_filter_notice_enabled(),
             "soniox_region": config.SONIOX_REGION,
@@ -5632,6 +5793,8 @@ class WebServer:
         app.router.add_post('/sleep-on-silence', self.sleep_on_silence_set_handler)
         app.router.add_get('/interrupt-repair', self.interrupt_repair_get_handler)
         app.router.add_post('/interrupt-repair', self.interrupt_repair_set_handler)
+        app.router.add_get('/soniox-usage-protection', self.soniox_usage_protection_get_handler)
+        app.router.add_post('/soniox-usage-protection', self.soniox_usage_protection_set_handler)
         app.router.add_get('/llm-refine', self.llm_refine_get_handler)
         app.router.add_post('/llm-refine', self.llm_refine_set_handler)
         app.router.add_post('/translation-mode', self.translation_mode_set_handler)

@@ -1738,6 +1738,9 @@ class VrOverlayWindow(ow.OverlayWindow):
             self._dirty = True
 
     def _button_at(self, pos):
+        badge = getattr(self, "btn_usage_limit_resume", None)
+        if badge is not None and not badge.isHidden() and badge.geometry().contains(pos):
+            return badge
         if not self.button_bar.isVisible():
             return None
         widget = self.childAt(pos)

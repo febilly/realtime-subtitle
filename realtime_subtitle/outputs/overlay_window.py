@@ -201,6 +201,7 @@ _I18N_DATA = {
         "restart_failed": "重启失败，点击重试",
         "pause": "暂停识别",
         "resume": "继续识别",
+        "usage_limit_paused_badge": "为节省额度，识别已自动暂停，可手动恢复",
         "close": "关闭悬浮窗"
     },
     "en": {
@@ -231,6 +232,7 @@ _I18N_DATA = {
         "restart_failed": "Restart failed, click to retry",
         "pause": "Pause recognition",
         "resume": "Resume recognition",
+        "usage_limit_paused_badge": "Paused to save quota · Click to resume",
         "close": "Close subtitle overlay window"
     },
     "ja": {
@@ -261,6 +263,7 @@ _I18N_DATA = {
         "restart_failed": "再起動に失敗、クリックして再試行",
         "pause": "認識を一時停止",
         "resume": "認識を再開",
+        "usage_limit_paused_badge": "クォータ節約のため自動一時停止・クリックで再開",
         "close": "字幕オーバーレイウィンドウを閉じる"
     },
     "ko": {
@@ -291,6 +294,7 @@ _I18N_DATA = {
         "restart_failed": "재시작 실패, 클릭하여 재시도",
         "pause": "인식 일시정지",
         "resume": "인식 재개",
+        "usage_limit_paused_badge": "할당량 절약을 위해 자동 일시정지됨 · 클릭하여 재개",
         "close": "자막 오버레이 창 닫기"
     },
     "ru": {
@@ -321,6 +325,7 @@ _I18N_DATA = {
         "restart_failed": "Сбой перезапуска, нажмите для повтора",
         "pause": "Приостановить распознавание",
         "resume": "Продолжить распознавание",
+        "usage_limit_paused_badge": "Пауза для экономии квоты · Нажмите для продолжения",
         "close": "Закрыть окно оверлея субтитров"
     },
     "es": {
@@ -351,6 +356,7 @@ _I18N_DATA = {
         "restart_failed": "Error al reiniciar, clic para reintentar",
         "pause": "Pausar reconocimiento",
         "resume": "Reanudar reconocimiento",
+        "usage_limit_paused_badge": "Pausado para ahorrar cuota · Clic para reanudar",
         "close": "Cerrar ventana superpuesta de subtítulos"
     },
     "pt": {
@@ -381,6 +387,7 @@ _I18N_DATA = {
         "restart_failed": "Falha ao reiniciar, clique para tentar novamente",
         "pause": "Pausar reconhecimento",
         "resume": "Retomar reconhecimento",
+        "usage_limit_paused_badge": "Pausado para economizar cota · Clique para retomar",
         "close": "Fechar janela de sobreposição de legendas"
     }
 }
@@ -2044,6 +2051,18 @@ class OverlayWindow(QWidget):
         self.button_bar.adjustSize()
         self.button_bar.setVisible(False)
 
+        self._usage_limit_paused = False
+        self.btn_usage_limit_resume = QPushButton(tr("usage_limit_paused_badge"), self)
+        self.btn_usage_limit_resume.setObjectName("usageLimitResumeBadge")
+        self.btn_usage_limit_resume.setCursor(Qt.PointingHandCursor)
+        self.btn_usage_limit_resume.setFocusPolicy(Qt.NoFocus)
+        self.btn_usage_limit_resume.setStyleSheet(self._USAGE_LIMIT_BADGE_QSS)
+        self.btn_usage_limit_resume.setToolTip(tr("resume"))
+        self.btn_usage_limit_resume.installEventFilter(self.tooltip_filter)
+        self.btn_usage_limit_resume.clicked.connect(self._resume_from_usage_limit)
+        self.btn_usage_limit_resume.setVisible(False)
+        self._reposition_usage_limit_badge()
+
         self._render()
 
     def _create_text_edit(self) -> SubtitleTextEdit:
@@ -2097,6 +2116,24 @@ class OverlayWindow(QWidget):
         "}"
         "QPushButton:hover { background: rgba(96,96,96,0.70); }"
         "QPushButton:pressed { background: rgba(96,96,96,0.80); }"
+    )
+    _USAGE_LIMIT_BADGE_QSS = (
+        "QPushButton {"
+        "  color: #fef3c7;"
+        "  background: rgba(30, 41, 59, 0.88);"
+        "  border: 1px solid rgba(251, 191, 36, 0.72);"
+        "  border-radius: 12px;"
+        "  padding: 4px 11px;"
+        "  font-size: 12px;"
+        "  font-weight: 600;"
+        "}"
+        "QPushButton:hover {"
+        "  background: rgba(51, 65, 85, 0.94);"
+        "  border-color: rgba(252, 211, 77, 0.95);"
+        "}"
+        "QPushButton:pressed {"
+        "  background: rgba(71, 85, 105, 0.98);"
+        "}"
     )
 
     def _button_style(self, active: bool = False) -> str:
@@ -2154,12 +2191,29 @@ class OverlayWindow(QWidget):
         if timer is not None and not timer.isActive():
             timer.start()
 
+    def _reposition_usage_limit_badge(self):
+        badge = getattr(self, "btn_usage_limit_resume", None)
+        if badge is None:
+            return
+        pad = 8
+        max_w = max(80, self.width() - 2 * pad)
+        badge.setMaximumWidth(max_w)
+        badge.adjustSize()
+        bw = min(badge.width(), max_w)
+        bh = badge.height()
+        if bw != badge.width():
+            badge.resize(bw, bh)
+        badge.move(max(pad, self.width() - bw - pad), pad)
+        if badge.isVisible():
+            badge.raise_()
+
     def _reposition_buttons(self):
         self.button_bar.adjustSize()
         bw = self.button_bar.width()
         bh = self.button_bar.height()
         pad = 8
         self.button_bar.move(self.width() - bw - pad, self.height() - bh - pad)
+        self._reposition_usage_limit_badge()
         if self._passthrough and self._is_linux_xcb() and self._click_through_on:
             linux_overlay_native.set_click_through(
                 int(self.winId()),
@@ -2266,8 +2320,13 @@ class OverlayWindow(QWidget):
             if self._is_linux_xcb():
                 self._set_click_through_state(True)
             else:
-                over_buttons = (self.button_bar.isVisible()
-                                and self._button_global_rect(self.btn_passthrough).contains(pos))
+                badge = getattr(self, "btn_usage_limit_resume", None)
+                over_buttons = (
+                    (self.button_bar.isVisible()
+                     and self._button_global_rect(self.btn_passthrough).contains(pos))
+                    or (badge is not None and badge.isVisible()
+                        and self._button_global_rect(badge).contains(pos))
+                )
                 self._set_click_through_state(not over_buttons)
 
     # ----------------------------------------------------------- 按钮动作 --
@@ -2421,14 +2480,21 @@ class OverlayWindow(QWidget):
         return linux_overlay_native.IS_LINUX and QApplication.platformName() == "xcb"
 
     def _linux_passthrough_interactive_rects(self) -> list[tuple[int, int, int, int]]:
-        """Return device-pixel rects for btn_passthrough so it stays clickable on XCB/XWayland."""
-        tl = self.btn_passthrough.mapTo(self, QPoint(0, 0))
+        """Return device-pixel rects for controls that stay clickable on XCB/XWayland."""
         dpr = max(1.0, float(self.devicePixelRatioF()))
-        x = int(math.floor(tl.x() * dpr))
-        y = int(math.floor(tl.y() * dpr))
-        w = max(1, int(math.ceil(self.btn_passthrough.width() * dpr)))
-        h = max(1, int(math.ceil(self.btn_passthrough.height() * dpr)))
-        return [(x, y, w, h)]
+        rects: list[tuple[int, int, int, int]] = []
+        widgets = [self.btn_passthrough]
+        badge = getattr(self, "btn_usage_limit_resume", None)
+        if badge is not None and badge.isVisible():
+            widgets.append(badge)
+        for widget in widgets:
+            tl = widget.mapTo(self, QPoint(0, 0))
+            x = int(math.floor(tl.x() * dpr))
+            y = int(math.floor(tl.y() * dpr))
+            w = max(1, int(math.ceil(widget.width() * dpr)))
+            h = max(1, int(math.ceil(widget.height() * dpr)))
+            rects.append((x, y, w, h))
+        return rects
 
     def _set_click_through_state(self, enabled: bool):
         """按需切换鼠标穿透，仅在状态变化时调用系统 API。"""
@@ -2468,10 +2534,38 @@ class OverlayWindow(QWidget):
                     btn.setEnabled(True)
                     btn.setAttribute(Qt.WA_TransparentForMouseEvents, False)
 
+    def _set_usage_limit_paused(self, paused: bool):
+        flag = bool(paused)
+        self._usage_limit_paused = flag
+        badge = getattr(self, "btn_usage_limit_resume", None)
+        if badge is None:
+            return
+        badge.setVisible(flag)
+        if flag:
+            self._reposition_usage_limit_badge()
+            badge.raise_()
+        if self._passthrough and self._is_linux_xcb() and self._click_through_on:
+            linux_overlay_native.set_click_through(
+                int(self.winId()),
+                True,
+                interactive_rects=self._linux_passthrough_interactive_rects(),
+            )
+        self.update()
+
+    def _resume_from_usage_limit(self):
+        self._set_usage_limit_paused(False)
+        self.is_paused = False
+        self.btn_pause.setIconName("pause")
+        self.btn_pause.setToolTip(tr("pause"))
+        threading.Thread(
+            target=self._post, args=("/resume",), daemon=True
+        ).start()
+
     def _toggle_pause(self):
         target = "/resume" if self.is_paused else "/pause"
         # 乐观更新；网络请求放后台线程避免卡 UI
         self.is_paused = not self.is_paused
+        self._set_usage_limit_paused(False)
         self.btn_pause.setIconName("play" if self.is_paused else "pause")
         self.btn_pause.setToolTip(tr("resume") if self.is_paused else tr("pause"))
         threading.Thread(
@@ -2679,6 +2773,9 @@ class OverlayWindow(QWidget):
             self.is_paused = bool(data.get("paused"))
             self.btn_pause.setIconName("play" if self.is_paused else "pause")
             self.btn_pause.setToolTip(tr("resume") if self.is_paused else tr("pause"))
+            self._set_usage_limit_paused(
+                self.is_paused and data.get("reason") == "usage_limit"
+            )
         elif mtype == "subtitle_font_preference":
             enabled = bool(data.get("use_bundled_cjk_fonts"))
             if self.use_bundled_cjk_fonts != enabled:

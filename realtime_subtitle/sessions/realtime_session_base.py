@@ -189,6 +189,7 @@ class RealtimeSessionBase:
         self._run_start_monotonic = time.monotonic()
         self._transcript_has_opened_stream = False
         self._preserve_transcript_run_once = False
+        self._preserve_usage_protection_once = False
 
     def set_transcript_recorder(self, recorder) -> None:
         self.transcript_recorder = recorder
@@ -198,10 +199,16 @@ class RealtimeSessionBase:
 
     def mark_preserve_transcript_run_once(self) -> None:
         self._preserve_transcript_run_once = True
+        self._preserve_usage_protection_once = True
 
     def _consume_preserve_transcript_run(self) -> bool:
         preserve = bool(self._preserve_transcript_run_once)
         self._preserve_transcript_run_once = False
+        return preserve
+
+    def _consume_preserve_usage_protection(self) -> bool:
+        preserve = bool(self._preserve_usage_protection_once)
+        self._preserve_usage_protection_once = False
         return preserve
 
     def _begin_transcript_run(self) -> None:
@@ -443,10 +450,13 @@ class RealtimeSessionBase:
                 self._ipc_ongoing_text = ""
                 self._ipc_pending_final = ""
         self._end_transcript_run()
+        self._on_session_stopped(preserve_run=bool(self._preserve_usage_protection_once))
 
     def pause(self):
         """暂停识别"""
+        self._preserve_usage_protection_once = False
         if self.is_paused:
+            self._on_session_stopped(preserve_run=False)
             print("Pause requested but session already paused")
             return False
 
@@ -551,6 +561,19 @@ class RealtimeSessionBase:
 
     def _on_llm_refine_mode_changed(self, mode: str) -> None:
         """React to a new LLM refine mode (after it is stored)."""
+
+    def _on_stream_became_active(self) -> None:
+        """Called when the active provider stream opens or wakes from silence sleep."""
+
+    def _on_stream_became_inactive(self) -> None:
+        """Called when the active provider stream sleeps or exits."""
+
+    def _on_session_stopped(self, *, preserve_run: bool = False) -> None:
+        """Called at the end of stop() to reset or freeze per-session trackers."""
+
+    def _check_usage_limit(self, loop: asyncio.AbstractEventLoop) -> bool:
+        """Return True when a provider usage limit triggered an auto-pause."""
+        return False
 
     # ------------------------------------------------------------------
     # Audio capture and devices

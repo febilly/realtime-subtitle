@@ -16,6 +16,129 @@
     const OBS_PREVIEW_VIRTUAL_WIDTH = 1200;
     const OBS_PREVIEW_VIRTUAL_HEIGHT = 224;
     const OBS_MAX_SENTENCES_SLIDER_MAX = 11;
+    const USAGE_LIMIT_TEST_SECONDS = 15;
+    const USAGE_LIMIT_MIN_MINUTES = 5;
+    const USAGE_LIMIT_MAX_MINUTES = 600;
+    const USAGE_MAX_SESSION_DEFAULT_SECONDS = 180 * 60;
+    const USAGE_MAX_SAME_LANG_DEFAULT_SECONDS = 30 * 60;
+    const USAGE_SLIDER_SUBSTEPS = 30;
+    const FOCUS_TARGET_ELEMENT_IDS = {
+        max_session: { card: 'listenMaxSessionDurationCard', input: 'listenMaxSessionDurationRange' },
+        max_same_lang: { card: 'listenMaxSameLangDurationCard', input: 'listenMaxSameLangDurationRange' },
+    };
+
+    function buildUsageLimitNormalStops() {
+        const stops = [USAGE_LIMIT_TEST_SECONDS];
+        let m = USAGE_LIMIT_MIN_MINUTES;
+        while (m <= USAGE_LIMIT_MAX_MINUTES) {
+            stops.push(m * 60);
+            if (m < 120) m += 5;
+            else if (m < 240) m += 15;
+            else m += 30;
+        }
+        stops.push(0);
+        return stops;
+    }
+
+    const USAGE_LIMIT_NORMAL_STOPS = buildUsageLimitNormalStops();
+    const USAGE_SLIDER_MAX_POS = (USAGE_LIMIT_NORMAL_STOPS.length - 1) * USAGE_SLIDER_SUBSTEPS;
+    let isCtrlKeyHeld = false;
+
+    function normalizeUsageLimitSeconds(value, fallback) {
+        if (value === null || value === undefined || value === '') return fallback;
+        const num = Number(value);
+        if (!Number.isFinite(num) || num < 0) return fallback;
+        if (num === 0) return 0;
+        if (Math.round(num) === USAGE_LIMIT_TEST_SECONDS) return USAGE_LIMIT_TEST_SECONDS;
+        const mins = Math.round(num / 60);
+        return Math.max(USAGE_LIMIT_MIN_MINUTES, Math.min(USAGE_LIMIT_MAX_MINUTES, mins)) * 60;
+    }
+
+    function usageLimitSecondsToSliderPos(seconds) {
+        if (seconds === 0) return USAGE_SLIDER_MAX_POS;
+        if (seconds === USAGE_LIMIT_TEST_SECONDS) return 0;
+        const m = Math.max(USAGE_LIMIT_MIN_MINUTES, Math.min(USAGE_LIMIT_MAX_MINUTES, Math.round(seconds / 60)));
+        if (m <= 120) return 30 + (m - 5) * 6;
+        if (m <= 240) return 720 + (m - 120) * 2;
+        return 960 + (m - 240);
+    }
+
+    function sliderPosToUsageLimitSeconds(rawPos, { fine = false } = {}) {
+        const pos = Math.max(0, Math.min(USAGE_SLIDER_MAX_POS, Number(rawPos)));
+        if (!Number.isFinite(pos)) return USAGE_LIMIT_TEST_SECONDS;
+        if (!fine) {
+            const idx = Math.max(
+                0,
+                Math.min(USAGE_LIMIT_NORMAL_STOPS.length - 1, Math.round(pos / USAGE_SLIDER_SUBSTEPS)),
+            );
+            return USAGE_LIMIT_NORMAL_STOPS[idx];
+        }
+        if (pos < 15) return USAGE_LIMIT_TEST_SECONDS;
+        if (pos >= USAGE_SLIDER_MAX_POS - 15) return 0;
+        if (pos <= 720) {
+            const m = Math.max(USAGE_LIMIT_MIN_MINUTES, Math.min(120, Math.round(5 + (pos - 30) / 6)));
+            return m * 60;
+        }
+        if (pos <= 960) {
+            const m = Math.max(120, Math.min(240, Math.round(120 + (pos - 720) / 2)));
+            return m * 60;
+        }
+        const m = Math.max(240, Math.min(USAGE_LIMIT_MAX_MINUTES, Math.round(240 + (pos - 960))));
+        return m * 60;
+    }
+
+    function stepUsageLimitSeconds(currentSeconds, delta, { fine = false } = {}) {
+        const dir = delta >= 0 ? 1 : -1;
+        if (fine) {
+            if (currentSeconds === USAGE_LIMIT_TEST_SECONDS) {
+                return dir > 0 ? USAGE_LIMIT_MIN_MINUTES * 60 : USAGE_LIMIT_TEST_SECONDS;
+            }
+            if (currentSeconds === 0) {
+                return dir < 0 ? USAGE_LIMIT_MAX_MINUTES * 60 : 0;
+            }
+            const nextMin = Math.round(currentSeconds / 60) + dir;
+            if (nextMin < USAGE_LIMIT_MIN_MINUTES) return USAGE_LIMIT_TEST_SECONDS;
+            if (nextMin > USAGE_LIMIT_MAX_MINUTES) return 0;
+            return nextMin * 60;
+        }
+        const curPos = usageLimitSecondsToSliderPos(currentSeconds);
+        const exactIdx = USAGE_LIMIT_NORMAL_STOPS.indexOf(currentSeconds);
+        if (exactIdx >= 0) {
+            const nextIdx = Math.max(0, Math.min(USAGE_LIMIT_NORMAL_STOPS.length - 1, exactIdx + dir));
+            return USAGE_LIMIT_NORMAL_STOPS[nextIdx];
+        }
+        const nextIdx = dir > 0
+            ? Math.min(USAGE_LIMIT_NORMAL_STOPS.length - 1, Math.ceil(curPos / USAGE_SLIDER_SUBSTEPS))
+            : Math.max(0, Math.floor(curPos / USAGE_SLIDER_SUBSTEPS));
+        return USAGE_LIMIT_NORMAL_STOPS[nextIdx];
+    }
+
+    function formatUsageLimitLabel(seconds) {
+        if (seconds === 0) return t('usage_protection_unlimited');
+        if (seconds === USAGE_LIMIT_TEST_SECONDS) return t('usage_protection_test_seconds_value');
+        return t('usage_protection_minutes_value', { value: Math.round(seconds / 60) });
+    }
+
+    function renderUsageLimitSlider(slider, output, mark, seconds, defaultSeconds) {
+        if (!slider) return;
+        const pos = usageLimitSecondsToSliderPos(seconds);
+        const defaultPos = usageLimitSecondsToSliderPos(defaultSeconds);
+        slider.min = '0';
+        slider.max = String(USAGE_SLIDER_MAX_POS);
+        slider.step = '1';
+        slider.dataset.default = String(defaultPos);
+        slider.value = String(pos);
+        if (output) output.textContent = formatUsageLimitLabel(seconds);
+        if (slider.parentElement) {
+            const fill = USAGE_SLIDER_MAX_POS > 0 ? (pos / USAGE_SLIDER_MAX_POS) * 100 : 0;
+            const defaultFrac = USAGE_SLIDER_MAX_POS > 0 ? defaultPos / USAGE_SLIDER_MAX_POS : 0;
+            slider.parentElement.style.setProperty('--fill', `${fill}%`);
+            slider.parentElement.style.setProperty('--default-frac', String(defaultFrac));
+        }
+        if (mark) {
+            mark.classList.toggle('is-current', seconds === defaultSeconds);
+        }
+    }
 
     const customTooltip = typeof CustomTooltip !== 'undefined'
         ? CustomTooltip.create({ document, window })
@@ -49,6 +172,8 @@
     let obsPreviewObserver = null;
     let announcementsLoadedOnce = false;
     let fontDownloadFlow = null;
+    let pendingFocusKey = '';
+    let highlightClearTimer = null;
 
     const LOCAL_TRANS_MODE_KEY = (typeof TierPolicy !== 'undefined' && TierPolicy.LOCAL_TRANSLATION_MODE_KEY)
         ? TierPolicy.LOCAL_TRANSLATION_MODE_KEY
@@ -1008,6 +1133,18 @@
                 interrupt_repair: !!cfg.interrupt_repair_enabled,
                 sleep_on_silence: !!cfg.sleep_on_silence_enabled,
                 auto_restart: localStorage.getItem('autoRestartEnabled') !== 'false',
+                max_session_seconds: normalizeUsageLimitSeconds(
+                    cfg.soniox_max_session_seconds ?? (
+                        cfg.soniox_max_session_minutes !== undefined ? Number(cfg.soniox_max_session_minutes) * 60 : undefined
+                    ),
+                    USAGE_MAX_SESSION_DEFAULT_SECONDS,
+                ),
+                max_same_lang_seconds: normalizeUsageLimitSeconds(
+                    cfg.soniox_max_same_lang_seconds ?? (
+                        cfg.soniox_max_same_lang_minutes !== undefined ? Number(cfg.soniox_max_same_lang_minutes) * 60 : undefined
+                    ),
+                    USAGE_MAX_SAME_LANG_DEFAULT_SECONDS,
+                ),
             },
             speak: {
                 enabled: !!sp.enabled,
@@ -1466,6 +1603,41 @@
         if (d.listen.auto_restart !== b.listen.auto_restart) {
             localStorage.setItem('autoRestartEnabled', String(d.listen.auto_restart));
         }
+        if (
+            d.listen.max_session_seconds !== b.listen.max_session_seconds
+            || d.listen.max_same_lang_seconds !== b.listen.max_same_lang_seconds
+        ) {
+            await runStep(async () => {
+                const res = await apiJson('/soniox-usage-protection', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        max_session_seconds: d.listen.max_session_seconds,
+                        max_same_lang_seconds: d.listen.max_same_lang_seconds,
+                    }),
+                });
+                const savedSession = normalizeUsageLimitSeconds(
+                    res.max_session_seconds,
+                    d.listen.max_session_seconds,
+                );
+                const savedSameLang = normalizeUsageLimitSeconds(
+                    res.max_same_lang_seconds,
+                    d.listen.max_same_lang_seconds,
+                );
+                d.listen.max_session_seconds = savedSession;
+                d.listen.max_same_lang_seconds = savedSameLang;
+                if (state.uiConfig) {
+                    state.uiConfig.soniox_max_session_seconds = savedSession;
+                    state.uiConfig.soniox_max_same_lang_seconds = savedSameLang;
+                }
+                try {
+                    localStorage.setItem('sonioxUsageProtection.v1', JSON.stringify({
+                        max_session_seconds: savedSession,
+                        max_same_lang_seconds: savedSameLang,
+                    }));
+                } catch (_) {}
+            });
+        }
 
         if (d.packs.vrchat && d.listen.enabled && !b.listen.enabled && !errors.length) {
             await applyListenSwitch(true);
@@ -1682,13 +1854,60 @@
 
     // ── Section Navigation ───────────────────────────────────────────
 
-    function selectSection(section) {
+    function parseSettingsHash(rawHash) {
+        const cleaned = String(rawHash || '').replace(/^#/, '').trim();
+        if (!cleaned) return { section: 'listen', focus: '' };
+        const qIndex = cleaned.indexOf('?');
+        const rawSection = qIndex >= 0 ? cleaned.slice(0, qIndex) : cleaned;
+        let section = 'listen';
+        try {
+            section = decodeURIComponent(rawSection).trim().toLowerCase() || 'listen';
+        } catch (_) {
+            section = rawSection.trim().toLowerCase() || 'listen';
+        }
+        let focus = '';
+        if (qIndex >= 0) {
+            try {
+                const params = new URLSearchParams(cleaned.slice(qIndex + 1));
+                focus = String(params.get('focus') || '').trim().toLowerCase();
+            } catch (_) {}
+        }
+        return { section, focus };
+    }
+
+    function applySettingFocusHighlight(focusKey) {
+        const spec = FOCUS_TARGET_ELEMENT_IDS[focusKey];
+        if (!spec) return false;
+        const card = $(spec.card);
+        if (!card || card.closest('[hidden]')) return false;
+        if (typeof card.scrollIntoView === 'function') {
+            card.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        }
+        document.querySelectorAll('.setting-highlight-flash').forEach((el) => {
+            el.classList.remove('setting-highlight-flash');
+        });
+        void card.offsetWidth;
+        card.classList.add('setting-highlight-flash');
+        const input = $(spec.input);
+        if (input && typeof input.focus === 'function') {
+            try { input.focus({ preventScroll: true }); } catch (_) {}
+        }
+        if (highlightClearTimer) clearTimeout(highlightClearTimer);
+        highlightClearTimer = setTimeout(() => {
+            card.classList.remove('setting-highlight-flash');
+            highlightClearTimer = null;
+        }, 2600);
+        return true;
+    }
+
+    function selectSection(section, options = {}) {
         const packs = draft ? draft.packs : state.packs;
         const valid = ['listen', 'output', 'models', 'packs', 'account', 'announcements', 'about'];
         if (packs.vrchat) valid.push('speak');
         if (packs.obs) valid.push('obs');
         if (packs.transcript) valid.push('transcript');
         const target = valid.includes(section) ? section : 'listen';
+        const focusKey = String((options && options.focus) || '').trim().toLowerCase();
         if (languageUi) languageUi.closeSelectMenu();
         if (listenTransModePicker && typeof listenTransModePicker.close === 'function') {
             listenTransModePicker.close();
@@ -1704,8 +1923,15 @@
         document.querySelectorAll('.settings-page').forEach((page) => {
             page.classList.toggle('active', page.dataset.page === target);
         });
+        let focused = false;
+        if (focusKey && FOCUS_TARGET_ELEMENT_IDS[focusKey]) {
+            focused = applySettingFocusHighlight(focusKey);
+            pendingFocusKey = focused ? '' : focusKey;
+        } else {
+            pendingFocusKey = '';
+        }
         const contentEl = document.querySelector('.settings-content');
-        if (contentEl) contentEl.scrollTop = 0;
+        if (contentEl && !focused) contentEl.scrollTop = 0;
         if (target === 'account') refreshVisibleBalance();
         else hostedBalance.showAccountBalance(false);
         if (target === 'obs') ensureObsPreviewLoaded();
@@ -1772,6 +1998,12 @@
             listenInterruptRepairLabel: 'interrupt_repair_setting',
             listenSleepSilenceLabel: 'auto_sleep_setting',
             listenAutoRestartLabel: 'auto_restart_setting',
+            listenUsageProtectionTitle: 'settings_card_usage_protection',
+            listenUsageProtectionDesc: 'usage_protection_desc',
+            listenMaxSessionDurationLabel: 'usage_protection_max_session_label',
+            listenMaxSessionDurationHint: 'usage_protection_max_session_hint',
+            listenMaxSameLangDurationLabel: 'usage_protection_max_same_lang_label',
+            listenMaxSameLangDurationHint: 'usage_protection_max_same_lang_hint',
 
             speakPageTitle: 'settings_nav_speak',
             speakMasterLabel: 'settings_enabled',
@@ -2341,6 +2573,38 @@
         );
         $('listenSleepSilenceToggle').checked = provider !== 'local' && !!dl.sleep_on_silence;
         $('listenAutoRestartToggle').checked = !!dl.auto_restart;
+        const usageCard = $('listenUsageProtectionCard');
+        if (usageCard) {
+            usageCard.hidden = provider !== 'soniox';
+        }
+        const maxSessionSec = normalizeUsageLimitSeconds(
+            dl.max_session_seconds,
+            USAGE_MAX_SESSION_DEFAULT_SECONDS,
+        );
+        const maxSameLangSec = normalizeUsageLimitSeconds(
+            dl.max_same_lang_seconds,
+            USAGE_MAX_SAME_LANG_DEFAULT_SECONDS,
+        );
+        renderUsageLimitSlider(
+            $('listenMaxSessionDurationRange'),
+            $('listenMaxSessionDurationOut'),
+            $('listenMaxSessionDurationDefaultMark'),
+            maxSessionSec,
+            USAGE_MAX_SESSION_DEFAULT_SECONDS,
+        );
+        renderUsageLimitSlider(
+            $('listenMaxSameLangDurationRange'),
+            $('listenMaxSameLangDurationOut'),
+            $('listenMaxSameLangDurationDefaultMark'),
+            maxSameLangSec,
+            USAGE_MAX_SAME_LANG_DEFAULT_SECONDS,
+        );
+        if (provider === 'soniox' && pendingFocusKey && FOCUS_TARGET_ELEMENT_IDS[pendingFocusKey]) {
+            const key = pendingFocusKey;
+            if (applySettingFocusHighlight(key)) {
+                pendingFocusKey = '';
+            }
+        }
         $('listenOscToggle').checked = !!dl.osc_enabled;
         $('listenOscRow').hidden = !vrchatOn;
         const displayCardTitle = $('listenDisplayCardTitle');
@@ -3178,6 +3442,70 @@
             syncDirtyState();
         });
 
+        window.addEventListener('keydown', (e) => {
+            if (e.key === 'Control' || e.ctrlKey) isCtrlKeyHeld = true;
+        });
+        window.addEventListener('keyup', (e) => {
+            if (e.key === 'Control' || !e.ctrlKey) isCtrlKeyHeld = !!e.ctrlKey && e.key !== 'Control';
+        });
+        window.addEventListener('blur', () => { isCtrlKeyHeld = false; });
+
+        function bindUsageLimitSlider(rangeId, outId, markId, draftKey, defaultSeconds) {
+            const slider = $(rangeId);
+            if (!slider) return;
+            const syncModifier = (e) => {
+                if (typeof e.ctrlKey === 'boolean') isCtrlKeyHeld = e.ctrlKey;
+            };
+            slider.addEventListener('pointerdown', syncModifier);
+            slider.addEventListener('pointermove', syncModifier);
+            slider.addEventListener('mousedown', syncModifier);
+            slider.addEventListener('mousemove', syncModifier);
+            slider.addEventListener('input', (e) => {
+                if (!draft) return;
+                const fine = isCtrlKeyHeld || !!e.ctrlKey;
+                const secs = sliderPosToUsageLimitSeconds(e.target.value, { fine });
+                draft.listen[draftKey] = secs;
+                renderUsageLimitSlider(e.target, $(outId), $(markId), secs, defaultSeconds);
+                syncDirtyState();
+            });
+            slider.addEventListener('keydown', (e) => {
+                if (!draft) return;
+                if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown'].includes(e.key)) return;
+                e.preventDefault();
+                let secs = draft.listen[draftKey];
+                if (e.key === 'Home') {
+                    secs = sliderPosToUsageLimitSeconds(slider.min || 0, { fine: false });
+                } else if (e.key === 'End') {
+                    secs = sliderPosToUsageLimitSeconds(slider.max || 1350, { fine: false });
+                } else {
+                    const dir = (e.key === 'ArrowRight' || e.key === 'ArrowUp' || e.key === 'PageUp') ? 1 : -1;
+                    const fine = !!(e.ctrlKey || isCtrlKeyHeld);
+                    const steps = (e.key === 'PageUp' || e.key === 'PageDown') ? 3 : 1;
+                    for (let i = 0; i < steps; i += 1) {
+                        secs = stepUsageLimitSeconds(secs, dir, { fine });
+                    }
+                }
+                draft.listen[draftKey] = secs;
+                renderUsageLimitSlider(slider, $(outId), $(markId), secs, defaultSeconds);
+                syncDirtyState();
+            });
+        }
+
+        bindUsageLimitSlider(
+            'listenMaxSessionDurationRange',
+            'listenMaxSessionDurationOut',
+            'listenMaxSessionDurationDefaultMark',
+            'max_session_seconds',
+            USAGE_MAX_SESSION_DEFAULT_SECONDS,
+        );
+        bindUsageLimitSlider(
+            'listenMaxSameLangDurationRange',
+            'listenMaxSameLangDurationOut',
+            'listenMaxSameLangDurationDefaultMark',
+            'max_same_lang_seconds',
+            USAGE_MAX_SAME_LANG_DEFAULT_SECONDS,
+        );
+
         // Speak
         $('speakEnabledToggle').addEventListener('change', (e) => {
             if (!draft) return;
@@ -3539,8 +3867,8 @@
             }
         });
         window.addEventListener('hashchange', () => {
-            const hash = window.location.hash.replace(/^#/, '');
-            if (hash) selectSection(hash);
+            const parsed = parseSettingsHash(window.location.hash);
+            if (parsed.section) selectSection(parsed.section, parsed.focus ? { focus: parsed.focus } : {});
         });
         window.addEventListener('pywebviewready', syncDirtyState);
     }
@@ -3590,7 +3918,7 @@
                 try {
                     const frame = JSON.parse(ev.data);
                     if (frame.type === 'settings_navigate' && frame.section) {
-                        selectSection(frame.section);
+                        selectSection(frame.section, frame.focus ? { focus: frame.focus } : {});
                         return;
                     }
                     if (frame.type === 'feature_packs' && frame.packs && !saving) {
@@ -3673,8 +4001,8 @@
         applyStaticI18n();
         bindEvents();
         const hydrated = hydrateFromInitialData();
-        const initialHash = window.location.hash.replace(/^#/, '');
-        selectSection(initialHash || 'listen');
+        const initialNav = parseSettingsHash(window.location.hash);
+        selectSection(initialNav.section || 'listen', initialNav.focus ? { focus: initialNav.focus } : {});
         if (hydrated) revealShell();
         void loadAll();
         if (announcements) {

@@ -228,6 +228,7 @@
         }
 
         return {
+            dismissToast,
             displayErrorMessage,
             fetchApiKeyStatus,
             hideToast,

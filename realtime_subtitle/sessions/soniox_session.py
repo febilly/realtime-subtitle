@@ -3,6 +3,7 @@ Soniox会话模块 - 管理与Soniox服务的WebSocket会话
 """
 import json
 import asyncio
+import inspect
 import time
 from dataclasses import dataclass, field
 
@@ -29,6 +30,7 @@ import realtime_subtitle.text.sentence_segmentation as sentence_segmentation
 import realtime_subtitle.llm.llm_log as llm_log
 import realtime_subtitle.sessions.soniox_response_log as soniox_response_log
 from realtime_subtitle.text.sentence_pairing import SentencePairer, PairedSentence
+from realtime_subtitle.sessions.usage_protection import UsageProtectionTracker
 
 # 准确 (accurate) mode speculative translation: a sentence that is already
 # complete in the not-yet-final text is sent to the LLM ahead of finalization,
@@ -108,6 +110,92 @@ class SonioxSession(RealtimeSessionBase):
         self.target_lang_2: str = normalize_language_code(config.TARGET_LANG_2) or ("ja" if self.target_lang_1 == "en" else "en")
         # Map id(all_final_tokens) -> stream rollover start offset (ms) relative to run start.
         self._stream_offsets: dict[int, int] = {}
+        self._usage_protection = UsageProtectionTracker()
+        self._usage_limit_callback = None
+
+    def set_usage_limit_callback(self, callback) -> None:
+        self._usage_limit_callback = callback
+
+    def reset_usage_protection(self) -> None:
+        self._usage_protection.reset()
+
+    def _usage_protection_limits_seconds(self) -> tuple[float | None, float | None]:
+        max_session_sec = getattr(config, "SONIOX_MAX_SESSION_SECONDS", 0) or 0
+        max_same_lang_sec = getattr(config, "SONIOX_MAX_SAME_LANG_SECONDS", 0) or 0
+        max_session_s = float(max_session_sec) if max_session_sec > 0 else None
+        max_same_lang_s = (
+            float(max_same_lang_sec)
+            if (max_same_lang_sec > 0 and self._is_same_lang_protection_applicable())
+            else None
+        )
+        return max_session_s, max_same_lang_s
+
+    def _is_same_lang_protection_applicable(self) -> bool:
+        if not self._translation_enabled():
+            return False
+        if self.get_translation_mode() == "off":
+            return False
+        if (self.translation or "").strip().lower() == "two_way":
+            return False
+        return True
+
+    def _on_stream_became_active(self) -> None:
+        self._usage_protection.on_stream_active()
+
+    def _on_stream_became_inactive(self) -> None:
+        self._usage_protection.on_stream_inactive()
+
+    def _on_session_stopped(self, *, preserve_run: bool = False) -> None:
+        if preserve_run:
+            self._usage_protection.on_stream_inactive()
+        else:
+            self._usage_protection.reset()
+
+    def _usage_protection_wakeup_seconds(self) -> float:
+        max_session_s, max_same_lang_s = self._usage_protection_limits_seconds()
+        remaining = self._usage_protection.seconds_until_next_limit(
+            max_session_seconds=max_session_s,
+            max_same_lang_seconds=max_same_lang_s,
+        )
+        if remaining is None:
+            return 2.0
+        return max(0.001, min(2.0, remaining))
+
+    def _check_usage_limit(self, loop: asyncio.AbstractEventLoop) -> bool:
+        max_session_s, max_same_lang_s = self._usage_protection_limits_seconds()
+        limit_kind = self._usage_protection.check_limit(
+            max_session_seconds=max_session_s,
+            max_same_lang_seconds=max_same_lang_s,
+        )
+        if limit_kind is None:
+            return False
+        print(f"⏸️  Soniox usage protection triggered ({limit_kind}); pausing recognition.")
+        self._usage_protection.reset()
+        self.is_paused = True
+        if self.stop_event is not None:
+            self.stop_event.set()
+        cb = self._usage_limit_callback
+        if callable(cb):
+            try:
+                result = cb(limit_kind)
+                if inspect.isawaitable(result) and loop is not None:
+                    asyncio.run_coroutine_threadsafe(result, loop)
+            except Exception as error:
+                print(f"⚠️  Failed to invoke usage limit callback: {error}")
+        elif loop is not None and callable(self.broadcast_callback):
+            try:
+                asyncio.run_coroutine_threadsafe(
+                    self.broadcast_callback({
+                        "type": "recognition_paused",
+                        "paused": True,
+                        "reason": "usage_limit",
+                        "limit_kind": limit_kind,
+                    }),
+                    loop,
+                )
+            except Exception as error:
+                print(f"⚠️  Failed to broadcast usage limit pause: {error}")
+        return True
 
     # --- RealtimeSessionBase hooks ---
 
@@ -122,6 +210,8 @@ class SonioxSession(RealtimeSessionBase):
         self._spec_cache.clear()
         self._interrupt_history.clear()
         self._stream_offsets.clear()
+        if not self._consume_preserve_usage_protection():
+            self._usage_protection.reset()
 
     def _close_stream_state(self, stream, reason: str = "stream_close") -> None:
         if stream is not None:
@@ -187,6 +277,10 @@ class SonioxSession(RealtimeSessionBase):
         previous = self.translation_target_lang
         self.translation_target_lang = normalized
         if previous != normalized:
+            self._usage_protection.on_translation_config_changed(
+                translation_active=self._is_same_lang_protection_applicable(),
+                target_changed=True,
+            )
             print(f"🌐 Translation target language updated: {previous} -> {normalized}")
         return True, "ok"
 
@@ -258,6 +352,12 @@ class SonioxSession(RealtimeSessionBase):
             buffer["translation_tokens"].append(token)
         else:
             buffer["original_tokens"].append(token)
+            if str(text).strip():
+                self._usage_protection.on_original_text_observed(
+                    source_lang=str(token.get("source_language") or token.get("language") or ""),
+                    target_lang=self.get_translation_target_lang(),
+                    translation_active=self._is_same_lang_protection_applicable(),
+                )
 
     def _continue_closed_source(self, token: dict, speaker: str) -> None:
         """A closing quote finalized after its sentence's source closed
@@ -288,11 +388,18 @@ class SonioxSession(RealtimeSessionBase):
             reason=reason,
             expects_translation=self._expects_translation_stream(entry.source_tokens),
         )
+        source_text = self._join_token_texts(entry.source_tokens)
+        if source_text:
+            self._usage_protection.on_sentence_completed(
+                source_lang=self._infer_source_language(entry.source_tokens),
+                target_lang=self.get_translation_target_lang(),
+                translation_active=self._is_same_lang_protection_applicable(),
+            )
         llm_log.log_event(
             "pairing_source_close",
             sentence_id=entry.sentence_id,
             reason=reason,
-            source=self._join_token_texts(entry.source_tokens),
+            source=source_text,
         )
         self._dispatch_paired_sentences(str(speaker))
 
@@ -966,6 +1073,10 @@ class SonioxSession(RealtimeSessionBase):
         # Re-selecting an LLM mode clears any prepaid-exhausted lock from before.
         if llm_mode != "off":
             self._hosted_llm.reset()
+        self._usage_protection.on_translation_config_changed(
+            translation_active=self._is_same_lang_protection_applicable(),
+            target_changed=False,
+        )
         needs_restart = bool(suppress) != bool(prev_suppress)
         return True, normalized, needs_restart
 
@@ -1574,15 +1685,20 @@ class SonioxSession(RealtimeSessionBase):
         return AudioSendRouter
 
     def _adjust_receive_timeout(self, receive_timeout: float | None) -> float | None:
+        candidates: list[float] = []
+        if receive_timeout is not None:
+            candidates.append(float(receive_timeout))
         pairing_timeout = self._pairer.seconds_until_next_deadline()
-        if pairing_timeout is None:
+        if pairing_timeout is not None:
+            # Avoid a zero-timeout spin while still waking at the semantic
+            # pairing deadline when Soniox goes quiet.
+            candidates.append(max(0.001, pairing_timeout))
+        usage_timeout = self._usage_protection_wakeup_seconds()
+        if usage_timeout is not None:
+            candidates.append(max(0.001, usage_timeout))
+        if not candidates:
             return receive_timeout
-        # Avoid a zero-timeout spin while still waking at the semantic
-        # pairing deadline when Soniox goes quiet.
-        pairing_timeout = max(0.001, pairing_timeout)
-        if receive_timeout is None:
-            return pairing_timeout
-        return min(receive_timeout, pairing_timeout)
+        return min(candidates)
 
     def _on_receive_timeout(self) -> None:
         self._dispatch_paired_sentences()
