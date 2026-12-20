@@ -140,6 +140,27 @@
         }
     }
 
+    function renderLinearRangeSlider(slider, output, mark, value, formatter) {
+        if (!slider) return;
+        const num = Number(value);
+        const min = Number(slider.min);
+        const max = Number(slider.max);
+        const span = max - min;
+        const def = Number(slider.dataset.default);
+        const resolved = Number.isFinite(num) ? num : def;
+        slider.value = String(resolved);
+        if (output) output.textContent = formatter(resolved);
+        if (slider.parentElement) {
+            const fill = span > 0 ? ((resolved - min) / span) * 100 : 0;
+            const defaultFrac = span > 0 ? (def - min) / span : 0;
+            slider.parentElement.style.setProperty('--fill', `${fill}%`);
+            slider.parentElement.style.setProperty('--default-frac', String(defaultFrac));
+        }
+        if (mark) {
+            mark.classList.toggle('is-current', Math.abs(resolved - def) < 1e-6);
+        }
+    }
+
     const customTooltip = typeof CustomTooltip !== 'undefined'
         ? CustomTooltip.create({ document, window })
         : null;
@@ -2947,12 +2968,27 @@
         $('speakVadEnabledToggle').checked = !!c.vad_enabled;
         $('speakHotwordsEnabledToggle').checked = c.hotwords_enabled !== false;
         syncVadControls();
-        $('speakVadThresholdRange').value = String(c.vad_threshold ?? 0.5);
-        $('speakVadThresholdOut').textContent = Number(c.vad_threshold ?? 0.5).toFixed(2);
-        $('speakVadSilenceRange').value = String(c.vad_silence_duration ?? 0.8);
-        $('speakVadSilenceOut').textContent = `${Number(c.vad_silence_duration ?? 0.8).toFixed(1)} s`;
-        $('speakTailProtectionRange').value = String(c.tail_protection_ms ?? 200);
-        $('speakTailProtectionOut').textContent = `${Number(c.tail_protection_ms ?? 200)} ms`;
+        renderLinearRangeSlider(
+            $('speakVadThresholdRange'),
+            $('speakVadThresholdOut'),
+            $('speakVadThresholdDefaultMark'),
+            c.vad_threshold ?? 0.5,
+            (v) => v.toFixed(2),
+        );
+        renderLinearRangeSlider(
+            $('speakVadSilenceRange'),
+            $('speakVadSilenceOut'),
+            $('speakVadSilenceDefaultMark'),
+            c.vad_silence_duration ?? 0.8,
+            (v) => `${v.toFixed(1)} s`,
+        );
+        renderLinearRangeSlider(
+            $('speakTailProtectionRange'),
+            $('speakTailProtectionOut'),
+            $('speakTailProtectionDefaultMark'),
+            c.tail_protection_ms ?? 200,
+            (v) => `${v} ms`,
+        );
         setSegActive('speakFormalitySeg', c.formality || 'medium');
         if (document.activeElement !== $('speakHotwordsInput')) {
             $('speakHotwordsInput').value = c.hotwords || '';
@@ -3783,21 +3819,39 @@
         $('speakVadThresholdRange').addEventListener('input', (e) => {
             if (!draft) return;
             const v = Number(e.target.value);
-            $('speakVadThresholdOut').textContent = v.toFixed(2);
+            renderLinearRangeSlider(
+                e.target,
+                $('speakVadThresholdOut'),
+                $('speakVadThresholdDefaultMark'),
+                v,
+                (val) => val.toFixed(2),
+            );
             draft.speak.vad_threshold = v;
             syncDirtyState();
         });
         $('speakVadSilenceRange').addEventListener('input', (e) => {
             if (!draft) return;
             const v = Number(e.target.value);
-            $('speakVadSilenceOut').textContent = `${v.toFixed(1)} s`;
+            renderLinearRangeSlider(
+                e.target,
+                $('speakVadSilenceOut'),
+                $('speakVadSilenceDefaultMark'),
+                v,
+                (val) => `${val.toFixed(1)} s`,
+            );
             draft.speak.vad_silence_duration = v;
             syncDirtyState();
         });
         $('speakTailProtectionRange').addEventListener('input', (e) => {
             if (!draft) return;
             const v = Number(e.target.value);
-            $('speakTailProtectionOut').textContent = `${v} ms`;
+            renderLinearRangeSlider(
+                e.target,
+                $('speakTailProtectionOut'),
+                $('speakTailProtectionDefaultMark'),
+                v,
+                (val) => `${val} ms`,
+            );
             draft.speak.tail_protection_ms = v;
             syncDirtyState();
         });

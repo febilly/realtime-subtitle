@@ -499,26 +499,35 @@
                     <summary class="more-summary" id="speakMoreSummary">More settings</summary>
                     <div class="card more-card">
                         <div class="slider-grid qwen-only">
-                            <div class="slider-card">
-                                <div class="slider-card-top">
-                                    <span class="compact-label" id="speakVadSilenceLabel">Pause before finalizing</span>
-                                    <output class="slider-pill" id="speakVadSilenceOut">0.8 s</output>
+                            <div class="slider-card form-field range-field">
+                                <div class="range-field-header">
+                                    <span id="speakVadSilenceLabel">Pause before finalizing</span>
+                                    <output id="speakVadSilenceOut" for="speakVadSilenceRange">0.8 s</output>
                                 </div>
-                                <input type="range" id="speakVadSilenceRange" min="0.3" max="3.0" step="0.1" value="0.8" aria-labelledby="speakVadSilenceLabel">
+                                <span class="range-track" style="--default-frac: 0.185185">
+                                    <input type="range" id="speakVadSilenceRange" min="0.3" max="3.0" step="0.1" value="0.8" data-default="0.8" aria-labelledby="speakVadSilenceLabel">
+                                    <span class="range-default-mark is-current" id="speakVadSilenceDefaultMark" aria-hidden="true"></span>
+                                </span>
                             </div>
-                            <div class="slider-card" id="speakVadThresholdCard">
-                                <div class="slider-card-top">
-                                    <span class="compact-label" id="speakVadThresholdLabel">VAD sensitivity</span>
-                                    <output class="slider-pill" id="speakVadThresholdOut">0.50</output>
+                            <div class="slider-card form-field range-field" id="speakVadThresholdCard">
+                                <div class="range-field-header">
+                                    <span id="speakVadThresholdLabel">VAD sensitivity</span>
+                                    <output id="speakVadThresholdOut" for="speakVadThresholdRange">0.50</output>
                                 </div>
-                                <input type="range" id="speakVadThresholdRange" min="0.1" max="0.95" step="0.05" value="0.5" aria-labelledby="speakVadThresholdLabel">
+                                <span class="range-track" style="--default-frac: 0.470588">
+                                    <input type="range" id="speakVadThresholdRange" min="0.1" max="0.95" step="0.05" value="0.5" data-default="0.5" aria-labelledby="speakVadThresholdLabel">
+                                    <span class="range-default-mark is-current" id="speakVadThresholdDefaultMark" aria-hidden="true"></span>
+                                </span>
                             </div>
-                            <div class="slider-card" id="speakTailProtectionCard">
-                                <div class="slider-card-top">
-                                    <span class="compact-label" id="speakTailProtectionLabel">Tail protection</span>
-                                    <output class="slider-pill" id="speakTailProtectionOut">200 ms</output>
+                            <div class="slider-card form-field range-field" id="speakTailProtectionCard">
+                                <div class="range-field-header">
+                                    <span id="speakTailProtectionLabel">Tail protection</span>
+                                    <output id="speakTailProtectionOut" for="speakTailProtectionRange">200 ms</output>
                                 </div>
-                                <input type="range" id="speakTailProtectionRange" min="0" max="600" step="50" value="200" aria-labelledby="speakTailProtectionLabel">
+                                <span class="range-track" style="--default-frac: 0.333333">
+                                    <input type="range" id="speakTailProtectionRange" min="0" max="600" step="50" value="200" data-default="200" aria-labelledby="speakTailProtectionLabel">
+                                    <span class="range-default-mark is-current" id="speakTailProtectionDefaultMark" aria-hidden="true"></span>
+                                </span>
                             </div>
                         </div>
 

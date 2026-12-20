@@ -220,6 +220,22 @@ describe('Listen and Speak preferences', () => {
             expect(doc.getElementById('speakVadThresholdRange').disabled).toBe(true);
             expect(doc.getElementById('speakTailProtectionRange').disabled).toBe(true);
             expect(doc.getElementById('speakVadSilenceRange').disabled).toBe(false);
+            for (const [id, markId, outId, nonDefault, expectedOut] of [
+                ['speakVadSilenceRange', 'speakVadSilenceDefaultMark', 'speakVadSilenceOut', '1.2', '1.2 s'],
+                ['speakVadThresholdRange', 'speakVadThresholdDefaultMark', 'speakVadThresholdOut', '0.7', '0.70'],
+                ['speakTailProtectionRange', 'speakTailProtectionDefaultMark', 'speakTailProtectionOut', '300', '300 ms'],
+            ]) {
+                const slider = doc.getElementById(id);
+                const mark = doc.getElementById(markId);
+                expect(slider.closest('.slider-card.range-field')).not.toBeNull();
+                expect(slider.closest('.range-track')).not.toBeNull();
+                expect(mark.classList.contains('is-current')).toBe(true);
+                slider.value = nonDefault;
+                slider.dispatchEvent(new page.window.Event('input', { bubbles: true }));
+                expect(doc.getElementById(outId).textContent).toBe(expectedOut);
+                expect(mark.classList.contains('is-current')).toBe(false);
+                expect(slider.parentElement.style.getPropertyValue('--fill')).toMatch(/%$/);
+            }
             doc.getElementById('speakAsrSelfHostedBtn').click();
             expect(doc.querySelector('#speakMoreDetails .slider-grid').hidden).toBe(true);
             expect(doc.getElementById('speakHotwordsEnabledToggle').closest('[hidden]')).not.toBeNull();

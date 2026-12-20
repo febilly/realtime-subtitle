@@ -1078,6 +1078,22 @@ body.dark-theme .overlay-card-sub .custom-select .custom-select-button {
     opacity: 0.92;
 }
 
+.slider-card.range-field {
+    padding: 9px 10px;
+    margin: 0;
+    border-color: var(--border);
+    gap: 6px;
+}
+
+.slider-card.range-field .range-field-header {
+    flex-wrap: wrap;
+    gap: 4px 8px;
+}
+
+.slider-card.range-field .range-track {
+    margin-top: auto;
+}
+
 .range-field-desc {
     margin: 0;
     font-size: 12px;
