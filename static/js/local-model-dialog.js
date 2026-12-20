@@ -93,6 +93,9 @@
         let overlay = null;
         let dialog = null;
         let pollTimer = null;
+        let dialogKeydownHandler = null;
+        let dialogPreviousFocus = null;
+        let stackedPromptCount = 0;
 
         function readStorageFlag(key) {
             try {
@@ -175,21 +178,60 @@
             return node;
         }
 
+        function getFocusableIn(container) {
+            if (!container || typeof container.querySelectorAll !== 'function') return [];
+            return Array.from(container.querySelectorAll(
+                'button:not(:disabled), a[href], input:not(:disabled):not([type="hidden"]), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])',
+            )).filter((el) => !el.hidden && !(el.closest && el.closest('[hidden]')) && el.style.display !== 'none');
+        }
+
+        function trapTabIn(container, event) {
+            if (!container || !event || event.key !== 'Tab') return;
+            const focusables = getFocusableIn(container);
+            if (!focusables.length) {
+                event.preventDefault();
+                return;
+            }
+            const first = focusables[0];
+            const last = focusables[focusables.length - 1];
+            const active = documentRef.activeElement;
+            if (event.shiftKey) {
+                if (!container.contains(active) || active === first) {
+                    event.preventDefault();
+                    last.focus();
+                }
+            } else if (!container.contains(active) || active === last) {
+                event.preventDefault();
+                first.focus();
+            }
+        }
+
         function close() {
             if (pollTimer !== null) clearTimer(pollTimer);
             pollTimer = null;
+            if (dialogKeydownHandler && documentRef) {
+                documentRef.removeEventListener('keydown', dialogKeydownHandler, true);
+                dialogKeydownHandler = null;
+            }
             if (overlay) overlay.remove();
             if (dialog) dialog.remove();
             overlay = null;
             dialog = null;
+            const toRestore = dialogPreviousFocus;
+            dialogPreviousFocus = null;
+            if (toRestore && toRestore.isConnected && !toRestore.disabled && typeof toRestore.focus === 'function') {
+                toRestore.focus();
+            }
         }
 
         function open(title, { dialogClass = '', closable = false, onClose = null } = {}) {
             close();
+            dialogPreviousFocus = documentRef ? documentRef.activeElement : null;
             overlay = element('div', 'confirm-overlay');
             dialog = element('div', `confirm-dialog local-model-dialog${dialogClass ? ` ${dialogClass}` : ''}`);
             dialog.setAttribute('role', 'dialog');
             dialog.setAttribute('aria-modal', 'true');
+            dialog.tabIndex = -1;
             let closeBtn = null;
             if (closable) {
                 const header = element('div', 'local-model-dialog-header');
@@ -226,6 +268,32 @@
             dialog.appendChild(actions);
             documentRef.body.appendChild(overlay);
             documentRef.body.appendChild(dialog);
+            const currentDialog = dialog;
+            dialogKeydownHandler = (event) => {
+                if (!dialog || dialog !== currentDialog || stackedPromptCount > 0) return;
+                if (event.key === 'Tab') {
+                    trapTabIn(dialog, event);
+                    return;
+                }
+                if (event.key === 'Escape') {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    if (typeof event.stopImmediatePropagation === 'function') {
+                        event.stopImmediatePropagation();
+                    }
+                    if (closable && typeof onClose === 'function') {
+                        onClose();
+                    }
+                }
+            };
+            if (documentRef) documentRef.addEventListener('keydown', dialogKeydownHandler, true);
+            Promise.resolve().then(() => {
+                if (!dialog || dialog !== currentDialog || stackedPromptCount > 0) return;
+                if (dialog.contains(documentRef.activeElement)) return;
+                const focusables = getFocusableIn(dialog);
+                if (focusables.length) focusables[0].focus();
+                else dialog.focus();
+            });
             return { body, actions, closeBtn, overlay, dialog };
         }
 
@@ -259,9 +327,30 @@
                 input.spellcheck = false;
                 body.appendChild(input);
                 const actions = element('div', 'confirm-actions local-model-dialog-actions');
+                const prevFocus = documentRef ? documentRef.activeElement : null;
+                stackedPromptCount += 1;
+                const onPromptKeyDown = (event) => {
+                    if (event.key === 'Tab') {
+                        trapTabIn(promptDialog, event);
+                        return;
+                    }
+                    if (event.key === 'Escape') {
+                        event.preventDefault();
+                        event.stopPropagation();
+                        if (typeof event.stopImmediatePropagation === 'function') {
+                            event.stopImmediatePropagation();
+                        }
+                        cleanup(null);
+                    }
+                };
                 const cleanup = (value) => {
+                    stackedPromptCount = Math.max(0, stackedPromptCount - 1);
+                    if (documentRef) documentRef.removeEventListener('keydown', onPromptKeyDown, true);
                     promptOverlay.remove();
                     promptDialog.remove();
+                    if (prevFocus && prevFocus.isConnected && !prevFocus.disabled && typeof prevFocus.focus === 'function') {
+                        prevFocus.focus();
+                    }
                     resolve(value);
                 };
                 const submit = () => {
@@ -272,11 +361,9 @@
                     if (event.key === 'Enter') {
                         event.preventDefault();
                         submit();
-                    } else if (event.key === 'Escape') {
-                        event.preventDefault();
-                        cleanup(null);
                     }
                 });
+                if (documentRef) documentRef.addEventListener('keydown', onPromptKeyDown, true);
                 promptOverlay.addEventListener('click', () => cleanup(null));
                 actions.appendChild(button(t('cancel'), 'secondary-button', () => cleanup(null)));
                 actions.appendChild(button(t('confirm'), 'primary-button', submit));
@@ -318,14 +405,36 @@
                 body.appendChild(errorNode);
 
                 const actions = element('div', 'confirm-actions local-model-dialog-actions');
+                const prevFocus = documentRef ? documentRef.activeElement : null;
                 let closed = false;
                 let checking = false;
+                stackedPromptCount += 1;
+
+                const onPromptKeyDown = (event) => {
+                    if (event.key === 'Tab') {
+                        trapTabIn(promptDialog, event);
+                        return;
+                    }
+                    if (event.key === 'Escape') {
+                        event.preventDefault();
+                        event.stopPropagation();
+                        if (typeof event.stopImmediatePropagation === 'function') {
+                            event.stopImmediatePropagation();
+                        }
+                        cleanup(null);
+                    }
+                };
 
                 const cleanup = (result) => {
                     if (closed) return;
                     closed = true;
+                    stackedPromptCount = Math.max(0, stackedPromptCount - 1);
+                    if (documentRef) documentRef.removeEventListener('keydown', onPromptKeyDown, true);
                     promptOverlay.remove();
                     promptDialog.remove();
+                    if (prevFocus && prevFocus.isConnected && !prevFocus.disabled && typeof prevFocus.focus === 'function') {
+                        prevFocus.focus();
+                    }
                     resolve(result);
                 };
 
@@ -388,11 +497,9 @@
                     if (event.key === 'Enter') {
                         event.preventDefault();
                         void submit();
-                    } else if (event.key === 'Escape') {
-                        event.preventDefault();
-                        cleanup(null);
                     }
                 });
+                if (documentRef) documentRef.addEventListener('keydown', onPromptKeyDown, true);
                 promptOverlay.addEventListener('click', () => cleanup(null));
                 actions.appendChild(cancelBtn);
                 actions.appendChild(confirmBtn);
@@ -588,6 +695,26 @@
                     optBtn.appendChild(element('div', 'field-hint', optMeta));
                     picker.appendChild(optBtn);
                 }
+                picker.addEventListener('keydown', (event) => {
+                    if (!['ArrowDown', 'ArrowUp', 'Home', 'End', 'Escape'].includes(event.key)) return;
+                    const optButtons = Array.from(picker.querySelectorAll('.local-model-switcher-option:not(:disabled)'));
+                    if (event.key === 'Escape') {
+                        event.preventDefault();
+                        event.stopPropagation();
+                        if (typeof onTogglePicker === 'function') onTogglePicker();
+                        return;
+                    }
+                    if (!optButtons.length) return;
+                    const idx = optButtons.indexOf(documentRef.activeElement);
+                    if (idx < 0) return;
+                    event.preventDefault();
+                    let nextIdx = idx;
+                    if (event.key === 'ArrowDown') nextIdx = Math.min(optButtons.length - 1, idx + 1);
+                    else if (event.key === 'ArrowUp') nextIdx = Math.max(0, idx - 1);
+                    else if (event.key === 'Home') nextIdx = 0;
+                    else if (event.key === 'End') nextIdx = optButtons.length - 1;
+                    optButtons[nextIdx].focus();
+                });
                 row.appendChild(picker);
             }
             return row;
@@ -1347,23 +1474,7 @@
                         models: data.models || status.models,
                         config: data.config || status.config,
                     };
-                    const deletedPendingAsr = !!(onSelectModels && pendingAsrId && pendingAsrId === component);
-                    const deletedPendingMt = !!(onSelectModels && pendingTranslationId && pendingTranslationId === component);
-                    if (deletedPendingAsr) pendingAsrId = null;
-                    if (deletedPendingMt) pendingTranslationId = null;
-                    if (deletedPendingAsr || deletedPendingMt) {
-                        onSelectModels({
-                            ...(deletedPendingAsr && status.config && status.config.asr_model
-                                ? { asr_model: status.config.asr_model }
-                                : {}),
-                            ...(deletedPendingMt && status.config && status.config.translation_model
-                                ? { translation_model: status.config.translation_model }
-                                : {}),
-                            previousConfig: status.config || null,
-                            models: status.models || null,
-                        });
-                    }
-                    onModelsChanged(data);
+                    onModelsChanged({ ...data, selectionChanged: true });
                 } catch (error) {
                     errorMessage = String(error && error.message ? error.message : error);
                 } finally {
@@ -1454,7 +1565,23 @@
                         models: data.models || status.models,
                         config: data.config || status.config,
                     };
-                    onModelsChanged({ ...data, selectionChanged: true });
+                    const deletedPendingAsr = !!(onSelectModels && pendingAsrId && pendingAsrId === component);
+                    const deletedPendingMt = !!(onSelectModels && pendingTranslationId && pendingTranslationId === component);
+                    if (deletedPendingAsr) pendingAsrId = null;
+                    if (deletedPendingMt) pendingTranslationId = null;
+                    if (deletedPendingAsr || deletedPendingMt) {
+                        onSelectModels({
+                            ...(deletedPendingAsr && status.config && status.config.asr_model
+                                ? { asr_model: status.config.asr_model }
+                                : {}),
+                            ...(deletedPendingMt && status.config && status.config.translation_model
+                                ? { translation_model: status.config.translation_model }
+                                : {}),
+                            previousConfig: status.config || null,
+                            models: status.models || null,
+                        });
+                    }
+                    onModelsChanged(data);
                 } catch (error) {
                     errorMessage = String(error && error.message ? error.message : error);
                 } finally {

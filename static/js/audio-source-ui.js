@@ -122,8 +122,18 @@
         }
 
         function escape(event) {
+            if (!panel) return;
+            if (event.key === 'Tab') {
+                if (document.querySelector('.custom-select-menu:not([hidden])')) return;
+                if (typeof ui.trapFocusInContainer === 'function') {
+                    ui.trapFocusInContainer(panel, event);
+                }
+                return;
+            }
             if (event.key === 'Escape') {
-                if (document.querySelector('.custom-select-menu')) closePickers();
+                event.preventDefault();
+                event.stopPropagation();
+                if (document.querySelector('.custom-select-menu:not([hidden])')) closePickers();
                 else hide();
             }
         }
@@ -183,6 +193,7 @@
 
         function renderDesktopPicker() {
             if (!view) return;
+            const hadFocus = !!(view.desktopPicker && view.desktopPicker.contains(document.activeElement));
             unregisterPicker(view.desktopPicker);
             view.desktopPicker = null;
             while (view.desktopModes.nextSibling) {
@@ -191,6 +202,9 @@
             if (draft.desktop_mode === 'output') {
                 view.desktopPicker = createDevicePicker('output_device_id', lists.outputs);
                 view.desktopContent.appendChild(view.desktopPicker);
+                if (hadFocus && view.desktopPicker.trigger && !view.desktopPicker.trigger.disabled) {
+                    view.desktopPicker.trigger.focus();
+                }
                 return;
             }
             const entries = [{ value: '', label: t('audio_choose_window') },
@@ -223,6 +237,9 @@
             windowPicker.classList.toggle('audio-window-placeholder', selected < 0);
             view.desktopPicker = windowPicker;
             view.desktopContent.appendChild(windowPicker);
+            if (hadFocus && windowPicker.trigger && !windowPicker.trigger.disabled) {
+                windowPicker.trigger.focus();
+            }
             if (!lists.windows.available) {
                 view.desktopContent.appendChild(node('p', 'field-hint', t('audio_window_unsupported')));
             }
@@ -230,6 +247,7 @@
 
         function renderMicrophonePicker() {
             if (!view) return;
+            const hadFocus = !!(view.micPicker && view.micPicker.contains(document.activeElement));
             unregisterPicker(view.micPicker);
             const nextPicker = createDevicePicker('microphone_device_id', lists.microphones);
             if (view.micPicker && view.micPicker.parentNode === view.micContent) {
@@ -238,6 +256,9 @@
                 view.micContent.insertBefore(nextPicker, view.micContent.firstChild);
             }
             view.micPicker = nextPicker;
+            if (hadFocus && nextPicker.trigger && !nextPicker.trigger.disabled) {
+                nextPicker.trigger.focus();
+            }
         }
 
         function syncVrchatMuteRow() {
@@ -420,6 +441,19 @@
                 desktopModeButtons.push(option);
                 desktopModes.appendChild(option);
             }
+            desktopModes.addEventListener('keydown', (event) => {
+                if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+                const enabled = desktopModeButtons.filter((btn) => !btn.disabled && !btn.hidden);
+                const idx = enabled.indexOf(document.activeElement);
+                if (idx < 0) return;
+                event.preventDefault();
+                let nextIdx = idx;
+                if (event.key === 'ArrowRight') nextIdx = (idx + 1) % enabled.length;
+                else if (event.key === 'ArrowLeft') nextIdx = (idx - 1 + enabled.length) % enabled.length;
+                else if (event.key === 'Home') nextIdx = 0;
+                else if (event.key === 'End') nextIdx = enabled.length - 1;
+                enabled[nextIdx].focus();
+            });
             desktopSection.content.appendChild(desktopModes);
             scrollBody.appendChild(desktopSection.box);
 

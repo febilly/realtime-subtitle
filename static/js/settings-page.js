@@ -536,8 +536,34 @@
         }
     }
 
+    let fontDownloadFocusCleanup = null;
+    let unsavedCloseFocusCleanup = null;
+    const enhancedNativeSelects = [];
+
+    function enhanceAllNativeSelects() {
+        if (!settingsUi || typeof settingsUi.enhanceNativeSelect !== 'function') return;
+        document.querySelectorAll('select.select-input').forEach((sel) => {
+            if (sel._customSelect) return;
+            const handle = settingsUi.enhanceNativeSelect(sel);
+            if (handle) enhancedNativeSelects.push(handle);
+        });
+    }
+
+    function syncAllEnhancedSelects() {
+        enhancedNativeSelects.forEach((handle) => {
+            if (handle && typeof handle.sync === 'function') handle.sync();
+        });
+    }
+
+    function closeAllEnhancedSelects(opts) {
+        enhancedNativeSelects.forEach((handle) => {
+            if (handle && typeof handle.close === 'function') handle.close(opts);
+        });
+    }
+
     function updateFontDownloadModal(mode, { error = '', progress = null } = {}) {
         const modal = $('fontDownloadModal');
+        const wasHidden = !!(modal && modal.hidden);
         const title = $('fontDownloadTitle');
         const desc = $('fontDownloadDesc');
         const progressBox = $('fontDownloadProgress');
@@ -593,7 +619,27 @@
                 confirmBtn.textContent = t('local_dialog_retry');
             }
         }
-        if (modal) modal.hidden = false;
+        if (modal) {
+            modal.hidden = false;
+            if (wasHidden && !fontDownloadFocusCleanup && window.SettingsUI && typeof window.SettingsUI.bindDialogFocus === 'function') {
+                const preferred = (confirmBtn && !confirmBtn.disabled && !confirmBtn.hidden) ? confirmBtn : cancelBtn;
+                fontDownloadFocusCleanup = window.SettingsUI.bindDialogFocus({
+                    documentRef: document,
+                    windowRef: window,
+                    container: modal,
+                    preferred,
+                    capture: true,
+                    onEscape: (event) => {
+                        event.preventDefault();
+                        event.stopPropagation();
+                        if (typeof event.stopImmediatePropagation === 'function') event.stopImmediatePropagation();
+                        if (cancelBtn && !cancelBtn.disabled) cancelBtn.click();
+                    },
+                });
+            } else if (mode === 'downloading' && cancelBtn && !cancelBtn.disabled && document.activeElement === confirmBtn) {
+                cancelBtn.focus();
+            }
+        }
     }
 
     function renderFontDownloadProgress(download) {
@@ -624,6 +670,11 @@
         fontDownloadFlow = null;
         const modal = $('fontDownloadModal');
         if (modal) modal.hidden = true;
+        if (fontDownloadFocusCleanup) {
+            const cleanup = fontDownloadFocusCleanup;
+            fontDownloadFocusCleanup = null;
+            cleanup();
+        }
         flow.resolve(!!result);
     }
 
@@ -752,6 +803,23 @@
                 onChange(val);
             });
         });
+        seg.addEventListener('keydown', (event) => {
+            if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+            const buttons = Array.from(seg.querySelectorAll('.seg-btn')).filter((btn) => (
+                !btn.hidden && !btn.disabled && !btn.classList.contains('is-disabled')
+                && btn.getAttribute('aria-disabled') !== 'true'
+            ));
+            if (!buttons.length) return;
+            const idx = buttons.indexOf(document.activeElement);
+            if (idx < 0) return;
+            event.preventDefault();
+            let nextIdx = idx;
+            if (event.key === 'ArrowRight') nextIdx = (idx + 1) % buttons.length;
+            else if (event.key === 'ArrowLeft') nextIdx = (idx - 1 + buttons.length) % buttons.length;
+            else if (event.key === 'Home') nextIdx = 0;
+            else if (event.key === 'End') nextIdx = buttons.length - 1;
+            buttons[nextIdx].focus();
+        });
     }
 
     function populateSelect(selectEl, options, selectedValue) {
@@ -764,6 +832,9 @@
             selectEl.appendChild(opt);
         });
         selectEl.value = selectedValue != null ? String(selectedValue) : '';
+        if (selectEl._customSelect && typeof selectEl._customSelect.sync === 'function') {
+            selectEl._customSelect.sync();
+        }
     }
 
     const SVG_NS = 'http://www.w3.org/2000/svg';
@@ -988,16 +1059,24 @@
     }) {
         const host = $(hostId);
         if (!host) return null;
+        const hadFocus = host.contains(document.activeElement);
         if (host.querySelector('.custom-select.open')) languageUi?.closeSelectMenu();
         host.replaceChildren();
+        const prevLabel = host.previousElementSibling;
+        const labelId = prevLabel && prevLabel.id ? prevLabel.id : '';
         if (languageUi && typeof languageUi.buildPicker === 'function') {
             const picker = languageUi.buildPicker(currentValue, fallback, {
                 customLanguages,
                 emptyOption,
                 specialOptions,
             });
+            const trigger = picker.querySelector('.custom-select-button');
+            if (trigger && labelId) trigger.setAttribute('aria-labelledby', labelId);
             picker.addEventListener('change', () => onChange(picker.value));
             host.appendChild(picker);
+            if (hadFocus && trigger && !trigger.disabled) {
+                try { trigger.focus({ preventScroll: true }); } catch (_) { trigger.focus(); }
+            }
             return picker;
         }
         const sel = document.createElement('select');
@@ -1013,6 +1092,7 @@
         populateSelect(sel, opts, currentValue);
         sel.addEventListener('change', (e) => onChange(e.target.value));
         host.appendChild(sel);
+        if (hadFocus) sel.focus();
         return sel;
     }
 
@@ -1835,12 +1915,34 @@
 
     function openUnsavedCloseModal() {
         const modal = $('unsavedCloseModal');
-        if (modal) modal.hidden = false;
+        if (!modal) return;
+        const wasHidden = modal.hidden;
+        modal.hidden = false;
+        if (wasHidden && !unsavedCloseFocusCleanup && window.SettingsUI && typeof window.SettingsUI.bindDialogFocus === 'function') {
+            unsavedCloseFocusCleanup = window.SettingsUI.bindDialogFocus({
+                documentRef: document,
+                windowRef: window,
+                container: modal,
+                preferred: $('unsavedCloseBackBtn'),
+                capture: true,
+                onEscape: (event) => {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    if (typeof event.stopImmediatePropagation === 'function') event.stopImmediatePropagation();
+                    closeUnsavedCloseModal();
+                },
+            });
+        }
     }
 
     function closeUnsavedCloseModal() {
         const modal = $('unsavedCloseModal');
         if (modal) modal.hidden = true;
+        if (unsavedCloseFocusCleanup) {
+            const cleanup = unsavedCloseFocusCleanup;
+            unsavedCloseFocusCleanup = null;
+            cleanup();
+        }
     }
 
     function requestClose() {
@@ -1909,6 +2011,7 @@
         const target = valid.includes(section) ? section : 'listen';
         const focusKey = String((options && options.focus) || '').trim().toLowerCase();
         if (languageUi) languageUi.closeSelectMenu();
+        closeAllEnhancedSelects({ restoreFocus: false });
         if (listenTransModePicker && typeof listenTransModePicker.close === 'function') {
             listenTransModePicker.close();
         }
@@ -1919,6 +2022,7 @@
             const active = btn.dataset.section === target;
             btn.classList.toggle('active', active);
             btn.setAttribute('aria-selected', String(active));
+            btn.tabIndex = active ? 0 : -1;
         });
         document.querySelectorAll('.settings-page').forEach((page) => {
             page.classList.toggle('active', page.dataset.page === target);
@@ -2182,6 +2286,7 @@
             if (text && text !== key) el.textContent = text;
         });
         document.title = `${t('settings')} - Realtime Subtitle`;
+        syncAllEnhancedSelects();
     }
 
     // ── Announcements inline tab ─────────────────────────────────────
@@ -2296,6 +2401,7 @@
         if ($('pageObs').classList.contains('active')) {
             postObsPreviewUpdate();
         }
+        syncAllEnhancedSelects();
     }
 
     // ── Renderers (always render from `draft`) ───────────────────────
@@ -2316,6 +2422,7 @@
         populateSelect(el, entries, selected);
         el.disabled = data.available === false;
         el.title = el.disabled ? t('audio_sources_load_failed') : (el.selectedOptions[0]?.textContent || '');
+        if (el._customSelect && typeof el._customSelect.sync === 'function') el._customSelect.sync();
     }
 
     function renderListenSourcePicker() {
@@ -2408,6 +2515,7 @@
     function renderListenTranslationModePicker() {
         const host = $('listenTranslationModeHost');
         if (!host || !draft) return;
+        const hadFocus = host.contains(document.activeElement);
         const modes = buildTranslationModeOptions();
         if (listenTransModePicker && typeof listenTransModePicker.close === 'function') {
             listenTransModePicker.close();
@@ -2417,6 +2525,7 @@
             value: ['fast', 'hybrid', 'accurate', 'off'].includes(draft.listen.translation_mode)
                 ? draft.listen.translation_mode
                 : 'hybrid',
+            ariaLabelledBy: 'listenTranslationModeLabel',
             onChange: (val) => {
                 draft.listen.translation_mode = val;
                 renderListenCustomizeState();
@@ -2425,11 +2534,15 @@
             },
         });
         host.appendChild(listenTransModePicker);
+        if (hadFocus && listenTransModePicker.trigger && !listenTransModePicker.trigger.disabled) {
+            try { listenTransModePicker.trigger.focus({ preventScroll: true }); } catch (_) { listenTransModePicker.trigger.focus(); }
+        }
     }
 
     function renderLocalTranslationModePicker() {
         const host = $('localTranslationModeHost');
         if (!host || !draft) return;
+        const hadFocus = host.contains(document.activeElement);
         const modes = buildTranslationModeOptions();
         if (localTransModePicker && typeof localTransModePicker.close === 'function') {
             localTransModePicker.close();
@@ -2440,6 +2553,7 @@
             : (draft.listen.local_translation_mode || 'hybrid');
         localTransModePicker = settingsUi.buildCustomSelect(modes, {
             value: ['fast', 'hybrid', 'accurate', 'off'].includes(currentVal) ? currentVal : 'hybrid',
+            ariaLabelledBy: 'localTranslationModeLabel',
             onChange: (val) => {
                 draft.listen.local_translation_mode = val;
                 if (draft.listen.provider === 'local') {
@@ -2450,6 +2564,9 @@
             },
         });
         host.appendChild(localTransModePicker);
+        if (hadFocus && localTransModePicker.trigger && !localTransModePicker.trigger.disabled) {
+            try { localTransModePicker.trigger.focus({ preventScroll: true }); } catch (_) { localTransModePicker.trigger.focus(); }
+        }
     }
 
     function renderListenCustomizeState() {
@@ -2620,6 +2737,7 @@
         }
 
         renderListenSourcePicker();
+        syncAllEnhancedSelects();
     }
 
     function syncVadControls() {
@@ -2809,6 +2927,7 @@
         document.querySelectorAll('#speakMoreDetails .qwen-only').forEach((el) => {
             el.hidden = provider !== 'qwen';
         });
+        syncAllEnhancedSelects();
     }
 
     function renderOutputSection() {
@@ -2867,6 +2986,7 @@
             label.append(title, input);
             languageList.append(label);
         }
+        syncAllEnhancedSelects();
     }
 
     function renderTranscriptSection() {
@@ -2884,6 +3004,7 @@
         $('outputTranscriptFolder').textContent = transcriptDir;
         $('outputTranscriptFolderActions').hidden = !cfg.transcript_desktop_available;
         $('outputTranscriptFolderField').hidden = !transcriptDir && !cfg.transcript_desktop_available;
+        syncAllEnhancedSelects();
     }
 
     function refreshVisibleBalance() {
@@ -3015,6 +3136,7 @@
             b.llm_extra_json,
             env.llm_extra_json || '{"provider": {"order": ["google-vertex"]}}',
         );
+        syncAllEnhancedSelects();
     }
 
     async function runByokTest(service) {
@@ -3240,23 +3362,70 @@
             btn.addEventListener('click', () => selectSection(btn.dataset.section));
         });
 
+        const navList = document.querySelector('.settings-nav-list');
+        if (navList) {
+            navList.addEventListener('keydown', (ev) => {
+                if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(ev.key)) return;
+                const tabs = Array.from(navList.querySelectorAll('.nav-item')).filter((btn) => !btn.hidden);
+                if (!tabs.length) return;
+                const idx = tabs.indexOf(document.activeElement);
+                if (idx < 0) return;
+                ev.preventDefault();
+                let nextIdx = idx;
+                if (ev.key === 'ArrowDown') nextIdx = (idx + 1) % tabs.length;
+                else if (ev.key === 'ArrowUp') nextIdx = (idx - 1 + tabs.length) % tabs.length;
+                else if (ev.key === 'Home') nextIdx = 0;
+                else if (ev.key === 'End') nextIdx = tabs.length - 1;
+                const targetTab = tabs[nextIdx];
+                selectSection(targetTab.dataset.section);
+                targetTab.focus();
+            });
+        }
+
         document.addEventListener('mousedown', (ev) => {
             if (!ev.target.closest('.custom-select') && !ev.target.closest('.custom-select-menu')) {
                 if (languageUi) languageUi.closeSelectMenu();
             }
         }, true);
 
+        const hasOpenModal = () => {
+            const localModal = $('localMissingModal');
+            if (localModal && !localModal.hidden) return true;
+            const fontModal = $('fontDownloadModal');
+            if (fontModal && !fontModal.hidden) return true;
+            const closeModal = $('unsavedCloseModal');
+            if (closeModal && !closeModal.hidden) return true;
+            if (document.querySelector('.local-model-dialog, .announcement-backdrop')) return true;
+            return false;
+        };
+
         document.addEventListener('keydown', (ev) => {
+            if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && String(ev.key || '').toLowerCase() === 's') {
+                if (!hasOpenModal() && isDirty() && !saving) {
+                    ev.preventDefault();
+                    void saveAllChanges({ closeOnSuccess: false });
+                }
+                return;
+            }
             if (ev.key !== 'Escape') return;
+            if (ev.defaultPrevented) return;
             const localModal = $('localMissingModal');
             if (localModal && !localModal.hidden) return;
+            const fontModal = $('fontDownloadModal');
+            if (fontModal && !fontModal.hidden) {
+                const cancelBtn = $('fontDownloadCancelBtn');
+                if (cancelBtn && !cancelBtn.disabled) cancelBtn.click();
+                return;
+            }
             const closeModal = $('unsavedCloseModal');
             if (closeModal && !closeModal.hidden) {
                 closeUnsavedCloseModal();
                 return;
             }
+            if (document.querySelector('.local-model-dialog, .announcement-backdrop')) return;
             if (document.querySelector('.custom-select-menu:not([hidden])')) {
-                if (languageUi) languageUi.closeSelectMenu();
+                if (languageUi) languageUi.closeSelectMenu({ restoreFocus: true });
+                closeAllEnhancedSelects({ restoreFocus: true });
                 return;
             }
             requestClose();
@@ -3999,6 +4168,7 @@
         localInference.applyI18n();
         applyThemeVisual(localStorage.getItem('theme') || 'dark');
         applyStaticI18n();
+        enhanceAllNativeSelects();
         bindEvents();
         const hydrated = hydrateFromInitialData();
         const initialNav = parseSettingsHash(window.location.hash);

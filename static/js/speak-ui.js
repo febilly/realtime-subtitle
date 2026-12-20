@@ -86,6 +86,7 @@
         };
         let microphones = { available: true, default: null, devices: [] };
         let popover = null;
+        let popoverPreviousFocus = null;
         let draft = null;
         let draftTouched = false;
         let activePickers = [];
@@ -275,6 +276,10 @@
             documentRef.removeEventListener('keydown', onEscapeKey, true);
             windowRef.removeEventListener('resize', positionPopover, true);
             if (button) button.setAttribute('aria-expanded', 'false');
+            const toRestore = popoverPreviousFocus || button;
+            popoverPreviousFocus = null;
+            if (typeof ui.restoreFocus === 'function') ui.restoreFocus(toRestore);
+            else if (button && typeof button.focus === 'function') button.focus();
             return true;
         }
 
@@ -288,7 +293,17 @@
         }
 
         function onEscapeKey(event) {
+            if (!popover) return;
+            if (event.key === 'Tab') {
+                if (documentRef.querySelector('.custom-select-menu:not([hidden])')) return;
+                if (typeof ui.trapFocusInContainer === 'function') {
+                    ui.trapFocusInContainer(popover, event);
+                }
+                return;
+            }
             if (event.key === 'Escape') {
+                event.preventDefault();
+                event.stopPropagation();
                 if (documentRef.querySelector('.custom-select-menu:not([hidden])')) closePickers();
                 else hidePopover();
             }
@@ -340,6 +355,13 @@
 
         function renderPopoverBody() {
             if (!popover || !draft) return;
+            const active = documentRef.activeElement;
+            let focusHint = null;
+            if (active && popover.contains(active)) {
+                if (active.id) focusHint = { type: 'id', id: active.id };
+                else if (active.classList && active.classList.contains('custom-select-button')) focusHint = { type: 'micPicker' };
+                else if (active.dataset && active.dataset.speakAction) focusHint = { type: 'action', action: active.dataset.speakAction };
+            }
             closePickers();
             popover.replaceChildren();
 
@@ -400,6 +422,7 @@
             const actions = node('div', 'lang-popover-actions');
             const refreshBtn = node('button', 'secondary-button', t('audio_refresh_sources'));
             refreshBtn.type = 'button';
+            refreshBtn.dataset.speakAction = 'refresh';
             refreshBtn.disabled = busy;
             refreshBtn.addEventListener('click', async () => {
                 if (!fetchImpl) return;
@@ -411,6 +434,7 @@
             });
             const cancelBtn = node('button', 'secondary-button', t('cancel'));
             cancelBtn.type = 'button';
+            cancelBtn.dataset.speakAction = 'cancel';
             cancelBtn.disabled = busy;
             cancelBtn.addEventListener('click', hidePopover);
             const applyBtn = node('button', 'primary-button', t('apply'));
@@ -428,11 +452,20 @@
             actions.append(refreshBtn, cancelBtn, applyBtn);
             stickyFooter.appendChild(actions);
             popover.appendChild(stickyFooter);
+
+            if (focusHint) {
+                let targetEl = null;
+                if (focusHint.type === 'id') targetEl = popover.querySelector(`#${focusHint.id}`);
+                else if (focusHint.type === 'micPicker') targetEl = popover.querySelector('.custom-select-button');
+                else if (focusHint.type === 'action') targetEl = popover.querySelector(`[data-speak-action="${focusHint.action}"]`);
+                if (targetEl && !targetEl.disabled) targetEl.focus();
+            }
         }
 
         async function showPopover() {
             if (isLocked() || !vrchatEnabled) return false;
             if (popover) return hidePopover();
+            popoverPreviousFocus = documentRef.activeElement;
             documentRef.querySelectorAll('.custom-tooltip.visible').forEach((el) => el.classList.remove('visible'));
             draftTouched = false;
             draft = {
@@ -449,6 +482,9 @@
             documentRef.addEventListener('mousedown', onOutsideClick, true);
             documentRef.addEventListener('keydown', onEscapeKey, true);
             windowRef.addEventListener('resize', positionPopover, true);
+            if (typeof ui.focusFirstInContainer === 'function') {
+                ui.focusFirstInContainer(popover);
+            }
 
             const [stateRes, micRes] = await Promise.allSettled([
                 fetchState(),

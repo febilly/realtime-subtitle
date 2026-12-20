@@ -2428,8 +2428,28 @@ function maybeShowV6MigrationCard() {
     set('v6MigrationSettingsBtn', t('settings'));
     set('v6MigrationOkBtn', t('v6_migration_got_it'));
 
+    const previousFocus = document.activeElement;
     const onKeyDown = (event) => {
-        if (event && event.key === 'Escape' && !dialog.hidden) {
+        if (!event || dialog.hidden) return;
+        if (event.key === 'Tab') {
+            const focusables = Array.from(dialog.querySelectorAll('button:not(:disabled), a[href], [tabindex]:not([tabindex="-1"])'))
+                .filter((el) => !el.hidden && !(el.closest && el.closest('[hidden]')));
+            if (focusables.length) {
+                const first = focusables[0];
+                const last = focusables[focusables.length - 1];
+                if (event.shiftKey) {
+                    if (!dialog.contains(document.activeElement) || document.activeElement === first) {
+                        event.preventDefault();
+                        last.focus();
+                    }
+                } else if (!dialog.contains(document.activeElement) || document.activeElement === last) {
+                    event.preventDefault();
+                    first.focus();
+                }
+            }
+            return;
+        }
+        if (event.key === 'Escape') {
             event.preventDefault();
             dismiss();
         }
@@ -2439,6 +2459,9 @@ function maybeShowV6MigrationCard() {
         TierPolicy.markV6MigrationShown(localStorage);
         overlay.hidden = true;
         dialog.hidden = true;
+        if (previousFocus && previousFocus.isConnected && !previousFocus.disabled && typeof previousFocus.focus === 'function') {
+            previousFocus.focus();
+        }
     };
     const okBtn = document.getElementById('v6MigrationOkBtn');
     const settingsBtn = document.getElementById('v6MigrationSettingsBtn');
@@ -2453,6 +2476,7 @@ function maybeShowV6MigrationCard() {
     document.addEventListener('keydown', onKeyDown);
     overlay.hidden = false;
     dialog.hidden = false;
+    if (okBtn && typeof okBtn.focus === 'function') okBtn.focus();
     return true;
 }
 

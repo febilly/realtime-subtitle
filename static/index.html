@@ -23,7 +23,7 @@
     </script>
     <div class="main-container">
         <div class="content-area">
-            <div class="balance-bar" id="balanceBar" data-tooltip-persist hidden>
+            <div class="balance-bar" id="balanceBar" data-tooltip-persist tabindex="0" hidden>
                 <span class="balance-item" id="balanceItem">
                     <span class="balance-label" id="balanceLabel">Balance</span>
                     <span class="balance-value" id="balanceValue">—</span>
@@ -41,7 +41,7 @@
                 <button class="balance-toggle" id="balanceToggle" type="button" aria-expanded="true" title="Collapse balance details" aria-label="Collapse balance details" hidden></button>
             </div>
             <div class="subtitle-region">
-                <div class="subtitle-container" id="subtitleContainer">
+                <div class="subtitle-container" id="subtitleContainer" tabindex="0" role="log" aria-label="Subtitles">
                     <div class="empty-state">Waiting for subtitles…</div>
                 </div>
                 <div class="toast-container" id="toast" role="region" aria-live="polite" hidden></div>
@@ -285,7 +285,7 @@
     </div>
     <!-- Subtitle-server sign-in (web one-time code) -->
     <div class="settings-overlay" id="loginOverlay" hidden></div>
-    <aside class="settings-panel" id="loginPanel" aria-label="Sign in" hidden>
+    <aside class="settings-panel" id="loginPanel" role="dialog" aria-modal="true" aria-label="Sign in" hidden>
         <form class="settings-form" id="loginForm">
             <div class="settings-header">
                 <h1 id="loginTitle">Sign in</h1>

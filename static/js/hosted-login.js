@@ -49,6 +49,7 @@
         let pollState = null;
         let pollDeadline = 0;
         let initialized = false;
+        let panelFocusCleanup = null;
         const listeners = [];
 
         function runtimeState() {
@@ -251,12 +252,59 @@
             if (closeButton) closeButton.style.display = forcedOpen ? 'none' : '';
             if (modeBackButton) modeBackButton.hidden = !current.relayAvailable;
             void call('syncDesktopShortcutOption', { resetChecked: true, target: 'login' });
+            if (panelFocusCleanup) panelFocusCleanup();
+            const previous = documentRef ? documentRef.activeElement : null;
+            const preferred = (codeLink && !codeLink.disabled && !codeLink.closest('[hidden]'))
+                ? codeLink
+                : (manualToggle && !manualToggle.hidden ? manualToggle : modeBackButton);
+            if (preferred && typeof preferred.focus === 'function') preferred.focus();
+            const onKeyDown = (event) => {
+                if (!panel || panel.hidden) return;
+                const ownKey = documentRef && documentRef.getElementById('ownKeyDialog');
+                if (ownKey && !ownKey.hidden) return;
+                if (event.key === 'Tab') {
+                    const focusables = Array.from(panel.querySelectorAll('button:not(:disabled), a[href], input:not(:disabled), [tabindex]:not([tabindex="-1"])'))
+                        .filter((el) => !el.hidden && !(el.closest && el.closest('[hidden]')) && el.style.display !== 'none');
+                    if (focusables.length) {
+                        const first = focusables[0];
+                        const last = focusables[focusables.length - 1];
+                        const active = documentRef.activeElement;
+                        if (event.shiftKey) {
+                            if (!panel.contains(active) || active === first) {
+                                event.preventDefault();
+                                last.focus();
+                            }
+                        } else if (!panel.contains(active) || active === last) {
+                            event.preventDefault();
+                            first.focus();
+                        }
+                    }
+                    return;
+                }
+                if (event.key === 'Escape' && !forcedOpen) {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    close();
+                }
+            };
+            if (documentRef) documentRef.addEventListener('keydown', onKeyDown);
+            panelFocusCleanup = () => {
+                if (documentRef) documentRef.removeEventListener('keydown', onKeyDown);
+                if (previous && previous.isConnected && !previous.disabled && typeof previous.focus === 'function') {
+                    previous.focus();
+                }
+            };
         }
 
         function hide() {
             call('hideOwnKeyDialog');
             if (overlay) overlay.hidden = true;
             if (panel) panel.hidden = true;
+            if (panelFocusCleanup) {
+                const cleanup = panelFocusCleanup;
+                panelFocusCleanup = null;
+                cleanup();
+            }
             forcedOpen = false;
             stopPolling();
             setWaiting(false);

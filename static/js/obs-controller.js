@@ -119,6 +119,7 @@
         let desktopAvailable = !!options.desktopAvailable;
         let backendObsUrl = '';
         let dialogOpen = false;
+        let dialogPreviousFocus = null;
         let previewLoadedUrl = '';
         let copied = false;
         let copiedResetTimer = null;
@@ -683,6 +684,7 @@
             const overlay = el('dialogOverlay', 'obsDialogOverlay');
             const dialog = el('dialog', 'obsDialog');
             if (!overlay || !dialog) return false;
+            dialogPreviousFocus = documentRef ? documentRef.activeElement : null;
             dialogOpen = true;
             overlay.hidden = false;
             dialog.hidden = false;
@@ -691,6 +693,8 @@
             updatePortWarning();
             applyGroupOpenStates();
             ensurePreviewFrameLoaded();
+            const preferred = el('copyUrlButton', 'obsCopyUrlButton') || el('dialogCloseButton', 'obsDialogCloseButton');
+            if (preferred && typeof preferred.focus === 'function') preferred.focus();
             return true;
         }
 
@@ -703,6 +707,11 @@
             if (overlay) overlay.hidden = true;
             if (dialog) dialog.hidden = true;
             dialogOpen = false;
+            const toRestore = dialogPreviousFocus;
+            dialogPreviousFocus = null;
+            if (toRestore && toRestore.isConnected && !toRestore.disabled && typeof toRestore.focus === 'function') {
+                toRestore.focus();
+            }
             return true;
         }
 
@@ -951,7 +960,33 @@
                 closeDialog();
             });
             bindEvent(documentRef, 'keydown', (event) => {
-                if (dialogOpen && event && event.key === 'Escape') {
+                if (!dialogOpen || !event) return;
+                if (event.key === 'Tab') {
+                    if (documentRef.querySelector('.custom-select-menu:not([hidden])')) return;
+                    const dialog = el('dialog', 'obsDialog');
+                    if (!dialog) return;
+                    const focusables = Array.from(dialog.querySelectorAll('button:not(:disabled), a[href], input:not(:disabled), select:not(:disabled), summary, [tabindex]:not([tabindex="-1"])'))
+                        .filter((node) => !node.hidden && !(node.closest && node.closest('[hidden]')));
+                    if (focusables.length) {
+                        const first = focusables[0];
+                        const last = focusables[focusables.length - 1];
+                        const active = documentRef.activeElement;
+                        if (event.shiftKey) {
+                            if (!dialog.contains(active) || active === first) {
+                                event.preventDefault();
+                                last.focus();
+                            }
+                        } else if (!dialog.contains(active) || active === last) {
+                            event.preventDefault();
+                            first.focus();
+                        }
+                    }
+                    return;
+                }
+                if (event.key === 'Escape') {
+                    if (documentRef.querySelector('.custom-select-menu:not([hidden])')) return;
+                    event.preventDefault();
+                    event.stopPropagation();
                     closeDialog();
                 }
             });

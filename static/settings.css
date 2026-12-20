@@ -18,9 +18,9 @@
     --accent-border: rgba(79, 70, 229, 0.42);
     --speak-accent: #7c3aed;
     --speak-soft: rgba(124, 58, 237, 0.12);
-    --focus-ring: var(--accent);
-    --focus-ring-soft: var(--accent-soft);
-    --focus-ring-strong: var(--accent-border);
+    --focus-ring: #60a5fa;
+    --focus-ring-soft: rgba(96, 165, 250, 0.20);
+    --focus-ring-strong: rgba(96, 165, 250, 0.45);
     --danger: #dc2626;
     --danger-soft: rgba(220, 38, 38, 0.1);
     --ok: #15803d;
@@ -52,9 +52,9 @@
     --accent-border: rgba(129, 140, 248, 0.56);
     --speak-accent: #a78bfa;
     --speak-soft: rgba(167, 139, 250, 0.18);
-    --focus-ring: var(--accent);
-    --focus-ring-soft: var(--accent-soft);
-    --focus-ring-strong: var(--accent-border);
+    --focus-ring: #60a5fa;
+    --focus-ring-soft: rgba(96, 165, 250, 0.20);
+    --focus-ring-strong: rgba(96, 165, 250, 0.45);
     --danger: #f87171;
     --danger-soft: rgba(248, 113, 113, 0.16);
     --ok: #4ade80;
@@ -68,15 +68,16 @@
 
 * { box-sizing: border-box; margin: 0; padding: 0; }
 
-/* Keyboard focus rings follow the active theme accent color. */
+/* Keyboard focus rings match the main window's focus highlight color. */
 :where(button, a, input, select, textarea, [tabindex]):focus-visible {
-    outline: 2px solid var(--focus-ring, var(--accent));
+    outline: 2px solid var(--focus-ring);
     outline-offset: 2px;
 }
 
 .select-input:focus-visible,
 .text-input:focus-visible,
-.textarea-input:focus-visible {
+.textarea-input:focus-visible,
+.custom-select-button:focus-visible {
     outline: none;
 }
 
@@ -203,6 +204,7 @@ html, body {
     flex: 1;
     min-width: 0;
     overflow-y: auto;
+    scroll-padding-bottom: 84px;
     padding: 20px 24px 28px;
     position: relative;
 }
@@ -988,6 +990,13 @@ html, body {
     padding: 4px 7px;
     height: 30px;
 }
+.overlay-card-sub .custom-select .custom-select-button,
+body.dark-theme .overlay-card-sub .custom-select .custom-select-button {
+    font-size: 11.5px;
+    padding: 4px 9px;
+    height: 30px;
+    min-height: 30px;
+}
 .overlay-card-sub .btn-sm {
     font-size: 11.5px;
     padding: 4px 9px;
@@ -1078,17 +1087,31 @@ html, body {
     flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 4px;
+    gap: 6px;
+}
+
+.slider-card-top .compact-label {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--text);
+    line-height: 1.35;
 }
 
 .slider-pill {
-    font-size: 11px;
+    font-size: 11.5px;
     font-weight: 700;
     font-variant-numeric: tabular-nums;
-    color: var(--accent);
-    background: var(--accent-soft);
-    padding: 1px 6px;
+    color: #eef2ff;
+    background: rgba(129, 140, 248, 0.24);
+    border: 1px solid rgba(165, 180, 252, 0.38);
+    padding: 2px 8px;
     border-radius: 999px;
+}
+
+:root.light-theme .slider-pill {
+    color: #3730a3;
+    background: rgba(79, 70, 229, 0.12);
+    border-color: rgba(79, 70, 229, 0.28);
 }
 
 input[type="range"] {
@@ -1213,8 +1236,8 @@ input[type="range"] {
 }
 
 .select-input:focus, .text-input:focus, .textarea-input:focus {
-    border-color: var(--accent);
-    box-shadow: 0 0 0 2px var(--accent-soft);
+    border-color: var(--focus-ring);
+    box-shadow: 0 0 0 3px var(--focus-ring-soft);
 }
 
 .select-input {
@@ -1603,7 +1626,10 @@ input[type="range"] {
 .lang-picker-host { min-width: 0; width: 100%; }
 .lang-picker-full { width: 100%; }
 
+.native-select-proxy { display: none !important; }
 .custom-select { position: relative; width: 100%; }
+.custom-select.select-input-flex { flex: 1; min-width: 0; width: auto; }
+.custom-select[hidden] { display: none !important; }
 
 .custom-select-button,
 body.dark-theme .custom-select-button {
@@ -1629,6 +1655,13 @@ body.dark-theme .custom-select-button {
 body.dark-theme .custom-select-button:hover:not(:disabled) {
     background-color: var(--input-bg-hover);
     border-color: rgba(129, 140, 248, 0.36);
+}
+.custom-select-button:focus-visible,
+body.dark-theme .custom-select-button:focus-visible,
+.custom-select.open .custom-select-button,
+body.dark-theme .custom-select.open .custom-select-button {
+    border-color: var(--focus-ring);
+    box-shadow: 0 0 0 3px var(--focus-ring-soft);
 }
 
 .custom-select-label {
@@ -1688,6 +1721,12 @@ body.dark-theme .custom-select-menu {
 }
 
 .custom-select-menu button.custom-select-option { color: var(--text); }
+.custom-select-menu button.custom-select-option:focus,
+.custom-select-menu button.custom-select-option:focus-visible {
+    background: var(--focus-ring-soft);
+    outline: 2px solid var(--focus-ring);
+    outline-offset: -2px;
+}
 .custom-select-menu button.custom-select-option.selected {
     color: var(--text);
     background: var(--accent-soft);
@@ -1739,6 +1778,12 @@ body.dark-theme .custom-select-menu {
 }
 
 .custom-select-option-btn:hover { background: rgba(128, 128, 144, 0.14); }
+.custom-select-option-btn:focus,
+.custom-select-option-btn:focus-visible {
+    background: var(--focus-ring-soft);
+    outline: 2px solid var(--focus-ring);
+    outline-offset: -2px;
+}
 .custom-select-option-btn.selected {
     background: var(--accent-soft);
     color: var(--accent);
@@ -1760,6 +1805,12 @@ body.dark-theme .custom-select-menu {
     justify-content: center;
 }
 .lang-favorite-btn:hover { background: rgba(234, 179, 8, 0.14); }
+.lang-favorite-btn:focus,
+.lang-favorite-btn:focus-visible {
+    background: var(--focus-ring-soft);
+    outline: 2px solid var(--focus-ring);
+    outline-offset: -1px;
+}
 .lang-favorite-btn svg { width: 14px; height: 14px; }
 
 /* ── Toast & Scrollbar ── */

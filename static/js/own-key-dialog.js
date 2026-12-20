@@ -42,6 +42,7 @@
         let sonioxRegionPicker = null;
         let lastProvider = 'soniox';
         let draftKeys = {};
+        let focusCleanup = null;
         const listeners = [];
 
         function state() {
@@ -247,7 +248,25 @@
             if (overlay) overlay.hidden = false;
             if (dialog) dialog.hidden = false;
             void call('syncDesktopShortcutOption', { resetChecked: true, target: 'ownKey' });
-            if (apiKeyInput) apiKeyInput.focus();
+            if (focusCleanup) focusCleanup();
+            const settingsUiApi = root.SettingsUI;
+            if (settingsUiApi && typeof settingsUiApi.bindDialogFocus === 'function') {
+                focusCleanup = settingsUiApi.bindDialogFocus({
+                    documentRef,
+                    windowRef,
+                    container: dialog,
+                    preferred: apiKeyInput,
+                    onEscape: (event) => {
+                        if (documentRef && documentRef.querySelector('.custom-select-menu:not([hidden])')) return;
+                        if (busy) return;
+                        event.preventDefault();
+                        event.stopPropagation();
+                        hide();
+                    },
+                });
+            } else if (apiKeyInput) {
+                apiKeyInput.focus();
+            }
             return true;
         }
 
@@ -259,6 +278,11 @@
             setError('');
             if (overlay) overlay.hidden = true;
             if (dialog) dialog.hidden = true;
+            if (focusCleanup) {
+                const cleanup = focusCleanup;
+                focusCleanup = null;
+                cleanup();
+            }
         }
 
         function handleProviderChange() {
@@ -270,7 +294,6 @@
             setError('');
             updateRegionVisibility(nextProvider);
             updateApiKeyField(nextProvider);
-            if (apiKeyInput) apiKeyInput.focus();
         }
 
         async function handleSubmit(event) {

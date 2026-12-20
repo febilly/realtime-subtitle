@@ -491,21 +491,21 @@
                                     <span class="compact-label" id="speakVadSilenceLabel">Pause before finalizing</span>
                                     <output class="slider-pill" id="speakVadSilenceOut">0.8 s</output>
                                 </div>
-                                <input type="range" id="speakVadSilenceRange" min="0.3" max="3.0" step="0.1" value="0.8">
+                                <input type="range" id="speakVadSilenceRange" min="0.3" max="3.0" step="0.1" value="0.8" aria-labelledby="speakVadSilenceLabel">
                             </div>
                             <div class="slider-card" id="speakVadThresholdCard">
                                 <div class="slider-card-top">
                                     <span class="compact-label" id="speakVadThresholdLabel">VAD sensitivity</span>
                                     <output class="slider-pill" id="speakVadThresholdOut">0.50</output>
                                 </div>
-                                <input type="range" id="speakVadThresholdRange" min="0.1" max="0.95" step="0.05" value="0.5">
+                                <input type="range" id="speakVadThresholdRange" min="0.1" max="0.95" step="0.05" value="0.5" aria-labelledby="speakVadThresholdLabel">
                             </div>
                             <div class="slider-card" id="speakTailProtectionCard">
                                 <div class="slider-card-top">
                                     <span class="compact-label" id="speakTailProtectionLabel">Tail protection</span>
                                     <output class="slider-pill" id="speakTailProtectionOut">200 ms</output>
                                 </div>
-                                <input type="range" id="speakTailProtectionRange" min="0" max="600" step="50" value="200">
+                                <input type="range" id="speakTailProtectionRange" min="0" max="600" step="50" value="200" aria-labelledby="speakTailProtectionLabel">
                             </div>
                         </div>
 
@@ -609,7 +609,7 @@
                                     <div class="overlay-card-title" id="outputListenOverlayLabel">Desktop subtitle overlay</div>
                                     <div class="overlay-card-desc" id="outputListenOverlayDesc">Transparent floating subtitle bar on desktop</div>
                                 </div>
-                                <input type="checkbox" class="switch-input" id="outputListenOverlayToggle">
+                                <input type="checkbox" class="switch-input" id="outputListenOverlayToggle" aria-labelledby="outputListenOverlayLabel">
                             </div>
                         </div>
 
@@ -620,7 +620,7 @@
                                     <div class="overlay-card-title" id="outputListenVrLabel">SteamVR subtitle overlay</div>
                                     <div class="overlay-card-desc" id="outputListenVrDesc">In-headset subtitle overlay inside SteamVR</div>
                                 </div>
-                                <input type="checkbox" class="switch-input" id="outputListenVrToggle">
+                                <input type="checkbox" class="switch-input" id="outputListenVrToggle" aria-labelledby="outputListenVrLabel">
                             </div>
                             <div class="overlay-card-sub" id="outputVrAttachRow">
                                 <select class="select-input select-input-flex" id="outputVrAttachSelect" aria-label="VR position mode">
@@ -686,14 +686,14 @@
                                 <span class="compact-label" id="obsSettingsFontSizeLabel">Font size</span>
                                 <output class="slider-pill" id="obsSettingsFontSizeVal">32 px</output>
                             </div>
-                            <input type="range" id="obsSettingsFontSize" min="16" max="120" step="1" value="32">
+                            <input type="range" id="obsSettingsFontSize" min="16" max="120" step="1" value="32" aria-labelledby="obsSettingsFontSizeLabel">
                         </div>
                         <div class="slider-card">
                             <div class="slider-card-top">
                                 <span class="compact-label" id="obsSettingsTransScaleLabel">Translation size</span>
                                 <output class="slider-pill" id="obsSettingsTransScaleVal">100%</output>
                             </div>
-                            <input type="range" id="obsSettingsTransScale" min="50" max="150" step="5" value="100">
+                            <input type="range" id="obsSettingsTransScale" min="50" max="150" step="5" value="100" aria-labelledby="obsSettingsTransScaleLabel">
                         </div>
                     </div>
                     <div class="tile-grid">
@@ -742,7 +742,7 @@
                             <span class="compact-label" id="obsSettingsOutlineWidthLabel">Outline width</span>
                             <output class="slider-pill" id="obsSettingsOutlineWidthVal">0 px</output>
                         </div>
-                        <input type="range" id="obsSettingsOutlineWidth" min="0" max="8" step="1" value="0">
+                        <input type="range" id="obsSettingsOutlineWidth" min="0" max="8" step="1" value="0" aria-labelledby="obsSettingsOutlineWidthLabel">
                     </div>
                 </div>
 
@@ -770,7 +770,7 @@
                             <span class="compact-label" id="obsSettingsBgOpacityLabel">Background opacity</span>
                             <output class="slider-pill" id="obsSettingsBgOpacityVal">59%</output>
                         </div>
-                        <input type="range" id="obsSettingsBgOpacity" min="0" max="100" step="1" value="59">
+                        <input type="range" id="obsSettingsBgOpacity" min="0" max="100" step="1" value="59" aria-labelledby="obsSettingsBgOpacityLabel">
                     </div>
                 </div>
 
@@ -799,14 +799,14 @@
                                 <span class="compact-label" id="obsSettingsMaxSentLabel">Max sentences</span>
                                 <output class="slider-pill" id="obsSettingsMaxSentVal">Unlimited</output>
                             </div>
-                            <input type="range" id="obsSettingsMaxSent" min="1" max="11" step="1" value="11">
+                            <input type="range" id="obsSettingsMaxSent" min="1" max="11" step="1" value="11" aria-labelledby="obsSettingsMaxSentLabel">
                         </div>
                         <div class="slider-card">
                             <div class="slider-card-top">
                                 <span class="compact-label" id="obsSettingsAutoHideLabel">Auto-hide when idle</span>
                                 <output class="slider-pill" id="obsSettingsAutoHideVal">Off</output>
                             </div>
-                            <input type="range" id="obsSettingsAutoHide" min="0" max="30" step="1" value="0">
+                            <input type="range" id="obsSettingsAutoHide" min="0" max="30" step="1" value="0" aria-labelledby="obsSettingsAutoHideLabel">
                         </div>
                     </div>
                 </div>

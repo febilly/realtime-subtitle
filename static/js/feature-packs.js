@@ -124,6 +124,7 @@
         let pickerSelection = {};
         let pickerResolve = null;
         let pickerKeydownHandler = null;
+        let pickerPreviousFocus = null;
 
         function runtimeState() {
             const value = getRuntimeState();
@@ -399,6 +400,11 @@
             if (overlay) overlay.hidden = true;
             if (dialog) dialog.hidden = true;
             pickerOpen = false;
+            const toRestore = pickerPreviousFocus;
+            pickerPreviousFocus = null;
+            if (toRestore && toRestore.isConnected && !toRestore.disabled && typeof toRestore.focus === 'function') {
+                toRestore.focus();
+            }
             const resolve = pickerResolve;
             pickerResolve = null;
             if (typeof resolve === 'function') {
@@ -426,6 +432,7 @@
                 });
             }
             pickerOpen = true;
+            pickerPreviousFocus = documentRef ? documentRef.activeElement : null;
             if (state.confirmed) {
                 pickerSelection = getEnabledMap();
             } else {
@@ -437,12 +444,35 @@
             overlay.hidden = false;
             dialog.hidden = false;
 
+            const firstControl = dialog.querySelector('input:not(:disabled), button:not(:disabled)') || confirmButton;
+            if (firstControl && typeof firstControl.focus === 'function') firstControl.focus();
+
             return new Promise((resolve) => {
                 pickerResolve = resolve;
-                if (cancellable && documentRef) {
+                if (documentRef) {
                     pickerKeydownHandler = (event) => {
-                        if (event.key === 'Escape') {
+                        if (event.key === 'Tab') {
+                            const focusables = Array.from(dialog.querySelectorAll('input:not(:disabled), button:not(:disabled), a[href], [tabindex]:not([tabindex="-1"])'))
+                                .filter((el) => !el.hidden && !(el.closest && el.closest('[hidden]')));
+                            if (focusables.length) {
+                                const first = focusables[0];
+                                const last = focusables[focusables.length - 1];
+                                const active = documentRef.activeElement;
+                                if (event.shiftKey) {
+                                    if (!dialog.contains(active) || active === first) {
+                                        event.preventDefault();
+                                        last.focus();
+                                    }
+                                } else if (!dialog.contains(active) || active === last) {
+                                    event.preventDefault();
+                                    first.focus();
+                                }
+                            }
+                            return;
+                        }
+                        if (cancellable && event.key === 'Escape') {
                             event.preventDefault();
+                            event.stopPropagation();
                             closePicker(null);
                         }
                     };

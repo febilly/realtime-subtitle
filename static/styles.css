@@ -2794,15 +2794,31 @@ body.dark-theme select optgroup {
 }
 
 button.custom-select-option:hover,
+button.custom-select-option:focus,
+button.custom-select-option:focus-visible,
 button.custom-select-option.selected,
 .custom-select-option-btn:hover,
+.custom-select-option-btn:focus,
+.custom-select-option-btn:focus-visible,
 .custom-select-option-btn.selected {
     background: rgba(59, 130, 246, 0.14);
 }
 
+button.custom-select-option:focus,
+button.custom-select-option:focus-visible,
+.custom-select-option-btn:focus,
+.custom-select-option-btn:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: -2px;
+}
+
 body.dark-theme button.custom-select-option:hover,
+body.dark-theme button.custom-select-option:focus,
+body.dark-theme button.custom-select-option:focus-visible,
 body.dark-theme button.custom-select-option.selected,
 body.dark-theme .custom-select-option-btn:hover,
+body.dark-theme .custom-select-option-btn:focus,
+body.dark-theme .custom-select-option-btn:focus-visible,
 body.dark-theme .custom-select-option-btn.selected {
     background: rgba(96, 165, 250, 0.22);
     color: #ffffff;
@@ -2834,13 +2850,37 @@ div.custom-select-option {
     transition: all 0.2s ease;
 }
 
-.lang-favorite-btn:hover {
+.lang-favorite-btn:hover,
+.lang-favorite-btn:focus,
+.lang-favorite-btn:focus-visible {
     background: rgba(0, 0, 0, 0.05);
     color: #eab308;
 }
 
-body.dark-theme .lang-favorite-btn:hover {
+.lang-favorite-btn:focus,
+.lang-favorite-btn:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: -1px;
+}
+
+body.dark-theme .lang-favorite-btn:hover,
+body.dark-theme .lang-favorite-btn:focus,
+body.dark-theme .lang-favorite-btn:focus-visible {
     background: rgba(255, 255, 255, 0.08);
+}
+
+.native-select-proxy {
+    display: none !important;
+}
+
+.subtitle-container:focus-visible,
+.balance-bar:focus-visible,
+.speak-bar:focus-visible,
+.obs-drag-card:focus-visible,
+.obs-howto-details summary:focus-visible,
+.local-model-switcher-option:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: -2px;
 }
 
 .lang-favorite-btn .star-icon {

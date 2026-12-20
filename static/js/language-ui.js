@@ -43,6 +43,10 @@
         let speakDraft = null;
         let selectMenu = null;
         let activePicker = null;
+        let popoverPreviousFocus = null;
+        let menuTypeahead = '';
+        let menuTypeaheadTimer = null;
+        let openingMenuGuard = false;
         let initialized = false;
         let buttonHandler = null;
 
@@ -236,7 +240,7 @@
             return null;
         }
 
-        function toggleFavoriteLanguage(code, anchorRow = null) {
+        function toggleFavoriteLanguage(code, anchorRow = null, { restoreFocus = false } = {}) {
             const normalized = String(code).toLowerCase();
             const favorites = getFavoriteLanguages();
             const index = favorites.indexOf(favoriteCode(normalized));
@@ -247,9 +251,15 @@
                 const section = anchorRow ? anchorRow.dataset.section : null;
                 const anchorTop = anchorRow ? anchorRow.getBoundingClientRect().top : null;
                 renderSelectMenu(activePicker);
-                const updated = findOption(selectMenu, normalized, section);
+                const updated = findOption(selectMenu, normalized, section) || findOption(selectMenu, normalized);
                 if (updated && anchorTop !== null) {
                     selectMenu.scrollTop += updated.getBoundingClientRect().top - anchorTop;
+                }
+                if (restoreFocus && updated) {
+                    const favBtn = updated.querySelector('.lang-favorite-btn');
+                    if (favBtn) {
+                        try { favBtn.focus({ preventScroll: true }); } catch (_) { favBtn.focus(); }
+                    }
                 }
             }
         }
@@ -263,6 +273,7 @@
             option.dataset.section = section;
             const selectButton = documentRef.createElement('button');
             selectButton.type = 'button';
+            selectButton.tabIndex = -1;
             selectButton.className = 'custom-select-option-btn';
             selectButton.classList.toggle('selected', selected);
             selectButton.setAttribute('role', 'option');
@@ -270,17 +281,21 @@
             selectButton.textContent = formatLangOptionLabel(lang);
             selectButton.addEventListener('click', () => {
                 setPickerValue(picker, lang.code);
-                closeSelectMenu();
+                closeSelectMenu({ restoreFocus: true });
                 picker.dispatchEvent(new windowRef.Event('change'));
             });
             const favoriteButton = documentRef.createElement('button');
             favoriteButton.type = 'button';
+            favoriteButton.tabIndex = -1;
             favoriteButton.className = 'lang-favorite-btn';
             favoriteButton.innerHTML = favorited ? STAR_FILLED_SVG : STAR_EMPTY_SVG;
-            favoriteButton.title = favorited ? t('unfavorite') : t('favorite');
+            const favLabel = favorited ? t('unfavorite') : t('favorite');
+            favoriteButton.title = favLabel;
+            favoriteButton.setAttribute('aria-label', favLabel);
+            favoriteButton.setAttribute('aria-pressed', favorited ? 'true' : 'false');
             favoriteButton.addEventListener('click', (event) => {
                 event.stopPropagation();
-                toggleFavoriteLanguage(lang.code, option);
+                toggleFavoriteLanguage(lang.code, option, { restoreFocus: true });
             });
             option.append(selectButton, favoriteButton);
             return option;
@@ -289,6 +304,7 @@
         function renderSelectMenu(picker) {
             const menu = ensureSelectMenu();
             menu.innerHTML = '';
+            menu.tabIndex = -1;
             const list = pickerLanguages(picker);
             const specials = getPickerSpecialOptions(picker);
             if (specials.length > 0) {
@@ -299,6 +315,7 @@
                     row.className = 'custom-select-option custom-select-option--special';
                     const btn = documentRef.createElement('button');
                     btn.type = 'button';
+                    btn.tabIndex = -1;
                     btn.className = 'custom-select-option-btn';
                     btn.classList.toggle('selected', isSel);
                     btn.setAttribute('role', 'option');
@@ -317,7 +334,7 @@
                     }
                     btn.addEventListener('click', () => {
                         setPickerValue(picker, spVal);
-                        closeSelectMenu();
+                        closeSelectMenu({ restoreFocus: true });
                         picker.dispatchEvent(new windowRef.Event('change'));
                     });
                     row.appendChild(btn);
@@ -348,39 +365,209 @@
             list.forEach((lang) => menu.appendChild(createOptionRow(lang, picker, 'all')));
         }
 
+        function clearMenuTypeahead() {
+            menuTypeahead = '';
+            if (menuTypeaheadTimer !== null) {
+                windowRef.clearTimeout(menuTypeaheadTimer);
+                menuTypeaheadTimer = null;
+            }
+        }
+
+        function focusMenuButton(btn) {
+            if (!btn) return;
+            try {
+                btn.focus({ preventScroll: true });
+            } catch (_) {
+                btn.focus();
+            }
+            if (typeof btn.scrollIntoView === 'function') {
+                btn.scrollIntoView({ block: 'nearest' });
+            }
+        }
+
+        function onMenuKeyDown(event) {
+            if (!activePicker || !selectMenu || selectMenu.hidden) return;
+            const key = event.key;
+            if (key === 'Escape') {
+                event.preventDefault();
+                event.stopPropagation();
+                if (typeof event.stopImmediatePropagation === 'function') {
+                    event.stopImmediatePropagation();
+                }
+                closeSelectMenu({ restoreFocus: true });
+                return;
+            }
+            if (key === 'Tab') {
+                closeSelectMenu({ restoreFocus: true });
+                return;
+            }
+            const options = Array.from(selectMenu.querySelectorAll('.custom-select-option-btn'));
+            if (!options.length) return;
+            const active = documentRef.activeElement;
+            const activeRow = active && typeof active.closest === 'function'
+                ? active.closest('.custom-select-option')
+                : null;
+            const activeOptBtn = active && active.classList && active.classList.contains('custom-select-option-btn')
+                ? active
+                : (activeRow ? activeRow.querySelector('.custom-select-option-btn') : null);
+            const currentIdx = activeOptBtn ? options.indexOf(activeOptBtn) : -1;
+
+            if (key === 'ArrowDown') {
+                event.preventDefault();
+                event.stopPropagation();
+                const nextIdx = currentIdx < 0 ? 0 : Math.min(options.length - 1, currentIdx + 1);
+                focusMenuButton(options[nextIdx]);
+                return;
+            }
+            if (key === 'ArrowUp') {
+                event.preventDefault();
+                event.stopPropagation();
+                const nextIdx = currentIdx < 0 ? options.length - 1 : Math.max(0, currentIdx - 1);
+                focusMenuButton(options[nextIdx]);
+                return;
+            }
+            if (key === 'Home') {
+                event.preventDefault();
+                event.stopPropagation();
+                focusMenuButton(options[0]);
+                return;
+            }
+            if (key === 'End') {
+                event.preventDefault();
+                event.stopPropagation();
+                focusMenuButton(options[options.length - 1]);
+                return;
+            }
+            if (key === 'PageDown') {
+                event.preventDefault();
+                event.stopPropagation();
+                const nextIdx = Math.min(options.length - 1, Math.max(0, currentIdx) + 8);
+                focusMenuButton(options[nextIdx]);
+                return;
+            }
+            if (key === 'PageUp') {
+                event.preventDefault();
+                event.stopPropagation();
+                const nextIdx = Math.max(0, (currentIdx < 0 ? 0 : currentIdx) - 8);
+                focusMenuButton(options[nextIdx]);
+                return;
+            }
+            if (key === 'ArrowRight' && active && active.classList && active.classList.contains('custom-select-option-btn') && activeRow) {
+                const favBtn = activeRow.querySelector('.lang-favorite-btn');
+                if (favBtn) {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    focusMenuButton(favBtn);
+                }
+                return;
+            }
+            if (key === 'ArrowLeft' && active && active.classList && active.classList.contains('lang-favorite-btn') && activeOptBtn) {
+                event.preventDefault();
+                event.stopPropagation();
+                focusMenuButton(activeOptBtn);
+                return;
+            }
+            if (key === 'Enter' || key === ' ') {
+                event.preventDefault();
+                event.stopPropagation();
+                if (active && selectMenu.contains(active) && typeof active.click === 'function') {
+                    active.click();
+                } else {
+                    closeSelectMenu({ restoreFocus: true });
+                }
+                return;
+            }
+            if (key.length === 1 && !event.ctrlKey && !event.altKey && !event.metaKey) {
+                const ch = key.toLowerCase();
+                const repeated = menuTypeahead.length === 1 && menuTypeahead === ch;
+                if (!repeated) menuTypeahead += ch;
+                if (menuTypeaheadTimer !== null) windowRef.clearTimeout(menuTypeaheadTimer);
+                menuTypeaheadTimer = windowRef.setTimeout(() => {
+                    menuTypeahead = '';
+                    menuTypeaheadTimer = null;
+                }, 600);
+                const start = repeated ? currentIdx + 1 : Math.max(0, currentIdx);
+                const query = repeated ? ch : menuTypeahead;
+                for (let offset = 0; offset < options.length; offset += 1) {
+                    const candidate = options[(start + offset) % options.length];
+                    const row = candidate.closest('.custom-select-option');
+                    const code = String((row && row.dataset.code) || '').toLowerCase();
+                    const text = String(candidate.textContent || '').trim().toLowerCase();
+                    if (text.startsWith(query) || code.startsWith(query)) {
+                        event.preventDefault();
+                        event.stopPropagation();
+                        focusMenuButton(candidate);
+                        return;
+                    }
+                }
+            }
+        }
+
         // The menu is attached to the body, outside the scrollable settings
         // page or popover. Scrolling the menu itself must keep it open.
         function onPickerScroll(event) {
+            if (openingMenuGuard) return;
+            if (selectMenu && (event.target === selectMenu || selectMenu.contains(event.target))) return;
             if (activePicker && event.target?.contains?.(activePicker)) closeSelectMenu();
         }
 
-        function openSelectMenu(picker) {
+        function onPickerResize() {
+            closeSelectMenu();
+        }
+
+        function openSelectMenu(picker, { focusTarget = 'selected' } = {}) {
+            const trigger = picker && picker.querySelector('.custom-select-button');
+            if (!picker || (trigger && trigger.disabled)) return;
+            clearMenuTypeahead();
             const menu = ensureSelectMenu();
             activePicker = picker;
+            openingMenuGuard = true;
             renderSelectMenu(picker);
             picker.classList.add('open');
-            const trigger = picker.querySelector('.custom-select-button');
             if (trigger) trigger.setAttribute('aria-expanded', 'true');
             menu.hidden = false;
             positionSelectMenu(picker, menu);
             windowRef.addEventListener('scroll', onPickerScroll, true);
-            windowRef.addEventListener('resize', closeSelectMenu);
-            const selected = menu.querySelector('.custom-select-option-btn.selected');
-            if (selected && typeof selected.scrollIntoView === 'function') selected.scrollIntoView({ block: 'nearest' });
+            windowRef.addEventListener('resize', onPickerResize);
+            documentRef.addEventListener('keydown', onMenuKeyDown, true);
+            const optionButtons = Array.from(menu.querySelectorAll('.custom-select-option-btn'));
+            let initial = null;
+            if (focusTarget === 'first') {
+                initial = optionButtons[0] || null;
+            } else if (focusTarget === 'last') {
+                initial = optionButtons[optionButtons.length - 1] || null;
+            } else {
+                initial = menu.querySelector('.custom-select-option-btn.selected') || optionButtons[0] || null;
+            }
+            if (initial) focusMenuButton(initial);
+            openingMenuGuard = false;
         }
 
-        function closeSelectMenu() {
+        function closeSelectMenu({ restoreFocus = false } = {}) {
+            clearMenuTypeahead();
+            let triggerToRestore = null;
             if (activePicker) {
+                documentRef.removeEventListener('keydown', onMenuKeyDown, true);
                 windowRef.removeEventListener('scroll', onPickerScroll, true);
-                windowRef.removeEventListener('resize', closeSelectMenu);
+                windowRef.removeEventListener('resize', onPickerResize);
                 activePicker.classList.remove('open');
                 const trigger = activePicker.querySelector('.custom-select-button');
-                if (trigger) trigger.setAttribute('aria-expanded', 'false');
+                if (trigger) {
+                    trigger.setAttribute('aria-expanded', 'false');
+                    triggerToRestore = trigger;
+                }
             }
             activePicker = null;
             if (selectMenu) {
                 selectMenu.hidden = true;
                 selectMenu.innerHTML = '';
+            }
+            if (restoreFocus && triggerToRestore && !triggerToRestore.disabled && triggerToRestore.isConnected) {
+                try {
+                    triggerToRestore.focus({ preventScroll: true });
+                } catch (_) {
+                    triggerToRestore.focus();
+                }
             }
         }
 
@@ -412,10 +599,31 @@
             chevron.setAttribute('aria-hidden', 'true');
             trigger.append(label, chevron);
             trigger.addEventListener('click', () => {
-                if (activePicker === picker && selectMenu && !selectMenu.hidden) closeSelectMenu();
-                else {
+                if (activePicker === picker && selectMenu && !selectMenu.hidden) {
+                    closeSelectMenu({ restoreFocus: true });
+                } else {
                     closeSelectMenu();
                     openSelectMenu(picker);
+                }
+            });
+            trigger.addEventListener('keydown', (event) => {
+                if (trigger.disabled) return;
+                if (activePicker === picker && selectMenu && !selectMenu.hidden) return;
+                if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    closeSelectMenu();
+                    openSelectMenu(picker, { focusTarget: 'selected' });
+                } else if (event.key === 'Home') {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    closeSelectMenu();
+                    openSelectMenu(picker, { focusTarget: 'first' });
+                } else if (event.key === 'End') {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    closeSelectMenu();
+                    openSelectMenu(picker, { focusTarget: 'last' });
                 }
             });
             picker.appendChild(trigger);
@@ -496,10 +704,39 @@
             }
         }
 
+        function bindSegmentArrows(container) {
+            if (!container) return;
+            container.addEventListener('keydown', (event) => {
+                if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+                const buttons = Array.from(container.querySelectorAll('button.segmented-option:not(:disabled)'))
+                    .filter((btn) => !btn.hidden);
+                if (!buttons.length) return;
+                const idx = buttons.indexOf(documentRef.activeElement);
+                if (idx < 0) return;
+                event.preventDefault();
+                let nextIdx = idx;
+                if (event.key === 'ArrowRight') nextIdx = (idx + 1) % buttons.length;
+                else if (event.key === 'ArrowLeft') nextIdx = (idx - 1 + buttons.length) % buttons.length;
+                else if (event.key === 'Home') nextIdx = 0;
+                else if (event.key === 'End') nextIdx = buttons.length - 1;
+                buttons[nextIdx].focus();
+            });
+        }
+
         function renderSpeakSection() {
             if (!popover || !popoverDual || !speakDraft) return;
             const section = popover.querySelector('[data-role="speakSection"]');
             if (!section) return;
+            const active = documentRef.activeElement;
+            let focusHint = null;
+            if (active && section.contains(active)) {
+                if (active.dataset && active.dataset.speakMode) {
+                    focusHint = { type: 'speakMode', value: active.dataset.speakMode };
+                } else {
+                    const pickerEl = active.closest && active.closest('.custom-select[data-role]');
+                    if (pickerEl) focusHint = { type: 'picker', role: pickerEl.dataset.role };
+                }
+            }
             closeSelectMenu();
             section.replaceChildren();
 
@@ -536,6 +773,7 @@
                 });
                 modeSeg.appendChild(btn);
             }
+            bindSegmentArrows(modeSeg);
             section.appendChild(modeSeg);
 
             if (speakDraft.mode !== 'asr_only') {
@@ -589,6 +827,16 @@
                     section.appendChild(fallbackWrap);
                 }
             }
+
+            if (focusHint) {
+                let targetEl = null;
+                if (focusHint.type === 'speakMode') {
+                    targetEl = section.querySelector(`[data-speak-mode="${focusHint.value}"]`);
+                } else if (focusHint.type === 'picker') {
+                    targetEl = section.querySelector(`.custom-select[data-role="${focusHint.role}"] .custom-select-button`);
+                }
+                if (targetEl && !targetEl.disabled) targetEl.focus();
+            }
         }
 
         function ensurePopover(dual = false) {
@@ -625,6 +873,7 @@
                     option.addEventListener('click', () => selectMode(mode));
                     modeControl.appendChild(option);
                 });
+            bindSegmentArrows(modeControl);
 
             const oneWayBox = documentRef.createElement('div');
             oneWayBox.className = 'lang-popover-oneway';
@@ -903,9 +1152,14 @@
             speakDraft = dual ? createSpeakDraft() : null;
             updateSelection();
             if (dual) renderSpeakSection();
+            popoverPreviousFocus = documentRef.activeElement;
             element.style.display = 'flex';
             popoverOpen = true;
+            if (button) button.setAttribute('aria-expanded', 'true');
             position();
+            if (typeof ui.focusFirstInContainer === 'function') {
+                ui.focusFirstInContainer(element);
+            }
             const onMouseDown = (event) => {
                 const target = event.target;
                 if (!target || (popover && popover.contains(target))
@@ -913,8 +1167,17 @@
                 hide();
             };
             const onKeyDown = (event) => {
+                if (event.key === 'Tab') {
+                    if (selectMenu && !selectMenu.hidden) return;
+                    if (typeof ui.trapFocusInContainer === 'function') {
+                        ui.trapFocusInContainer(popover, event);
+                    }
+                    return;
+                }
                 if (event.key !== 'Escape') return;
-                if (selectMenu && !selectMenu.hidden) closeSelectMenu();
+                event.preventDefault();
+                event.stopPropagation();
+                if (selectMenu && !selectMenu.hidden) closeSelectMenu({ restoreFocus: true });
                 else hide();
             };
             documentRef.addEventListener('mousedown', onMouseDown, true);
@@ -937,12 +1200,18 @@
             speakDraft = null;
             if (popoverCleanup) popoverCleanup();
             popoverCleanup = null;
+            if (button) button.setAttribute('aria-expanded', 'false');
+            const toRestore = popoverPreviousFocus || button;
+            popoverPreviousFocus = null;
+            if (typeof ui.restoreFocus === 'function') ui.restoreFocus(toRestore);
+            else if (button && typeof button.focus === 'function') button.focus();
             return true;
         }
 
         function init() {
             if (initialized || !button) return false;
             initialized = true;
+            button.setAttribute('aria-expanded', 'false');
             buttonHandler = () => {
                 if (getState().lockManualControls) return;
                 if (popoverOpen) hide();
