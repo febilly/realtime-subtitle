@@ -334,4 +334,43 @@ describe('audio source selector', () => {
             page.dom.window.close();
         }
     });
+
+    it('switches the listen popover title between translate and recognize and updates on refreshView', async () => {
+        const dom = new JSDOM('<button id="audio"></button>', { url: 'http://localhost' });
+        const { document } = dom.window;
+        let translating = true;
+        const controller = AudioSourceUI.create({
+            document,
+            window: dom.window,
+            fetch: async (url) => ({
+                ok: true,
+                json: async () => (url === '/audio-source'
+                    ? { source: 'system', settings: initial() }
+                    : { available: true, devices: [], windows: [] }),
+            }),
+            settingsUI: SettingsUI,
+            t: (key) => key,
+            button: document.getElementById('audio'),
+            listenOnly: true,
+            isVrchatPackEnabled: () => true,
+            isListenTranslationEnabled: () => translating,
+            onToggleListen: async () => {},
+        });
+        try {
+            await controller.show();
+            const panel = document.querySelector('.audio-source-popover');
+            expect(panel.querySelector('.lang-popover-title').textContent).toBe('listen_popover_title');
+            expect(panel.getAttribute('aria-label')).toBe('listen_popover_title');
+            expect(document.getElementById('listenMasterToggle').getAttribute('aria-label')).toBe('listen_popover_title');
+
+            translating = false;
+            controller.refreshView();
+            expect(panel.querySelector('.lang-popover-title').textContent).toBe('listen_popover_title_asr');
+            expect(panel.getAttribute('aria-label')).toBe('listen_popover_title_asr');
+            expect(document.getElementById('listenMasterToggle').getAttribute('aria-label')).toBe('listen_popover_title_asr');
+        } finally {
+            controller.hide();
+            dom.window.close();
+        }
+    });
 });

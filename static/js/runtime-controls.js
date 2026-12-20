@@ -120,12 +120,16 @@
             const currentName = t(currentKey);
             const current = state();
             if (current.vrchatPackEnabled) {
+                const translating = current.listenTranslationEnabled !== false;
                 if (current.listenEnabled === false) {
-                    audioSourceButton.title = t('listen_button_off');
+                    audioSourceButton.title = t(translating ? 'listen_button_off_translate' : 'listen_button_off');
                 } else if (current.isPaused) {
-                    audioSourceButton.title = t('listen_button_paused');
+                    audioSourceButton.title = t(translating ? 'listen_button_paused_translate' : 'listen_button_paused');
                 } else {
-                    audioSourceButton.title = t('listen_button_tooltip', { current: currentName });
+                    audioSourceButton.title = t(
+                        translating ? 'listen_button_tooltip_translate' : 'listen_button_tooltip',
+                        { current: currentName },
+                    );
                 }
             } else {
                 audioSourceButton.title = t('audio_capture_tooltip', { current: currentName });

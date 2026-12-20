@@ -242,4 +242,36 @@ describe('RuntimeControls', () => {
         expect(page.fetch).not.toHaveBeenCalled();
         page.dom.window.close();
     });
+
+    it('switches audio source button tooltip between translate, recognize, and audio sources', () => {
+        const page = setup({ state: { vrchatPackEnabled: true, listenTranslationEnabled: true, listenEnabled: true, isPaused: false } });
+        const button = page.document.getElementById('audio');
+        page.controller.updateAudioSourceButton();
+        expect(button.title).toBe('listen_button_tooltip_translate:audio_source_system>undefined');
+
+        page.state.isPaused = true;
+        page.controller.updateAudioSourceButton();
+        expect(button.title).toBe('listen_button_paused_translate');
+
+        page.state.listenEnabled = false;
+        page.controller.updateAudioSourceButton();
+        expect(button.title).toBe('listen_button_off_translate');
+
+        page.state.listenTranslationEnabled = false;
+        page.controller.updateAudioSourceButton();
+        expect(button.title).toBe('listen_button_off');
+
+        page.state.listenEnabled = true;
+        page.controller.updateAudioSourceButton();
+        expect(button.title).toBe('listen_button_paused');
+
+        page.state.isPaused = false;
+        page.controller.updateAudioSourceButton();
+        expect(button.title).toBe('listen_button_tooltip:audio_source_system>undefined');
+
+        page.state.vrchatPackEnabled = false;
+        page.controller.updateAudioSourceButton();
+        expect(button.title).toBe('audio_capture_tooltip:audio_source_system>undefined');
+        page.dom.window.close();
+    });
 });

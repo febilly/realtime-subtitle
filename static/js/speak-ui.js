@@ -195,6 +195,17 @@
 
         // ── Sidebar button visual state ──────────────────────────────
 
+        function isTranslationEnabled() {
+            if (typeof options.isTranslationDisabled === 'function' && options.isTranslationDisabled()) {
+                return false;
+            }
+            return config.mode !== 'asr_only';
+        }
+
+        function popoverTitleKey() {
+            return isTranslationEnabled() ? 'speak_popover_title' : 'speak_popover_title_asr';
+        }
+
         function updateButtonVisual() {
             if (!button) return;
             button.hidden = !vrchatEnabled;
@@ -209,11 +220,17 @@
             button.classList.toggle('speak-error', state === 'error' && !!status.error);
             button.setAttribute('aria-pressed', String(enabled));
 
-            let titleKey = 'speak_button_off';
-            if (state === 'error' && status.error) titleKey = 'speak_button_error';
-            else if (enabled && isPaused) titleKey = 'speak_button_paused';
-            else if (enabled && isMuted) titleKey = 'speak_button_muted';
-            else if (enabled) titleKey = 'speak_button_on';
+            const translating = isTranslationEnabled();
+            let titleKey = translating ? 'speak_button_off_translate' : 'speak_button_off';
+            if (state === 'error' && status.error) {
+                titleKey = translating ? 'speak_button_error_translate' : 'speak_button_error';
+            } else if (enabled && isPaused) {
+                titleKey = translating ? 'speak_button_paused_translate' : 'speak_button_paused';
+            } else if (enabled && isMuted) {
+                titleKey = translating ? 'speak_button_muted_translate' : 'speak_button_muted';
+            } else if (enabled) {
+                titleKey = translating ? 'speak_button_on_translate' : 'speak_button_on';
+            }
             button.title = t(titleKey);
         }
 
@@ -249,7 +266,7 @@
             if (statusLabel) {
                 statusLabel.textContent = hasError
                     ? detail
-                    : `${t('speak_popover_title')} · ${detail}`;
+                    : `${t(popoverTitleKey())} · ${detail}`;
             }
         }
 
@@ -366,8 +383,10 @@
             popover.replaceChildren();
 
             // Header: title + master switch (drafted, applied on Confirm)
+            const title = t(popoverTitleKey());
+            popover.setAttribute('aria-label', title);
             const header = node('div', 'popover-header-row');
-            header.appendChild(node('h2', 'lang-popover-title', t('speak_popover_title')));
+            header.appendChild(node('h2', 'lang-popover-title', title));
             const masterToggle = ui.buildToggleSwitch({
                 value: String(!!draft.enabled),
                 onChange: (val) => {

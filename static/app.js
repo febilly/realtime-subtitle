@@ -302,6 +302,7 @@ const controlPorts = {
     applyBottomSafeArea: () => mobileSafeAreaController.apply(),
     updateAutoRestartButton: () => { recognitionControls.updateAutoRestartButton(); },
     updateAudioSourceButton: () => { runtimeControls.updateAudioSourceButton(); },
+    refreshAudioSourceView: () => { audioSourceUi.refreshView(); },
     setTranslationUiMode: (mode, options = {}) => translationModeController.setTranslationUiMode(mode, options),
     updateFuriganaButton: () => furiganaToggleController.updateButton(),
     restartRecognition: (options = {}) => recognitionControls.restartRecognition(options),
@@ -480,7 +481,11 @@ const translationModeController = TranslationModeController.create({
         updateSegmentModeButton: segmentModeController.updateButton,
         renderSubtitles: () => subtitleRuntimeController.render(),
         restartRecognition: controlPorts.restartRecognition,
-        updateLanguageControl: () => languageUi.updateAvailability(),
+        updateLanguageControl: () => {
+            languageUi.updateAvailability();
+            controlPorts.updateAudioSourceButton();
+            controlPorts.refreshAudioSourceView();
+        },
     },
 });
 const subtitleSession = SubtitleSession.create({
@@ -825,6 +830,12 @@ function isVrchatPackOn() {
     return featurePacks ? featurePacks.isEnabled('vrchat') : true;
 }
 
+function isListenTranslationEnabled() {
+    if (uiTranslationMode === 'none') return false;
+    if (translationModeController.getTranslationUiMode() === 'off') return false;
+    return true;
+}
+
 function isBothSwitchesOff() {
     if (!isVrchatPackOn()) return false;
     const speakOn = !!(speakUi && speakUi.getConfig().enabled);
@@ -907,6 +918,7 @@ const runtimeControls = RuntimeControls.create({
         audioSource,
         overlayOpen,
         listenEnabled,
+        listenTranslationEnabled: isListenTranslationEnabled(),
         lockManualControls,
         vrchatPackEnabled: featurePacks ? featurePacks.isEnabled('vrchat') : true,
     }),
@@ -940,6 +952,7 @@ const audioSourceUi = AudioSourceUI.create({
     },
     isLocked: () => lockManualControls || isRemoteClient,
     isVrchatPackEnabled: () => isVrchatPackOn(),
+    isListenTranslationEnabled: () => isListenTranslationEnabled(),
     isListenActive: () => listenEnabled,
     onToggleListen: async (enabled) => {
         await setListenEnabled(enabled);
@@ -966,6 +979,7 @@ const speakUi = (typeof SpeakUI !== 'undefined' && speakButton)
         speakBar,
         isLocked: () => lockManualControls || isRemoteClient,
         isVrchatPackEnabled: () => isVrchatPackOn(),
+        isTranslationDisabled: () => !!(offlineMode && offlineModels && offlineModels.translation === false),
         onOpenMoreSettings: (section) => { void openDedicatedSettingsWindow(section || 'speak'); },
         onSpeakUpdate: (frame) => {
             if (subtitleSession.applySpeakUpdate(frame).changed) {
@@ -1066,7 +1080,11 @@ const appShellController = AppShellController.create({
     },
     actions: {
         updatePauseButtonUi: runtimeControls.updatePauseButtonUi,
-        updateLanguageControl: () => languageUi.updateAvailability(),
+        updateLanguageControl: () => {
+            languageUi.updateAvailability();
+            controlPorts.updateAudioSourceButton();
+            controlPorts.refreshAudioSourceView();
+        },
         updateOverlayButton: runtimeControls.updateOverlayButton,
         updateVrOverlayButton: runtimeControls.updateVrOverlayButton,
         updateAutoRestartButton: recognitionControls.updateAutoRestartButton,
@@ -1932,6 +1950,8 @@ function setUiTranslationMode(mode, { persistOnly = false } = {}) {
         return;
     }
     suppressTranslationDisplay = (translationProvider === 'gemini' && mode === 'none');
+    controlPorts.updateAudioSourceButton();
+    controlPorts.refreshAudioSourceView();
 }
 
 void controlPorts.refreshOverlayState();

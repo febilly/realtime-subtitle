@@ -211,6 +211,62 @@ describe('SpeakUI single-line status bar and symmetric popover', () => {
         expect(session.getDebugState().localSegments[0].revision).toBe(1);
         dom.window.close();
     });
+
+    it('uses translate vs recognize titles for button, status bar, and popover based on mode and translation availability', async () => {
+        const dom = buildSpeakDom();
+        const { document } = dom.window;
+        let translationDisabled = false;
+        const button = document.getElementById('speakButton');
+        const speakBar = document.getElementById('speakBar');
+        const speakUi = SpeakUI.create({
+            document,
+            window: dom.window,
+            fetch: async (url) => ({
+                ok: true,
+                json: async () => (url === '/microphones'
+                    ? { available: true, default: null, devices: [] }
+                    : { status: 'ok', config: speakUi.getConfig(), status_info: {}, env: {} }),
+            }),
+            storage: dom.window.localStorage,
+            t: (key) => key,
+            settingsUI: SettingsUI,
+            button,
+            speakBar,
+            isTranslationDisabled: () => translationDisabled,
+        });
+        speakUi.init();
+
+        expect(button.title).toBe('speak_button_off_translate');
+        speakUi.handleWsFrame({ type: 'speak_config', config: { enabled: true, mode: 'translate' } });
+        expect(button.title).toBe('speak_button_on_translate');
+        expect(speakBar.querySelector('#speakBarStatusText').textContent).toBe('speak_popover_title · speak_status_listening');
+
+        await speakUi.showPopover();
+        expect(document.querySelector('.speak-popover .lang-popover-title').textContent).toBe('speak_popover_title');
+        expect(document.querySelector('.speak-popover').getAttribute('aria-label')).toBe('speak_popover_title');
+
+        speakUi.handleWsFrame({ type: 'speak_config', config: { mode: 'asr_only' } });
+        expect(button.title).toBe('speak_button_on');
+        expect(speakBar.querySelector('#speakBarStatusText').textContent).toBe('speak_popover_title_asr · speak_status_listening');
+        expect(document.querySelector('.speak-popover .lang-popover-title').textContent).toBe('speak_popover_title_asr');
+        expect(document.querySelector('.speak-popover').getAttribute('aria-label')).toBe('speak_popover_title_asr');
+
+        speakUi.handleWsFrame({ type: 'speak_status', paused: true, state: 'paused' });
+        expect(button.title).toBe('speak_button_paused');
+        speakUi.handleWsFrame({ type: 'speak_status', paused: false, muted_by_vrchat: true, state: 'muted' });
+        expect(button.title).toBe('speak_button_muted');
+        speakUi.handleWsFrame({ type: 'speak_status', muted_by_vrchat: false, state: 'error', error: 'boom' });
+        expect(button.title).toBe('speak_button_error');
+
+        translationDisabled = true;
+        speakUi.handleWsFrame({ type: 'speak_config', config: { enabled: false, mode: 'translate' } });
+        speakUi.handleWsFrame({ type: 'speak_status', state: 'idle', error: '' });
+        expect(button.title).toBe('speak_button_off');
+        expect(document.querySelector('.speak-popover .lang-popover-title').textContent).toBe('speak_popover_title_asr');
+
+        speakUi.hidePopover();
+        dom.window.close();
+    });
 });
 
 describe('AudioSourceUI merged listen popover', () => {

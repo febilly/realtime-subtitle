@@ -26,6 +26,16 @@
         const locked = () => options.isLocked && options.isLocked();
         const vrchatPackEnabled = () => (typeof options.isVrchatPackEnabled === 'function' ? !!options.isVrchatPackEnabled() : false);
         const listenOnly = () => !!options.listenOnly && (typeof options.isVrchatPackEnabled !== 'function' || vrchatPackEnabled());
+        const listenTranslating = () => (
+            typeof options.isListenTranslationEnabled === 'function'
+                ? !!options.isListenTranslationEnabled()
+                : !(typeof options.getLanguageState === 'function' && options.getLanguageState()?.translationDisabled)
+        );
+        const popoverTitleKey = (isListenMode) => (
+            isListenMode
+                ? (listenTranslating() ? 'listen_popover_title' : 'listen_popover_title_asr')
+                : 'audio_capture_title'
+        );
         let oscDraft = false;
         let oscInitial = false;
         let listenActiveDraft = true;
@@ -348,8 +358,13 @@
         function render() {
             const isListenMode = listenOnly();
             if (view && panel.contains(view.desktopContent)) {
+                const title = t(popoverTitleKey(isListenMode));
+                panel.setAttribute('aria-label', title);
+                const titleEl = panel.querySelector('.lang-popover-title');
+                if (titleEl) titleEl.textContent = title;
                 if (view.listenMasterToggle) {
                     view.listenMasterToggle.value = String(listenActiveDraft);
+                    view.listenMasterToggle.setAttribute('aria-label', title);
                 }
                 if (view.desktopToggle) {
                     view.desktopToggle.value = String(draft.desktop_enabled);
@@ -378,7 +393,8 @@
 
             let listenMasterToggle = null;
             if (isListenMode) {
-                const title = t('listen_popover_title');
+                const title = t(popoverTitleKey(true));
+                panel.setAttribute('aria-label', title);
                 const header = node('div', 'popover-header-row');
                 header.appendChild(node('h2', 'lang-popover-title', title));
                 if (typeof options.onToggleListen === 'function') {
@@ -560,7 +576,7 @@
             listenActiveDraft = listenActiveInitial;
             panel = node('div', 'lang-popover audio-source-popover popover-flex-dialog');
             panel.setAttribute('role', 'dialog');
-            panel.setAttribute('aria-label', t(listenOnly() ? 'listen_popover_title' : 'audio_capture_title'));
+            panel.setAttribute('aria-label', t(popoverTitleKey(listenOnly())));
             lists = { outputs: {}, microphones: {}, windows: { available: false, windows: [] } };
             document.body.appendChild(panel);
             render();
