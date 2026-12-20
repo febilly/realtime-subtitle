@@ -107,19 +107,27 @@ describe('SpeakUI single-line status bar and symmetric popover', () => {
         await speakUi.showPopover();
         expect(speakUi.isOpen()).toBe(true);
         expect(document.getElementById('speakMasterToggle')).not.toBeNull();
+        expect(document.getElementById('speakShowOriginalPopoverToggle')).not.toBeNull();
+        expect(document.getElementById('speakFollowMutePopoverToggle')).not.toBeNull();
         expect(document.getElementById('applySpeakSettings')).not.toBeNull();
         expect(document.querySelector('.speak-env-warning')).toBeNull();
 
-        // Click master switch -> drafted only (does NOT apply immediately), popover stays open
+        // Click master switch and chatbox switches -> drafted only (does NOT apply immediately), popover stays open
         document.getElementById('speakMasterToggle').click();
+        document.getElementById('speakShowOriginalPopoverToggle').click();
+        document.getElementById('speakFollowMutePopoverToggle').click();
         await new Promise((r) => setTimeout(r, 0));
         expect(currentCfg.enabled).toBe(false);
+        expect(currentCfg.show_original_in_chatbox).toBeUndefined();
+        expect(currentCfg.follow_vrchat_mute).toBeUndefined();
         expect(speakUi.isOpen()).toBe(true);
 
-        // Clicking Apply commits the switch and closes the popover
+        // Clicking Apply commits the switches and closes the popover
         document.getElementById('applySpeakSettings').click();
         await new Promise((r) => setTimeout(r, 0));
         expect(currentCfg.enabled).toBe(true);
+        expect(currentCfg.show_original_in_chatbox).toBe(false);
+        expect(currentCfg.follow_vrchat_mute).toBe(false);
         expect(speakUi.isOpen()).toBe(false);
         expect(document.getElementById('speakBar').hidden).toBe(false);
 
@@ -250,6 +258,10 @@ describe('SpeakUI single-line status bar and symmetric popover', () => {
         expect(speakBar.querySelector('#speakBarStatusText').textContent).toBe('speak_popover_title_asr · speak_status_listening');
         expect(document.querySelector('.speak-popover .lang-popover-title').textContent).toBe('speak_popover_title_asr');
         expect(document.querySelector('.speak-popover').getAttribute('aria-label')).toBe('speak_popover_title_asr');
+        expect(document.getElementById('speakShowOriginalPopoverToggle').disabled).toBe(true);
+        expect(document.getElementById('speakShowOriginalPopoverToggle').closest('.popover-osc-row').getAttribute('aria-disabled')).toBe('true');
+        expect(document.getElementById('speakShowOriginalPopoverToggle').closest('.popover-osc-row').title).toBe('disabled_reason_asr_only');
+        expect(document.getElementById('speakFollowMutePopoverToggle').disabled).toBe(false);
 
         speakUi.handleWsFrame({ type: 'speak_status', paused: true, state: 'paused' });
         expect(button.title).toBe('speak_button_paused');

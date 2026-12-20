@@ -434,6 +434,46 @@
             activePickers.push(micPicker);
             micCard.appendChild(micPicker);
             scrollBody.appendChild(micCard);
+
+            // Chatbox & VRChat mute quick toggles (also available in Settings)
+            const translating = isTranslationEnabled();
+            const showOriginalRow = node('label', 'settings-row popover-osc-row');
+            if (!translating) {
+                showOriginalRow.classList.add('is-mode-disabled');
+                showOriginalRow.setAttribute('aria-disabled', 'true');
+                showOriginalRow.title = t('disabled_reason_asr_only');
+            }
+            const showOriginalText = node('span', 'settings-row-text', t('settings_speak_show_original'));
+            showOriginalText.id = 'speakShowOriginalPopoverLabel';
+            const showOriginalToggle = ui.buildToggleSwitch({
+                value: String(!!draft.show_original_in_chatbox),
+                disabled: busy || !translating,
+                onChange: (val) => {
+                    draft.show_original_in_chatbox = val === 'true';
+                    draftTouched = true;
+                },
+            });
+            showOriginalToggle.id = 'speakShowOriginalPopoverToggle';
+            showOriginalToggle.setAttribute('aria-labelledby', showOriginalText.id);
+            showOriginalRow.append(showOriginalText, showOriginalToggle);
+            scrollBody.appendChild(showOriginalRow);
+
+            const followMuteRow = node('label', 'settings-row popover-osc-row');
+            const followMuteText = node('span', 'settings-row-text', t('settings_speak_follow_mute'));
+            followMuteText.id = 'speakFollowMutePopoverLabel';
+            const followMuteToggle = ui.buildToggleSwitch({
+                value: String(!!draft.follow_vrchat_mute),
+                disabled: busy,
+                onChange: (val) => {
+                    draft.follow_vrchat_mute = val === 'true';
+                    draftTouched = true;
+                },
+            });
+            followMuteToggle.id = 'speakFollowMutePopoverToggle';
+            followMuteToggle.setAttribute('aria-labelledby', followMuteText.id);
+            followMuteRow.append(followMuteText, followMuteToggle);
+            scrollBody.appendChild(followMuteRow);
+
             popover.appendChild(scrollBody);
 
             // Sticky footer: Refresh / Cancel / Apply + More settings ->
@@ -462,10 +502,15 @@
             applyBtn.disabled = busy;
             applyBtn.addEventListener('click', async () => {
                 if (!draft || busy) return;
-                const res = await pushPatch({
+                const patch = {
                     enabled: !!draft.enabled,
                     microphone_device_id: draft.microphone_device_id,
-                });
+                    follow_vrchat_mute: !!draft.follow_vrchat_mute,
+                };
+                if (isTranslationEnabled()) {
+                    patch.show_original_in_chatbox = !!draft.show_original_in_chatbox;
+                }
+                const res = await pushPatch(patch);
                 if (res) hidePopover();
             });
             actions.append(refreshBtn, cancelBtn, applyBtn);
@@ -490,10 +535,12 @@
             draft = {
                 enabled: !!config.enabled,
                 microphone_device_id: config.microphone_device_id || '',
+                show_original_in_chatbox: !!config.show_original_in_chatbox,
+                follow_vrchat_mute: !!config.follow_vrchat_mute,
             };
             popover = node('div', 'lang-popover speak-popover popover-flex-dialog');
             popover.setAttribute('role', 'dialog');
-            popover.setAttribute('aria-label', t('speak_popover_title'));
+            popover.setAttribute('aria-label', t(popoverTitleKey()));
             documentRef.body.appendChild(popover);
             renderPopoverBody();
             positionPopover();
@@ -514,6 +561,12 @@
                 draft = {
                     enabled: !!c.enabled,
                     microphone_device_id: c.microphone_device_id || '',
+                    show_original_in_chatbox: c.show_original_in_chatbox !== undefined
+                        ? !!c.show_original_in_chatbox
+                        : !!config.show_original_in_chatbox,
+                    follow_vrchat_mute: c.follow_vrchat_mute !== undefined
+                        ? !!c.follow_vrchat_mute
+                        : !!config.follow_vrchat_mute,
                 };
             }
             if (micRes.status === 'fulfilled' && micRes.value) {

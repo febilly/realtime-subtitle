@@ -4698,6 +4698,10 @@ body.dark-theme .popover-osc-row {
     color: #e5e7eb;
 }
 
+.popover-osc-row.is-mode-disabled {
+    opacity: 0.55;
+}
+
 /* Single-line bottom Speak status bar */
 .speak-bar {
     flex-shrink: 0;
