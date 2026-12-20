@@ -164,7 +164,31 @@
         t,
         showToast,
         showConfirm: (message) => Promise.resolve(window.confirm(message)),
-        onModelsChanged: async ({ config, models } = {}) => {
+        getSelectedModels: () => ({
+            asr_model: draft?.listen?.local_config?.asr_model || null,
+            translation_model: draft?.listen?.local_config?.translation_model || null,
+        }),
+        onSelectModels: ({ asr_model, translation_model, previousConfig } = {}) => {
+            if (!draft) return;
+            const baseLocal = baseline.listen.local_config
+                || (previousConfig ? deepClone(previousConfig) : deepClone(localInference.getDraft().localConfig || {}));
+            if (!baseline.listen.local_config && baseLocal) {
+                baseline.listen.local_config = deepClone(baseLocal);
+            }
+            draft.listen.local_config = {
+                ...(draft.listen.local_config || baseLocal || {}),
+                ...(asr_model ? { asr_model } : {}),
+                ...(translation_model ? { translation_model } : {}),
+            };
+            localInference.setSelectedModels({
+                ...(asr_model ? { asr_model } : {}),
+                ...(translation_model ? { translation_model } : {}),
+            });
+            renderListenLocalStatus();
+            renderSpeakSection();
+            syncDirtyState();
+        },
+        onModelsChanged: async ({ config, models, selectionChanged } = {}) => {
             if (config && (config.asr_model || config.translation_model)) {
                 const settings = settingsStore.loadProviderSettings();
                 settings.localConfig = {
@@ -174,8 +198,20 @@
                 };
                 settingsStore.saveProviderSettings(settings);
                 if (draft?.listen?.local_config) {
-                    if (config.asr_model) draft.listen.local_config.asr_model = config.asr_model;
-                    if (config.translation_model) draft.listen.local_config.translation_model = config.translation_model;
+                    const asrPending = !selectionChanged
+                        && draft.listen.local_config.asr_model
+                        && baseline?.listen?.local_config?.asr_model
+                        && draft.listen.local_config.asr_model !== baseline.listen.local_config.asr_model;
+                    const mtPending = !selectionChanged
+                        && draft.listen.local_config.translation_model
+                        && baseline?.listen?.local_config?.translation_model
+                        && draft.listen.local_config.translation_model !== baseline.listen.local_config.translation_model;
+                    if (config.asr_model && !asrPending) {
+                        draft.listen.local_config.asr_model = config.asr_model;
+                    }
+                    if (config.translation_model && !mtPending) {
+                        draft.listen.local_config.translation_model = config.translation_model;
+                    }
                 }
             }
             if (models && state.speak?.env) {
@@ -185,6 +221,8 @@
                 if (mt) state.speak.env.local_mt_ready = !!mt.ready;
             }
             await loadLocalConfig();
+            renderListenLocalStatus();
+            renderSpeakSection();
         },
     });
     const localInference = SettingsPanel.create({
@@ -725,8 +763,21 @@
         if (!show) return;
         const env = state.speak?.env || {};
         const offline = state.uiConfig?.offline_mode && state.uiConfig.offline_models;
-        const asrReady = offline ? offline.asr : env.local_asr_ready;
-        const mtReady = offline ? offline.translation : env.local_mt_ready;
+        const readiness = typeof localInference.getSelectedModelReadiness === 'function'
+            ? localInference.getSelectedModelReadiness()
+            : {};
+        const asrPending = !!(
+            draft?.listen?.local_config?.asr_model
+            && baseline?.listen?.local_config?.asr_model
+            && draft.listen.local_config.asr_model !== baseline.listen.local_config.asr_model
+        );
+        const mtPending = !!(
+            draft?.listen?.local_config?.translation_model
+            && baseline?.listen?.local_config?.translation_model
+            && draft.listen.local_config.translation_model !== baseline.listen.local_config.translation_model
+        );
+        const asrReady = offline ? offline.asr : (asrPending ? (readiness.asrReady ?? env.local_asr_ready) : env.local_asr_ready);
+        const mtReady = offline ? offline.translation : (mtPending ? (readiness.mtReady ?? env.local_mt_ready) : env.local_mt_ready);
         const isRemote = deployment() === 'remote';
         const remoteHost = resolveRemoteAsrHost();
         banner.replaceChildren();
@@ -1261,6 +1312,10 @@
                     settingsStore.saveProviderSettings({ ...saved, providerOverride: provider, models });
                     settingsStore.saveServerSettings({ ...account, mode: d.account.mode, modeChosen: true });
                 }
+                if (state.uiConfig) {
+                    state.uiConfig.provider = provider;
+                    if (result.provider_models) state.uiConfig.provider_models = result.provider_models;
+                }
                 b.listen.provider = provider;
                 b.listen.model = d.listen.model;
                 b.listen.local_config = deepClone(d.listen.local_config);
@@ -1579,6 +1634,7 @@
         }
         baseline = deepClone(d);
         draft = deepClone(d);
+        if (draft.listen.local_config) localInference.resetLocalDraft(draft.listen.local_config);
         syncDirtyState();
 
         if (closeOnSuccess) {

@@ -541,6 +541,7 @@
         }
 
         function getSelectedAsrModelId(config = lastLocalConfig) {
+            if (localDraftDirty && selectedAsrModel) return selectedAsrModel;
             if (config && config.asr_model) return config.asr_model;
             if (selectedAsrModel) return selectedAsrModel;
             if (lastLocalModels.asr_selected && lastLocalModels.asr_selected.engine) {
@@ -550,12 +551,38 @@
         }
 
         function getSelectedTranslationModelId(config = lastLocalConfig) {
+            if (localDraftDirty && selectedTranslationModel) return selectedTranslationModel;
             if (config && config.translation_model) return config.translation_model;
             if (selectedTranslationModel) return selectedTranslationModel;
             if (lastLocalModels.translation_selected && lastLocalModels.translation_selected.engine) {
                 return lastLocalModels.translation_selected.engine;
             }
             return lastLocalModels.default_translation_model || 'hymt3-1.8b';
+        }
+
+        function setSelectedModels({ asr_model, translation_model } = {}) {
+            if (!asr_model && !translation_model) return;
+            localDraftDirty = true;
+            if (asr_model) selectedAsrModel = asr_model;
+            if (translation_model) selectedTranslationModel = translation_model;
+            updateLocalModelsSummary();
+        }
+
+        function getSelectedModelReadiness() {
+            const models = lastLocalModels || {};
+            const asrMap = models.asr || {};
+            const activeAsrId = getSelectedAsrModelId();
+            const asr = asrMap[activeAsrId] || models.asr_selected || asrMap['qwen3-asr'];
+            const translationMap = models.translation || {};
+            const activeMtId = getSelectedTranslationModelId();
+            const translation = translationMap[activeMtId]
+                || models.translation_selected
+                || translationMap['hymt3-1.8b']
+                || translationMap.hymt2;
+            return {
+                asrReady: asr ? !!asr.ready : undefined,
+                mtReady: translation ? !!translation.ready : undefined,
+            };
         }
 
         function updateLocalModelsSummary() {
@@ -623,11 +650,13 @@
                 const models = data.models || {};
                 lastLocalModels = models;
                 lastLocalConfig = data.config || {};
-                if (lastLocalConfig.asr_model) {
-                    selectedAsrModel = lastLocalConfig.asr_model;
-                }
-                if (lastLocalConfig.translation_model) {
-                    selectedTranslationModel = lastLocalConfig.translation_model;
+                if (!localDraftDirty) {
+                    if (lastLocalConfig.asr_model) {
+                        selectedAsrModel = lastLocalConfig.asr_model;
+                    }
+                    if (lastLocalConfig.translation_model) {
+                        selectedTranslationModel = lastLocalConfig.translation_model;
+                    }
                 }
                 const savedLocal = loadProviderSettings().localConfig || {};
                 const localConfig = {
@@ -1232,6 +1261,8 @@
             getSelectedProvider,
             getSelectedSonioxRegion,
             getSelectedProviderModel,
+            getSelectedModelReadiness,
+            setSelectedModels,
             hasUnsavedChanges,
             hide,
             init,

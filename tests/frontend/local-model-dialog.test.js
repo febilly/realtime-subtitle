@@ -1192,4 +1192,129 @@ describe('LocalModelDialog', () => {
             .toEqual([{ asr_model: 'cohere-transcribe-2' }]);
         pageAsr.dom.window.close();
     });
+
+    it('defers model switching to onSelectModels in openManager and reconciles deleted pending model', async () => {
+        const backendConfig = { asr_model: 'qwen3-asr', translation_model: 'hymt3-1.8b' };
+        let cohereReady = true;
+        let hymt2Ready = true;
+        const makeStatus = () => ({
+            status: 'ok',
+            config: { ...backendConfig },
+            models: {
+                models_dir: 'D:/models',
+                disk_free_bytes: 200e9,
+                default_asr_model: 'qwen3-asr',
+                asr_order: ['qwen3-asr', 'cohere-transcribe-2'],
+                asr: {
+                    'qwen3-asr': {
+                        engine: 'qwen3-asr',
+                        display_name: 'Qwen3-ASR 1.7B',
+                        ready: true,
+                        model_ready: true,
+                        downloadable: true,
+                        default: true,
+                        disk_bytes: 2.0e9,
+                        estimated_bytes: 2.03e9,
+                        estimated_vram_bytes: 2.1e9,
+                    },
+                    'cohere-transcribe-2': {
+                        engine: 'cohere-transcribe-2',
+                        display_name: 'Cohere Transcribe 2.0 (Q5_K_M)',
+                        ready: cohereReady,
+                        model_ready: cohereReady,
+                        downloadable: true,
+                        default: false,
+                        disk_bytes: cohereReady ? 1.66e9 : 0,
+                        estimated_bytes: 1.66e9,
+                        estimated_vram_bytes: 1.9e9,
+                    },
+                },
+                asr_selected: { engine: backendConfig.asr_model },
+                default_translation_model: 'hymt3-1.8b',
+                translation_order: ['hymt3-1.8b', 'hymt2'],
+                translation: {
+                    'hymt3-1.8b': {
+                        engine: 'hymt3-1.8b',
+                        display_name: 'Hy-MT3 1.8B',
+                        ready: true,
+                        model_ready: true,
+                        downloadable: true,
+                        default: true,
+                        disk_bytes: 1.13e9,
+                        estimated_bytes: 1.13e9,
+                        estimated_vram_bytes: 1.35e9,
+                    },
+                    hymt2: {
+                        engine: 'hymt2',
+                        display_name: 'Hy-MT2 1.8B',
+                        ready: hymt2Ready,
+                        model_ready: hymt2Ready,
+                        downloadable: true,
+                        default: false,
+                        disk_bytes: hymt2Ready ? 1.1e9 : 0,
+                        estimated_bytes: 1.1e9,
+                        estimated_vram_bytes: 1.3e9,
+                    },
+                },
+                translation_selected: { engine: backendConfig.translation_model },
+            },
+            devices: [],
+            selected_device: null,
+        });
+
+        let selected = { ...backendConfig };
+        const onSelectModels = vi.fn((patch) => {
+            if (patch.asr_model) selected.asr_model = patch.asr_model;
+            if (patch.translation_model) selected.translation_model = patch.translation_model;
+        });
+        const onModelsChanged = vi.fn();
+        const showConfirm = vi.fn().mockResolvedValue(true);
+        const page = setup({
+            '/local-inference/status': () => response(makeStatus()),
+            '/local-inference/models/delete': (body) => {
+                if (body.component === 'cohere-transcribe-2') cohereReady = false;
+                if (body.component === 'hymt2') hymt2Ready = false;
+                return response({ status: 'ok', models: makeStatus().models, config: makeStatus().config });
+            },
+        }, {
+            getSelectedModels: () => ({ ...selected }),
+            onSelectModels,
+            onModelsChanged,
+            showConfirm,
+        });
+
+        // Open manager and select Cohere + Hy-MT2 as pending changes
+        let managerPromise = page.dialog.openManager();
+        await vi.waitFor(() => expect(page.document.querySelector('[data-model-id="cohere-transcribe-2"]')).not.toBeNull());
+        [...page.document.querySelector('[data-model-id="cohere-transcribe-2"]').querySelectorAll('button')]
+            .find((b) => b.textContent === 'local_manager_use').click();
+        [...page.document.querySelector('[data-model-id="hymt2"]').querySelectorAll('button')]
+            .find((b) => b.textContent === 'local_manager_use').click();
+
+        expect(page.calls.some((c) => c.url === '/local-inference/models/select')).toBe(false);
+        expect(page.document.querySelector('[data-model-id="cohere-transcribe-2"]').classList.contains('is-active')).toBe(true);
+        expect(page.document.querySelector('[data-model-id="hymt2"]').classList.contains('is-active')).toBe(true);
+        expect(selected).toEqual({ asr_model: 'cohere-transcribe-2', translation_model: 'hymt2' });
+        await clickButton(page.document, 'close');
+        await managerPromise;
+
+        // Reopen manager: pending choices are still shown as active
+        managerPromise = page.dialog.openManager();
+        await vi.waitFor(() => {
+            expect(page.document.querySelector('[data-model-id="cohere-transcribe-2"]').classList.contains('is-active')).toBe(true);
+            expect(page.document.querySelector('[data-model-id="hymt2"]').classList.contains('is-active')).toBe(true);
+        });
+
+        // Deleting the pending ASR model falls back to backend config
+        [...page.document.querySelector('[data-model-id="cohere-transcribe-2"]').querySelectorAll('button')]
+            .find((b) => b.textContent === 'local_manager_delete').click();
+        await vi.waitFor(() => {
+            expect(page.document.querySelector('[data-model-id="qwen3-asr"]').classList.contains('is-active')).toBe(true);
+        });
+        expect(selected.asr_model).toBe('qwen3-asr');
+        expect(selected.translation_model).toBe('hymt2');
+        await clickButton(page.document, 'close');
+        await managerPromise;
+        page.dom.window.close();
+    });
 });

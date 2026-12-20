@@ -75,6 +75,12 @@
         const onModelsChanged = typeof options.onModelsChanged === 'function'
             ? options.onModelsChanged
             : () => { onDownloadsEnded(); };
+        const onSelectModels = typeof options.onSelectModels === 'function'
+            ? options.onSelectModels
+            : null;
+        const getSelectedModels = typeof options.getSelectedModels === 'function'
+            ? options.getSelectedModels
+            : null;
         let storage = options.storage;
         if (!Object.prototype.hasOwnProperty.call(options, 'storage')) {
             try {
@@ -469,7 +475,7 @@
                 });
                 const data = await response.json().catch(() => ({}));
                 if (response.ok) {
-                    onModelsChanged(data);
+                    onModelsChanged({ ...data, selectionChanged: true });
                     return true;
                 }
             } catch (error) {
@@ -1181,7 +1187,7 @@
                 });
                 const data = await response.json().catch(() => ({}));
                 if (response.ok) {
-                    onModelsChanged(data);
+                    onModelsChanged({ ...data, selectionChanged: true });
                 } else {
                     upgraded = false;
                 }
@@ -1213,6 +1219,9 @@
             let resolveClose = null;
             let progressTextNode = null;
             let progressBarNode = null;
+            const initialSelected = onSelectModels && getSelectedModels ? (getSelectedModels() || {}) : {};
+            let pendingAsrId = initialSelected.asr_model || null;
+            let pendingTranslationId = initialSelected.translation_model || null;
 
             const requestClose = () => {
                 if (busy) return;
@@ -1312,8 +1321,18 @@
 
             async function selectAsrModel(modelId) {
                 if (busy) return;
-                busy = true;
                 errorMessage = '';
+                if (onSelectModels) {
+                    pendingAsrId = modelId;
+                    onSelectModels({
+                        asr_model: modelId,
+                        previousConfig: (status && status.config) || null,
+                        models: (status && status.models) || null,
+                    });
+                    if (dialog) render();
+                    return;
+                }
+                busy = true;
                 render();
                 try {
                     const response = await fetchRef('/local-inference/models/select', {
@@ -1328,6 +1347,22 @@
                         models: data.models || status.models,
                         config: data.config || status.config,
                     };
+                    const deletedPendingAsr = !!(onSelectModels && pendingAsrId && pendingAsrId === component);
+                    const deletedPendingMt = !!(onSelectModels && pendingTranslationId && pendingTranslationId === component);
+                    if (deletedPendingAsr) pendingAsrId = null;
+                    if (deletedPendingMt) pendingTranslationId = null;
+                    if (deletedPendingAsr || deletedPendingMt) {
+                        onSelectModels({
+                            ...(deletedPendingAsr && status.config && status.config.asr_model
+                                ? { asr_model: status.config.asr_model }
+                                : {}),
+                            ...(deletedPendingMt && status.config && status.config.translation_model
+                                ? { translation_model: status.config.translation_model }
+                                : {}),
+                            previousConfig: status.config || null,
+                            models: status.models || null,
+                        });
+                    }
                     onModelsChanged(data);
                 } catch (error) {
                     errorMessage = String(error && error.message ? error.message : error);
@@ -1339,8 +1374,18 @@
 
             async function selectTranslationModel(modelId) {
                 if (busy) return;
-                busy = true;
                 errorMessage = '';
+                if (onSelectModels) {
+                    pendingTranslationId = modelId;
+                    onSelectModels({
+                        translation_model: modelId,
+                        previousConfig: (status && status.config) || null,
+                        models: (status && status.models) || null,
+                    });
+                    if (dialog) render();
+                    return;
+                }
+                busy = true;
                 render();
                 try {
                     const response = await fetchRef('/local-inference/models/select', {
@@ -1355,7 +1400,7 @@
                         models: data.models || status.models,
                         config: data.config || status.config,
                     };
-                    onModelsChanged(data);
+                    onModelsChanged({ ...data, selectionChanged: true });
                 } catch (error) {
                     errorMessage = String(error && error.message ? error.message : error);
                 } finally {
@@ -1409,7 +1454,7 @@
                         models: data.models || status.models,
                         config: data.config || status.config,
                     };
-                    onModelsChanged(data);
+                    onModelsChanged({ ...data, selectionChanged: true });
                 } catch (error) {
                     errorMessage = String(error && error.message ? error.message : error);
                 } finally {
@@ -1536,18 +1581,28 @@
                 const asrOrder = Array.isArray(models.asr_order) && models.asr_order.length
                     ? models.asr_order
                     : (Object.keys(asrMap).length ? Object.keys(asrMap) : [DEFAULT_ASR_MODEL]);
-                const selectedAsrId = (status && status.config && status.config.asr_model)
+                const backendAsrId = (status && status.config && status.config.asr_model)
                     || (models.asr_selected && models.asr_selected.engine)
                     || models.default_asr_model
                     || DEFAULT_ASR_MODEL;
+                const selectedAsrId = (pendingAsrId && asrMap[pendingAsrId] && asrMap[pendingAsrId].model_ready)
+                    ? pendingAsrId
+                    : backendAsrId;
                 const translationMap = models.translation || {};
                 const translationOrder = Array.isArray(models.translation_order) && models.translation_order.length
                     ? models.translation_order
                     : Object.keys(translationMap);
-                const selectedTranslationId = (status && status.config && status.config.translation_model)
+                const backendTranslationId = (status && status.config && status.config.translation_model)
                     || (models.translation_selected && models.translation_selected.engine)
                     || models.default_translation_model
                     || DEFAULT_TRANSLATION_MODEL;
+                const selectedTranslationId = (
+                    pendingTranslationId
+                    && translationMap[pendingTranslationId]
+                    && translationMap[pendingTranslationId].model_ready
+                )
+                    ? pendingTranslationId
+                    : backendTranslationId;
                 const legacy = models.legacy && models.legacy.count > 0 ? models.legacy : null;
                 const envLocked = !!models.models_dir_env_override;
                 const hasMovable = !!models.has_movable_files;
