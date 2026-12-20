@@ -27,10 +27,35 @@ PROJECT_ROOT = PACKAGE_DIR.parents[1]
 VENDOR_DIR = PACKAGE_DIR / "vendor"
 
 QWEN3_ASR_DIR_NAME = "qwen3-asr-gguf"
+COHERE_TRANSCRIBE_2_DIR_NAME = "cohere-transcribe-2"
+DEFAULT_ASR_MODEL = "qwen3-asr"
+ASR_MODEL_ORDER = ("qwen3-asr", "cohere-transcribe-2")
 # The tag is part of the folder name: the ctypes bindings in vendor llama.py and
 # mtmd_audio.py follow this build's headers, so an older runtime must not be picked up.
 LLAMA_CPP_TAG = "b11985"
 QWEN_LLAMA_VULKAN_BIN_DIR_NAME = f"llama_vulkan_{LLAMA_CPP_TAG}"
+# transcribe.cpp native runtime for Cohere Transcribe 2.0 (isolated worker process so its
+# ggml DLLs never collide with llama.cpp's ggml DLLs in the main process).
+TRANSCRIBE_CPP_VERSION = "0.6.0"
+TRANSCRIBE_VULKAN_BIN_DIR_NAME = f"transcribe_vulkan_v{TRANSCRIBE_CPP_VERSION}"
+TRANSCRIBE_CPP_RELEASE_URL_TEMPLATE = (
+    "https://github.com/handy-computer/transcribe.cpp/releases/download/v{version}/{filename}"
+)
+TRANSCRIBE_CPP_WIN_ARCHIVE = (
+    f"transcribe-native-{TRANSCRIBE_CPP_VERSION}-windows-x86_64-cpu-vulkan.tar.gz"
+)
+TRANSCRIBE_CPP_WIN_SHA256 = (
+    "d30604227513b5b6545544940806379b5d4e2349efd47265d4db6611cdab453f"
+)
+# Cohere Transcribe 2.0 (2.1B) Q5_K_M GGUF from handy-computer (transcribe.cpp):
+# Q5_K linear weights with SwiGLU down_proj bumped to Q6_K, attn_out Q8_0, tok_emb Q6_K,
+# and F32 norms/timestamp heads (1.36% LibriSpeech WER vs 1.35% BF16, 1.66 GB vs 2.35 GB Q8_0).
+COHERE_TRANSCRIBE_2_REPO_ID = "handy-computer/cohere-transcribe-2.0-gguf"
+COHERE_TRANSCRIBE_2_REVISION = "c5ee570b152bafdede71a08da15a10526d889209"
+COHERE_TRANSCRIBE_2_MODEL_FILE = "cohere-transcribe-2.0-Q5_K_M.gguf"
+COHERE_TRANSCRIBE_2_MODEL_SHA256 = (
+    "dc4636fdfaee6f073eedc9f596277571b0d8ae978d5cb350aea1b68f9b1d6c72"
+)
 # What versions before the llama.cpp mtmd migration downloaded; see _legacy_files().
 LEGACY_QWEN3_ASR_DIR_NAME = "qwen3-asr"
 LEGACY_QWEN3_ASR_FILES = (
@@ -164,9 +189,17 @@ QWEN3_ASR_VARIANTS = {
 LLAMA_CPP_RELEASE_URL_TEMPLATE = (
     "https://github.com/ggml-org/llama.cpp/releases/download/{tag}/{filename}"
 )
-_MODEL_SIZE_BYTES = {"qwen3-asr": 2_030_000_000, "hymt2": 1_100_000_000}
+_MODEL_SIZE_BYTES = {
+    "qwen3-asr": 2_030_000_000,
+    "cohere-transcribe-2": 1_660_023_168,
+    "hymt2": 1_100_000_000,
+}
 # Rough VRAM while loaded (weights + KV cache + runtime), shown before download.
-_MODEL_VRAM_BYTES = {"qwen3-asr": 2_100_000_000, "hymt2": 1_300_000_000}
+_MODEL_VRAM_BYTES = {
+    "qwen3-asr": 2_100_000_000,
+    "cohere-transcribe-2": 1_900_000_000,
+    "hymt2": 1_300_000_000,
+}
 
 # A copy of the llama.cpp runtime so it downloads through HF and its mirrors
 # too; the upstream GitHub URL above stays as the last resort.
@@ -272,6 +305,28 @@ def _runtime_ready(path: Path) -> bool:
     return path.is_dir() and all((path / name).is_file() for name in _runtime_names())
 
 
+def _transcribe_runtime_names() -> tuple[str, ...]:
+    if sys.platform == "win32":
+        return ("transcribe.dll", "ggml.dll", "ggml-base.dll", "ggml-vulkan.dll")
+    return ("libtranscribe.so", "libggml.so", "libggml-base.so")
+
+
+def _transcribe_runtime_ready(path: Path) -> bool:
+    return path.is_dir() and all((path / name).is_file() for name in _transcribe_runtime_names())
+
+
+def transcribe_bin_dir() -> Path:
+    configured = os.environ.get("REALTIME_SUBTITLE_TRANSCRIBE_BIN_DIR", "").strip()
+    if configured:
+        explicit = Path(configured).expanduser()
+        if _transcribe_runtime_ready(explicit):
+            return explicit
+    found = _find_dir(TRANSCRIBE_VULKAN_BIN_DIR_NAME, _transcribe_runtime_ready)
+    if found is not None:
+        return found
+    return MODELS_DIR / TRANSCRIBE_VULKAN_BIN_DIR_NAME
+
+
 def llama_runtime_required_paths(models_root: Path | None = None) -> list[Path]:
     root = Path(models_root).resolve() if models_root is not None else MODELS_DIR.resolve()
     rt_dir = root / QWEN_LLAMA_VULKAN_BIN_DIR_NAME
@@ -351,11 +406,82 @@ def prepare_qwen_llama_runtime_env() -> None:
     os.environ["GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM"] = "1"
 
 
-def get_local_model_path(engine: str) -> str | None:
-    if engine != "qwen3-asr":
+_ASR_MODEL_ALIASES = {
+    "qwen3-asr": "qwen3-asr",
+    "qwen3_asr": "qwen3-asr",
+    "qwen3": "qwen3-asr",
+    "qwen": "qwen3-asr",
+    "cohere-transcribe-2": "cohere-transcribe-2",
+    "cohere-transcribe-2.0": "cohere-transcribe-2",
+    "cohere_transcribe_2": "cohere-transcribe-2",
+    "cohere_transcribe_2_0": "cohere-transcribe-2",
+    "cohere-v2": "cohere-transcribe-2",
+    "cohere_v2": "cohere-transcribe-2",
+    "cohere2": "cohere-transcribe-2",
+    "cohere": "cohere-transcribe-2",
+}
+
+
+def normalize_asr_model(value: str | None) -> str | None:
+    raw = str(value or "").strip().lower()
+    if not raw:
         return None
-    found = _find_dir(QWEN3_ASR_DIR_NAME, _qwen_model_ready)
-    return str(found) if found else None
+    return _ASR_MODEL_ALIASES.get(raw)
+
+
+def get_cohere_transcribe_2_model_path() -> Path | None:
+    configured = os.environ.get("COHERE_TRANSCRIBE_2_GGUF", "").strip()
+    if configured:
+        explicit = Path(configured).expanduser()
+        if explicit.is_file():
+            return explicit
+    model_dir = MODELS_DIR.resolve() / COHERE_TRANSCRIBE_2_DIR_NAME
+    if not model_dir.is_dir():
+        return None
+    ggufs = sorted(
+        path for path in model_dir.glob("*.gguf") if ".imatrix." not in path.name
+    )
+    if not ggufs:
+        return None
+    for predicate in (
+        lambda p: p.name == COHERE_TRANSCRIBE_2_MODEL_FILE,
+        lambda p: "q5_k_m" in p.name.lower(),
+        lambda _p: True,
+    ):
+        matches = [path for path in ggufs if predicate(path)]
+        if matches:
+            return matches[0]
+    return None
+
+
+def get_local_model_path(engine: str) -> str | None:
+    canonical = normalize_asr_model(engine)
+    if canonical == "qwen3-asr":
+        found = _find_dir(QWEN3_ASR_DIR_NAME, _qwen_model_ready)
+        return str(found) if found else None
+    if canonical == "cohere-transcribe-2":
+        found_file = get_cohere_transcribe_2_model_path()
+        return str(found_file) if found_file else None
+    return None
+
+
+def get_selected_asr_model() -> str:
+    env_override = normalize_asr_model(os.environ.get("LOCAL_ASR_MODEL"))
+    if env_override is not None:
+        return env_override
+    try:
+        import realtime_subtitle.core.config as config
+        configured = normalize_asr_model(getattr(config, "LOCAL_ASR_MODEL", ""))
+        if configured is not None:
+            return configured
+    except Exception:
+        pass
+    if os.environ.get("COHERE_TRANSCRIBE_2_GGUF", "").strip():
+        return "cohere-transcribe-2"
+    for candidate in ASR_MODEL_ORDER:
+        if get_local_model_path(candidate) is not None:
+            return candidate
+    return DEFAULT_ASR_MODEL
 
 
 def get_qwen3_asr_files(model_dir: str | None = None) -> tuple[Path, Path] | None:
@@ -433,16 +559,30 @@ def is_qwen3_asr_ready() -> bool:
     return bool(get_local_model_path("qwen3-asr")) and _runtime_ready(qwen_llama_bin_dir())
 
 
+def is_cohere_transcribe_2_ready() -> bool:
+    return (
+        get_cohere_transcribe_2_model_path() is not None
+        and _transcribe_runtime_ready(transcribe_bin_dir())
+    )
+
+
 def is_asr_models_ready(engine: str) -> bool:
-    return engine == "qwen3-asr" and is_qwen3_asr_ready()
+    canonical = normalize_asr_model(engine)
+    if canonical == "qwen3-asr":
+        return is_qwen3_asr_ready()
+    if canonical == "cohere-transcribe-2":
+        return is_cohere_transcribe_2_ready()
+    return False
 
 
 def is_asr_cached(engine: str) -> bool:
+    canonical = normalize_asr_model(engine)
+    if canonical is None:
+        return False
     return (
-        engine == "qwen3-asr"
-        and is_firered_vad_cached()
-        and is_qwen3_asr_ready()
-        and not get_engine_runtime_issues(engine)
+        is_firered_vad_cached()
+        and is_asr_models_ready(canonical)
+        and not get_engine_runtime_issues(canonical)
     )
 
 
@@ -1215,11 +1355,115 @@ def _ensure_llama_runtime(progress_callback=None) -> None:
         _download_llama_runtime(MODELS_DIR / QWEN_LLAMA_VULKAN_BIN_DIR_NAME, progress_callback)
 
 
+def _transcribe_archive_spec() -> tuple[str, str | None]:
+    if sys.platform == "win32":
+        return TRANSCRIBE_CPP_WIN_ARCHIVE, TRANSCRIBE_CPP_WIN_SHA256
+    if sys.platform.startswith("linux"):
+        machine = platform.machine().lower()
+        if machine in ("x86_64", "amd64"):
+            return (
+                f"transcribe-native-{TRANSCRIBE_CPP_VERSION}-linux-x86_64-cpu-vulkan.tar.gz",
+                None,
+            )
+        if machine in ("aarch64", "arm64"):
+            return (
+                f"transcribe-native-{TRANSCRIBE_CPP_VERSION}-linux-aarch64-cpu-vulkan.tar.gz",
+                None,
+            )
+        raise RuntimeError(
+            f"Unsupported Linux architecture for automatic transcribe.cpp download: {machine}"
+        )
+    raise RuntimeError(
+        "Automatic transcribe.cpp runtime download is only supported on Windows and Linux"
+    )
+
+
+def _extract_transcribe_archive(archive_path: Path, destination: Path) -> None:
+    destination.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(archive_path, "r:gz") as archive:
+        for member in archive.getmembers():
+            name = os.path.basename(member.name)
+            if not name or "/" in name or "\\" in name:
+                continue
+            if sys.platform == "win32":
+                wanted = name.lower().endswith(".dll") or name == "contract.json"
+            else:
+                wanted = ".so" in name or name == "contract.json"
+            if not wanted:
+                continue
+            target = destination / name
+            if member.issym():
+                link_target = os.path.basename(member.linkname)
+                if not link_target or "/" in link_target or "\\" in link_target:
+                    continue
+                target.unlink(missing_ok=True)
+                os.symlink(link_target, target)
+            elif member.isreg():
+                source = archive.extractfile(member)
+                if source is None:
+                    continue
+                with source, open(target, "wb") as out_handle:
+                    shutil.copyfileobj(source, out_handle)
+
+
+def _download_transcribe_runtime(destination: Path, progress_callback=None) -> None:
+    if _transcribe_runtime_ready(destination):
+        return
+    archive_name, expected_sha256 = _transcribe_archive_spec()
+    archive_path = MODELS_DIR / archive_name
+    url = TRANSCRIBE_CPP_RELEASE_URL_TEMPLATE.format(
+        version=TRANSCRIBE_CPP_VERSION,
+        filename=archive_name,
+    )
+    _stream_download(
+        url,
+        archive_path,
+        "transcribe-runtime",
+        progress_callback,
+        sha256=expected_sha256,
+    )
+    try:
+        _extract_transcribe_archive(archive_path, destination)
+    finally:
+        archive_path.unlink(missing_ok=True)
+        (MODELS_DIR / (archive_name + ".part")).unlink(missing_ok=True)
+
+
+def _ensure_transcribe_runtime(progress_callback=None) -> None:
+    if not _transcribe_runtime_ready(transcribe_bin_dir()):
+        _download_transcribe_runtime(
+            MODELS_DIR / TRANSCRIBE_VULKAN_BIN_DIR_NAME, progress_callback
+        )
+
+
+def download_cohere_transcribe_2(progress_callback=None) -> None:
+    model_dir = MODELS_DIR / COHERE_TRANSCRIBE_2_DIR_NAME
+    model_dir.mkdir(parents=True, exist_ok=True)
+    _ensure_transcribe_runtime(progress_callback)
+    if get_cohere_transcribe_2_model_path() is None:
+        dest = model_dir / COHERE_TRANSCRIBE_2_MODEL_FILE
+        _download_hf_file(
+            COHERE_TRANSCRIBE_2_REPO_ID,
+            COHERE_TRANSCRIBE_2_MODEL_FILE,
+            dest,
+            "cohere-transcribe-2",
+            progress_callback,
+            revision=COHERE_TRANSCRIBE_2_REVISION,
+            sha256=COHERE_TRANSCRIBE_2_MODEL_SHA256,
+        )
+
+
 def prepare_engine(engine: str, progress_callback=None) -> None:
-    if engine != "qwen3-asr":
-        raise ValueError(f"Unknown local ASR engine: {engine}")
-    if not is_qwen3_asr_ready():
-        download_qwen3_asr(progress_callback)
+    canonical = normalize_asr_model(engine)
+    if canonical == "qwen3-asr":
+        if not is_qwen3_asr_ready():
+            download_qwen3_asr(progress_callback)
+        return
+    if canonical == "cohere-transcribe-2":
+        if not is_cohere_transcribe_2_ready():
+            download_cohere_transcribe_2(progress_callback)
+        return
+    raise ValueError(f"Unknown local ASR engine: {engine}")
 
 
 def is_translation_model_downloadable(model_id: str) -> bool:
@@ -1262,8 +1506,9 @@ def download_hymt2(progress_callback=None) -> None:
 
 def _resolve_component(component: str) -> tuple[str, str]:
     raw = str(component or "").strip().lower()
-    if raw == "qwen3-asr":
-        return ("asr", "qwen3-asr")
+    asr_model = normalize_asr_model(raw)
+    if asr_model is not None:
+        return ("asr", asr_model)
     normalized = normalize_translation_model(raw)
     if normalized and normalized in TRANSLATION_MODEL_SPECS:
         return ("translation", normalized)
@@ -1332,7 +1577,9 @@ def _dir_size_bytes(path: Path) -> int:
 def _managed_dir_names() -> tuple[str, ...]:
     names = [
         QWEN3_ASR_DIR_NAME,
+        COHERE_TRANSCRIBE_2_DIR_NAME,
         QWEN_LLAMA_VULKAN_BIN_DIR_NAME,
+        TRANSCRIBE_VULKAN_BIN_DIR_NAME,
         LEGACY_QWEN3_ASR_DIR_NAME,
         LEGACY_RUNTIME_DIR_NAME,
         NEMOTRON_BOUNDARY_DIR_NAME,
@@ -1350,7 +1597,11 @@ def _managed_top_level_files(base_dir: Path) -> list[Path]:
         return []
     found: list[Path] = []
     seen: set[Path] = set()
-    patterns = (*LEGACY_ARCHIVE_PATTERNS, f"{LLAMA_RUNTIME_ZIP}*")
+    patterns = (
+        *LEGACY_ARCHIVE_PATTERNS,
+        f"{LLAMA_RUNTIME_ZIP}*",
+        f"transcribe-native-{TRANSCRIBE_CPP_VERSION}-*",
+    )
     for pattern in patterns:
         for path in base_dir.glob(pattern):
             if path.is_file() and not path.is_symlink() and path not in seen:
@@ -1544,7 +1795,8 @@ def delete_local_model(component: str) -> dict:
 
     kind, canonical = _resolve_component(raw)
     if kind == "asr":
-        target_dir = MODELS_DIR.resolve() / QWEN3_ASR_DIR_NAME
+        asr_dir = QWEN3_ASR_DIR_NAME if canonical == "qwen3-asr" else COHERE_TRANSCRIBE_2_DIR_NAME
+        target_dir = MODELS_DIR.resolve() / asr_dir
     else:
         target_dir = MODELS_DIR.resolve() / TRANSLATION_MODEL_SPECS[canonical]["dir_name"]
 
@@ -1572,29 +1824,49 @@ def delete_local_model(component: str) -> dict:
 
 
 def get_engine_status(engine: str) -> dict:
-    if engine != "qwen3-asr":
+    canonical = normalize_asr_model(engine)
+    if canonical is None:
         raise ValueError(f"Unknown local ASR engine: {engine}")
-    model_path = get_local_model_path(engine)
-    runtime_path = qwen_llama_bin_dir()
-    install_dir = (MODELS_DIR / QWEN3_ASR_DIR_NAME).resolve()
+    model_path = get_local_model_path(canonical)
+    if canonical == "qwen3-asr":
+        runtime_path = qwen_llama_bin_dir()
+        runtime_ready = _runtime_ready(runtime_path)
+        install_dir = (MODELS_DIR / QWEN3_ASR_DIR_NAME).resolve()
+    else:
+        runtime_path = transcribe_bin_dir()
+        runtime_ready = _transcribe_runtime_ready(runtime_path)
+        install_dir = (MODELS_DIR / COHERE_TRANSCRIBE_2_DIR_NAME).resolve()
+    disk_bytes = _dir_size_bytes(install_dir)
+    if disk_bytes == 0 and model_path:
+        p = Path(model_path)
+        if p.is_file():
+            try:
+                disk_bytes = p.stat().st_size
+            except OSError:
+                disk_bytes = 0
     return {
-        "engine": engine,
-        "display_name": LOCAL_INFERENCE_DISPLAY_NAMES[engine],
-        "ready": is_asr_cached(engine),
+        "engine": canonical,
+        "display_name": LOCAL_INFERENCE_DISPLAY_NAMES[canonical],
+        "ready": is_asr_cached(canonical),
         "model_ready": bool(model_path),
         "model_path": model_path,
         "install_dir": str(install_dir),
-        "disk_bytes": _dir_size_bytes(install_dir),
+        "disk_bytes": disk_bytes,
         "downloadable": True,
-        "default": True,
-        "runtime_ready": _runtime_ready(runtime_path),
+        "default": canonical == DEFAULT_ASR_MODEL,
+        "runtime_ready": runtime_ready,
         "runtime_path": str(runtime_path),
         "vad_ready": is_firered_vad_cached(),
         "vad_path": str(firered_vad_onnx_path()),
-        "runtime_issues": get_engine_runtime_issues(engine),
-        "estimated_bytes": _MODEL_SIZE_BYTES[engine],
-        "estimated_vram_bytes": _MODEL_VRAM_BYTES[engine],
+        "runtime_issues": get_engine_runtime_issues(canonical),
+        "estimated_bytes": _MODEL_SIZE_BYTES[canonical],
+        "estimated_vram_bytes": _MODEL_VRAM_BYTES[canonical],
     }
+
+
+def get_selected_asr_status(model_id: str | None = None) -> dict:
+    selected = normalize_asr_model(model_id) if model_id else None
+    return get_engine_status(selected or get_selected_asr_model())
 
 
 def get_translation_model_status(model_id: str) -> dict:
@@ -1702,7 +1974,8 @@ def models_dir_free_bytes() -> int | None:
 
 
 def get_all_local_models_status() -> dict:
-    asr = {"qwen3-asr": get_engine_status("qwen3-asr")}
+    asr = {engine_id: get_engine_status(engine_id) for engine_id in ASR_MODEL_ORDER}
+    selected_asr_id = get_selected_asr_model()
     translation = {
         model_id: get_translation_model_status(model_id)
         for model_id in TRANSLATION_MODEL_ORDER
@@ -1723,9 +1996,12 @@ def get_all_local_models_status() -> dict:
         "has_movable_files": managed > 0,
         "managed_bytes": managed,
         "disk_free_bytes": models_dir_free_bytes(),
+        "default_asr_model": DEFAULT_ASR_MODEL,
+        "asr_order": list(ASR_MODEL_ORDER),
+        "asr": asr,
+        "asr_selected": asr[selected_asr_id],
         "default_translation_model": DEFAULT_TRANSLATION_MODEL,
         "translation_order": list(TRANSLATION_MODEL_ORDER),
-        "asr": asr,
         "translation": translation,
         "translation_selected": translation[selected_id],
         "legacy": legacy,

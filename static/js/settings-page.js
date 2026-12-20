@@ -164,11 +164,25 @@
         t,
         showToast,
         showConfirm: (message) => Promise.resolve(window.confirm(message)),
-        onModelsChanged: async ({ config } = {}) => {
-            if (config?.translation_model) {
+        onModelsChanged: async ({ config, models } = {}) => {
+            if (config && (config.asr_model || config.translation_model)) {
                 const settings = settingsStore.loadProviderSettings();
-                settings.localConfig = { ...settings.localConfig, translation_model: config.translation_model };
+                settings.localConfig = {
+                    ...settings.localConfig,
+                    ...(config.asr_model ? { asr_model: config.asr_model } : {}),
+                    ...(config.translation_model ? { translation_model: config.translation_model } : {}),
+                };
                 settingsStore.saveProviderSettings(settings);
+                if (draft?.listen?.local_config) {
+                    if (config.asr_model) draft.listen.local_config.asr_model = config.asr_model;
+                    if (config.translation_model) draft.listen.local_config.translation_model = config.translation_model;
+                }
+            }
+            if (models && state.speak?.env) {
+                const asr = models.asr_selected || models.asr?.['qwen3-asr'];
+                const mt = models.translation_selected || models.translation?.hymt2;
+                if (asr) state.speak.env.local_asr_ready = !!asr.ready;
+                if (mt) state.speak.env.local_mt_ready = !!mt.ready;
             }
             await loadLocalConfig();
         },
@@ -1117,6 +1131,7 @@
                         llmAvailable,
                     })),
                 modelId: d.listen.local_config?.translation_model,
+                asrId: d.listen.local_config?.asr_model,
                 allowRemote: !state.uiConfig?.offline_mode,
                 initialServerUrl: d.listen.local_config?.server_url,
             });

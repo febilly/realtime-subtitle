@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
+from difflib import SequenceMatcher
 import logging
 import queue
 import threading
@@ -20,17 +21,20 @@ import numpy as np
 
 import realtime_subtitle.core.config as config
 import realtime_subtitle.text.sentence_segmentation as sentence_segmentation
-from . import get_engine_runtime_issues
+from . import LOCAL_INFERENCE_DISPLAY_NAMES, get_engine_runtime_issues
+from .asr_cohere import CohereTranscribe2ASREngine
 from .asr_qwen3 import Qwen3ASREngine
 from .boundary_scout import (
     NemotronBoundaryScout,
     align_confirmed_prefix_to_scout,
 )
 from .model_manager import (
+    get_selected_asr_model,
     get_semantic_boundary_model_path,
     is_asr_cached,
     is_asr_models_ready,
     is_firered_vad_cached,
+    normalize_asr_model,
 )
 from .semantic_boundary import (
     BoundaryCommit,
@@ -59,6 +63,11 @@ class _TranscriptionRequest:
     committed: str = ""
     committed_trimmed: bool = False
     fallback: str = ""
+    # Last live partial before this final was queued (used for repetition
+    # runaway fallback and dropped-sentence protection on Cohere).
+    last_partial: str = ""
+    last_partial_raw: dict | None = None
+    last_partial_audio_samples: int = 0
 
 
 class LocalQwenRecognizer:
@@ -71,6 +80,7 @@ class LocalQwenRecognizer:
         *,
         source_language: str = "auto",
         corpus_text: str | None = None,
+        asr_model: str | None = None,
         engine_factory: Callable[[], Any] | None = None,
         enable_boundary_scout: bool = True,
         silence_only: bool = False,
@@ -79,6 +89,7 @@ class LocalQwenRecognizer:
         self._on_error = on_error
         self._source_language = source_language or "auto"
         self._corpus_text = (corpus_text or "").strip()
+        self._asr_model = normalize_asr_model(asr_model)
         self._engine_factory = engine_factory
         self._silence_only = silence_only
         self._enable_boundary_scout = bool(enable_boundary_scout)
@@ -105,6 +116,7 @@ class LocalQwenRecognizer:
         self._last_partial_text = ""
         self._last_emitted_partial_text = ""
         self._last_partial_raw: dict | None = None
+        self._last_partial_audio_samples = 0
         self._last_partial_time = 0.0
         self._last_boundary_scan_samples = 0
         self._silence_trigger_armed = True
@@ -154,6 +166,7 @@ class LocalQwenRecognizer:
             "text_trims": 0,
             "trim_rejections": 0,
             "unaligned_hypotheses": 0,
+            "dropped_prefix_commits": 0,
         }
 
     @staticmethod
@@ -208,22 +221,58 @@ class LocalQwenRecognizer:
                 engine.set_corpus_text(self._corpus_text or None)
             self._engine = engine
             return engine
-        if not is_asr_cached("qwen3-asr"):
+        engine_id = self._asr_model or get_selected_asr_model()
+        display_name = LOCAL_INFERENCE_DISPLAY_NAMES.get(engine_id, engine_id)
+        if not is_asr_cached(engine_id):
             if not is_firered_vad_cached():
                 raise RuntimeError("FireRed VAD 文件缺失，安装可能不完整，请重新安装。")
-            issues = get_engine_runtime_issues("qwen3-asr")
-            if is_asr_models_ready("qwen3-asr") and issues:
+            issues = get_engine_runtime_issues(engine_id)
+            if is_asr_models_ready(engine_id) and issues:
                 raise RuntimeError(
-                    "Qwen3-ASR 模型已找到，但缺少本地推理依赖: " + ", ".join(issues)
+                    f"{display_name} 模型已找到，但缺少本地推理依赖: " + ", ".join(issues)
                 )
-            raise RuntimeError("Qwen3-ASR 模型或 llama.cpp 运行时尚未就绪。")
-        from .shared_asr import acquire_shared_qwen_asr
-        engine = acquire_shared_qwen_asr(
-            corpus_text=self._corpus_text or None,
-            source_language=self._source_language,
-        )
+            runtime_label = "transcribe.cpp" if engine_id == "cohere-transcribe-2" else "llama.cpp"
+            raise RuntimeError(f"{display_name} 模型或 {runtime_label} 运行时尚未就绪。")
+        if engine_id == "cohere-transcribe-2":
+            engine: Any = CohereTranscribe2ASREngine(corpus_text=self._corpus_text or None)
+            engine.set_language(self._source_language)
+        else:
+            from .shared_asr import acquire_shared_qwen_asr
+            engine = acquire_shared_qwen_asr(
+                corpus_text=self._corpus_text or None,
+                source_language=self._source_language,
+            )
         self._engine = engine
         return engine
+
+    def switch_asr_model(self, asr_model: str | None) -> None:
+        """Switch to another local ASR model safely on the inference thread."""
+        target = normalize_asr_model(asr_model)
+        with self._lock:
+            self._asr_model = target
+            executor = self._executor
+            if executor is None:
+                old, self._engine = self._engine, None
+                if old is not None:
+                    old.unload()
+                return
+
+        def _swap() -> None:
+            try:
+                old = None
+                with self._lock:
+                    old, self._engine = self._engine, None
+                if old is not None:
+                    try:
+                        old.unload()
+                    except Exception:
+                        logger.debug("Failed to unload previous ASR engine", exc_info=True)
+                self._ensure_engine()
+            except Exception as error:
+                logger.exception("Failed to reload local ASR engine")
+                self._on_error(error)
+
+        executor.submit(_swap)
 
     def _semantic_boundary_enabled(self) -> bool:
         return not self._silence_only and bool(
@@ -446,6 +495,7 @@ class LocalQwenRecognizer:
         self._last_partial_text = ""
         self._last_emitted_partial_text = ""
         self._last_partial_raw = None
+        self._last_partial_audio_samples = 0
         self._last_partial_voiced_seq = -1
         if not keep_replay:
             self._replayed_committed_text = ""
@@ -682,6 +732,7 @@ class LocalQwenRecognizer:
         self._last_partial_text = commit.suffix
         self._last_partial_raw = suffix_raw
         self._last_emitted_partial_text = commit.suffix
+        self._last_partial_audio_samples = int(audio.size)
         if commit.suffix.strip():
             self._on_result(commit.suffix, False, suffix_raw)
         self._maybe_trim_committed_audio()
@@ -755,6 +806,9 @@ class LocalQwenRecognizer:
             self._last_boundary_scan_samples = max(
                 0, self._last_boundary_scan_samples - removed
             )
+            self._last_partial_audio_samples = max(
+                0, self._last_partial_audio_samples - removed
+            )
             self._window_trimmed = True
             self._semantic_stats["text_trims"] += 1
             self._semantic_stats["trimmed_samples"] += removed
@@ -814,6 +868,99 @@ class LocalQwenRecognizer:
         self._unaligned_partials = 0
         return text, raw
 
+    def _is_dropped_sentence(
+        self,
+        prev_text: str,
+        new_text: str,
+        prev_samples: int,
+        new_samples: int,
+    ) -> bool:
+        """Detect when an unanchored ASR (e.g. Cohere) drops a complete prior
+        sentence after a second speaker enters the same VAD window."""
+        if not getattr(self._engine, "REQUIRES_DROPPED_PREFIX_GUARD", False):
+            return False
+        prev_clean = str(prev_text or "").strip()
+        new_clean = str(new_text or "").strip()
+        if not prev_clean or not new_clean:
+            return False
+        if prev_samples <= 0 or (new_samples - prev_samples) < int(0.35 * SAMPLE_RATE):
+            return False
+        prev_lex = self._lexical_text(prev_clean)
+        new_lex = self._lexical_text(new_clean)
+        if len(prev_lex) < 2 or not new_lex:
+            return False
+        prev_trimmed = prev_clean.rstrip(sentence_segmentation.CLOSING_QUOTE_CHARS)
+        ends_sentence = bool(
+            prev_trimmed and prev_trimmed[-1] in sentence_segmentation.SENTENCE_END_CHARS
+        )
+        if not ends_sentence and len(prev_lex) < 6:
+            return False
+        matched = sum(
+            block.size
+            for block in SequenceMatcher(None, prev_lex, new_lex, autojunk=False).get_matching_blocks()
+        )
+        return (matched / len(prev_lex)) < 0.25
+
+    def _commit_dropped_previous_partial(
+        self,
+        prev_text: str,
+        prev_raw: dict | None,
+        prev_samples: int,
+    ) -> int:
+        """Finalize a sentence that the newest hypothesis dropped, and trim its
+        audio from the VAD buffer so the new speaker decodes cleanly alone."""
+        final_raw = dict(prev_raw or {})
+        final_raw["text"] = prev_text
+        self._semantic_stats["dropped_prefix_commits"] += 1
+        self._boundary_detector.reset()
+        self._last_emitted_partial_text = ""
+        logger.info(
+            "[local-asr] previous sentence dropped by new hypothesis; "
+            "finalizing prev=%r (at %.2fs)",
+            prev_text[:80],
+            prev_samples / SAMPLE_RATE,
+        )
+        self._on_result(prev_text, True, final_raw)
+
+        removed = 0
+        if self._timeline_contiguous and self._vad.is_speaking:
+            peek = self._vad.peek_buffer()
+            if peek is not None:
+                current_audio, _duration = peek
+                lo = max(0, prev_samples - int(0.35 * SAMPLE_RATE))
+                hi = min(current_audio.size, prev_samples + int(0.15 * SAMPLE_RATE))
+                cut = self._vad.quietest_offset(lo, hi) if hi > lo else prev_samples
+                if (
+                    cut >= int(0.3 * SAMPLE_RATE)
+                    and (current_audio.size - cut) >= int(0.25 * SAMPLE_RATE)
+                ):
+                    removed = self._vad.trim_prefix(cut)
+                    if removed > 0:
+                        self._waiting_partial = None
+                        self._stream_id += 1
+                        self._reset_engine_draft()
+                        self._window_committed_text = ""
+                        self._window_committed_seconds = 0.0
+                        self._window_trimmed = False
+                        self._unaligned_partials = 0
+                        self._last_boundary_scan_samples = max(
+                            0, current_audio.size - removed
+                        )
+                        self._semantic_stats["trimmed_samples"] += removed
+                        logger.info(
+                            "[local-asr] trimmed %.2fs of finalized speaker audio after drop",
+                            removed / SAMPLE_RATE,
+                        )
+        if removed == 0 and self._commit_mode == "text":
+            committed = self._window_committed_text
+            self._window_committed_text = (
+                f"{committed} {prev_text}" if committed else prev_text
+            )
+            self._window_committed_seconds = max(
+                self._window_committed_seconds, prev_samples / SAMPLE_RATE
+            )
+        return removed
+
     def _apply_partial(
         self,
         request: _TranscriptionRequest,
@@ -821,9 +968,23 @@ class LocalQwenRecognizer:
         raw: dict | None,
         full_text: str,
     ) -> None:
+        removed = 0
+        if text and self._is_dropped_sentence(
+            self._last_partial_text,
+            text,
+            self._last_partial_audio_samples,
+            request.audio.size,
+        ):
+            removed = self._commit_dropped_previous_partial(
+                self._last_partial_text,
+                self._last_partial_raw,
+                self._last_partial_audio_samples,
+            )
+
         self._last_partial_voiced_seq = request.voiced_seq
         self._last_partial_raw = raw
         self._last_partial_text = text
+        self._last_partial_audio_samples = max(0, int(request.audio.size) - removed)
         decision: BoundaryCommit | None = None
         if (
             text
@@ -869,11 +1030,46 @@ class LocalQwenRecognizer:
                 if payload is not None:
                     text, raw = payload
                     if request.is_final:
-                        if self._commit_mode == "text":
+                        req_last_partial = str(getattr(request, "last_partial", "") or "")
+                        req_last_partial_raw = getattr(request, "last_partial_raw", None)
+                        req_last_partial_samples = int(
+                            getattr(request, "last_partial_audio_samples", 0) or 0
+                        )
+                        if (
+                            isinstance(raw, dict)
+                            and raw.get("repetition_runaway")
+                            and req_last_partial.strip()
+                        ):
+                            logger.warning(
+                                "[local-asr] final hit repetition runaway; "
+                                "reusing last clean partial %r",
+                                req_last_partial[:80],
+                            )
+                            fallback_raw = dict(req_last_partial_raw or raw)
+                            fallback_raw["text"] = req_last_partial
+                            fallback_raw.pop("repetition_runaway", None)
+                            text, raw = req_last_partial, fallback_raw
+                        elif self._commit_mode == "text":
                             text, raw = self._final_text_after_commits(text, raw, request)
                         else:
                             text, raw = self._deduplicate_replay(text, raw)
                         if text:
+                            if self._is_dropped_sentence(
+                                req_last_partial,
+                                text,
+                                req_last_partial_samples,
+                                request.audio.size,
+                            ):
+                                prev_raw = dict(req_last_partial_raw or {})
+                                prev_raw["text"] = req_last_partial
+                                self._semantic_stats["dropped_prefix_commits"] += 1
+                                logger.info(
+                                    "[local-asr] final dropped previous sentence; "
+                                    "finalizing prev=%r before final=%r",
+                                    req_last_partial[:80],
+                                    text[:80],
+                                )
+                                self._on_result(req_last_partial, True, prev_raw)
                             self._emit_final(text, raw)
                     elif request.stream_id == self._stream_id:
                         full_text = text
@@ -950,6 +1146,9 @@ class LocalQwenRecognizer:
         committed: str = "",
         committed_trimmed: bool = False,
         fallback: str = "",
+        last_partial: str = "",
+        last_partial_raw: dict | None = None,
+        last_partial_audio_samples: int = 0,
     ) -> None:
         if audio.size == 0:
             return
@@ -966,6 +1165,9 @@ class LocalQwenRecognizer:
                 committed=committed,
                 committed_trimmed=committed_trimmed,
                 fallback=fallback,
+                last_partial=last_partial,
+                last_partial_raw=last_partial_raw,
+                last_partial_audio_samples=last_partial_audio_samples,
             )
             if is_final:
                 self._waiting_finals.append(request)
@@ -1110,6 +1312,9 @@ class LocalQwenRecognizer:
                 committed=committed,
                 committed_trimmed=committed_trimmed,
                 fallback=self._last_partial_text if committed else "",
+                last_partial=self._last_partial_text,
+                last_partial_raw=self._last_partial_raw,
+                last_partial_audio_samples=self._last_partial_audio_samples,
             )
 
     def _process_chunk(self, chunk: np.ndarray) -> None:
@@ -1215,6 +1420,7 @@ class LocalQwenRecognizer:
             self._last_partial_text = ""
             self._last_emitted_partial_text = ""
             self._last_partial_raw = None
+            self._last_partial_audio_samples = 0
             self._last_partial_time = time.monotonic()
             self._last_boundary_scan_samples = 0
             self._silence_trigger_armed = True

@@ -431,6 +431,12 @@ LOCAL_VAD_SILENCE_DURATION = max(0.05, _env_float("LOCAL_VAD_SILENCE_DURATION", 
 VAD_PRE_SPEECH_DURATION = max(0.0, _env_float("LOCAL_VAD_PRE_SPEECH_DURATION", 0.5))
 
 LOCAL_INFERENCE_DEVICE = _env_str("LOCAL_INFERENCE_DEVICE", "auto").strip().lower() or "auto"
+LOCAL_ASR_MODEL = _env_str("LOCAL_ASR_MODEL", "").strip().lower()
+LOCAL_COHERE_TRANSCRIPT_STYLE = (
+    "clean"
+    if _env_str("LOCAL_COHERE_TRANSCRIPT_STYLE", "verbatim").strip().lower() == "clean"
+    else "verbatim"
+)
 LOCAL_QWEN_ENCODER_DEVICE = (
     _env_str("LOCAL_QWEN_ENCODER_DEVICE", "auto").strip().lower() or "auto"
 )
@@ -568,6 +574,24 @@ def sanitize_local_device(value: str) -> str:
     return sanitize_device(value)
 
 
+def sanitize_local_asr_model(value: str | None) -> str:
+    """Normalize a local ASR model id; empty/'auto' clears explicit selection."""
+    raw = str(value or "").strip().lower()
+    if not raw or raw == "auto":
+        return ""
+    from realtime_subtitle.local_inference.model_manager import normalize_asr_model
+    normalized = normalize_asr_model(raw)
+    if normalized is None:
+        raise ValueError(f"Unsupported local ASR model: {value}")
+    return normalized
+
+
+def get_local_asr_model() -> str:
+    """Return the active local ASR model id (env override > config > auto)."""
+    from realtime_subtitle.local_inference.model_manager import get_selected_asr_model
+    return get_selected_asr_model()
+
+
 def sanitize_local_translation_model(value: str | None) -> str:
     """Normalize a local translation model id; empty/'auto' clears explicit selection."""
     raw = str(value or "").strip().lower()
@@ -613,6 +637,7 @@ def set_local_inference_config(
     server_url: str | None = None,
     remote_timeout_seconds: float | None = None,
     asr_device: str | None = None,
+    asr_model: str | None = None,
     encoder_device: str | None = None,
     translation_device: str | None = None,
     translation_model: str | None = None,
@@ -620,7 +645,7 @@ def set_local_inference_config(
     incremental_max_update_interval: float | None = None,
 ) -> dict:
     """Apply inference location, device and timing choices for the next session."""
-    global LOCAL_INFERENCE_DEVICE, LOCAL_QWEN_ENCODER_DEVICE, LOCAL_TRANSLATION_DEVICE
+    global LOCAL_INFERENCE_DEVICE, LOCAL_ASR_MODEL, LOCAL_QWEN_ENCODER_DEVICE, LOCAL_TRANSLATION_DEVICE
     global LOCAL_TRANSLATION_MODEL
     global LOCAL_INFERENCE_BACKEND, LOCAL_INFERENCE_SERVER_URL, LOCAL_INFERENCE_REMOTE_TIMEOUT_SECONDS
     global LOCAL_VAD_SILENCE_DURATION, LOCAL_INCREMENTAL_MAX_UPDATE_INTERVAL
@@ -640,6 +665,11 @@ def set_local_inference_config(
                         else float(remote_timeout_seconds))
     if not 1 <= selected_timeout <= 600:
         raise ValueError("远程推理超时须在 1–600 秒之间")
+    selected_asr_model = (
+        LOCAL_ASR_MODEL
+        if asr_model is None
+        else sanitize_local_asr_model(asr_model)
+    )
     selected_translation_model = (
         LOCAL_TRANSLATION_MODEL
         if translation_model is None
@@ -650,6 +680,8 @@ def set_local_inference_config(
     LOCAL_INFERENCE_REMOTE_TIMEOUT_SECONDS = selected_timeout
     if asr_device is not None:
         LOCAL_INFERENCE_DEVICE = sanitize_local_device(asr_device)
+    if asr_model is not None:
+        LOCAL_ASR_MODEL = selected_asr_model
     if encoder_device is not None:
         LOCAL_QWEN_ENCODER_DEVICE = sanitize_qwen_encoder_device(encoder_device)
     if translation_device is not None:
@@ -665,6 +697,7 @@ def set_local_inference_config(
         "server_url": LOCAL_INFERENCE_SERVER_URL,
         "remote_timeout_seconds": LOCAL_INFERENCE_REMOTE_TIMEOUT_SECONDS,
         "asr_device": LOCAL_INFERENCE_DEVICE,
+        "asr_model": get_local_asr_model(),
         "encoder_device": LOCAL_QWEN_ENCODER_DEVICE,
         "translation_device": LOCAL_TRANSLATION_DEVICE,
         "translation_model": get_local_translation_model(),

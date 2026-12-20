@@ -955,6 +955,9 @@ def main():
     if "--run-settings-window" in sys.argv:
         from realtime_subtitle.web.settings_window import main as settings_window_main
         sys.exit(settings_window_main())
+    if "--run-cohere-asr-worker" in sys.argv:
+        from realtime_subtitle.local_inference.cohere_asr_worker import main as cohere_worker_main
+        sys.exit(cohere_worker_main())
 
     # Existing desktop shortcuts follow the currently running downloaded version.
     # This never creates a shortcut; creation remains an explicit post-login choice.

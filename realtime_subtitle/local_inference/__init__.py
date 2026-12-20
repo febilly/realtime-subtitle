@@ -3,10 +3,11 @@ from __future__ import annotations
 import importlib.util
 from typing import Dict, List
 
-LOCAL_INFERENCE_ENGINES = ("qwen3-asr",)
+LOCAL_INFERENCE_ENGINES = ("qwen3-asr", "cohere-transcribe-2")
 LOCAL_MT_ENGINES = ("hymt3-7b", "hymt3-1.8b", "index-translate", "hymt2")
 LOCAL_INFERENCE_DISPLAY_NAMES: Dict[str, str] = {
     "qwen3-asr": "Qwen3-ASR 1.7B",
+    "cohere-transcribe-2": "Cohere Transcribe 2.0 (Q5_K_M)",
     "hymt3-7b": "Hy-MT3 7B (StreamRevise)",
     "hymt3-1.8b": "Hy-MT3 1.8B (StreamRevise)",
     "index-translate": "Index-Translate 2B (StreamRevise)",
@@ -18,7 +19,10 @@ COMMON_RUNTIME_MODULES = (
     "onnxruntime",
     "kaldi_native_fbank",
 )
-ENGINE_RUNTIME_MODULES = {"qwen3-asr": ("gguf",)}
+ENGINE_RUNTIME_MODULES = {
+    "qwen3-asr": ("gguf",),
+    "cohere-transcribe-2": (),
+}
 
 
 def _missing_modules(modules: tuple[str, ...]) -> List[str]:
@@ -53,10 +57,11 @@ def get_local_inference_features() -> dict:
         "qwen3_encoder_vram_mb": int(getattr(config, "QWEN3_ASR_ENCODER_VRAM_MB", 0)),
         "hymt2_vram_mb": int(getattr(config, "HYMT2_VRAM_MB", 0)),
         "engines": {
-            "qwen3-asr": {
-                "display_name": LOCAL_INFERENCE_DISPLAY_NAMES["qwen3-asr"],
-                "runtime_available": is_engine_runtime_available("qwen3-asr"),
-                "runtime_issues": get_engine_runtime_issues("qwen3-asr"),
+            engine: {
+                "display_name": LOCAL_INFERENCE_DISPLAY_NAMES[engine],
+                "runtime_available": is_engine_runtime_available(engine),
+                "runtime_issues": get_engine_runtime_issues(engine),
             }
+            for engine in LOCAL_INFERENCE_ENGINES
         },
     }

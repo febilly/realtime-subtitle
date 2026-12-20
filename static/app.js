@@ -179,11 +179,12 @@ const localModelDialog = LocalModelDialog.create({
     showConfirm: confirmController.show,
     showToast: (...args) => showToast(...args),
     onModelsChanged: (data = {}) => {
-        if (data && data.config && data.config.translation_model) {
+        if (data && data.config && (data.config.asr_model || data.config.translation_model)) {
             const saved = settingsPorts.loadProviderSettings();
             saved.localConfig = {
                 ...(saved.localConfig || {}),
-                translation_model: data.config.translation_model,
+                ...(data.config.asr_model ? { asr_model: data.config.asr_model } : {}),
+                ...(data.config.translation_model ? { translation_model: data.config.translation_model } : {}),
             };
             settingsPorts.saveProviderSettings(saved);
         }
@@ -1500,13 +1501,15 @@ async function quickSwitchListenTier(tier) {
                 llmAvailable,
                 needsTranslation,
                 modelId: localConfig.translation_model,
+                asrId: localConfig.asr_model,
                 allowRemote: !offlineMode,
                 initialServerUrl: localConfig.server_url,
             });
             if (!check.ok) return false;
-            if (check.remoteServerUrl) {
-                saved.localConfig = { ...localConfig, backend: 'remote', server_url: check.remoteServerUrl };
-            }
+            const refreshedLocal = settingsPorts.loadProviderSettings().localConfig || localConfig;
+            saved.localConfig = check.remoteServerUrl
+                ? { ...refreshedLocal, backend: 'remote', server_url: check.remoteServerUrl }
+                : refreshedLocal;
         }
         const localTransMode = localStorage.getItem(TierPolicy.LOCAL_TRANSLATION_MODE_KEY) || 'hybrid';
         await translationModeController.setTranslationUiMode(localTransMode, {

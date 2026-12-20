@@ -889,6 +889,20 @@ class WebServer:
         return hasattr(self.session, "get_segment_mode")
 
     @staticmethod
+    def _selected_asr_status(models: dict) -> dict:
+        selected = models.get("asr_selected")
+        if isinstance(selected, dict):
+            return selected
+        asr = models.get("asr") or {}
+        if isinstance(asr, dict):
+            if "qwen3-asr" in asr and isinstance(asr["qwen3-asr"], dict):
+                return asr["qwen3-asr"]
+            for value in asr.values():
+                if isinstance(value, dict):
+                    return value
+        return {}
+
+    @staticmethod
     def _selected_translation_status(models: dict) -> dict:
         selected = models.get("translation_selected")
         if isinstance(selected, dict):
@@ -1011,7 +1025,7 @@ class WebServer:
             from realtime_subtitle.local_inference.model_manager import get_all_local_models_status
             models = await asyncio.to_thread(get_all_local_models_status)
             payload["offline_models"] = {
-                "asr": bool(models["asr"]["qwen3-asr"]["ready"]),
+                "asr": bool(self._selected_asr_status(models).get("ready")),
                 "translation": bool(self._selected_translation_status(models).get("ready")),
             }
             payload["llm_refine_available"] = False
@@ -1023,7 +1037,7 @@ class WebServer:
                 from realtime_subtitle.local_inference.model_manager import get_all_local_models_status
                 models = await asyncio.to_thread(get_all_local_models_status)
                 payload["offline_models"] = {
-                    "asr": bool(models["asr"]["qwen3-asr"]["ready"]),
+                    "asr": bool(self._selected_asr_status(models).get("ready")),
                     "translation": bool(self._selected_translation_status(models).get("ready")),
                 }
             if status == 200 and isinstance(public_settings, dict):
@@ -1146,7 +1160,7 @@ class WebServer:
             if not getattr(self, "offline_mode", False):
                 from realtime_subtitle.local_inference.model_manager import get_all_local_models_status
                 models = await asyncio.to_thread(get_all_local_models_status)
-                if not models["asr"]["qwen3-asr"]["ready"]:
+                if not self._selected_asr_status(models).get("ready"):
                     return web.json_response({"status": "error", "message": "Local ASR model unavailable"}, status=400)
                 manager.ui_translation_mode = (
                     "fast" if self._selected_translation_status(models).get("ready") else "off"
@@ -1224,7 +1238,7 @@ class WebServer:
                     models = await asyncio.to_thread(get_all_local_models_status)
                     return web.json_response(
                         {"status": "error", "message": error or "Hosted server unavailable", "hosted_unreachable": True,
-                         "offline_models": {"asr": bool(models["asr"]["qwen3-asr"]["ready"]),
+                         "offline_models": {"asr": bool(self._selected_asr_status(models).get("ready")),
                                             "translation": bool(self._selected_translation_status(models).get("ready"))}},
                         status=503,
                     )
@@ -1388,7 +1402,7 @@ class WebServer:
         return config.set_local_inference_config(**{
             key: settings[key] for key in (
                 "backend", "server_url", "remote_timeout_seconds", "asr_device",
-                "encoder_device", "translation_device", "translation_model",
+                "asr_model", "encoder_device", "translation_device", "translation_model",
                 "vad_silence_duration", "incremental_max_update_interval",
             ) if key in settings
         })
@@ -1414,6 +1428,7 @@ class WebServer:
             "server_url": config.LOCAL_INFERENCE_SERVER_URL,
             "remote_timeout_seconds": config.LOCAL_INFERENCE_REMOTE_TIMEOUT_SECONDS,
             "asr_device": config.LOCAL_INFERENCE_DEVICE,
+            "asr_model": config.get_local_asr_model(),
             "encoder_device": config.LOCAL_QWEN_ENCODER_DEVICE,
             "translation_device": config.LOCAL_TRANSLATION_DEVICE,
             "translation_model": config.get_local_translation_model(),
@@ -1527,11 +1542,14 @@ class WebServer:
             ModelNotDownloadable,
             TRANSLATION_MODEL_SPECS,
             get_all_local_models_status,
+            normalize_asr_model,
             normalize_translation_model,
             run_download,
         )
-        canonical = "qwen3-asr" if component == "qwen3-asr" else normalize_translation_model(component)
-        if canonical != "qwen3-asr" and canonical not in TRANSLATION_MODEL_SPECS:
+        canonical = normalize_asr_model(component) or normalize_translation_model(component)
+        if canonical is None or (
+            normalize_asr_model(canonical) is None and canonical not in TRANSLATION_MODEL_SPECS
+        ):
             return web.json_response(
                 {"status": "error", "message": f"Unknown component: {component}"}, status=400,
             )
@@ -1596,23 +1614,31 @@ class WebServer:
             TRANSLATION_MODEL_SPECS,
             delete_local_model,
             get_all_local_models_status,
+            get_selected_asr_model,
             get_selected_translation_model,
+            normalize_asr_model,
             normalize_translation_model,
         )
         if component == "legacy":
             canonical = "legacy"
-        elif component == "qwen3-asr":
-            canonical = "qwen3-asr"
+            is_asr_component = False
         else:
-            canonical = normalize_translation_model(component) or ""
-            if canonical not in TRANSLATION_MODEL_SPECS:
-                return web.json_response(
-                    {"status": "error", "message": f"Unknown component: {component}"}, status=400,
-                )
+            asr_canonical = normalize_asr_model(component)
+            if asr_canonical is not None:
+                canonical = asr_canonical
+                is_asr_component = True
+            else:
+                canonical = normalize_translation_model(component) or ""
+                is_asr_component = False
+                if canonical not in TRANSLATION_MODEL_SPECS:
+                    return web.json_response(
+                        {"status": "error", "message": f"Unknown component: {component}"}, status=400,
+                    )
 
         if canonical != "legacy" and self._is_local_session_running():
+            active_asr = get_selected_asr_model()
             active_mt = get_selected_translation_model()
-            if canonical == "qwen3-asr" or canonical == active_mt:
+            if canonical == active_asr or canonical == active_mt:
                 return web.json_response(
                     {
                         "status": "error",
@@ -1632,6 +1658,8 @@ class WebServer:
         except Exception as error:
             return web.json_response({"status": "error", "message": str(error)}, status=500)
 
+        if is_asr_component and config.LOCAL_ASR_MODEL == canonical:
+            config.set_local_inference_config(asr_model="")
         if canonical in TRANSLATION_MODEL_SPECS and config.LOCAL_TRANSLATION_MODEL == canonical:
             config.set_local_inference_config(translation_model="")
 
@@ -1643,7 +1671,7 @@ class WebServer:
         })
 
     async def local_inference_select_model_handler(self, request):
-        """Select which local translation model to use."""
+        """Select which local ASR and/or translation model to use."""
         denied = self._check_local_management_access(request)
         if denied is not None:
             return denied
@@ -1651,15 +1679,31 @@ class WebServer:
             payload = await request.json()
             if not isinstance(payload, dict):
                 raise ValueError("Invalid payload")
-            model_id = str(payload.get("translation_model") or "").strip()
-            if not model_id:
-                raise ValueError("Missing translation_model")
-            updated = config.set_local_inference_config(translation_model=model_id)
+            asr_model_id = str(payload.get("asr_model") or "").strip()
+            translation_model_id = str(payload.get("translation_model") or "").strip()
+            if not asr_model_id and not translation_model_id:
+                raise ValueError("Missing asr_model or translation_model")
+            updated = config.set_local_inference_config(
+                asr_model=asr_model_id or None,
+                translation_model=translation_model_id or None,
+            )
         except (ValueError, TypeError) as error:
             return web.json_response({"status": "error", "message": str(error)}, status=400)
 
         if (
-            config.TRANSLATION_PROVIDER == "local"
+            asr_model_id
+            and config.TRANSLATION_PROVIDER == "local"
+            and self._is_local_session_running()
+            and hasattr(self.session, "reload_asr")
+        ):
+            try:
+                self.session.reload_asr()
+            except Exception as error:
+                logger.warning("Failed to reload local ASR model in place: %s", error)
+
+        if (
+            translation_model_id
+            and config.TRANSLATION_PROVIDER == "local"
             and self._is_local_session_running()
             and hasattr(self.session, "reload_machine_translation")
         ):

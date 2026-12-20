@@ -51,6 +51,7 @@
         const mirroredSelectHosts = new WeakSet();
         let lastLocalDevices = [];
         let lastLocalModels = {};
+        let selectedAsrModel = '';
         let selectedTranslationModel = '';
         let localStatusLoaded = false;
         let localDraftDirty = false;
@@ -539,6 +540,15 @@
             }
         }
 
+        function getSelectedAsrModelId(config = lastLocalConfig) {
+            if (config && config.asr_model) return config.asr_model;
+            if (selectedAsrModel) return selectedAsrModel;
+            if (lastLocalModels.asr_selected && lastLocalModels.asr_selected.engine) {
+                return lastLocalModels.asr_selected.engine;
+            }
+            return lastLocalModels.default_asr_model || 'qwen3-asr';
+        }
+
         function getSelectedTranslationModelId(config = lastLocalConfig) {
             if (config && config.translation_model) return config.translation_model;
             if (selectedTranslationModel) return selectedTranslationModel;
@@ -550,9 +560,14 @@
 
         function updateLocalModelsSummary() {
             const models = lastLocalModels || {};
-            const asr = (models.asr && models.asr['qwen3-asr']) || {};
+            const asrMap = models.asr || {};
+            const activeAsrId = getSelectedAsrModelId();
+            const asr = asrMap[activeAsrId]
+                || models.asr_selected
+                || asrMap['qwen3-asr']
+                || {};
             if (elements.localAsrName) {
-                elements.localAsrName.textContent = asr.display_name || 'Qwen3-ASR 1.7B';
+                elements.localAsrName.textContent = asr.display_name || (activeAsrId === 'qwen3-asr' ? 'Qwen3-ASR 1.7B' : activeAsrId);
             }
             renderModelState(elements.localAsrStatus, !!asr.ready);
 
@@ -574,6 +589,9 @@
             const backend = normalizeLocalBackend(config.backend);
             lastLocalBackend = backend;
             renderLocalBackendPicker(backend);
+            if (config.asr_model) {
+                selectedAsrModel = config.asr_model;
+            }
             if (config.translation_model) {
                 selectedTranslationModel = config.translation_model;
             }
@@ -605,6 +623,9 @@
                 const models = data.models || {};
                 lastLocalModels = models;
                 lastLocalConfig = data.config || {};
+                if (lastLocalConfig.asr_model) {
+                    selectedAsrModel = lastLocalConfig.asr_model;
+                }
                 if (lastLocalConfig.translation_model) {
                     selectedTranslationModel = lastLocalConfig.translation_model;
                 }
@@ -721,6 +742,9 @@
                         ? elements.localTranslationDevice.value
                         : 'auto',
                 };
+                if (selectedAsrModel) {
+                    draft.localConfig.asr_model = selectedAsrModel;
+                }
                 if (selectedTranslationModel) {
                     draft.localConfig.translation_model = selectedTranslationModel;
                 }
@@ -778,6 +802,7 @@
                 snapshot.localConfig = {
                     backend: draft.localConfig.backend || 'local',
                     asr_device: draft.localConfig.asr_device || 'auto',
+                    asr_model: draft.localConfig.asr_model || null,
                     encoder_device: draft.localConfig.encoder_device || 'auto',
                     translation_device: draft.localConfig.translation_device || 'auto',
                     translation_model: draft.localConfig.translation_model || null,
@@ -795,6 +820,7 @@
             if (!a || !b) return false;
             return a.backend === b.backend
                 && a.asr_device === b.asr_device
+                && (a.asr_model || null) === (b.asr_model || null)
                 && a.encoder_device === b.encoder_device
                 && a.translation_device === b.translation_device
                 && (a.translation_model || null) === (b.translation_model || null)

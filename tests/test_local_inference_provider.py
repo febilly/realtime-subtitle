@@ -232,6 +232,7 @@ def test_local_device_config_is_normalized(monkeypatch):
         "server_url": config.LOCAL_INFERENCE_SERVER_URL,
         "remote_timeout_seconds": config.LOCAL_INFERENCE_REMOTE_TIMEOUT_SECONDS,
         "asr_device": "vulkan:2",
+        "asr_model": config.get_local_asr_model(),
         "encoder_device": "gpu",
         "translation_device": "auto",
         "translation_model": config.get_local_translation_model(),

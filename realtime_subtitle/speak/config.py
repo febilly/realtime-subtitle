@@ -272,7 +272,8 @@ def get_speak_env_status() -> Dict[str, Any]:
         from realtime_subtitle.local_inference.model_manager import get_all_local_models_status
 
         status = get_all_local_models_status()
-        local_asr_ready = bool(((status.get("asr") or {}).get("qwen3-asr") or {}).get("ready"))
+        selected_asr = status.get("asr_selected") or (status.get("asr") or {}).get("qwen3-asr") or {}
+        local_asr_ready = bool(selected_asr.get("ready"))
         selected_mt = status.get("translation_selected") or (status.get("translation") or {}).get("hymt2") or {}
         local_mt_ready = bool(selected_mt.get("ready"))
     except Exception:

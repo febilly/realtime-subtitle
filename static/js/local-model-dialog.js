@@ -7,7 +7,12 @@
     // Management dialog opened from Settings.
 
     const PROGRESS_POLL_MS = 500;
+    const DEFAULT_ASR_MODEL = 'qwen3-asr';
     const DEFAULT_TRANSLATION_MODEL = 'hymt3-1.8b';
+    const ASR_STRENGTH_BADGE_KEYS = {
+        'qwen3-asr': 'local_asr_badge_zh_strong',
+        'cohere-transcribe-2': 'local_asr_badge_ja_strong',
+    };
     const HYMT3_UPGRADE_PROMPT_KEY = 'hymt3UpgradePromptShown';
     // VRAM thresholds in GiB (what drivers report), each a little under the
     // round number so a nominal 8 / 16 GB card still passes.
@@ -108,9 +113,23 @@
             return data;
         }
 
-        function modelInfo(status, preferredModelId = null) {
+        function modelInfo(status, preferredModelId = null, preferredAsrId = null) {
             const models = (status && status.models) || {};
-            const asr = (models.asr && models.asr['qwen3-asr']) || {};
+            const asrMap = models.asr || {};
+            const fallbackAsrDefault = models.default_asr_model
+                || (asrMap[DEFAULT_ASR_MODEL] ? DEFAULT_ASR_MODEL : null)
+                || Object.keys(asrMap)[0]
+                || DEFAULT_ASR_MODEL;
+            const selectedAsrId = preferredAsrId
+                || (status && status.config && status.config.asr_model)
+                || (models.asr_selected && models.asr_selected.engine)
+                || fallbackAsrDefault;
+            const asr = asrMap[selectedAsrId]
+                || models.asr_selected
+                || asrMap[fallbackAsrDefault]
+                || asrMap['qwen3-asr']
+                || {};
+            const asrId = asr.engine || selectedAsrId || fallbackAsrDefault;
             const translationMap = models.translation || {};
             const fallbackDefault = models.default_translation_model
                 || (translationMap[DEFAULT_TRANSLATION_MODEL] ? DEFAULT_TRANSLATION_MODEL : null)
@@ -126,14 +145,16 @@
                 || {};
             const mtId = mt.engine || selectedId || fallbackDefault;
             const mtDownloadable = mt.downloadable !== undefined ? !!mt.downloadable : (mtId === 'hymt2');
-            return { asr, mt, mtId, mtDownloadable };
+            return { asr, asrId, mt, mtId, mtDownloadable };
         }
 
         function hasAnyInstalledModels(status) {
             const models = (status && status.models) || {};
             if (typeof models.has_any_models === 'boolean') return models.has_any_models;
-            const asr = (models.asr && models.asr['qwen3-asr']) || {};
-            if (asr.ready || asr.model_ready) return true;
+            const asrMap = models.asr || {};
+            if (Object.values(asrMap).some((entry) => entry && (entry.ready || entry.model_ready))) {
+                return true;
+            }
             const translationMap = models.translation || {};
             if (Object.values(translationMap).some((entry) => entry && (entry.ready || entry.model_ready))) {
                 return true;
@@ -390,6 +411,13 @@
             return promptDirectoryPath({ title, initialValue: currentDir });
         }
 
+        function formatAsrDialogName(asr, asrId) {
+            if (asrId && asrId !== DEFAULT_ASR_MODEL && asr && asr.display_name) {
+                return t('local_dialog_asr_named', { name: asr.display_name });
+            }
+            return t('local_dialog_asr_name');
+        }
+
         function formatMtDialogName(mt, mtId) {
             if (mt && mt.display_name) {
                 return t('local_dialog_mt_named', { name: mt.display_name });
@@ -397,23 +425,164 @@
             return mtId === 'hymt2' ? t('local_dialog_mt_name') : t('local_dialog_mt_default_name');
         }
 
-        function modelRow(name, model, { downloadable = true } = {}) {
+        function modelStrengthBadge(kind, modelId) {
+            if (kind !== 'asr') return '';
+            const key = ASR_STRENGTH_BADGE_KEYS[modelId];
+            return key ? t(key) : '';
+        }
+
+        function selectableModels(status, kind, currentId = null) {
+            const models = (status && status.models) || {};
+            const isAsr = kind === 'asr';
+            const map = (isAsr ? models.asr : models.translation) || {};
+            const rawOrder = isAsr ? models.asr_order : models.translation_order;
+            const order = Array.isArray(rawOrder) && rawOrder.length ? rawOrder : Object.keys(map);
+            const seen = new Set();
+            const list = [];
+            for (const id of [...order, ...Object.keys(map)]) {
+                if (!id || seen.has(id)) continue;
+                seen.add(id);
+                const entry = map[id];
+                if (!entry) continue;
+                const ready = isAsr ? !!entry.ready : !!entry.model_ready;
+                const downloadable = entry.downloadable !== undefined
+                    ? !!entry.downloadable
+                    : (isAsr || id === 'hymt2');
+                if (!downloadable && !ready && id !== currentId) continue;
+                const displayName = entry.display_name
+                    || (id === DEFAULT_ASR_MODEL ? 'Qwen3-ASR 1.7B' : id);
+                list.push({ id, entry, displayName, ready, downloadable });
+            }
+            return list;
+        }
+
+        async function persistSelectedModels({ asrModel = null, translationModel = null } = {}) {
+            if (!fetchRef || (!asrModel && !translationModel)) return false;
+            const body = {};
+            if (asrModel) body.asr_model = asrModel;
+            if (translationModel) body.translation_model = translationModel;
+            try {
+                const response = await fetchRef('/local-inference/models/select', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(body),
+                });
+                const data = await response.json().catch(() => ({}));
+                if (response.ok) {
+                    onModelsChanged(data);
+                    return true;
+                }
+            } catch (error) {
+                // Keep download outcome even if optional model-select persistence fails.
+            }
+            return false;
+        }
+
+        function modelRow(name, model, {
+            downloadable = true,
+            kind = '',
+            modelId = '',
+            ready = false,
+            choices = null,
+            pickerOpen = false,
+            onTogglePicker = null,
+            onSelectModel = null,
+        } = {}) {
             const row = element('div', 'local-model-dialog-row');
+            if (kind) row.dataset.modelKind = kind;
+            if (modelId) row.dataset.modelId = modelId;
+
             const head = element('div', 'local-model-dialog-row-head');
-            head.appendChild(element('strong', '', name));
-            head.appendChild(element('span', 'field-hint', downloadable
-                ? t('local_dialog_model_meta', {
-                    download: formatGb(model.estimated_bytes),
+            const titleWrap = element('div', 'local-model-dialog-row-title');
+            titleWrap.appendChild(element('strong', '', name));
+            const strengthLabel = modelStrengthBadge(kind, modelId);
+            if (strengthLabel) {
+                titleWrap.appendChild(element('span', 'local-model-badge is-hint', strengthLabel));
+            }
+            if (ready) {
+                titleWrap.appendChild(element('span', 'local-model-badge is-ready', t('local_manager_downloaded')));
+            }
+            head.appendChild(titleWrap);
+
+            const canSwitch = Array.isArray(choices) && choices.length > 1 && typeof onTogglePicker === 'function';
+            if (canSwitch) {
+                const switchBtn = button(
+                    t('local_dialog_change_model'),
+                    `secondary-button local-model-switch-btn${pickerOpen ? ' is-open' : ''}`,
+                    onTogglePicker,
+                );
+                switchBtn.setAttribute('aria-expanded', pickerOpen ? 'true' : 'false');
+                head.appendChild(switchBtn);
+            }
+            row.appendChild(head);
+
+            row.appendChild(element('div', 'field-hint local-model-dialog-row-meta', ready
+                ? t('local_manager_model_meta', {
+                    disk: formatDiskSize(model.disk_bytes || model.estimated_bytes),
                     vram: formatGb(model.estimated_vram_bytes),
                 })
-                : t('local_dialog_local_only_meta', {
-                    vram: formatGb(model.estimated_vram_bytes),
-                })));
-            row.appendChild(head);
-            if (!downloadable && model.install_dir) {
+                : (downloadable
+                    ? t('local_dialog_model_meta', {
+                        download: formatGb(model.estimated_bytes),
+                        vram: formatGb(model.estimated_vram_bytes),
+                    })
+                    : t('local_dialog_local_only_meta', {
+                        vram: formatGb(model.estimated_vram_bytes),
+                    }))));
+
+            if (!ready && !downloadable && model.install_dir) {
                 row.appendChild(element('p', 'field-hint', t('local_translation_manual_path', {
                     path: model.install_dir,
                 })));
+            }
+
+            if (canSwitch && pickerOpen && typeof onSelectModel === 'function') {
+                const picker = element('div', 'local-model-switcher');
+                picker.setAttribute('role', 'listbox');
+                for (const option of choices) {
+                    const isSelected = option.id === modelId;
+                    const optBtn = button(
+                        '',
+                        `local-model-switcher-option${isSelected ? ' is-selected' : ''}`,
+                        () => onSelectModel(option.id),
+                    );
+                    optBtn.dataset.optionModelId = option.id;
+                    optBtn.setAttribute('role', 'option');
+                    optBtn.setAttribute('aria-selected', isSelected ? 'true' : 'false');
+
+                    const optHead = element('div', 'local-model-switcher-option-head');
+                    optHead.appendChild(element('span', 'local-model-switcher-option-name', option.displayName));
+                    const optBadges = element('div', 'local-model-switcher-option-badges');
+                    const optStrength = modelStrengthBadge(kind, option.id);
+                    if (optStrength) {
+                        optBadges.appendChild(element('span', 'local-model-badge is-hint', optStrength));
+                    }
+                    if (option.entry && option.entry.default) {
+                        optBadges.appendChild(element('span', 'local-model-badge', t('local_manager_default_badge')));
+                    }
+                    if (option.ready) {
+                        optBadges.appendChild(element('span', 'local-model-badge is-ready', t('local_manager_downloaded')));
+                    }
+                    if (optBadges.childElementCount) optHead.appendChild(optBadges);
+                    optBtn.appendChild(optHead);
+
+                    const optMeta = option.ready
+                        ? t('local_manager_model_meta', {
+                            disk: formatDiskSize(option.entry.disk_bytes || option.entry.estimated_bytes),
+                            vram: formatGb(option.entry.estimated_vram_bytes),
+                        })
+                        : (option.downloadable
+                            ? t('local_dialog_model_meta', {
+                                download: formatGb(option.entry.estimated_bytes),
+                                vram: formatGb(option.entry.estimated_vram_bytes),
+                            })
+                            : t('local_dialog_local_only_meta', {
+                                vram: formatGb(option.entry.estimated_vram_bytes),
+                            }));
+                    optBtn.appendChild(element('div', 'field-hint', optMeta));
+                    picker.appendChild(optBtn);
+                }
+                row.appendChild(picker);
             }
             return row;
         }
@@ -484,6 +653,10 @@
             const key = `local_download_stage_${normalized}`;
             const translated = t(key);
             if (translated !== key) return translated;
+            const asrMap = (status && status.models && status.models.asr) || {};
+            if (asrMap[stage] && asrMap[stage].display_name) {
+                return asrMap[stage].display_name;
+            }
             const translationMap = (status && status.models && status.models.translation) || {};
             if (translationMap[stage] && translationMap[stage].display_name) {
                 return translationMap[stage].display_name;
@@ -594,7 +767,7 @@
         //   { ok: true, skippedTranslation: false, remoteServerUrl, remoteStatus }
         //                                          switch to verified remote inference server
         async function confirmLocalProvider({
-            llmAvailable, needsTranslation, startup = false, modelId = null, allowRemote = true, initialServerUrl = '',
+            llmAvailable, needsTranslation, startup = false, modelId = null, asrId = null, allowRemote = true, initialServerUrl = '',
         } = {}) {
             let status;
             try {
@@ -603,22 +776,31 @@
                 return { ok: true, skippedTranslation: false };
             }
 
+            let selectedAsrId = asrId;
+            let selectedMtId = modelId;
+
             const computeMissing = (currentStatus) => {
-                const info = modelInfo(currentStatus, modelId);
+                const info = modelInfo(currentStatus, selectedMtId, selectedAsrId);
                 const asrMissing = !info.asr.ready;
                 const mtMissing = startup
                     ? needsTranslation !== false && !info.mt.ready
                     : !info.mt.model_ready && needsTranslation !== false;
-                const missing = asrMissing && mtMissing ? 'both' : (asrMissing ? 'qwen3-asr' : info.mtId);
+                const missing = asrMissing && mtMissing ? 'both' : (asrMissing ? info.asrId : info.mtId);
                 return { ...info, asrMissing, mtMissing, missing };
             };
 
             let state = computeMissing(status);
             if (!state.asrMissing && !state.mtMissing) return { ok: true, skippedTranslation: false };
 
+            const initialAsrId = state.asrId;
+            const initialMtId = state.mtId;
+            const showAsrRow = state.asrMissing;
+            const showMtRow = state.mtMissing;
+
             const view = open(state.asrMissing ? t('local_dialog_title') : t('local_dialog_mt_title'));
             let dirError = '';
             let remotePromptOpen = false;
+            let openPickerKind = null;
 
             const choice = await new Promise((resolve) => {
                 const openRemotePrompt = async () => {
@@ -645,10 +827,50 @@
 
                 const renderPrompt = () => {
                     const models = (status && status.models) || {};
+                    const asrLabel = formatAsrDialogName(state.asr, state.asrId);
                     const mtLabel = formatMtDialogName(state.mt, state.mtId);
+                    const asrChoices = showAsrRow ? selectableModels(status, 'asr', state.asrId) : [];
+                    const mtChoices = showMtRow ? selectableModels(status, 'translation', state.mtId) : [];
                     const intro = [];
-                    if (state.asrMissing) intro.push(modelRow(t('local_dialog_asr_name'), state.asr));
-                    if (state.mtMissing) intro.push(modelRow(mtLabel, state.mt, { downloadable: state.mtDownloadable }));
+                    if (showAsrRow) {
+                        intro.push(modelRow(asrLabel, state.asr, {
+                            kind: 'asr',
+                            modelId: state.asrId,
+                            ready: !state.asrMissing,
+                            choices: asrChoices,
+                            pickerOpen: openPickerKind === 'asr',
+                            onTogglePicker: () => {
+                                openPickerKind = openPickerKind === 'asr' ? null : 'asr';
+                                renderPrompt();
+                            },
+                            onSelectModel: (nextId) => {
+                                selectedAsrId = nextId;
+                                openPickerKind = null;
+                                state = computeMissing(status);
+                                renderPrompt();
+                            },
+                        }));
+                    }
+                    if (showMtRow) {
+                        intro.push(modelRow(mtLabel, state.mt, {
+                            downloadable: state.mtDownloadable,
+                            kind: 'translation',
+                            modelId: state.mtId,
+                            ready: !state.mtMissing,
+                            choices: mtChoices,
+                            pickerOpen: openPickerKind === 'translation',
+                            onTogglePicker: () => {
+                                openPickerKind = openPickerKind === 'translation' ? null : 'translation';
+                                renderPrompt();
+                            },
+                            onSelectModel: (nextId) => {
+                                selectedMtId = nextId;
+                                openPickerKind = null;
+                                state = computeMissing(status);
+                                renderPrompt();
+                            },
+                        }));
+                    }
                     if (models.models_dir && !hasAnyInstalledModels(status) && !models.models_dir_env_override) {
                         intro.push(directoryPickerRow(status, async (btn) => {
                             btn.disabled = true;
@@ -701,16 +923,16 @@
                     if (state.asrMissing && state.mtMissing) {
                         if (state.mtDownloadable) {
                             buttons.push(button(t('local_dialog_download_asr'), 'secondary-button',
-                                () => resolve(['qwen3-asr'])));
+                                () => resolve([state.asrId])));
                             buttons.push(button(t('local_dialog_download_both'), 'primary-button',
-                                () => resolve(['qwen3-asr', state.mtId])));
+                                () => resolve([state.asrId, state.mtId])));
                         } else {
                             buttons.push(button(t('local_dialog_download_asr'), 'primary-button',
-                                () => resolve(['qwen3-asr'])));
+                                () => resolve([state.asrId])));
                         }
                     } else if (state.asrMissing) {
-                        buttons.push(button(t('local_dialog_download'), 'primary-button', () => resolve(['qwen3-asr'])));
-                    } else {
+                        buttons.push(button(t('local_dialog_download'), 'primary-button', () => resolve([state.asrId])));
+                    } else if (state.mtMissing) {
                         // Without local MT the LLM translates (准确), or translation turns off.
                         buttons.push(button(t(
                             llmAvailable ? 'local_dialog_skip_mt_llm' : 'local_dialog_skip_mt_no_llm',
@@ -719,6 +941,8 @@
                             buttons.push(button(t('local_dialog_download'), 'primary-button',
                                 () => resolve([state.mtId])));
                         }
+                    } else {
+                        buttons.push(button(t('confirm'), 'primary-button', () => resolve([])));
                     }
                     view.actions.replaceChildren(...buttons);
                 };
@@ -740,6 +964,19 @@
                 };
             }
             const finished = choice.length ? await runDownloads(view, choice, status) : true;
+            if (finished) {
+                const nextAsr = state.asrId !== initialAsrId
+                    && (!state.asrMissing || choice.includes(state.asrId))
+                    ? state.asrId
+                    : null;
+                const nextMt = state.mtId !== initialMtId
+                    && (!state.mtMissing || choice.includes(state.mtId))
+                    ? state.mtId
+                    : null;
+                if (nextAsr || nextMt) {
+                    await persistSelectedModels({ asrModel: nextAsr, translationModel: nextMt });
+                }
+            }
             close();
             if (!finished) return startup ? { ok: false, missing: state.missing } : { ok: false };
             return { ok: true, skippedTranslation: state.mtMissing && !choice.includes(state.mtId) };
@@ -760,16 +997,38 @@
             } catch (error) {
                 return true;
             }
-            let info = modelInfo(status, modelId);
+            let selectedMtId = modelId;
+            let info = modelInfo(status, selectedMtId);
             if (info.mt.model_ready) return true;
+            const initialMtId = info.mtId;
             const view = open(t('local_dialog_mt_title'));
             let dirError = '';
+            let pickerOpen = false;
 
             const confirmed = await new Promise((resolve) => {
                 const renderPrompt = () => {
                     const models = (status && status.models) || {};
                     const mtLabel = formatMtDialogName(info.mt, info.mtId);
-                    const intro = [modelRow(mtLabel, info.mt, { downloadable: info.mtDownloadable })];
+                    const mtReady = !!info.mt.model_ready;
+                    const mtChoices = selectableModels(status, 'translation', info.mtId);
+                    const intro = [modelRow(mtLabel, info.mt, {
+                        downloadable: info.mtDownloadable,
+                        kind: 'translation',
+                        modelId: info.mtId,
+                        ready: mtReady,
+                        choices: mtChoices,
+                        pickerOpen,
+                        onTogglePicker: () => {
+                            pickerOpen = !pickerOpen;
+                            renderPrompt();
+                        },
+                        onSelectModel: (nextId) => {
+                            selectedMtId = nextId;
+                            pickerOpen = false;
+                            info = modelInfo(status, selectedMtId);
+                            renderPrompt();
+                        },
+                    })];
                     if (models.models_dir && !hasAnyInstalledModels(status) && !models.models_dir_env_override) {
                         intro.push(directoryPickerRow(status, async (btn) => {
                             btn.disabled = true;
@@ -792,7 +1051,7 @@
                                     config: data.config || status.config,
                                 }));
                                 onModelsChanged(data);
-                                info = modelInfo(status, modelId);
+                                info = modelInfo(status, selectedMtId);
                                 if (info.mt.model_ready) {
                                     resolve('already_ready');
                                     return;
@@ -808,10 +1067,17 @@
                     if (dirError) {
                         intro.push(element('p', 'local-model-dialog-error', dirError));
                     }
-                    if (info.mtDownloadable) {
+                    if (!mtReady && info.mtDownloadable) {
                         intro.push(...resourceWarnings(status, Number(info.mt.estimated_bytes) || 0));
                     }
                     view.body.replaceChildren(...intro);
+                    if (mtReady) {
+                        view.actions.replaceChildren(
+                            button(t('local_dialog_cancel'), 'secondary-button', () => resolve(false)),
+                            button(t('confirm'), 'primary-button', () => resolve('already_ready')),
+                        );
+                        return;
+                    }
                     if (!info.mtDownloadable) {
                         view.actions.replaceChildren(
                             button(t('local_dialog_close'), 'primary-button', () => resolve(false)),
@@ -828,10 +1094,16 @@
             });
 
             if (confirmed === 'already_ready') {
+                if (info.mtId !== initialMtId) {
+                    await persistSelectedModels({ translationModel: info.mtId });
+                }
                 close();
                 return true;
             }
             const finished = confirmed ? await runDownloads(view, [info.mtId], status) : false;
+            if (finished && info.mtId !== initialMtId) {
+                await persistSelectedModels({ translationModel: info.mtId });
+            }
             close();
             return finished;
         }
@@ -855,7 +1127,7 @@
             }
 
             const models = (status && status.models) || {};
-            const asr = (models.asr && models.asr['qwen3-asr']) || {};
+            const { asr } = modelInfo(status);
             const translationMap = models.translation || {};
             const hymt2 = translationMap.hymt2 || {};
             const hymt3 = translationMap[DEFAULT_TRANSLATION_MODEL] || {};
@@ -1034,6 +1306,33 @@
                     downloadingComponent = null;
                     busy = false;
                     onDownloadsEnded();
+                    if (dialog) render();
+                }
+            }
+
+            async function selectAsrModel(modelId) {
+                if (busy) return;
+                busy = true;
+                errorMessage = '';
+                render();
+                try {
+                    const response = await fetchRef('/local-inference/models/select', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ asr_model: modelId }),
+                    });
+                    const data = await response.json().catch(() => ({}));
+                    if (!response.ok) throw new Error(data.message || 'select failed');
+                    status = {
+                        ...status,
+                        models: data.models || status.models,
+                        config: data.config || status.config,
+                    };
+                    onModelsChanged(data);
+                } catch (error) {
+                    errorMessage = String(error && error.message ? error.message : error);
+                } finally {
+                    busy = false;
                     if (dialog) render();
                 }
             }
@@ -1233,7 +1532,14 @@
 
             function render() {
                 const models = (status && status.models) || {};
-                const asr = (models.asr && models.asr['qwen3-asr']) || {};
+                const asrMap = models.asr || {};
+                const asrOrder = Array.isArray(models.asr_order) && models.asr_order.length
+                    ? models.asr_order
+                    : (Object.keys(asrMap).length ? Object.keys(asrMap) : [DEFAULT_ASR_MODEL]);
+                const selectedAsrId = (status && status.config && status.config.asr_model)
+                    || (models.asr_selected && models.asr_selected.engine)
+                    || models.default_asr_model
+                    || DEFAULT_ASR_MODEL;
                 const translationMap = models.translation || {};
                 const translationOrder = Array.isArray(models.translation_order) && models.translation_order.length
                     ? models.translation_order
@@ -1316,47 +1622,77 @@
                 // Section 1: ASR
                 const asrSection = element('div', 'local-model-manager-section');
                 asrSection.appendChild(element('h3', 'local-model-manager-section-title', t('local_manager_section_asr')));
-                const asrItem = element('div', `local-model-manager-item${asr.ready ? ' is-active' : ''}`);
-                const asrHead = element('div', 'local-model-manager-item-head');
-                asrHead.appendChild(element('span', 'local-model-manager-item-name', asr.display_name || 'Qwen3-ASR 1.7B'));
-                const asrBadges = element('div', 'local-model-manager-item-badges');
-                if (asr.ready) {
-                    asrBadges.appendChild(badge(t('local_manager_in_use'), 'is-active'));
-                } else if (asr.model_ready) {
-                    asrBadges.appendChild(badge(t('local_manager_downloaded'), 'is-ready'));
-                } else {
-                    asrBadges.appendChild(badge(t('local_manager_not_downloaded')));
-                }
-                asrHead.appendChild(asrBadges);
-                asrItem.appendChild(asrHead);
+                for (const id of asrOrder) {
+                    const entry = asrMap[id] || (id === DEFAULT_ASR_MODEL ? {} : null);
+                    if (!entry) continue;
+                    const isSelected = id === selectedAsrId;
+                    const isDownloaded = !!entry.model_ready;
+                    const isReady = !!entry.ready;
+                    const isDownloadable = entry.downloadable !== undefined ? !!entry.downloadable : true;
+                    const displayName = entry.display_name || (id === DEFAULT_ASR_MODEL ? 'Qwen3-ASR 1.7B' : id);
 
-                const asrFoot = element('div', 'local-model-manager-item-foot');
-                const asrMetaText = t('local_manager_model_meta', {
-                    disk: asr.model_ready
-                        ? formatDiskSize(asr.disk_bytes || asr.estimated_bytes)
-                        : formatGb(asr.estimated_bytes),
-                    vram: formatGb(asr.estimated_vram_bytes),
-                });
-                asrFoot.appendChild(element('div', 'field-hint', asrMetaText));
+                    const asrItem = element('div', `local-model-manager-item${isSelected && isReady ? ' is-active' : (isSelected && asrOrder.length > 1 ? ' is-active' : '')}`);
+                    asrItem.dataset.modelId = id;
+                    const asrHead = element('div', 'local-model-manager-item-head');
+                    asrHead.appendChild(element('span', 'local-model-manager-item-name', displayName));
+                    const asrBadges = element('div', 'local-model-manager-item-badges');
+                    if (isSelected && (isReady || asrOrder.length > 1)) {
+                        asrBadges.appendChild(badge(t('local_manager_in_use'), 'is-active'));
+                    }
+                    if (entry.default && asrOrder.length > 1) {
+                        asrBadges.appendChild(badge(t('local_manager_default_badge')));
+                    }
+                    const strengthLabel = modelStrengthBadge('asr', id);
+                    if (strengthLabel) {
+                        asrBadges.appendChild(badge(strengthLabel, 'is-hint'));
+                    }
+                    if (isReady || isDownloaded) {
+                        if (!(isSelected && asrOrder.length === 1 && isReady)) {
+                            asrBadges.appendChild(badge(t('local_manager_downloaded'), 'is-ready'));
+                        }
+                    } else {
+                        asrBadges.appendChild(badge(t('local_manager_not_downloaded')));
+                    }
+                    asrHead.appendChild(asrBadges);
+                    asrItem.appendChild(asrHead);
 
-                const asrActions = element('div', 'local-model-manager-item-actions');
-                if (!asr.ready) {
-                    const dlBtn = button(t('local_dialog_download'), 'primary-button', () => {
-                        void startDownload('qwen3-asr');
+                    const asrFoot = element('div', 'local-model-manager-item-foot');
+                    const asrMetaText = t('local_manager_model_meta', {
+                        disk: isDownloaded
+                            ? formatDiskSize(entry.disk_bytes || entry.estimated_bytes)
+                            : formatGb(entry.estimated_bytes),
+                        vram: formatGb(entry.estimated_vram_bytes),
                     });
-                    dlBtn.disabled = busy;
-                    asrActions.appendChild(dlBtn);
+                    asrFoot.appendChild(element('div', 'field-hint', asrMetaText));
+
+                    const asrActions = element('div', 'local-model-manager-item-actions');
+                    if (isDownloaded && !isSelected) {
+                        const useBtn = button(t('local_manager_use'), 'primary-button', () => {
+                            void selectAsrModel(id);
+                        });
+                        useBtn.disabled = busy;
+                        asrActions.appendChild(useBtn);
+                    }
+                    if (!isReady && isDownloadable) {
+                        const dlBtn = button(
+                            t('local_dialog_download'),
+                            isDownloaded ? 'secondary-button' : 'primary-button',
+                            () => { void startDownload(id); },
+                        );
+                        dlBtn.disabled = busy;
+                        asrActions.appendChild(dlBtn);
+                    }
+                    if (isDownloaded || Number(entry.disk_bytes) > 0) {
+                        const delBtn = button(t('local_manager_delete'), 'danger-button', () => {
+                            void deleteModel(id, displayName, entry.disk_bytes || entry.estimated_bytes);
+                        });
+                        delBtn.disabled = busy;
+                        asrActions.appendChild(delBtn);
+                    }
+                    if (asrActions.childElementCount) asrFoot.appendChild(asrActions);
+                    asrItem.appendChild(asrFoot);
+                    asrSection.appendChild(asrItem);
                 }
-                if (asr.model_ready || Number(asr.disk_bytes) > 0) {
-                    const delBtn = button(t('local_manager_delete'), 'danger-button', () => {
-                        void deleteModel('qwen3-asr', asr.display_name || 'Qwen3-ASR 1.7B', asr.disk_bytes || asr.estimated_bytes);
-                    });
-                    delBtn.disabled = busy;
-                    asrActions.appendChild(delBtn);
-                }
-                if (asrActions.childElementCount) asrFoot.appendChild(asrActions);
-                asrItem.appendChild(asrFoot);
-                asrSection.appendChild(asrItem);
                 nodes.push(asrSection);
 
                 // Section 2: Translation models
