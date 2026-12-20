@@ -210,9 +210,10 @@ class TranscribeCppRuntime:
         if not lib_path.is_file():
             raise FileNotFoundError(f"transcribe.cpp library not found: {lib_path}")
 
-        if hasattr(os, "add_dll_directory"):
-            self._dll_dir_handle = os.add_dll_directory(str(lib_dir))
-        os.environ["PATH"] = str(lib_dir) + os.pathsep + os.environ.get("PATH", "")
+        if os.name == "nt":
+            if hasattr(os, "add_dll_directory"):
+                self._dll_dir_handle = os.add_dll_directory(str(lib_dir))
+            os.environ["PATH"] = str(lib_dir) + os.pathsep + os.environ.get("PATH", "")
 
         lib = ctypes.CDLL(str(lib_path))
 
@@ -307,7 +308,7 @@ class TranscribeCppRuntime:
 
         self._verify_abi(lib)
 
-        rc = lib.transcribe_init_backends(str(lib_dir).encode("utf-8"))
+        rc = lib.transcribe_init_backends(os.fsencode(lib_dir))
         if rc != TRANSCRIBE_OK:
             status_text = (lib.transcribe_status_string(rc) or b"unknown").decode("utf-8", "replace")
             raise RuntimeError(f"transcribe_init_backends failed ({rc}: {status_text})")

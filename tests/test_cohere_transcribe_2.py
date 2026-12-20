@@ -145,11 +145,10 @@ def test_cohere_download_and_runtime_extraction_and_sha256(isolated_models_dir, 
     archive_bytes = _make_tar_gz(runtime_files)
     model_bytes = b"GGUF" + b"\x01" * 64
 
-    monkeypatch.setattr(
-        model_manager,
-        "TRANSCRIBE_CPP_WIN_SHA256",
-        hashlib.sha256(archive_bytes).hexdigest(),
-    )
+    archive_sha = hashlib.sha256(archive_bytes).hexdigest()
+    monkeypatch.setattr(model_manager, "TRANSCRIBE_CPP_WIN_SHA256", archive_sha)
+    monkeypatch.setattr(model_manager, "TRANSCRIBE_CPP_LINUX_X86_64_SHA256", archive_sha)
+    monkeypatch.setattr(model_manager, "TRANSCRIBE_CPP_LINUX_AARCH64_SHA256", archive_sha)
     monkeypatch.setattr(
         model_manager,
         "COHERE_TRANSCRIBE_2_MODEL_SHA256",
@@ -896,6 +895,37 @@ def test_worker_serve_streams_forwards_draft_bias_fields(monkeypatch):
     ]
 
 
+def test_transcribe_archive_spec_windows_and_linux_architectures(monkeypatch):
+    monkeypatch.setattr(model_manager.sys, "platform", "win32")
+    assert model_manager._transcribe_archive_spec() == (
+        model_manager.TRANSCRIBE_CPP_WIN_ARCHIVE,
+        model_manager.TRANSCRIBE_CPP_WIN_SHA256,
+    )
+
+    monkeypatch.setattr(model_manager.sys, "platform", "linux")
+    for arch in ("x86_64", "amd64", "AMD64"):
+        monkeypatch.setattr(model_manager.platform, "machine", lambda a=arch: a)
+        assert model_manager._transcribe_archive_spec() == (
+            model_manager.TRANSCRIBE_CPP_LINUX_X86_64_ARCHIVE,
+            model_manager.TRANSCRIBE_CPP_LINUX_X86_64_SHA256,
+        )
+
+    for arch in ("aarch64", "arm64", "ARM64"):
+        monkeypatch.setattr(model_manager.platform, "machine", lambda a=arch: a)
+        assert model_manager._transcribe_archive_spec() == (
+            model_manager.TRANSCRIBE_CPP_LINUX_AARCH64_ARCHIVE,
+            model_manager.TRANSCRIBE_CPP_LINUX_AARCH64_SHA256,
+        )
+
+    monkeypatch.setattr(model_manager.platform, "machine", lambda: "riscv64")
+    with pytest.raises(RuntimeError, match="Unsupported Linux architecture"):
+        model_manager._transcribe_archive_spec()
+
+    monkeypatch.setattr(model_manager.sys, "platform", "darwin")
+    with pytest.raises(RuntimeError, match="only supported on Windows and Linux"):
+        model_manager._transcribe_archive_spec()
+
+
 def test_transcribe_runtime_downloads_from_hf_first_and_falls_back_to_github(
     isolated_models_dir, monkeypatch
 ):
@@ -948,3 +978,112 @@ def test_transcribe_runtime_downloads_from_hf_first_and_falls_back_to_github(
     assert model_manager._transcribe_runtime_ready(dest2)
     assert any("hf-mirror.com" in u for u in seen_fb)
     assert any("github.com/febilly/transcribe.cpp/releases/download/" in u for u in seen_fb)
+
+
+@pytest.mark.parametrize(
+    "machine,archive_attr,sha_attr",
+    [
+        ("x86_64", "TRANSCRIBE_CPP_LINUX_X86_64_ARCHIVE", "TRANSCRIBE_CPP_LINUX_X86_64_SHA256"),
+        ("aarch64", "TRANSCRIBE_CPP_LINUX_AARCH64_ARCHIVE", "TRANSCRIBE_CPP_LINUX_AARCH64_SHA256"),
+    ],
+)
+def test_transcribe_runtime_linux_hf_first_github_fallback_and_sha256(
+    isolated_models_dir, monkeypatch, machine, archive_attr, sha_attr
+):
+    monkeypatch.setattr(model_manager.sys, "platform", "linux")
+    monkeypatch.setattr(model_manager.platform, "machine", lambda: machine)
+
+    runtime_files = {
+        f"transcribe-native-linux-{machine}-cpu-vulkan/libtranscribe.so": b"ELF_t",
+        f"transcribe-native-linux-{machine}-cpu-vulkan/libggml.so": b"ELF_g",
+        f"transcribe-native-linux-{machine}-cpu-vulkan/libggml-base.so": b"ELF_b",
+        f"transcribe-native-linux-{machine}-cpu-vulkan/libggml-vulkan.so": b"ELF_v",
+        f"transcribe-native-linux-{machine}-cpu-vulkan/contract.json": b'{"version":"0.6.0-1"}',
+    }
+    archive_bytes = _make_tar_gz(runtime_files)
+    archive_sha = hashlib.sha256(archive_bytes).hexdigest()
+    expected_archive = getattr(model_manager, archive_attr)
+
+    monkeypatch.setattr(model_manager, sha_attr, archive_sha)
+    monkeypatch.setattr(
+        model_manager, "_ordered_hf_endpoints", lambda *a: ["https://hf-mirror.com"]
+    )
+
+    # 1. HF mirror succeeds -> never touches GitHub
+    seen_hf: list[str] = []
+
+    def fake_urlopen_hf(request, timeout=None):
+        seen_hf.append(request.full_url)
+        return _FakeResponse(archive_bytes)
+
+    monkeypatch.setattr(model_manager, "urlopen", fake_urlopen_hf)
+    dest_hf = isolated_models_dir / f"rt_linux_hf_{machine}"
+    model_manager._download_transcribe_runtime(dest_hf)
+    assert model_manager._transcribe_runtime_ready(dest_hf)
+    assert (dest_hf / "contract.json").is_file()
+    assert seen_hf == [
+        f"https://hf-mirror.com/{model_manager.LOCAL_RUNTIME_REPO}/resolve/"
+        f"{model_manager.TRANSCRIBE_RUNTIME_REVISION}/{expected_archive}"
+    ]
+
+    # 2. HF fails -> falls back to febilly/transcribe.cpp GitHub Release
+    seen_fb: list[str] = []
+
+    def fake_urlopen_fb(request, timeout=None):
+        seen_fb.append(request.full_url)
+        if "hf-mirror.com" in request.full_url:
+            raise OSError("HF mirror down")
+        return _FakeResponse(archive_bytes)
+
+    monkeypatch.setattr(model_manager, "urlopen", fake_urlopen_fb)
+    dest_gh = isolated_models_dir / f"rt_linux_gh_{machine}"
+    model_manager._download_transcribe_runtime(dest_gh)
+    assert model_manager._transcribe_runtime_ready(dest_gh)
+    assert any("hf-mirror.com" in u for u in seen_fb)
+    assert (
+        f"https://github.com/febilly/transcribe.cpp/releases/download/"
+        f"{model_manager.TRANSCRIBE_CPP_RELEASE_TAG}/{expected_archive}"
+    ) in seen_fb
+
+    # 3. Tampered gzip archive fails SHA256 verification on both HF and GitHub
+    tampered_archive = _make_tar_gz({"transcribe-native/libtranscribe.so": b"TAMPERED"})
+    monkeypatch.setattr(
+        model_manager, "urlopen", lambda req, timeout=None: _FakeResponse(tampered_archive)
+    )
+    dest_bad = isolated_models_dir / f"rt_linux_bad_{machine}"
+    with pytest.raises(OSError, match="sha256 mismatch"):
+        model_manager._download_transcribe_runtime(dest_bad)
+    assert not model_manager._transcribe_runtime_ready(dest_bad)
+
+
+def test_extract_transcribe_archive_preserves_linux_symlinks(tmp_path, monkeypatch):
+    monkeypatch.setattr(model_manager.sys, "platform", "linux")
+    archive_path = tmp_path / "linux-rt.tar.gz"
+    with tarfile.open(archive_path, "w:gz") as tar:
+        reg_data = b"ELF_real"
+        info = tarfile.TarInfo(name="transcribe-native-linux-x86_64-cpu-vulkan/libtranscribe.so.0.6.0")
+        info.size = len(reg_data)
+        tar.addfile(info, io.BytesIO(reg_data))
+
+        sym = tarfile.TarInfo(name="transcribe-native-linux-x86_64-cpu-vulkan/libtranscribe.so")
+        sym.type = tarfile.SYMTYPE
+        sym.linkname = "libtranscribe.so.0.6.0"
+        tar.addfile(sym)
+
+        contract = b'{"version":"0.6.0-1"}'
+        cinfo = tarfile.TarInfo(name="transcribe-native-linux-x86_64-cpu-vulkan/contract.json")
+        cinfo.size = len(contract)
+        tar.addfile(cinfo, io.BytesIO(contract))
+
+    symlinks_created: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        model_manager.os,
+        "symlink",
+        lambda src, dst: symlinks_created.append((str(src), Path(dst).name)),
+    )
+
+    dest = tmp_path / "extracted"
+    model_manager._extract_transcribe_archive(archive_path, dest)
+    assert (dest / "libtranscribe.so.0.6.0").read_bytes() == b"ELF_real"
+    assert (dest / "contract.json").read_bytes() == b'{"version":"0.6.0-1"}'
+    assert symlinks_created == [("libtranscribe.so.0.6.0", "libtranscribe.so")]

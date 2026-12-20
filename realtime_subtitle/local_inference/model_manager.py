@@ -35,32 +35,41 @@ ASR_MODEL_ORDER = ("qwen3-asr", "cohere-transcribe-2")
 LLAMA_CPP_TAG = "b11985"
 QWEN_LLAMA_VULKAN_BIN_DIR_NAME = f"llama_vulkan_{LLAMA_CPP_TAG}"
 # transcribe.cpp native runtime for Cohere Transcribe 2.0 (isolated worker process so its
-# ggml DLLs never collide with llama.cpp's ggml DLLs in the main process).
-# Windows uses our fork build (febilly/transcribe.cpp) with Cohere v2 soft draft-bias,
-# speculative prefill verification, and early repetition guard; Linux falls back to upstream.
+# ggml shared libraries never collide with llama.cpp's ggml libraries in the main process).
+# Windows (x86_64) and Linux (x86_64, aarch64) all use our fork build
+# (febilly/transcribe.cpp) with Cohere v2 soft draft-bias, speculative prefill
+# verification, and early repetition guard.
 TRANSCRIBE_CPP_VERSION = "0.6.0"
-TRANSCRIBE_CPP_WIN_RELEASE_TAG = "cohere-draftbias-v0.6.0-1"
-TRANSCRIBE_CPP_WIN_VERSION = "0.6.0-1"
-TRANSCRIBE_VULKAN_BIN_DIR_NAME = (
-    f"transcribe_vulkan_{TRANSCRIBE_CPP_WIN_RELEASE_TAG}"
-    if sys.platform == "win32"
-    else f"transcribe_vulkan_v{TRANSCRIBE_CPP_VERSION}"
-)
+TRANSCRIBE_CPP_RELEASE_TAG = "cohere-draftbias-v0.6.0-1"
+TRANSCRIBE_CPP_FORK_VERSION = "0.6.0-1"
+TRANSCRIBE_CPP_WIN_RELEASE_TAG = TRANSCRIBE_CPP_RELEASE_TAG
+TRANSCRIBE_CPP_WIN_VERSION = TRANSCRIBE_CPP_FORK_VERSION
+TRANSCRIBE_VULKAN_BIN_DIR_NAME = f"transcribe_vulkan_{TRANSCRIBE_CPP_RELEASE_TAG}"
 TRANSCRIBE_CPP_RELEASE_URL_TEMPLATE = (
-    "https://github.com/handy-computer/transcribe.cpp/releases/download/v{version}/{filename}"
-)
-TRANSCRIBE_CPP_WIN_RELEASE_URL_TEMPLATE = (
     "https://github.com/febilly/transcribe.cpp/releases/download/{tag}/{filename}"
 )
+TRANSCRIBE_CPP_WIN_RELEASE_URL_TEMPLATE = TRANSCRIBE_CPP_RELEASE_URL_TEMPLATE
 TRANSCRIBE_CPP_WIN_ARCHIVE = (
-    f"transcribe-native-{TRANSCRIBE_CPP_WIN_VERSION}-windows-x86_64-cpu-vulkan.tar.gz"
+    f"transcribe-native-{TRANSCRIBE_CPP_FORK_VERSION}-windows-x86_64-cpu-vulkan.tar.gz"
 )
 TRANSCRIBE_CPP_WIN_SHA256 = (
     "7252d1b3b16542a0e37b5d3f3cf35b83b08c784b5ec7bfdd9e5215916be34b6d"
 )
-# Mirror copy hosted in LOCAL_RUNTIME_REPO (HF + hf-mirror.com) so Windows users
-# download through HF/mirrors first and fall back to GitHub Releases only if needed.
-TRANSCRIBE_RUNTIME_REVISION = "7c7318b12aada1cd644e2bf35afcba262c168112"
+TRANSCRIBE_CPP_LINUX_X86_64_ARCHIVE = (
+    f"transcribe-native-{TRANSCRIBE_CPP_FORK_VERSION}-linux-x86_64-cpu-vulkan.tar.gz"
+)
+TRANSCRIBE_CPP_LINUX_X86_64_SHA256 = (
+    "4c301c9d06580e1ec8c3bb90fa0e67de1dd741b4d527b44d1e11817d8d41ffa4"
+)
+TRANSCRIBE_CPP_LINUX_AARCH64_ARCHIVE = (
+    f"transcribe-native-{TRANSCRIBE_CPP_FORK_VERSION}-linux-aarch64-cpu-vulkan.tar.gz"
+)
+TRANSCRIBE_CPP_LINUX_AARCH64_SHA256 = (
+    "9fbd02fa5dd5c0da808e3c668aa8c78876b882f111b8957ab0ad3254032ec8f7"
+)
+# Mirror copies hosted in LOCAL_RUNTIME_REPO (HF + hf-mirror.com) so Windows and Linux
+# users download through HF/mirrors first and fall back to GitHub Releases only if needed.
+TRANSCRIBE_RUNTIME_REVISION = "ddd0de6d376c83f5e47d68171b9099962c9aab31"
 # Cohere Transcribe 2.0 (2.1B) Q5_K_M GGUF from handy-computer (transcribe.cpp):
 # Q5_K linear weights with SwiGLU down_proj bumped to Q6_K, attn_out Q8_0, tok_emb Q6_K,
 # and F32 norms/timestamp heads (1.36% LibriSpeech WER vs 1.35% BF16, 1.66 GB vs 2.35 GB Q8_0).
@@ -1369,21 +1378,15 @@ def _ensure_llama_runtime(progress_callback=None) -> None:
         _download_llama_runtime(MODELS_DIR / QWEN_LLAMA_VULKAN_BIN_DIR_NAME, progress_callback)
 
 
-def _transcribe_archive_spec() -> tuple[str, str | None]:
+def _transcribe_archive_spec() -> tuple[str, str]:
     if sys.platform == "win32":
         return TRANSCRIBE_CPP_WIN_ARCHIVE, TRANSCRIBE_CPP_WIN_SHA256
     if sys.platform.startswith("linux"):
         machine = platform.machine().lower()
         if machine in ("x86_64", "amd64"):
-            return (
-                f"transcribe-native-{TRANSCRIBE_CPP_VERSION}-linux-x86_64-cpu-vulkan.tar.gz",
-                None,
-            )
+            return TRANSCRIBE_CPP_LINUX_X86_64_ARCHIVE, TRANSCRIBE_CPP_LINUX_X86_64_SHA256
         if machine in ("aarch64", "arm64"):
-            return (
-                f"transcribe-native-{TRANSCRIBE_CPP_VERSION}-linux-aarch64-cpu-vulkan.tar.gz",
-                None,
-            )
+            return TRANSCRIBE_CPP_LINUX_AARCH64_ARCHIVE, TRANSCRIBE_CPP_LINUX_AARCH64_SHA256
         raise RuntimeError(
             f"Unsupported Linux architecture for automatic transcribe.cpp download: {machine}"
         )
@@ -1416,8 +1419,15 @@ def _extract_transcribe_archive(archive_path: Path, destination: Path) -> None:
                 source = archive.extractfile(member)
                 if source is None:
                     continue
+                if target.is_symlink():
+                    target.unlink(missing_ok=True)
                 with source, open(target, "wb") as out_handle:
                     shutil.copyfileobj(source, out_handle)
+                if sys.platform != "win32" and ".so" in name:
+                    try:
+                        os.chmod(target, 0o755)
+                    except OSError:
+                        pass
 
 
 def _download_transcribe_runtime(destination: Path, progress_callback=None) -> None:
@@ -1426,37 +1436,30 @@ def _download_transcribe_runtime(destination: Path, progress_callback=None) -> N
     archive_name, expected_sha256 = _transcribe_archive_spec()
     archive_path = MODELS_DIR / archive_name
     downloaded = False
-    if sys.platform == "win32":
-        try:
-            _download_hf_file(
-                LOCAL_RUNTIME_REPO,
-                archive_name,
-                archive_path,
-                "transcribe-runtime",
-                progress_callback,
-                revision=TRANSCRIBE_RUNTIME_REVISION,
-                sha256=expected_sha256,
-            )
-            downloaded = True
-        except DownloadCancelled:
-            raise
-        except Exception as exc:
-            logger.warning(
-                "transcribe.cpp runtime download from HF failed, trying GitHub: %s", exc
-            )
-            archive_path.unlink(missing_ok=True)
-            (MODELS_DIR / (archive_name + ".part")).unlink(missing_ok=True)
+    try:
+        _download_hf_file(
+            LOCAL_RUNTIME_REPO,
+            archive_name,
+            archive_path,
+            "transcribe-runtime",
+            progress_callback,
+            revision=TRANSCRIBE_RUNTIME_REVISION,
+            sha256=expected_sha256,
+        )
+        downloaded = True
+    except DownloadCancelled:
+        raise
+    except Exception as exc:
+        logger.warning(
+            "transcribe.cpp runtime download from HF failed, trying GitHub: %s", exc
+        )
+        archive_path.unlink(missing_ok=True)
+        (MODELS_DIR / (archive_name + ".part")).unlink(missing_ok=True)
     if not downloaded:
-        if sys.platform == "win32":
-            url = TRANSCRIBE_CPP_WIN_RELEASE_URL_TEMPLATE.format(
-                tag=TRANSCRIBE_CPP_WIN_RELEASE_TAG,
-                filename=archive_name,
-            )
-        else:
-            url = TRANSCRIBE_CPP_RELEASE_URL_TEMPLATE.format(
-                version=TRANSCRIBE_CPP_VERSION,
-                filename=archive_name,
-            )
+        url = TRANSCRIBE_CPP_RELEASE_URL_TEMPLATE.format(
+            tag=TRANSCRIBE_CPP_RELEASE_TAG,
+            filename=archive_name,
+        )
         _stream_download(
             url,
             archive_path,
@@ -1622,6 +1625,7 @@ def _managed_dir_names() -> tuple[str, ...]:
         COHERE_TRANSCRIBE_2_DIR_NAME,
         QWEN_LLAMA_VULKAN_BIN_DIR_NAME,
         TRANSCRIBE_VULKAN_BIN_DIR_NAME,
+        f"transcribe_vulkan_v{TRANSCRIBE_CPP_VERSION}",
         LEGACY_QWEN3_ASR_DIR_NAME,
         LEGACY_RUNTIME_DIR_NAME,
         NEMOTRON_BOUNDARY_DIR_NAME,

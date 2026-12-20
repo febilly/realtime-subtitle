@@ -277,6 +277,11 @@ class CohereTranscribe2ASREngine:
         # on cold Vulkan caches across variable ASR clip lengths; standard Vulkan
         # shaders match steady-state latency (~100ms) with ~4x faster cold compile.
         env.setdefault("GGML_VK_DISABLE_COOPMAT2", "1")
+        if sys.platform.startswith("linux"):
+            existing_ld = env.get("LD_LIBRARY_PATH", "")
+            env["LD_LIBRARY_PATH"] = (
+                f"{self.runtime_dir}{os.pathsep}{existing_ld}" if existing_ld else self.runtime_dir
+            )
 
         kwargs: dict[str, Any] = {
             "stdin": subprocess.PIPE,
