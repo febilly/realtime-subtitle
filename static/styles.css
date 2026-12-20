@@ -4379,19 +4379,82 @@ body.dark-theme #speakButton.speak-paused .source-status-dot {
     border-color: #1e1e2e;
 }
 
-/* 5.x -> 6.0.0 Migration Dialog */
+/* Upgrade welcome dialog (Yakutan integration) */
 .v6-migration-dialog {
     max-width: 440px;
 }
 
+.v6-migration-header {
+    display: flex;
+    align-items: center;
+    margin-bottom: 14px;
+}
+
+.v6-migration-visual {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.v6-migration-app-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 34px;
+    height: 34px;
+    border-radius: 10px;
+    background: rgba(15, 23, 42, 0.06);
+    border: 1px solid rgba(15, 23, 42, 0.09);
+    color: #475569;
+}
+
+body.dark-theme .v6-migration-app-icon {
+    background: rgba(255, 255, 255, 0.07);
+    border-color: rgba(255, 255, 255, 0.12);
+    color: #cbd5e1;
+}
+
+.v6-migration-app-icon--accent {
+    background: rgba(59, 130, 246, 0.12);
+    border-color: rgba(59, 130, 246, 0.25);
+    color: #2563eb;
+}
+
+body.dark-theme .v6-migration-app-icon--accent {
+    background: rgba(59, 130, 246, 0.2);
+    border-color: rgba(96, 165, 250, 0.35);
+    color: #60a5fa;
+}
+
+.v6-migration-plus {
+    font-size: 14px;
+    font-weight: 600;
+    color: #94a3b8;
+    line-height: 1;
+}
+
+.v6-migration-icon {
+    width: 17px;
+    height: 17px;
+    display: block;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 2;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+}
+
 .v6-migration-title {
-    font-size: 17px;
+    font-size: 18px;
     font-weight: 700;
-    margin-bottom: 6px;
+    line-height: 1.3;
+    margin: 0 0 6px;
 }
 
 .v6-migration-intro {
-    margin-bottom: 12px;
+    font-size: 12.5px;
+    line-height: 1.5;
+    margin: 0 0 14px;
 }
 
 .v6-migration-list {
@@ -4403,66 +4466,88 @@ body.dark-theme #speakButton.speak-paused .source-status-dot {
 
 .v6-migration-row {
     display: flex;
-    align-items: center;
+    align-items: flex-start;
     gap: 10px;
-    padding: 8px 10px;
-    border-radius: 9px;
-    background: rgba(15, 23, 42, 0.04);
+    padding: 10px;
+    border-radius: 10px;
+    background: rgba(15, 23, 42, 0.035);
     border: 1px solid rgba(15, 23, 42, 0.08);
-    font-size: 12.5px;
 }
 
 body.dark-theme .v6-migration-row {
-    background: rgba(255, 255, 255, 0.05);
-    border-color: rgba(255, 255, 255, 0.1);
+    background: rgba(255, 255, 255, 0.045);
+    border-color: rgba(255, 255, 255, 0.09);
 }
 
-.v6-migration-tier {
+.v6-migration-feature-icon {
     flex-shrink: 0;
-    min-width: 62px;
-    text-align: center;
-    font-weight: 700;
-    font-size: 11.5px;
-    padding: 3px 8px;
-    border-radius: 999px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 28px;
+    height: 28px;
+    margin-top: 1px;
+    border-radius: 8px;
+    background: rgba(15, 23, 42, 0.06);
+    color: #475569;
 }
 
-.v6-migration-tier--premium {
-    background: rgba(245, 158, 11, 0.18);
-    color: #b45309;
+body.dark-theme .v6-migration-feature-icon {
+    background: rgba(255, 255, 255, 0.08);
+    color: #cbd5e1;
 }
 
-body.dark-theme .v6-migration-tier--premium {
-    color: #fbbf24;
+.v6-migration-feature-icon--accent {
+    background: rgba(59, 130, 246, 0.12);
+    color: #2563eb;
 }
 
-.v6-migration-tier--standard {
-    background: rgba(79, 70, 229, 0.15);
-    color: #4338ca;
+body.dark-theme .v6-migration-feature-icon--accent {
+    background: rgba(59, 130, 246, 0.22);
+    color: #60a5fa;
 }
 
-body.dark-theme .v6-migration-tier--standard {
-    background: rgba(129, 140, 248, 0.22);
-    color: #a5b4fc;
+.v6-migration-feature-icon .v6-migration-icon {
+    width: 15px;
+    height: 15px;
 }
 
-.v6-migration-tier--local {
-    background: rgba(34, 197, 94, 0.16);
-    color: #15803d;
+.v6-migration-feature-body {
+    flex: 1;
+    min-width: 0;
 }
 
-body.dark-theme .v6-migration-tier--local {
-    color: #4ade80;
+.v6-migration-feature-title {
+    font-size: 13px;
+    font-weight: 600;
+    line-height: 1.3;
+    margin-bottom: 2px;
+    color: #0f172a;
 }
 
-.v6-migration-desc {
-    line-height: 1.35;
+body.dark-theme .v6-migration-feature-title {
+    color: #f1f5f9;
 }
 
-.v6-migration-mapped {
-    font-size: 12.5px;
-    margin-bottom: 14px;
+.v6-migration-feature-desc {
+    font-size: 12px;
     line-height: 1.45;
+    color: #475569;
+}
+
+body.dark-theme .v6-migration-feature-desc {
+    color: #94a3b8;
+}
+
+.v6-migration-note {
+    font-size: 11.5px;
+    line-height: 1.45;
+    color: #64748b;
+    margin: 0 0 14px;
+}
+
+body.dark-theme .v6-migration-note {
+    color: #94a3b8;
 }
 
 body.dark-theme #speakButton.speak-speaking .source-status-dot,

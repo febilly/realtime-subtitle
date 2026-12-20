@@ -2457,14 +2457,11 @@ function maybeShowV6MigrationCard() {
     };
     set('v6MigrationTitle', t('v6_migration_title'));
     set('v6MigrationIntro', t('v6_migration_intro'));
-    set('v6MigrationTierPremium', t('tier_premium'));
-    set('v6MigrationTierStandard', t('tier_standard'));
-    set('v6MigrationTierLocal', t('tier_local'));
-    set('v6MigrationDescPremium', t('v6_migration_row_premium'));
-    set('v6MigrationDescStandard', t('v6_migration_row_standard'));
-    set('v6MigrationDescLocal', t('v6_migration_row_local'));
-    const tierName = t('tier_' + info.tier);
-    set('v6MigrationMapped', t(info.customized ? 'v6_migration_mapped_custom' : 'v6_migration_mapped', { tier: tierName }));
+    set('v6MigrationFeature1Title', t('v6_migration_feature_voice_title'));
+    set('v6MigrationFeature1Desc', t('v6_migration_feature_voice_desc'));
+    set('v6MigrationFeature2Title', t('v6_migration_feature_unified_title'));
+    set('v6MigrationFeature2Desc', t('v6_migration_feature_unified_desc'));
+    set('v6MigrationNote', t(info.customized ? 'v6_migration_note_custom' : 'v6_migration_note'));
     set('v6MigrationSettingsBtn', t('settings'));
     set('v6MigrationOkBtn', t('v6_migration_got_it'));
 
@@ -2509,7 +2506,10 @@ function maybeShowV6MigrationCard() {
     if (settingsBtn) {
         settingsBtn.onclick = () => {
             dismiss();
-            void openDedicatedSettingsWindow('listen');
+            const targetTab = (featurePacks && typeof featurePacks.isEnabled === 'function' && featurePacks.isEnabled('vrchat'))
+                ? 'speak'
+                : 'listen';
+            void openDedicatedSettingsWindow(targetTab);
         };
     }
     overlay.onclick = dismiss;

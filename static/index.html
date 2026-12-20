@@ -170,27 +170,44 @@
         </div>
     </div>
 
-    <!-- 5.x -> 6.0.0 first-launch migration card -->
+    <!-- Upgrade first-launch welcome card -->
     <div class="confirm-overlay" id="v6MigrationOverlay" hidden></div>
     <div class="confirm-dialog v6-migration-dialog" id="v6MigrationDialog" role="dialog" aria-modal="true" aria-labelledby="v6MigrationTitle" hidden>
         <div class="dialog-scroll-body">
-            <h1 class="v6-migration-title" id="v6MigrationTitle">Welcome to 6.0.0</h1>
+            <div class="v6-migration-header">
+                <div class="v6-migration-visual" aria-hidden="true">
+                    <span class="v6-migration-app-icon">
+                        <svg class="v6-migration-icon"><use href="icons/lucide-sprite.svg#subtitles"></use></svg>
+                    </span>
+                    <span class="v6-migration-plus">+</span>
+                    <span class="v6-migration-app-icon v6-migration-app-icon--accent">
+                        <svg class="v6-migration-icon"><use href="icons/lucide-sprite.svg#mic"></use></svg>
+                    </span>
+                </div>
+            </div>
+            <h1 class="v6-migration-title" id="v6MigrationTitle">Yakutan is now built in</h1>
             <p class="field-hint v6-migration-intro" id="v6MigrationIntro"></p>
             <div class="v6-migration-list">
                 <div class="v6-migration-row">
-                    <span class="v6-migration-tier v6-migration-tier--premium" id="v6MigrationTierPremium">Premium</span>
-                    <span class="v6-migration-desc" id="v6MigrationDescPremium"></span>
+                    <span class="v6-migration-feature-icon v6-migration-feature-icon--accent" aria-hidden="true">
+                        <svg class="v6-migration-icon"><use href="icons/lucide-sprite.svg#mic"></use></svg>
+                    </span>
+                    <div class="v6-migration-feature-body">
+                        <div class="v6-migration-feature-title" id="v6MigrationFeature1Title"></div>
+                        <div class="v6-migration-feature-desc" id="v6MigrationFeature1Desc"></div>
+                    </div>
                 </div>
                 <div class="v6-migration-row">
-                    <span class="v6-migration-tier v6-migration-tier--standard" id="v6MigrationTierStandard">Standard</span>
-                    <span class="v6-migration-desc" id="v6MigrationDescStandard"></span>
-                </div>
-                <div class="v6-migration-row">
-                    <span class="v6-migration-tier v6-migration-tier--local" id="v6MigrationTierLocal">Local</span>
-                    <span class="v6-migration-desc" id="v6MigrationDescLocal"></span>
+                    <span class="v6-migration-feature-icon" aria-hidden="true">
+                        <svg class="v6-migration-icon"><use href="icons/lucide-sprite.svg#sliders-horizontal"></use></svg>
+                    </span>
+                    <div class="v6-migration-feature-body">
+                        <div class="v6-migration-feature-title" id="v6MigrationFeature2Title"></div>
+                        <div class="v6-migration-feature-desc" id="v6MigrationFeature2Desc"></div>
+                    </div>
                 </div>
             </div>
-            <p class="v6-migration-mapped" id="v6MigrationMapped"></p>
+            <p class="v6-migration-note" id="v6MigrationNote"></p>
         </div>
         <div class="confirm-actions">
             <button class="secondary-button" id="v6MigrationSettingsBtn" type="button">Settings</button>
