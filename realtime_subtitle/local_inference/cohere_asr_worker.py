@@ -30,6 +30,7 @@ logger = logging.getLogger(__name__)
 # Status codes from transcribe.cpp v0.6.0 include/transcribe.h
 TRANSCRIBE_OK = 0
 TRANSCRIBE_ERR_OUTPUT_TRUNCATED = 18
+TRANSCRIBE_ERR_OUTPUT_REPETITION = 19
 
 # Backends
 TRANSCRIBE_BACKEND_AUTO = 0
@@ -196,6 +197,7 @@ class TranscribeCppRuntime:
         self.runtime_dir = Path(runtime_dir).resolve()
         self._dll_dir_handle = None
         self._log_cb = None
+        self._has_draft_bias = False
         self._lib = self._load_library(self.runtime_dir)
         self._model = ctypes.c_void_p(0)
         self._session = ctypes.c_void_p(0)
@@ -254,6 +256,41 @@ class TranscribeCppRuntime:
         bind("transcribe_detected_language", [vp], ctypes.c_char_p)
         bind("transcribe_timings_init", [ctypes.POINTER(TranscribeTimings)], None)
         bind("transcribe_get_timings", [vp, ctypes.POINTER(TranscribeTimings)], ctypes.c_int)
+
+        if (
+            hasattr(lib, "transcribe_session_set_draft_bias")
+            and hasattr(lib, "transcribe_session_get_last_generated_tokens")
+            and hasattr(lib, "transcribe_session_get_draft_stats")
+        ):
+            bind(
+                "transcribe_session_set_draft_bias",
+                [
+                    vp,
+                    ctypes.POINTER(ctypes.c_int32),
+                    ctypes.c_int,
+                    ctypes.c_float,
+                    ctypes.c_int,
+                    ctypes.c_int,
+                ],
+                ctypes.c_int,
+            )
+            bind(
+                "transcribe_session_get_last_generated_tokens",
+                [vp, ctypes.POINTER(ctypes.c_int32), ctypes.c_int],
+                ctypes.c_int,
+            )
+            bind(
+                "transcribe_session_get_draft_stats",
+                [
+                    vp,
+                    ctypes.POINTER(ctypes.c_int),
+                    ctypes.POINTER(ctypes.c_int),
+                    ctypes.POINTER(ctypes.c_int),
+                    ctypes.POINTER(ctypes.c_int),
+                ],
+                None,
+            )
+            self._has_draft_bias = True
 
         if hasattr(lib, "transcribe_log_set"):
             bind("transcribe_log_set", [_LogCallback, vp], None)
@@ -407,6 +444,7 @@ class TranscribeCppRuntime:
             "version": self.version,
             "device": dev_desc,
             "backend": "vulkan" if backend == TRANSCRIBE_BACKEND_VULKAN else "cpu",
+            "draft_bias_supported": self._has_draft_bias,
         }
 
     def transcribe(
@@ -415,13 +453,44 @@ class TranscribeCppRuntime:
         *,
         language: str | None = None,
         transcript_style: str = "verbatim",
+        draft_tokens: list[int] | None = None,
+        draft_bias: float = 0.0,
+        bias_tail: int = 0,
+        repetition_guard: bool = True,
     ) -> dict[str, Any]:
         if not self._session.value:
             raise RuntimeError("Cohere Transcribe 2.0 session is not loaded")
 
         samples = np.ascontiguousarray(audio, dtype=np.float32)
         if samples.ndim != 1 or samples.size < COHERE_MIN_SAMPLES:
-            return {"text": "", "language": "", "timings": {}, "truncated": False}
+            return {
+                "text": "",
+                "language": "",
+                "timings": {},
+                "truncated": False,
+                "stopped_on_repetition": False,
+                "tokens": [],
+                "draft_stats": {},
+            }
+
+        if self._has_draft_bias:
+            if draft_tokens:
+                arr_type = ctypes.c_int32 * len(draft_tokens)
+                draft_arr = arr_type(*(int(tok) for tok in draft_tokens))
+                draft_ptr = ctypes.cast(draft_arr, ctypes.POINTER(ctypes.c_int32))
+                n_draft = len(draft_tokens)
+            else:
+                draft_arr = None
+                draft_ptr = None
+                n_draft = 0
+            self._lib.transcribe_session_set_draft_bias(
+                self._session,
+                draft_ptr,
+                int(n_draft),
+                ctypes.c_float(max(0.0, float(draft_bias))),
+                int(max(0, int(bias_tail))),
+                1 if repetition_guard else 0,
+            )
 
         params = TranscribeRunParams()
         self._lib.transcribe_run_params_init(ctypes.byref(params))
@@ -439,17 +508,46 @@ class TranscribeCppRuntime:
 
         pcm_ptr = samples.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
         rc = self._lib.transcribe_run(self._session, pcm_ptr, int(samples.size), ctypes.byref(params))
-        if rc not in (TRANSCRIBE_OK, TRANSCRIBE_ERR_OUTPUT_TRUNCATED):
+        if rc not in (TRANSCRIBE_OK, TRANSCRIBE_ERR_OUTPUT_TRUNCATED, TRANSCRIBE_ERR_OUTPUT_REPETITION):
             status_text = (self._lib.transcribe_status_string(rc) or b"unknown").decode("utf-8", "replace")
             raise RuntimeError(f"transcribe_run failed ({rc}: {status_text})")
         truncated = rc == TRANSCRIBE_ERR_OUTPUT_TRUNCATED
+        stopped_on_repetition = rc == TRANSCRIBE_ERR_OUTPUT_REPETITION
         if truncated:
             logger.warning("Cohere Transcribe 2.0 hit 512-token output cap; returning partial transcript")
+        elif stopped_on_repetition:
+            logger.warning("Cohere Transcribe 2.0 stopped early on repetition loop")
 
         raw_text = self._lib.transcribe_full_text(self._session) or b""
         raw_lang = self._lib.transcribe_detected_language(self._session) or b""
         text = raw_text.decode("utf-8", "replace").strip()
         detected = raw_lang.decode("utf-8", "replace").strip().lower()
+
+        tokens_out: list[int] = []
+        draft_stats: dict[str, int] = {}
+        if self._has_draft_bias:
+            n_gen = int(self._lib.transcribe_session_get_last_generated_tokens(self._session, None, 0))
+            if n_gen > 0:
+                buf = (ctypes.c_int32 * n_gen)()
+                copied = int(self._lib.transcribe_session_get_last_generated_tokens(self._session, buf, n_gen))
+                tokens_out = [int(buf[i]) for i in range(min(copied, n_gen))]
+            c_drafted = ctypes.c_int(0)
+            c_accepted = ctypes.c_int(0)
+            c_biased = ctypes.c_int(0)
+            c_passes = ctypes.c_int(0)
+            self._lib.transcribe_session_get_draft_stats(
+                self._session,
+                ctypes.byref(c_drafted),
+                ctypes.byref(c_accepted),
+                ctypes.byref(c_biased),
+                ctypes.byref(c_passes),
+            )
+            draft_stats = {
+                "drafted": int(c_drafted.value),
+                "accepted": int(c_accepted.value),
+                "biased": int(c_biased.value),
+                "passes": int(c_passes.value),
+            }
 
         timings = TranscribeTimings()
         self._lib.transcribe_timings_init(ctypes.byref(timings))
@@ -465,6 +563,9 @@ class TranscribeCppRuntime:
             "language": detected,
             "timings": timing_dict,
             "truncated": truncated,
+            "stopped_on_repetition": stopped_on_repetition,
+            "tokens": tokens_out,
+            "draft_stats": draft_stats,
         }
 
     def close_model(self) -> None:
@@ -520,11 +621,24 @@ def _serve_streams(stdin_stream: BinaryIO, stdout_stream: BinaryIO) -> int:
                     if runtime is None:
                         raise RuntimeError("Worker not initialized")
                     audio = np.frombuffer(payload, dtype=np.float32)
-                    result = runtime.transcribe(
-                        audio,
-                        language=header.get("language") or None,
-                        transcript_style=str(header.get("transcript_style") or "verbatim"),
-                    )
+                    kwargs: dict[str, Any] = {
+                        "language": header.get("language") or None,
+                        "transcript_style": str(header.get("transcript_style") or "verbatim"),
+                    }
+                    if any(
+                        k in header
+                        for k in ("draft_tokens", "draft_bias", "bias_tail", "repetition_guard")
+                    ):
+                        raw_draft = header.get("draft_tokens")
+                        kwargs["draft_tokens"] = (
+                            [int(t) for t in raw_draft]
+                            if isinstance(raw_draft, list) and raw_draft
+                            else None
+                        )
+                        kwargs["draft_bias"] = float(header.get("draft_bias") or 0.0)
+                        kwargs["bias_tail"] = int(header.get("bias_tail") or 0)
+                        kwargs["repetition_guard"] = bool(header.get("repetition_guard", True))
+                    result = runtime.transcribe(audio, **kwargs)
                     write_frame(stdout_stream, {"ok": True, **result})
                 elif cmd == "shutdown":
                     write_frame(stdout_stream, {"ok": True})

@@ -735,3 +735,216 @@ while True:
         assert res["text"] == f"cm2=1;n={len(asr_cohere._VULKAN_WARMUP_SECONDS) + 1}"
     finally:
         engine.unload()
+
+
+def test_cohere_engine_draft_bias_lifecycle_and_probe_isolation(monkeypatch):
+    engine = object.__new__(asr_cohere.CohereTranscribe2ASREngine)
+    engine._lock = __import__("threading").RLock()
+    engine._proc = object()
+    engine.language = "ja"
+    engine._draft_tokens = []
+
+    sent_headers = []
+    responses = iter(
+        [
+            {"ok": True, "text": "今日は", "language": "ja", "timings": {}, "tokens": [10, 20, 30], "draft_stats": {"passes": 4}},
+            {"ok": True, "text": "今日はいい天気", "language": "ja", "timings": {}, "tokens": [10, 20, 30, 40], "draft_stats": {"drafted": 3, "accepted": 3, "biased": 1, "passes": 2}},
+            {"ok": True, "text": "今日は", "language": "ja", "timings": {}, "tokens": [99], "draft_stats": {}},
+            {"ok": True, "text": "今日はいい天気です。", "language": "ja", "timings": {}, "tokens": [10, 20, 30, 40, 50], "draft_stats": {"drafted": 4, "accepted": 4, "biased": 0, "passes": 2}},
+            {"ok": True, "text": "次の文", "language": "ja", "timings": {}, "tokens": [70, 71], "draft_stats": {}},
+        ]
+    )
+
+    def fake_request(header, _payload=b""):
+        sent_headers.append(dict(header))
+        return next(responses)
+
+    engine._request = fake_request
+    monkeypatch.setattr(config, "LOCAL_SPECULATIVE_DECODE", True)
+    monkeypatch.setattr(config, "LOCAL_COHERE_ASR_DRAFT_BIAS", 1.25)
+    monkeypatch.setattr(config, "LOCAL_COHERE_ASR_DRAFT_BIAS_TAIL_TOKENS", 5)
+
+    audio = np.zeros(16000, dtype=np.float32)
+
+    # 1. First partial: no draft yet -> bias 0.0; stores returned tokens
+    r1 = engine.transcribe(audio, update_context=False)
+    assert r1["text"] == "今日は"
+    assert sent_headers[0]["draft_tokens"] == []
+    assert sent_headers[0]["draft_bias"] == 0.0
+    assert engine._draft_tokens == [10, 20, 30]
+
+    # 2. Second partial: forwards previous tokens + bias + tail
+    r2 = engine.transcribe(audio, update_context=False)
+    assert r2["text"] == "今日はいい天気"
+    assert sent_headers[1]["draft_tokens"] == [10, 20, 30]
+    assert sent_headers[1]["draft_bias"] == 1.25
+    assert sent_headers[1]["bias_tail"] == 5
+    assert sent_headers[1]["repetition_guard"] is True
+    assert engine._draft_tokens == [10, 20, 30, 40]
+
+    # 3. probe_transcribe runs without draft and preserves live draft tokens
+    rp = engine.probe_transcribe(audio)
+    assert rp["text"] == "今日は"
+    assert sent_headers[2]["draft_tokens"] == []
+    assert sent_headers[2]["draft_bias"] == 0.0
+    assert engine._draft_tokens == [10, 20, 30, 40]
+
+    # 4. Final pass uses draft then clears it
+    r3 = engine.transcribe(audio, update_context=True)
+    assert r3["text"] == "今日はいい天気です。"
+    assert sent_headers[3]["draft_tokens"] == [10, 20, 30, 40]
+    assert engine._draft_tokens == []
+
+    # 5. Next sentence starts with empty draft; reset_draft clears explicit draft
+    engine.transcribe(audio, update_context=False)
+    assert sent_headers[4]["draft_tokens"] == []
+    assert engine._draft_tokens == [70, 71]
+    engine.reset_draft()
+    assert engine._draft_tokens == []
+
+
+def test_cohere_engine_native_repetition_stop_clears_draft():
+    engine = object.__new__(asr_cohere.CohereTranscribe2ASREngine)
+    engine._lock = __import__("threading").RLock()
+    engine._proc = object()
+    engine.language = "ja"
+    engine._draft_tokens = [1, 2, 3]
+    engine._request = Mock(
+        return_value={
+            "ok": True,
+            "text": "あいうえお",
+            "language": "ja",
+            "timings": {},
+            "truncated": True,
+            "stopped_on_repetition": True,
+            "tokens": [],
+        }
+    )
+
+    audio = np.zeros(16000, dtype=np.float32)
+    assert engine.transcribe(audio, update_context=False) is None
+    assert engine._draft_tokens == []
+
+    final_res = engine.transcribe(audio, update_context=True)
+    assert final_res is not None
+    assert final_res.get("repetition_runaway") is True
+    assert engine._draft_tokens == []
+
+
+def test_worker_serve_streams_forwards_draft_bias_fields(monkeypatch):
+    captured = []
+
+    class FakeRuntime:
+        def __init__(self, _runtime_dir):
+            pass
+
+        def load(self, _model_path, **_kw):
+            return {"version": "0.6.0", "device": "Vulkan GPU 0", "backend": "vulkan", "draft_bias_supported": True}
+
+        def transcribe(self, _pcm, **kwargs):
+            captured.append(kwargs)
+            return {
+                "text": "hello",
+                "language": "en",
+                "timings": {},
+                "truncated": False,
+                "stopped_on_repetition": False,
+                "tokens": [5, 6],
+                "draft_stats": {"drafted": 2, "accepted": 2, "biased": 1, "passes": 1},
+            }
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(cohere_asr_worker, "TranscribeCppRuntime", FakeRuntime)
+
+    in_stream = io.BytesIO()
+    out_stream = io.BytesIO()
+    cohere_asr_worker.write_frame(in_stream, {"cmd": "init", "runtime_dir": "/rt", "model_path": "/m.gguf"})
+    cohere_asr_worker.write_frame(
+        in_stream,
+        {
+            "cmd": "transcribe",
+            "language": "en",
+            "transcript_style": "verbatim",
+            "draft_tokens": [5, 6],
+            "draft_bias": 1.0,
+            "bias_tail": 6,
+            "repetition_guard": True,
+        },
+        np.zeros(400, dtype=np.float32).tobytes(),
+    )
+    cohere_asr_worker.write_frame(in_stream, {"cmd": "shutdown"})
+    in_stream.seek(0)
+
+    assert cohere_asr_worker._serve_streams(in_stream, out_stream) == 0
+    out_stream.seek(0)
+    r1, _ = cohere_asr_worker.read_frame(out_stream)
+    r2, _ = cohere_asr_worker.read_frame(out_stream)
+    assert r1["draft_bias_supported"] is True
+    assert r2["tokens"] == [5, 6]
+    assert r2["draft_stats"]["biased"] == 1
+    assert captured == [
+        {
+            "language": "en",
+            "transcript_style": "verbatim",
+            "draft_tokens": [5, 6],
+            "draft_bias": 1.0,
+            "bias_tail": 6,
+            "repetition_guard": True,
+        }
+    ]
+
+
+def test_transcribe_runtime_downloads_from_hf_first_and_falls_back_to_github(
+    isolated_models_dir, monkeypatch
+):
+    if sys.platform != "win32":
+        pytest.skip("Windows-specific HF mirror + GitHub fallback test")
+
+    runtime_files = {
+        "transcribe-native/transcribe.dll": b"MZ_t",
+        "transcribe-native/ggml.dll": b"MZ_g",
+        "transcribe-native/ggml-base.dll": b"MZ_b",
+        "transcribe-native/ggml-vulkan.dll": b"MZ_v",
+        "transcribe-native/contract.json": b'{"version":"0.6.0-1"}',
+    }
+    archive_bytes = _make_tar_gz(runtime_files)
+    archive_sha = hashlib.sha256(archive_bytes).hexdigest()
+    monkeypatch.setattr(model_manager, "TRANSCRIBE_CPP_WIN_SHA256", archive_sha)
+    monkeypatch.setattr(
+        model_manager, "_ordered_hf_endpoints", lambda *a: ["https://hf-mirror.com"]
+    )
+
+    # 1. HF mirror succeeds -> never touches GitHub
+    seen_hf: list[str] = []
+
+    def fake_urlopen_hf(request, timeout=None):
+        seen_hf.append(request.full_url)
+        return _FakeResponse(archive_bytes)
+
+    monkeypatch.setattr(model_manager, "urlopen", fake_urlopen_hf)
+    dest1 = isolated_models_dir / "rt_hf"
+    model_manager._download_transcribe_runtime(dest1)
+    assert model_manager._transcribe_runtime_ready(dest1)
+    assert len(seen_hf) == 1
+    assert seen_hf[0].startswith(
+        f"https://hf-mirror.com/{model_manager.LOCAL_RUNTIME_REPO}/resolve/"
+        f"{model_manager.TRANSCRIBE_RUNTIME_REVISION}/"
+    )
+
+    # 2. HF fails -> falls back to GitHub release
+    seen_fb: list[str] = []
+
+    def fake_urlopen_fallback(request, timeout=None):
+        seen_fb.append(request.full_url)
+        if "hf-mirror.com" in request.full_url:
+            raise OSError("HF mirror down")
+        return _FakeResponse(archive_bytes)
+
+    monkeypatch.setattr(model_manager, "urlopen", fake_urlopen_fallback)
+    dest2 = isolated_models_dir / "rt_gh"
+    model_manager._download_transcribe_runtime(dest2)
+    assert model_manager._transcribe_runtime_ready(dest2)
+    assert any("hf-mirror.com" in u for u in seen_fb)
+    assert any("github.com/febilly/transcribe.cpp/releases/download/" in u for u in seen_fb)

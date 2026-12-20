@@ -36,17 +36,31 @@ LLAMA_CPP_TAG = "b11985"
 QWEN_LLAMA_VULKAN_BIN_DIR_NAME = f"llama_vulkan_{LLAMA_CPP_TAG}"
 # transcribe.cpp native runtime for Cohere Transcribe 2.0 (isolated worker process so its
 # ggml DLLs never collide with llama.cpp's ggml DLLs in the main process).
+# Windows uses our fork build (febilly/transcribe.cpp) with Cohere v2 soft draft-bias,
+# speculative prefill verification, and early repetition guard; Linux falls back to upstream.
 TRANSCRIBE_CPP_VERSION = "0.6.0"
-TRANSCRIBE_VULKAN_BIN_DIR_NAME = f"transcribe_vulkan_v{TRANSCRIBE_CPP_VERSION}"
+TRANSCRIBE_CPP_WIN_RELEASE_TAG = "cohere-draftbias-v0.6.0-1"
+TRANSCRIBE_CPP_WIN_VERSION = "0.6.0-1"
+TRANSCRIBE_VULKAN_BIN_DIR_NAME = (
+    f"transcribe_vulkan_{TRANSCRIBE_CPP_WIN_RELEASE_TAG}"
+    if sys.platform == "win32"
+    else f"transcribe_vulkan_v{TRANSCRIBE_CPP_VERSION}"
+)
 TRANSCRIBE_CPP_RELEASE_URL_TEMPLATE = (
     "https://github.com/handy-computer/transcribe.cpp/releases/download/v{version}/{filename}"
 )
+TRANSCRIBE_CPP_WIN_RELEASE_URL_TEMPLATE = (
+    "https://github.com/febilly/transcribe.cpp/releases/download/{tag}/{filename}"
+)
 TRANSCRIBE_CPP_WIN_ARCHIVE = (
-    f"transcribe-native-{TRANSCRIBE_CPP_VERSION}-windows-x86_64-cpu-vulkan.tar.gz"
+    f"transcribe-native-{TRANSCRIBE_CPP_WIN_VERSION}-windows-x86_64-cpu-vulkan.tar.gz"
 )
 TRANSCRIBE_CPP_WIN_SHA256 = (
-    "d30604227513b5b6545544940806379b5d4e2349efd47265d4db6611cdab453f"
+    "7252d1b3b16542a0e37b5d3f3cf35b83b08c784b5ec7bfdd9e5215916be34b6d"
 )
+# Mirror copy hosted in LOCAL_RUNTIME_REPO (HF + hf-mirror.com) so Windows users
+# download through HF/mirrors first and fall back to GitHub Releases only if needed.
+TRANSCRIBE_RUNTIME_REVISION = "7c7318b12aada1cd644e2bf35afcba262c168112"
 # Cohere Transcribe 2.0 (2.1B) Q5_K_M GGUF from handy-computer (transcribe.cpp):
 # Q5_K linear weights with SwiGLU down_proj bumped to Q6_K, attn_out Q8_0, tok_emb Q6_K,
 # and F32 norms/timestamp heads (1.36% LibriSpeech WER vs 1.35% BF16, 1.66 GB vs 2.35 GB Q8_0).
@@ -1411,17 +1425,45 @@ def _download_transcribe_runtime(destination: Path, progress_callback=None) -> N
         return
     archive_name, expected_sha256 = _transcribe_archive_spec()
     archive_path = MODELS_DIR / archive_name
-    url = TRANSCRIBE_CPP_RELEASE_URL_TEMPLATE.format(
-        version=TRANSCRIBE_CPP_VERSION,
-        filename=archive_name,
-    )
-    _stream_download(
-        url,
-        archive_path,
-        "transcribe-runtime",
-        progress_callback,
-        sha256=expected_sha256,
-    )
+    downloaded = False
+    if sys.platform == "win32":
+        try:
+            _download_hf_file(
+                LOCAL_RUNTIME_REPO,
+                archive_name,
+                archive_path,
+                "transcribe-runtime",
+                progress_callback,
+                revision=TRANSCRIBE_RUNTIME_REVISION,
+                sha256=expected_sha256,
+            )
+            downloaded = True
+        except DownloadCancelled:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "transcribe.cpp runtime download from HF failed, trying GitHub: %s", exc
+            )
+            archive_path.unlink(missing_ok=True)
+            (MODELS_DIR / (archive_name + ".part")).unlink(missing_ok=True)
+    if not downloaded:
+        if sys.platform == "win32":
+            url = TRANSCRIBE_CPP_WIN_RELEASE_URL_TEMPLATE.format(
+                tag=TRANSCRIBE_CPP_WIN_RELEASE_TAG,
+                filename=archive_name,
+            )
+        else:
+            url = TRANSCRIBE_CPP_RELEASE_URL_TEMPLATE.format(
+                version=TRANSCRIBE_CPP_VERSION,
+                filename=archive_name,
+            )
+        _stream_download(
+            url,
+            archive_path,
+            "transcribe-runtime",
+            progress_callback,
+            sha256=expected_sha256,
+        )
     try:
         _extract_transcribe_archive(archive_path, destination)
     finally:
@@ -1601,6 +1643,7 @@ def _managed_top_level_files(base_dir: Path) -> list[Path]:
         *LEGACY_ARCHIVE_PATTERNS,
         f"{LLAMA_RUNTIME_ZIP}*",
         f"transcribe-native-{TRANSCRIBE_CPP_VERSION}-*",
+        f"transcribe-native-{TRANSCRIBE_CPP_WIN_VERSION}-*",
     )
     for pattern in patterns:
         for path in base_dir.glob(pattern):

@@ -195,6 +195,7 @@ class CohereTranscribe2ASREngine:
         self.runtime_dir = str(resolved_runtime.resolve())
         self.language: str | None = None
         self._corpus_text = (corpus_text or "").strip()
+        self._draft_tokens: list[int] = []
         self._lock = threading.RLock()
         self._proc: subprocess.Popen[bytes] | None = None
         self._stderr_lines: deque[str] = deque(maxlen=40)
@@ -228,12 +229,14 @@ class CohereTranscribe2ASREngine:
 
         self.active_device = str(info.get("device") or describe_device(effective_device))
         self.runtime_version = str(info.get("version") or "")
+        self.draft_bias_supported = bool(info.get("draft_bias_supported"))
         logger.info(
-            "Cohere Transcribe 2.0 loaded: model=%s runtime=%s (device=%s -> %s)",
+            "Cohere Transcribe 2.0 loaded: model=%s runtime=%s (device=%s -> %s, draft_bias=%s)",
             Path(self.model_path).name,
             self.runtime_version or "transcribe.cpp",
             requested_device,
             self.active_device,
+            "on" if self.draft_bias_supported else "off",
         )
         if str(info.get("backend") or "").lower() == "vulkan":
             self._warmup_vulkan_pipelines()
@@ -249,6 +252,10 @@ class CohereTranscribe2ASREngine:
                         "cmd": "transcribe",
                         "language": "",
                         "transcript_style": "verbatim",
+                        "draft_tokens": [],
+                        "draft_bias": 0.0,
+                        "bias_tail": 0,
+                        "repetition_guard": False,
                     },
                     silence.tobytes(),
                 )
@@ -337,15 +344,23 @@ class CohereTranscribe2ASREngine:
         _ = context
 
     def reset_draft(self) -> None:
-        # No speculative draft cache in transcribe.cpp Cohere v2.
-        return None
+        """Clear previous-partial draft tokens at sentence boundaries."""
+        with self._lock:
+            self._draft_tokens = []
 
     def to_device(self, device: str) -> bool:
         _ = device
         return False
 
     def probe_transcribe(self, audio: np.ndarray) -> dict | None:
-        return self.transcribe(audio, update_context=False)
+        """Transcribe an audio prefix without disturbing live streaming draft state."""
+        with self._lock:
+            saved_draft = list(getattr(self, "_draft_tokens", ()))
+            try:
+                self._draft_tokens = []
+                return self.transcribe(audio, update_context=False)
+            finally:
+                self._draft_tokens = saved_draft
 
     def transcribe(self, audio: np.ndarray, *, update_context: bool = True) -> dict | None:
         with self._lock:
@@ -359,42 +374,79 @@ class CohereTranscribe2ASREngine:
             if style not in ("clean", "verbatim"):
                 style = "verbatim"
 
+            use_draft = bool(getattr(config, "LOCAL_SPECULATIVE_DECODE", True))
+            draft_tokens = list(getattr(self, "_draft_tokens", ())) if use_draft else []
+            draft_bias = max(
+                0.0,
+                float(
+                    getattr(
+                        config,
+                        "LOCAL_COHERE_ASR_DRAFT_BIAS",
+                        getattr(config, "LOCAL_QWEN_ASR_DRAFT_BIAS", 1.0),
+                    )
+                ),
+            )
+            bias_tail = max(
+                0,
+                int(
+                    getattr(
+                        config,
+                        "LOCAL_COHERE_ASR_DRAFT_BIAS_TAIL_TOKENS",
+                        getattr(config, "LOCAL_QWEN_ASR_DRAFT_BIAS_TAIL_TOKENS", 6),
+                    )
+                ),
+            )
+
             started = time.monotonic()
             resp = self._request(
                 {
                     "cmd": "transcribe",
                     "language": self.language or "",
                     "transcript_style": style,
+                    "draft_tokens": draft_tokens,
+                    "draft_bias": draft_bias if draft_tokens else 0.0,
+                    "bias_tail": bias_tail,
+                    "repetition_guard": True,
                 },
                 samples.tobytes(),
             )
             elapsed_ms = (time.monotonic() - started) * 1000.0
             timings = resp.get("timings") or {}
+            draft_stats = resp.get("draft_stats") or {}
             audio_sec = samples.size / COHERE_SAMPLE_RATE
             if getattr(config, "LOCAL_QWEN_LOG_PIPELINE_TIMING", False):
                 logger.info(
-                    "[cohere-transcribe-2] timing audio=%.2fs total=%.0fms mel=%.0fms encode=%.0fms decode=%.0fms",
+                    "[cohere-transcribe-2] timing audio=%.2fs total=%.0fms mel=%.0fms encode=%.0fms decode=%.0fms "
+                    "passes=%s draft=%s/%s biased=%s",
                     audio_sec,
                     elapsed_ms,
                     float(timings.get("mel_ms") or 0.0),
                     float(timings.get("encode_ms") or 0.0),
                     float(timings.get("decode_ms") or 0.0),
+                    int(draft_stats.get("passes") or 0),
+                    int(draft_stats.get("accepted") or 0),
+                    int(draft_stats.get("drafted") or 0),
+                    int(draft_stats.get("biased") or 0),
                 )
 
             text = str(resp.get("text") or "").strip()
             if not text:
+                self._draft_tokens = []
                 return None
 
             truncated = bool(resp.get("truncated"))
-            runaway = is_asr_repetition_runaway(
+            stopped_on_repetition = bool(resp.get("stopped_on_repetition"))
+            runaway = stopped_on_repetition or is_asr_repetition_runaway(
                 text, truncated=truncated, audio_seconds=audio_sec
             )
             if runaway:
+                self._draft_tokens = []
                 logger.warning(
                     "[cohere-transcribe-2] runaway repetition detected "
-                    "(final=%s truncated=%s chars=%d audio=%.2fs)",
+                    "(final=%s truncated=%s native_stop=%s chars=%d audio=%.2fs)",
                     update_context,
                     truncated,
+                    stopped_on_repetition,
                     len(text),
                     audio_sec,
                 )
@@ -403,6 +455,14 @@ class CohereTranscribe2ASREngine:
                 text = collapse_asr_repetitions(text)
                 if not text:
                     return None
+
+            raw_tokens = resp.get("tokens")
+            if update_context or runaway or truncated:
+                self._draft_tokens = []
+            elif isinstance(raw_tokens, list):
+                self._draft_tokens = [int(tok) for tok in raw_tokens]
+            else:
+                self._draft_tokens = []
 
             detected = normalize_cohere_language(resp.get("language")) or self.language or infer_cohere_language(text)
             result: dict[str, Any] = {
