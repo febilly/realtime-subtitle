@@ -79,4 +79,13 @@ describe('frontend i18n', () => {
         expect(domInvalid.window.I18N.lang).toBe('en');
         domInvalid.window.close();
     });
+
+    it('uses the light theme accent blue for the second light swatch line', () => {
+        const css = fs.readFileSync(
+            path.resolve(__dirname, '..', '..', 'static', 'settings.css'),
+            'utf8',
+        );
+        expect(css).toMatch(/\.theme-swatch--light\s+\.swatch-line-w2\s*\{[^}]*background:\s*#2563eb\s*;/);
+        expect(css).toMatch(/\.custom-select-chevron\s*\{[^}]*width:\s*7px;[^}]*height:\s*7px;[^}]*flex:\s*0\s+0\s+7px;/);
+    });
 });

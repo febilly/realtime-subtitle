@@ -944,7 +944,7 @@ body.dark-theme .settings-nav-footer .custom-select .custom-select-button {
     display: block;
 }
 .theme-swatch--light .swatch-line-w1 { width: 72%; background: #1e293b; }
-.theme-swatch--light .swatch-line-w2 { width: 48%; background: #64748b; }
+.theme-swatch--light .swatch-line-w2 { width: 48%; background: #2563eb; }
 .theme-swatch--dark .swatch-line-w1 { width: 72%; background: #e2e8f0; }
 .theme-swatch--dark .swatch-line-w2 { width: 48%; background: #60a5fa; }
 .theme-swatch--chroma .swatch-line-w1 { width: 72%; background: #ffffff; }
