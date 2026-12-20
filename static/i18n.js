@@ -438,6 +438,8 @@
             listen_engine_gemini_desc: "Natural, easy-to-read translations",
             listen_engine_local_desc: 'Offline local GPU models, zero API cost',
             settings_card_appearance: 'Appearance & window',
+            settings_ui_language: 'Interface language',
+            settings_ui_language_auto: 'Auto (currently {lang})',
             settings_card_recognition_engine: 'Recognition engine',
             settings_card_translation_flow: 'Languages & translation',
             settings_overlay_on: 'Active',
@@ -1352,6 +1354,8 @@
             listen_engine_gemini_desc: "译文通顺自然，易于阅读",
             listen_engine_local_desc: '本机 GPU 离线识别与翻译，零费用',
             settings_card_appearance: '外观与窗口',
+            settings_ui_language: '程序界面语言',
+            settings_ui_language_auto: '自动（当前为{lang}）',
             settings_card_recognition_engine: '识别引擎',
             settings_card_translation_flow: '语言与翻译',
             settings_overlay_on: '已开启',
@@ -2254,6 +2258,8 @@
             listen_engine_gemini_desc: "自然で読みやすい翻訳",
             listen_engine_local_desc: 'ローカルGPUで無料・オフライン動作',
             settings_card_appearance: '外観とウィンドウ',
+            settings_ui_language: 'インターフェース言語',
+            settings_ui_language_auto: '自動（現在：{lang}）',
             settings_card_recognition_engine: '認識エンジン',
             settings_card_translation_flow: '言語と翻訳',
             settings_overlay_on: 'オン',
@@ -3168,6 +3174,8 @@
             listen_engine_gemini_desc: "자연스럽고 읽기 쉬운 번역",
             listen_engine_local_desc: '로컬 GPU 오프라인 무료 실행',
             settings_card_appearance: '외관 및 창',
+            settings_ui_language: '인터페이스 언어',
+            settings_ui_language_auto: '자동 (현재: {lang})',
             settings_card_recognition_engine: '인식 엔진',
             settings_card_translation_flow: '언어 및 번역',
             settings_overlay_on: '켜짐',
@@ -4082,6 +4090,8 @@
             listen_engine_gemini_desc: "Естественный и понятный перевод",
             listen_engine_local_desc: 'Офлайн на локальной GPU без оплаты API',
             settings_card_appearance: 'Внешний вид и окно',
+            settings_ui_language: 'Язык интерфейса',
+            settings_ui_language_auto: 'Авто (сейчас: {lang})',
             settings_card_recognition_engine: 'Движок распознавания',
             settings_card_translation_flow: 'Языки и перевод',
             settings_overlay_on: 'Вкл',
@@ -4996,6 +5006,8 @@
             listen_engine_gemini_desc: "Traducciones fluidas y fáciles de leer",
             listen_engine_local_desc: 'Modelos locales en GPU sin costo de API',
             settings_card_appearance: 'Apariencia y ventana',
+            settings_ui_language: 'Idioma de la interfaz',
+            settings_ui_language_auto: 'Automático (actualmente {lang})',
             settings_card_recognition_engine: 'Motor de reconocimiento',
             settings_card_translation_flow: 'Idiomas y traducción',
             settings_overlay_on: 'Activo',
@@ -5910,6 +5922,8 @@
             listen_engine_gemini_desc: "Traduções naturais e fáceis de ler",
             listen_engine_local_desc: 'Modelos locais em GPU sem custo de API',
             settings_card_appearance: 'Aparência e janela',
+            settings_ui_language: 'Idioma da interface',
+            settings_ui_language_auto: 'Automático (atualmente {lang})',
             settings_card_recognition_engine: 'Motor de reconhecimento',
             settings_card_translation_flow: 'Idiomas e tradução',
             settings_overlay_on: 'Ativo',
@@ -6448,7 +6462,35 @@
         return;
     }
 
-    const LANG = getBrowserLang();
+    const SUPPORTED_LANGS = ['en', 'zh', 'ja', 'ko', 'ru', 'es', 'pt'];
+    const UI_LANG_STORAGE_KEY = 'uiLanguage';
+
+    function normalizePreferredLang(input) {
+        const raw = String(input || '').trim().toLowerCase();
+        if (raw && SUPPORTED_LANGS.includes(raw) && MESSAGES[raw]) return raw;
+        return 'auto';
+    }
+
+    function getPreferredLang() {
+        try {
+            if (global.localStorage && typeof global.localStorage.getItem === 'function') {
+                return normalizePreferredLang(global.localStorage.getItem(UI_LANG_STORAGE_KEY));
+            }
+        } catch (_err) {
+            // Storage may be unavailable in restricted contexts.
+        }
+        return 'auto';
+    }
+
+    const AUTO_LANG = getBrowserLang();
+    const PREFERRED_LANG = getPreferredLang();
+    const LANG = PREFERRED_LANG === 'auto' ? AUTO_LANG : PREFERRED_LANG;
+
+    try {
+        if (typeof document !== 'undefined' && document.documentElement) {
+            document.documentElement.lang = LANG;
+        }
+    } catch (_err) {}
 
     function t(key, vars) {
         const table = MESSAGES[LANG] || MESSAGES.en;
@@ -6459,6 +6501,11 @@
 
     global.I18N = {
         lang: LANG,
+        autoLang: AUTO_LANG,
+        preferredLang: PREFERRED_LANG,
+        supportedLangs: SUPPORTED_LANGS.slice(),
+        storageKey: UI_LANG_STORAGE_KEY,
+        normalizePreferredLang,
         t,
     };
 })(typeof window !== 'undefined' ? window : globalThis);

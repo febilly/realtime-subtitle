@@ -530,4 +530,39 @@ describe('full-page settings save orchestration', () => {
             page.close();
         }
     });
+
+    it('defaults UI language to auto with detected label and applies changes immediately', async () => {
+        const page = await createPageHarness({
+            page: 'settings',
+            uiConfig: {
+                provider: 'soniox',
+                env_key_present: { soniox: true, gemini: false },
+                key_source: 'env',
+                mode: 'direct',
+                setup_required: false,
+            },
+        });
+        try {
+            const select = page.document.getElementById('outputUiLangSelect');
+            const autoOpt = page.document.getElementById('optUiLangAuto');
+            expect(select.closest('.settings-nav-footer')).not.toBeNull();
+            expect(page.document.getElementById('outputUiLangLabel')).toBeNull();
+            expect(select.getAttribute('aria-label')).toBe('Interface language');
+            expect(select.value).toBe('auto');
+            expect(autoOpt.textContent).toBe('Auto (currently English)');
+
+            const beforeChange = page.fetchCalls.length;
+            select.value = 'zh';
+            select.dispatchEvent(new page.window.Event('change'));
+            await page.flush(12);
+
+            expect(page.document.getElementById('unsavedBar').hidden).toBe(true);
+            const langCall = page.fetchCalls.slice(beforeChange).find(([url]) => pathOf(url) === '/ui-language');
+            expect(langCall).toBeTruthy();
+            expect(JSON.parse(langCall[1].body)).toEqual({ language: 'zh' });
+            expect(page.window.localStorage.getItem('uiLanguage')).toBe('zh');
+        } finally {
+            page.close();
+        }
+    });
 });

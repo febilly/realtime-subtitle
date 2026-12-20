@@ -1422,11 +1422,31 @@ const sessionFrameController = SessionFrameController.create({
         triggerAutoRestart: controlPorts.triggerAutoRestart,
     },
 });
+function applyUiLanguagePreference(rawLang, { persist = true } = {}) {
+    if (!window.I18N || typeof window.I18N.normalizePreferredLang !== 'function') return;
+    const key = window.I18N.storageKey || 'uiLanguage';
+    const nextPref = window.I18N.normalizePreferredLang(rawLang);
+    if (persist) {
+        try {
+            if (localStorage.getItem(key) !== nextPref) localStorage.setItem(key, nextPref);
+        } catch (_) {}
+    }
+    const nextResolved = nextPref === 'auto' ? window.I18N.autoLang : nextPref;
+    if (nextResolved && nextResolved !== window.I18N.lang) {
+        try {
+            if (window.location && typeof window.location.reload === 'function') {
+                window.location.reload();
+            }
+        } catch (_) {}
+    }
+}
+
 const runtimeFrameController = RuntimeFrameController.create({
     t,
     getState: () => ({ lockManualControls, oscSensitiveFilterNoticeDisabled }),
     actions: {
         applyBundledCjkFontPreference: settingsPorts.applyBundledCjkFontPreference,
+        applyUiLanguagePreference,
         syncOverlayState: runtimeControls.syncOverlayState,
         syncVrOverlayState: runtimeControls.syncVrOverlayState,
         syncIpcStatus: appShellController.syncIpcStatus,
@@ -2515,6 +2535,8 @@ window.addEventListener('storage', (event) => {
     } else if (event.key === BUNDLED_CJK_FONT_STORAGE_KEY) {
         useBundledCjkFont = event.newValue === 'true';
         settingsPorts.applyBundledCjkFontPreference(useBundledCjkFont, { persist: false, sync: false });
+    } else if (event.key === ((window.I18N && window.I18N.storageKey) || 'uiLanguage')) {
+        applyUiLanguagePreference(event.newValue, { persist: false });
     } else if (event.key === 'providerSettings.v1' || event.key === 'translationUiMode' || event.key === 'subtitleServer.v1') {
         void uiConfigController.fetch();
     } else if (event.key === 'featurePacks.v1' && featurePacks) {

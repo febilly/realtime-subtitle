@@ -3,6 +3,7 @@
 
     const FRAME_TYPES = Object.freeze([
         'subtitle_font_preference',
+        'ui_language',
         'overlay_visibility',
         'vr_overlay_visibility',
         // 下发给 VR 悬浮窗进程的指令；主界面无需处理，只是不让它们落到别的控制器里。
@@ -37,6 +38,10 @@
                 call('applyBundledCjkFontPreference', !!frame.use_bundled_cjk_fonts, {
                     persist: true,
                 });
+                return true;
+            }
+            if (frame.type === 'ui_language') {
+                call('applyUiLanguagePreference', frame.language);
                 return true;
             }
             if (frame.type === 'overlay_visibility') {

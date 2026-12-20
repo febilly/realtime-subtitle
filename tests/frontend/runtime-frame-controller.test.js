@@ -3,6 +3,7 @@ const RuntimeFrameController = require('../../static/js/runtime-frame-controller
 const ACTION_NAMES = [
     'showServerNotice',
     'applyBundledCjkFontPreference',
+    'applyUiLanguagePreference',
     'syncOverlayState',
     'syncVrOverlayState',
     'syncIpcStatus',
@@ -41,6 +42,7 @@ describe('RuntimeFrameController frame boundary', () => {
     it('exports exactly the runtime-owned frame types', () => {
         expect(RuntimeFrameController.FRAME_TYPES).toEqual([
             'subtitle_font_preference',
+            'ui_language',
             'overlay_visibility',
             'vr_overlay_visibility',
             'vr_overlay_config',
@@ -93,6 +95,13 @@ describe('RuntimeFrameController direct runtime delegation', () => {
         expect(page.actions.applyBundledCjkFontPreference).toHaveBeenCalledWith(
             expected, { persist: true },
         );
+    });
+
+    it('delegates ui_language frames unchanged', () => {
+        const page = createHarness();
+
+        expect(page.controller.handle({ type: 'ui_language', language: 'ja' })).toBe(true);
+        expect(page.actions.applyUiLanguagePreference).toHaveBeenCalledWith('ja');
     });
 
     it('delegates overlay and IPC state values unchanged', () => {

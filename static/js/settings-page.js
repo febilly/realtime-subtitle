@@ -175,6 +175,38 @@
     let pendingFocusKey = '';
     let highlightClearTimer = null;
 
+    const UI_LANG_STORAGE_KEY = (window.I18N && window.I18N.storageKey) || 'uiLanguage';
+    const UI_LANG_FALLBACK_NAMES = {
+        en: 'English',
+        zh: '中文',
+        ja: '日本語',
+        ko: '한국어',
+        ru: 'Русский',
+        es: 'Español',
+        pt: 'Português',
+    };
+
+    function normalizeUiLangPref(value) {
+        if (window.I18N && typeof window.I18N.normalizePreferredLang === 'function') {
+            return window.I18N.normalizePreferredLang(value);
+        }
+        const raw = String(value || '').trim().toLowerCase();
+        return Object.prototype.hasOwnProperty.call(UI_LANG_FALLBACK_NAMES, raw) ? raw : 'auto';
+    }
+
+    function uiLangDisplayName(code) {
+        const names = window.ContentI18n && window.ContentI18n.LANGUAGE_NAMES;
+        return (names && names[code]) || UI_LANG_FALLBACK_NAMES[code] || code;
+    }
+
+    function loadStoredUiLang() {
+        try {
+            return normalizeUiLangPref(localStorage.getItem(UI_LANG_STORAGE_KEY));
+        } catch (_) {
+            return 'auto';
+        }
+    }
+
     const LOCAL_TRANS_MODE_KEY = (typeof TierPolicy !== 'undefined' && TierPolicy.LOCAL_TRANSLATION_MODE_KEY)
         ? TierPolicy.LOCAL_TRANSLATION_MODE_KEY
         : 'localTranslationUiMode';
@@ -2285,6 +2317,18 @@
             const text = t(key);
             if (text && text !== key) el.textContent = text;
         });
+        const uiLangSelect = $('outputUiLangSelect');
+        if (uiLangSelect) {
+            const uiLangAria = t('settings_ui_language');
+            uiLangSelect.setAttribute('aria-label', uiLangAria);
+            uiLangSelect.title = uiLangAria;
+            uiLangSelect.value = loadStoredUiLang();
+        }
+        const optUiLangAuto = $('optUiLangAuto');
+        if (optUiLangAuto) {
+            const autoLang = (window.I18N && window.I18N.autoLang) || 'en';
+            optUiLangAuto.textContent = t('settings_ui_language_auto', { lang: uiLangDisplayName(autoLang) });
+        }
         document.title = `${t('settings')} - Realtime Subtitle`;
         syncAllEnhancedSelects();
     }
@@ -2939,6 +2983,8 @@
         $('outputAlwaysOnTopToggle').checked = !!out.always_on_top;
         $('outputCjkFontToggle').checked = !!out.cjk_font;
         setTileDisabledState($('outputCjkFontTile'), $('outputCjkFontToggle'), false, '');
+        const uiLangSelect = $('outputUiLangSelect');
+        if (uiLangSelect) uiLangSelect.value = loadStoredUiLang();
 
         $('outputListenOverlayToggle').checked = !!out.listen_overlay;
         setTileDisabledState(
@@ -3795,6 +3841,37 @@
             draft.output.always_on_top = e.target.checked;
             syncDirtyState();
         });
+        const uiLangSelect = $('outputUiLangSelect');
+        if (uiLangSelect) {
+            uiLangSelect.addEventListener('change', (e) => {
+                const nextLang = normalizeUiLangPref(e.target.value);
+                const prevResolved = (window.I18N && window.I18N.lang) || 'en';
+                const autoLang = (window.I18N && window.I18N.autoLang) || 'en';
+                const nextResolved = nextLang === 'auto' ? autoLang : nextLang;
+                try {
+                    localStorage.setItem(UI_LANG_STORAGE_KEY, nextLang);
+                } catch (_) {}
+                void (async () => {
+                    try {
+                        await apiJson('/ui-language', {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ language: nextLang }),
+                        });
+                    } catch (_) {}
+                    if (nextResolved !== prevResolved) {
+                        const activeNav = document.querySelector('.nav-item.active');
+                        const activeSection = (activeNav && activeNav.dataset && activeNav.dataset.section) || 'listen';
+                        try { window.location.hash = `#${activeSection}`; } catch (_) {}
+                        try {
+                            if (window.location && typeof window.location.reload === 'function') {
+                                window.location.reload();
+                            }
+                        } catch (_) {}
+                    }
+                })();
+            });
+        }
         $('outputCjkFontToggle').addEventListener('change', (e) => {
             if (!draft) return;
             const checked = !!e.target.checked;
@@ -4021,6 +4098,12 @@
                 if (baseline) baseline.output.theme = nextTheme;
                 if (draft) draft.output.theme = nextTheme;
                 applyThemeVisual(nextTheme);
+            }
+            if (ev.key === UI_LANG_STORAGE_KEY) {
+                const nextLang = loadStoredUiLang();
+                const uiLangSelect = $('outputUiLangSelect');
+                if (uiLangSelect) uiLangSelect.value = nextLang;
+                syncAllEnhancedSelects();
             }
             if ((ev.key === 'speakSettings.v1' || ev.key === 'listenEnabled') && !isDirty()) {
                 void loadAll({ preserveDraftIfDirty: true });

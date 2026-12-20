@@ -199,6 +199,38 @@ html, body {
 }
 .nav-unread-dot[hidden] { display: none !important; }
 
+.settings-nav-footer {
+    margin-top: auto;
+    padding: 10px 4px 0;
+    border-top: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+}
+
+.nav-footer-icon {
+    color: var(--muted);
+}
+
+.settings-nav-footer .custom-select .custom-select-button,
+body.dark-theme .settings-nav-footer .custom-select .custom-select-button {
+    height: 34px;
+    min-height: 34px;
+    padding: 6px 10px;
+    gap: 6px;
+    font-size: 12.5px;
+}
+
+.settings-nav-footer .select-input {
+    height: 34px;
+    min-height: 34px;
+    padding-top: 6px;
+    padding-bottom: 6px;
+    padding-left: 10px;
+    font-size: 12.5px;
+}
+
 /* ── Main content area ── */
 .settings-content {
     flex: 1;
@@ -1674,7 +1706,7 @@ body.dark-theme .custom-select.open .custom-select-button {
 .custom-select-chevron {
     width: 7px;
     height: 7px;
-    flex-shrink: 0;
+    flex: 0 0 7px;
     border-right: 1.8px solid var(--muted);
     border-bottom: 1.8px solid var(--muted);
     transform: rotate(45deg);

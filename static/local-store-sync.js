@@ -64,6 +64,7 @@
         'theme': true,
         'listenEnabled': true,
         'windowAlwaysOnTop': true,
+        'uiLanguage': true,
         'favoriteLanguages': true,
     };
 

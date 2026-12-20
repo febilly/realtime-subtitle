@@ -262,6 +262,7 @@ class WebServer:
         # startup account-validation GET /me request.
         self._client_version_reported = False
         self.use_bundled_cjk_fonts = False
+        self.ui_language = self._normalize_ui_language(stored_settings.get("uiLanguage"))
         self.obs_build_version = compute_obs_build_version()
         self.feature_packs = self._load_initial_feature_packs(stored_settings)
         self.obs_settings = self._load_initial_obs_settings(stored_settings)
@@ -729,6 +730,10 @@ class WebServer:
             await ws.send_str(json.dumps({
                 "type": "subtitle_font_preference",
                 "use_bundled_cjk_fonts": bool(self.use_bundled_cjk_fonts and self.check_custom_font_exists()),
+            }))
+            await ws.send_str(json.dumps({
+                "type": "ui_language",
+                "language": self.ui_language,
             }))
             await ws.send_str(json.dumps({
                 "type": "feature_packs",
@@ -3920,6 +3925,44 @@ class WebServer:
         
         return web.HTTPNotFound()
 
+    @staticmethod
+    def _normalize_ui_language(value) -> str:
+        raw = str(value or "").strip().lower()
+        return raw if raw in ("en", "zh", "ja", "ko", "ru", "es", "pt") else "auto"
+
+    async def ui_language_get_handler(self, request):
+        """Return the saved UI language preference ('auto' or language code)."""
+        return web.json_response({"language": self.ui_language})
+
+    async def ui_language_post_handler(self, request):
+        """Update UI language preference, persist it, and broadcast to connected clients."""
+        if not self._is_loopback_request(request):
+            remote = getattr(request, "remote", None)
+            path = getattr(request, "path", "<unknown>")
+            logger.warning(f"Rejected non-loopback request to {path} from remote: {remote}")
+            return web.json_response({"status": "error", "message": "localhost only"}, status=403)
+
+        try:
+            payload = await request.json()
+        except Exception:
+            return web.json_response({"status": "error", "message": "Invalid JSON payload"}, status=400)
+
+        if not isinstance(payload, dict):
+            return web.json_response({"status": "error", "message": "Invalid JSON payload"}, status=400)
+
+        language = self._normalize_ui_language(payload.get("language"))
+        self.ui_language = language
+        try:
+            local_store.merge(updates={"uiLanguage": language})
+        except Exception as e:
+            logger.warning(f"Failed to persist uiLanguage: {e}")
+
+        await self.broadcast_to_clients({
+            "type": "ui_language",
+            "language": language,
+        })
+        return web.json_response({"status": "ok", "language": language})
+
     async def subtitle_font_get_handler(self, request):
         """Return the current subtitle font preference for native overlay clients."""
         return web.json_response({
@@ -5854,6 +5897,8 @@ class WebServer:
         app.router.add_post('/microphone-device', self.microphone_device_set_handler)
         app.router.add_get('/subtitle-font', self.subtitle_font_get_handler)
         app.router.add_post('/subtitle-font', self.subtitle_font_post_handler)
+        app.router.add_get('/ui-language', self.ui_language_get_handler)
+        app.router.add_post('/ui-language', self.ui_language_post_handler)
         app.router.add_post('/subtitle-font/download', self.subtitle_font_download_handler)
         app.router.add_get('/subtitle-font/download/progress', self.subtitle_font_download_progress_handler)
         app.router.add_post('/subtitle-font/download/cancel', self.subtitle_font_download_cancel_handler)

@@ -400,7 +400,19 @@ _LEARNING_LANGUAGE_KEYS = (
 )
 
 
+_UI_LANGUAGE_OVERRIDE = "auto"
+
+
+def set_ui_language(value) -> str:
+    global _UI_LANGUAGE_OVERRIDE
+    raw = str(value or "").strip().lower()
+    _UI_LANGUAGE_OVERRIDE = raw if raw in _I18N_DATA else "auto"
+    return _UI_LANGUAGE_OVERRIDE
+
+
 def _overlay_lang() -> str:
+    if _UI_LANGUAGE_OVERRIDE in _I18N_DATA:
+        return _UI_LANGUAGE_OVERRIDE
     lang = QLocale.system().name().split('_')[0]
     return lang if lang in _I18N_DATA else "en"
 
@@ -2586,6 +2598,23 @@ class OverlayWindow(QWidget):
         ok = self._post("/restart")
         self._restart_finished.emit(ok)
 
+    def _retranslate_ui(self):
+        self.btn_font_dec.setToolTip(tr("font_dec"))
+        self.btn_font_inc.setToolTip(tr("font_inc"))
+        self.btn_alpha_dec.setToolTip(tr("alpha_dec"))
+        self.btn_alpha_inc.setToolTip(tr("alpha_inc"))
+        self._update_background_button()
+        self._update_display_button()
+        self._update_furigana_button()
+        self._update_flow_button()
+        self._update_passthrough_button()
+        self.btn_restart.setToolTip(tr("restarting") if self._restart_in_flight else tr("restart"))
+        self.btn_pause.setToolTip(tr("resume") if self.is_paused else tr("pause"))
+        self.btn_close.setToolTip(tr("close"))
+        self.btn_usage_limit_resume.setText(tr("usage_limit_paused_badge"))
+        self.btn_usage_limit_resume.setToolTip(tr("resume"))
+        self._reposition_usage_limit_badge()
+
     def _on_restart_finished(self, ok: bool):
         self._restart_in_flight = False
         self.btn_restart.setEnabled(True)
@@ -2782,6 +2811,9 @@ class OverlayWindow(QWidget):
                 self.use_bundled_cjk_fonts = enabled
                 self._last_html = None
                 self._render()
+        elif mtype == "ui_language":
+            set_ui_language(data.get("language"))
+            self._retranslate_ui()
         elif mtype == "feature_packs":
             packs = data.get("packs") if isinstance(data.get("packs"), dict) else {}
             if "learning" in packs:

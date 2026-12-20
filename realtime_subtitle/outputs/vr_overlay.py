@@ -147,9 +147,13 @@ _VR_I18N = {
 
 
 def vtr(key: str) -> str:
-    lang = QLocale.system().name().split('_')[0]
-    if lang not in _VR_I18N:
-        lang = "en"
+    override = getattr(ow, "_UI_LANGUAGE_OVERRIDE", "auto")
+    if override in _VR_I18N:
+        lang = override
+    else:
+        lang = QLocale.system().name().split('_')[0]
+        if lang not in _VR_I18N:
+            lang = "en"
     return _VR_I18N[lang].get(key, _VR_I18N["en"].get(key, key))
 
 
@@ -2017,6 +2021,14 @@ class VrOverlayWindow(ow.OverlayWindow):
             self._apply_placement(poses)
 
     # ------------------------------------------------------- 消息 / 关闭 ---
+    def _retranslate_ui(self):
+        super()._retranslate_ui()
+        if hasattr(self, "btn_scale_dec"):
+            self.btn_scale_dec.setToolTip(vtr("scale_dec"))
+        if hasattr(self, "btn_scale_inc"):
+            self.btn_scale_inc.setToolTip(vtr("scale_inc"))
+        self.btn_close.setToolTip(vtr("close"))
+
     def _on_message(self, raw: str):
         try:
             data = json.loads(raw)
