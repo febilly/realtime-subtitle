@@ -369,4 +369,139 @@ describe('AudioSourceUI merged listen popover', () => {
         expect(onMore).toHaveBeenCalledWith('listen');
         dom.window.close();
     });
+
+    it('shows immediate busy state and optimistic button/bar feedback when applying Speak toggle, and rolls back on failure', async () => {
+        const dom = buildSpeakDom();
+        const { document } = dom.window;
+        let resolveReq;
+        let rejectReq;
+        const fetchMock = vi.fn(async (url, init = {}) => {
+            if (url === '/speak/config' && init.method === 'POST') {
+                return new Promise((resolve, reject) => {
+                    resolveReq = resolve;
+                    rejectReq = reject;
+                });
+            }
+            if (url === '/speak/config') {
+                return {
+                    ok: true,
+                    json: async () => ({
+                        status: 'ok',
+                        config: { enabled: false, mode: 'translate' },
+                        status: { enabled: false, state: 'idle', paused: false, muted_by_vrchat: false, error: '' },
+                        env: {},
+                    }),
+                };
+            }
+            return { ok: true, json: async () => ({ available: true, default: null, devices: [] }) };
+        });
+        const onToast = vi.fn();
+        const speakUi = SpeakUI.create({
+            document,
+            window: dom.window,
+            fetch: fetchMock,
+            storage: dom.window.localStorage,
+            t: (key) => key,
+            settingsUI: SettingsUI,
+            button: document.getElementById('speakButton'),
+            speakBar: document.getElementById('speakBar'),
+            onToast,
+        });
+        speakUi.init();
+        await speakUi.showPopover();
+        document.getElementById('speakMasterToggle').click();
+        const applyBtn = document.getElementById('applySpeakSettings');
+        applyBtn.click();
+
+        // Immediately before the POST resolves: button is busy, sidebar button and status bar reflect connecting.
+        const busyBtn = document.getElementById('applySpeakSettings');
+        expect(busyBtn.disabled).toBe(true);
+        expect(busyBtn.classList.contains('is-busy')).toBe(true);
+        expect(busyBtn.getAttribute('aria-busy')).toBe('true');
+        expect(document.getElementById('speakButton').classList.contains('speak-active')).toBe(true);
+        expect(document.getElementById('speakBar').hidden).toBe(false);
+        expect(document.getElementById('speakBarStatusText').textContent).toContain('speak_status_connecting');
+
+        // Failure rolls back optimistic visuals and clears busy state.
+        rejectReq(new Error('boom'));
+        await new Promise((r) => setTimeout(r, 0));
+        await new Promise((r) => setTimeout(r, 0));
+        expect(document.getElementById('speakButton').classList.contains('speak-active')).toBe(false);
+        expect(document.getElementById('speakBar').hidden).toBe(true);
+        expect(document.getElementById('applySpeakSettings').disabled).toBe(false);
+        expect(document.getElementById('applySpeakSettings').classList.contains('is-busy')).toBe(false);
+        expect(onToast).toHaveBeenCalledWith('boom', 'error');
+
+        // Success applies real config and closes popover.
+        document.getElementById('applySpeakSettings').click();
+        expect(document.getElementById('applySpeakSettings').classList.contains('is-busy')).toBe(true);
+        resolveReq({
+            ok: true,
+            json: async () => ({
+                status: 'ok',
+                config: { enabled: true, mode: 'translate' },
+                status: { enabled: true, state: 'listening', paused: false, muted_by_vrchat: false, error: '' },
+                env: {},
+            }),
+        });
+        await new Promise((r) => setTimeout(r, 0));
+        await new Promise((r) => setTimeout(r, 0));
+        expect(speakUi.isOpen()).toBe(false);
+        expect(document.getElementById('speakButton').classList.contains('speak-active')).toBe(true);
+        expect(document.getElementById('speakBar').hidden).toBe(false);
+        dom.window.close();
+    });
+
+    it('shows immediate busy spinner and optimistic Listen state on AudioSourceUI Apply, rolling back on failure', async () => {
+        const dom = new JSDOM('<!doctype html><html><body><button id="audioSourceButton" type="button"></button></body></html>');
+        const { document } = dom.window;
+        let rejectToggle;
+        const onListenOptimistic = vi.fn();
+        const onToggleListen = vi.fn(() => new Promise((_, reject) => { rejectToggle = reject; }));
+        const ui = AudioSourceUI.create({
+            document,
+            window: dom.window,
+            t: (key) => key,
+            settingsUI: SettingsUI,
+            button: document.getElementById('audioSourceButton'),
+            listenOnly: true,
+            isVrchatPackEnabled: () => true,
+            isListenActive: () => true,
+            onListenOptimistic,
+            onToggleListen,
+            fetch: async (url) => {
+                if (url === '/audio-source') {
+                    return {
+                        ok: true,
+                        json: async () => ({
+                            source: 'system',
+                            settings: {
+                                desktop_enabled: true, microphone_enabled: false, desktop_mode: 'output',
+                                output_device_id: '', microphone_device_id: '', window: null, remember: true,
+                            },
+                        }),
+                    };
+                }
+                return { ok: true, json: async () => ({ available: true, devices: [], windows: [] }) };
+            },
+        });
+        await ui.show();
+        document.getElementById('listenMasterToggle').click();
+        const applyBtn = document.getElementById('applyAudioSettings');
+        applyBtn.click();
+
+        expect(applyBtn.disabled).toBe(true);
+        expect(applyBtn.classList.contains('is-busy')).toBe(true);
+        expect(applyBtn.getAttribute('aria-busy')).toBe('true');
+        expect(onListenOptimistic).toHaveBeenCalledWith(false);
+
+        rejectToggle(new Error('fail'));
+        await new Promise((r) => setTimeout(r, 0));
+        await new Promise((r) => setTimeout(r, 0));
+        expect(onListenOptimistic).toHaveBeenLastCalledWith(null);
+        expect(document.getElementById('applyAudioSettings').disabled).toBe(false);
+        expect(document.getElementById('applyAudioSettings').classList.contains('is-busy')).toBe(false);
+        expect(ui.isOpen()).toBe(true);
+        dom.window.close();
+    });
 });

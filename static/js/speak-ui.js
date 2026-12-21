@@ -91,6 +91,7 @@
         let draftTouched = false;
         let activePickers = [];
         let busy = false;
+        let optimisticEnabled = null;
 
         function loadStoredConfig() {
             try {
@@ -163,15 +164,25 @@
         async function pushPatch(patch) {
             if (!fetchImpl || isLocked()) return null;
             busy = true;
+            if (patch && typeof patch.enabled === 'boolean' && patch.enabled !== !!config.enabled) {
+                optimisticEnabled = patch.enabled;
+                updateButtonVisual();
+                renderSpeakBar();
+            }
+            if (popover) renderPopoverBody();
             try {
                 const data = await apiJson('/speak/config', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify(patch),
                 });
+                optimisticEnabled = null;
                 applyFullState(data);
                 return data;
             } catch (err) {
+                optimisticEnabled = null;
+                updateButtonVisual();
+                renderSpeakBar();
                 onToast(err.message || t('speak_update_failed'), 'error');
                 return null;
             } finally {
@@ -209,8 +220,8 @@
         function updateButtonVisual() {
             if (!button) return;
             button.hidden = !vrchatEnabled;
-            const enabled = !!config.enabled;
-            const state = status.state || 'idle';
+            const enabled = optimisticEnabled !== null ? optimisticEnabled : !!config.enabled;
+            const state = optimisticEnabled === true ? 'connecting' : (status.state || 'idle');
             const isPaused = !!status.paused || state === 'paused';
             const isMuted = !!status.muted_by_vrchat || state === 'muted';
             button.classList.toggle('speak-active', enabled && state !== 'error');
@@ -238,8 +249,9 @@
 
         function renderSpeakBar() {
             if (!speakBar) return;
-            const hasError = status.state === 'error' && !!status.error;
-            const visible = vrchatEnabled && (!!config.enabled || hasError);
+            const enabled = optimisticEnabled !== null ? optimisticEnabled : !!config.enabled;
+            const hasError = optimisticEnabled === null && status.state === 'error' && !!status.error;
+            const visible = vrchatEnabled && (enabled || hasError);
             speakBar.hidden = !visible;
             if (!visible) {
                 speakBar.classList.remove('is-speaking', 'is-listening', 'is-paused', 'is-muted', 'is-sending', 'is-error');
@@ -248,9 +260,10 @@
                 return;
             }
 
-            const isPaused = !!status.paused || status.state === 'paused';
-            const isMuted = !!status.muted_by_vrchat || status.state === 'muted';
-            speakBar.classList.toggle('is-speaking', !isPaused && status.state === 'speaking');
+            const barState = optimisticEnabled === true ? 'connecting' : (status.state || 'idle');
+            const isPaused = optimisticEnabled === null && (!!status.paused || barState === 'paused');
+            const isMuted = optimisticEnabled === null && (!!status.muted_by_vrchat || barState === 'muted');
+            speakBar.classList.toggle('is-speaking', !isPaused && barState === 'speaking');
             speakBar.classList.toggle('is-muted', !isPaused && isMuted);
             speakBar.classList.toggle('is-paused', isPaused);
             speakBar.classList.toggle('is-error', hasError);
@@ -259,8 +272,8 @@
             if (hasError) detail = t('speak_status_error_fmt', { error: status.error });
             else if (isPaused) detail = t('speak_status_paused');
             else if (isMuted) detail = t('speak_status_muted');
-            else if (status.state === 'connecting') detail = t('speak_status_connecting');
-            else if (status.state === 'speaking') detail = t('speak_status_speaking');
+            else if (barState === 'connecting') detail = t('speak_status_connecting');
+            else if (barState === 'speaking') detail = t('speak_status_speaking');
 
             const statusLabel = speakBar.querySelector('#speakBarStatusText');
             if (statusLabel) {
@@ -500,6 +513,8 @@
             applyBtn.type = 'button';
             applyBtn.id = 'applySpeakSettings';
             applyBtn.disabled = busy;
+            applyBtn.classList.toggle('is-busy', busy);
+            if (busy) applyBtn.setAttribute('aria-busy', 'true');
             applyBtn.addEventListener('click', async () => {
                 if (!draft || busy) return;
                 const patch = {

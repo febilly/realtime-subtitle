@@ -316,6 +316,12 @@
         function syncControlsEnabled(disabled) {
             if (!panel || !view) return;
             panel.querySelectorAll('button, input').forEach((element) => { element.disabled = !!disabled; });
+            const applyBtn = panel.querySelector('#applyAudioSettings');
+            if (applyBtn) {
+                applyBtn.classList.toggle('is-busy', !!busy);
+                if (busy) applyBtn.setAttribute('aria-busy', 'true');
+                else applyBtn.removeAttribute('aria-busy');
+            }
             if (!disabled) {
                 if (view.desktopPicker) {
                     view.desktopPicker.disabled = draft.desktop_mode === 'output'
@@ -605,8 +611,12 @@
             busy = true;
             stateRequest += 1;
             syncControlsEnabled(true);
+            const isSplitListen = listenOnly();
+            const toggledListen = isSplitListen && typeof options.onToggleListen === 'function' && listenActiveDraft !== listenActiveInitial;
+            if (toggledListen && typeof options.onListenOptimistic === 'function') {
+                options.onListenOptimistic(listenActiveDraft);
+            }
             try {
-                const isSplitListen = listenOnly();
                 // On Apply, stop first so a device or language change cannot
                 // restart the old input. Enabling waits until those changes finish.
                 if (isSplitListen && options.onToggleListen && !listenActiveDraft && listenActiveInitial) {
@@ -627,10 +637,16 @@
                     await options.onToggleListen(listenActiveDraft);
                 }
                 busy = false;
+                if (toggledListen && typeof options.onListenOptimistic === 'function') {
+                    options.onListenOptimistic(null);
+                }
                 hide();
                 return true;
             } catch (failure) {
                 busy = false;
+                if (toggledListen && typeof options.onListenOptimistic === 'function') {
+                    options.onListenOptimistic(null);
+                }
                 render();
                 error(failure.message === 'Selected audio window is unavailable' ? 'audio_window_missing' : 'audio_apply_failed');
                 return false;

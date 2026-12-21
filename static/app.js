@@ -956,6 +956,13 @@ const audioSourceUi = AudioSourceUI.create({
     isVrchatPackEnabled: () => isVrchatPackOn(),
     isListenTranslationEnabled: () => isListenTranslationEnabled(),
     isListenActive: () => listenEnabled,
+    onListenOptimistic: (pendingEnabled) => {
+        if (!audioSourceButton) return;
+        const vrchatOn = isVrchatPackOn();
+        const effective = pendingEnabled === null ? listenEnabled : !!pendingEnabled;
+        audioSourceButton.classList.toggle('listen-active', vrchatOn && effective);
+        audioSourceButton.classList.toggle('is-paused', !!isPaused && (!vrchatOn || effective));
+    },
     onToggleListen: async (enabled) => {
         await setListenEnabled(enabled);
     },

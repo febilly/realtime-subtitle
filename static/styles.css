@@ -1784,6 +1784,37 @@ body.dark-theme .danger-button:active:not(:disabled) {
     cursor: not-allowed;
 }
 
+.primary-button.is-busy,
+.primary-button.is-busy:disabled {
+    opacity: 0.85;
+    cursor: wait;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 7px;
+}
+
+.primary-button.is-busy::after {
+    content: '';
+    width: 13px;
+    height: 13px;
+    border: 2px solid rgba(255, 255, 255, 0.35);
+    border-top-color: currentColor;
+    border-radius: 50%;
+    animation: popover-btn-spin 0.7s linear infinite;
+    flex-shrink: 0;
+}
+
+@keyframes popover-btn-spin {
+    to { transform: rotate(360deg); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .primary-button.is-busy::after {
+        animation: none;
+    }
+}
+
 .primary-button:focus-visible,
 .secondary-button:focus-visible,
 .danger-button:focus-visible {
