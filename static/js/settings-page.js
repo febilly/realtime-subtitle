@@ -691,6 +691,9 @@
 
     let fontDownloadFocusCleanup = null;
     let unsavedCloseFocusCleanup = null;
+    let unsavedCloseOpenedAt = 0;
+    let discardingOnClose = false;
+    const UNSAVED_CLOSE_CONFIRM_DEBOUNCE_MS = 500;
     const enhancedNativeSelects = [];
 
     function enhanceAllNativeSelects() {
@@ -2091,6 +2094,9 @@
         if (!modal) return;
         const wasHidden = modal.hidden;
         modal.hidden = false;
+        if (wasHidden) {
+            unsavedCloseOpenedAt = Date.now();
+        }
         if (wasHidden && !unsavedCloseFocusCleanup && window.SettingsUI && typeof window.SettingsUI.bindDialogFocus === 'function') {
             unsavedCloseFocusCleanup = window.SettingsUI.bindDialogFocus({
                 documentRef: document,
@@ -2111,6 +2117,7 @@
     function closeUnsavedCloseModal() {
         const modal = $('unsavedCloseModal');
         if (modal) modal.hidden = true;
+        unsavedCloseOpenedAt = 0;
         if (unsavedCloseFocusCleanup) {
             const cleanup = unsavedCloseFocusCleanup;
             unsavedCloseFocusCleanup = null;
@@ -2118,10 +2125,37 @@
         }
     }
 
+    async function discardAndCloseFromCloseButton() {
+        if (discardingOnClose) return;
+        discardingOnClose = true;
+        try {
+            closeUnsavedCloseModal();
+            try {
+                const notify = fetch('/settings/unsaved-discarded', { method: 'POST' }).catch(() => {});
+                await Promise.race([
+                    notify,
+                    new Promise((resolve) => setTimeout(resolve, 400)),
+                ]);
+            } catch (_) {}
+            discardChanges();
+            closeWindowNow();
+        } finally {
+            discardingOnClose = false;
+        }
+    }
+
     function requestClose() {
-        if (saving) return;
+        if (saving || discardingOnClose) return;
         if (!isDirty()) {
             closeWindowNow();
+            return;
+        }
+        const modal = $('unsavedCloseModal');
+        if (modal && !modal.hidden) {
+            if (Date.now() - unsavedCloseOpenedAt < UNSAVED_CLOSE_CONFIRM_DEBOUNCE_MS) {
+                return;
+            }
+            void discardAndCloseFromCloseButton();
             return;
         }
         openUnsavedCloseModal();

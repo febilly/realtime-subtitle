@@ -565,4 +565,85 @@ describe('full-page settings save orchestration', () => {
             page.close();
         }
     });
+
+    it('debounces repeated close clicks on the unsaved modal for 500ms, then notifies and closes', async () => {
+        const page = await createPageHarness({
+            page: 'settings',
+            uiConfig: {
+                provider: 'soniox',
+                env_key_present: { soniox: true, gemini: false },
+                key_source: 'env',
+                mode: 'direct',
+                setup_required: false,
+            },
+            featurePacks: { vrchat: true },
+        });
+        const close = vi.spyOn(page.window, 'close').mockImplementation(() => {});
+        const nowSpy = vi.spyOn(page.window.Date, 'now');
+        const originalFetch = page.window.fetch;
+        let discardedPosts = 0;
+        page.window.fetch = async (url, request = {}) => {
+            if (pathOf(url) === '/settings/unsaved-discarded' && request.method === 'POST') {
+                discardedPosts += 1;
+                return {
+                    ok: true,
+                    status: 200,
+                    statusText: 'OK',
+                    json: async () => ({ status: 'ok' }),
+                    text: async () => JSON.stringify({ status: 'ok' }),
+                };
+            }
+            return originalFetch(url, request);
+        };
+        try {
+            let now = 1000;
+            nowSpy.mockImplementation(() => now);
+
+            const toggle = page.document.getElementById('listenEnabledToggle');
+            toggle.checked = false;
+            toggle.dispatchEvent(new page.window.Event('change'));
+            expect(page.window.SettingsApp.isDirty()).toBe(true);
+
+            // First close opens the modal.
+            page.window.SettingsApp.requestClose();
+            const modal = page.document.getElementById('unsavedCloseModal');
+            expect(modal.hidden).toBe(false);
+            expect(discardedPosts).toBe(0);
+            expect(close).not.toHaveBeenCalled();
+
+            // Clicking close again within 500ms does nothing.
+            now = 1499;
+            page.window.SettingsApp.requestClose();
+            await page.flush(6);
+            expect(modal.hidden).toBe(false);
+            expect(discardedPosts).toBe(0);
+            expect(close).not.toHaveBeenCalled();
+
+            // Going back and reopening resets the 500ms debounce window.
+            page.document.getElementById('unsavedCloseBackBtn').click();
+            expect(modal.hidden).toBe(true);
+            now = 2000;
+            page.window.SettingsApp.requestClose();
+            expect(modal.hidden).toBe(false);
+            now = 2499;
+            page.window.SettingsApp.requestClose();
+            await page.flush(6);
+            expect(modal.hidden).toBe(false);
+            expect(discardedPosts).toBe(0);
+            expect(close).not.toHaveBeenCalled();
+
+            // Clicking close at or after 500ms notifies main window, discards, and closes.
+            now = 2500;
+            page.window.SettingsApp.requestClose();
+            await page.flush(12);
+            expect(discardedPosts).toBe(1);
+            expect(modal.hidden).toBe(true);
+            expect(page.window.SettingsApp.isDirty()).toBe(false);
+            expect(close).toHaveBeenCalledTimes(1);
+        } finally {
+            nowSpy.mockRestore();
+            close.mockRestore();
+            page.close();
+        }
+    });
 });

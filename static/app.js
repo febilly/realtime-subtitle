@@ -1992,6 +1992,12 @@ function handleMessageFrame(data) {
         }
         return;
     }
+    if (data && data.type === 'settings_unsaved_discarded') {
+        if (!isRemoteClient) {
+            showToast(t('settings_unsaved_discarded_toast'), false);
+        }
+        return;
+    }
     if (data && data.type === 'session_connected') {
         reportedReadingFeatures.clear();
     }

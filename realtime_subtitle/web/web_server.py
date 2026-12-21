@@ -3808,6 +3808,12 @@ class WebServer:
         await self.broadcast_to_clients({"type": "settings_open_login"})
         return web.json_response({"status": "ok"})
 
+    async def settings_unsaved_discarded_handler(self, request):
+        if LOCK_MANUAL_CONTROLS or not self._is_loopback_request(request):
+            return web.json_response({"status": "error", "message": "forbidden"}, status=403)
+        await self.broadcast_to_clients({"type": "settings_unsaved_discarded"})
+        return web.json_response({"status": "ok"})
+
     async def speak_config_get_handler(self, request):
         if getattr(self, "speak_session", None) is None:
             return web.json_response({"status": "error", "message": "Speak session unavailable"}, status=503)
@@ -5870,6 +5876,7 @@ class WebServer:
         app.router.add_get('/settings', self.settings_page_handler)
         app.router.add_post('/open-settings', self.open_settings_handler)
         app.router.add_post('/settings/open-login', self.settings_open_login_handler)
+        app.router.add_post('/settings/unsaved-discarded', self.settings_unsaved_discarded_handler)
         app.router.add_get('/ws', self.websocket_handler)
         app.router.add_get('/health', self.health_handler)
         app.router.add_get('/local-store', self.local_store_get_handler)

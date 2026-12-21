@@ -1054,3 +1054,35 @@ class TestWebServerSecurity:
             data = json.loads(resp.body.decode("utf-8")) if hasattr(resp, "body") else {}
             assert data.get("status") == "error", f"{path} did not return error status"
             assert data.get("message") == "localhost only", f"{path} did not return 'localhost only'"
+
+    @async_test
+    async def test_settings_unsaved_discarded_broadcasts_for_loopback_only(self):
+        with patch_modules({
+            "aiohttp": MagicMock(), "aiohttp.web": MagicMock(),
+            "realtime_subtitle.core.config": MagicMock(), "realtime_subtitle.llm.llm_client": MagicMock(),
+        }):
+            import realtime_subtitle.web.web_server as ws_module
+            from realtime_subtitle.web.web_server import WebServer
+            import aiohttp.web as web
+
+            ws_module.LOCK_MANUAL_CONTROLS = False
+            ws = WebServer(self.mock_session(), self.mock_logger())
+            ws.broadcast_to_clients = AsyncMock()
+            web.json_response.side_effect = lambda data, status=200: (data, status)
+
+            remote_req = AsyncMock(remote="192.168.1.50")
+            resp, status = await ws.settings_unsaved_discarded_handler(remote_req)
+            assert status == 403
+            ws.broadcast_to_clients.assert_not_awaited()
+
+            local_req = AsyncMock(remote="127.0.0.1")
+            resp, status = await ws.settings_unsaved_discarded_handler(local_req)
+            assert status == 200
+            assert resp == {"status": "ok"}
+            ws.broadcast_to_clients.assert_awaited_once_with({"type": "settings_unsaved_discarded"})
+
+            ws_module.LOCK_MANUAL_CONTROLS = True
+            ws.broadcast_to_clients.reset_mock()
+            resp, status = await ws.settings_unsaved_discarded_handler(local_req)
+            assert status == 403
+            ws.broadcast_to_clients.assert_not_awaited()
