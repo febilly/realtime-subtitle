@@ -384,6 +384,7 @@ let backendLoggedIn = false;
 // STT billing factor for soniox 准确 mode (built-in translation off), delivered by
 // the server via /ui-config. 1 = no discount; applied to the live cost estimate.
 let sonioxNoTranslationFactor = 1;
+let systemHour12 = null;
 let hostedAccount = null;
 
 const hostedPorts = {
@@ -400,6 +401,7 @@ const hostedPorts = {
     openLogin: (options = {}) => hostedLogin.open(options),
     hideLogin: () => hostedLogin.hide(),
     updateBalanceBarVisibility: () => hostedBalance.updateBalanceBarVisibility(),
+    renderBalanceView: () => hostedBalance.renderBalanceView(),
     fetchBalance: (options = {}) => hostedBalance.fetchBalance(options),
     freePoolsSummary: (pools) => hostedBalance.freePoolsSummary(pools),
     sessionCostResume: (frame) => hostedBalance.sessionCostResume(frame),
@@ -1193,7 +1195,11 @@ function dailyFreeResetText(balance, nowDate = new Date()) {
     const sameLocalDay = reset.getFullYear() === nowDate.getFullYear()
         && reset.getMonth() === nowDate.getMonth()
         && reset.getDate() === nowDate.getDate();
-    const time = reset.toLocaleTimeString(I18N.lang, { hour: '2-digit', minute: '2-digit' });
+    const time = Hosted.Billing.formatDailyResetTime({
+        nowMs: nowDate.getTime(),
+        lang: I18N.lang,
+        hour12: systemHour12,
+    });
     return t('billing_daily_reset', {
         day: t(sameLocalDay ? 'billing_reset_today' : 'billing_reset_tomorrow'),
         time,
@@ -1879,6 +1885,7 @@ function updateUiConfigState(patch) {
             case 'suppressTranslationDisplay': suppressTranslationDisplay = value; break;
             case 'llmRefineDiffMode': llmRefineDiffMode = value; break;
             case 'customFontAvailable': customFontAvailable = value; break;
+            case 'systemHour12': systemHour12 = value; break;
             default: break;
         }
     }
@@ -1899,6 +1906,7 @@ const uiConfigController = UiConfigController.create({
         backendTranslationMode,
         uiTranslationMode,
         lockManualControls,
+        systemHour12,
     }),
     updateState: updateUiConfigState,
     actions: {
@@ -1907,6 +1915,7 @@ const uiConfigController = UiConfigController.create({
         setLanguageListFromCodes: languageUi.setLanguageCodes,
         resetFirstRedeemBonus: (value) => hostedBalance.resetFirstRedeemBonus(value),
         updateBalanceBarVisibility: hostedPorts.updateBalanceBarVisibility,
+        renderBalanceView: hostedPorts.renderBalanceView,
         updateAccountSection: hostedPorts.updateAccountSection,
         applyBundledCjkFontPreference: settingsPorts.applyBundledCjkFontPreference,
         applySleepOnSilenceConfig,
@@ -2364,6 +2373,7 @@ hostedBalance = HostedBalance.create({
         uiTranslationMode,
         translationUiMode: translationModeController.getTranslationUiMode(),
         sonioxNoTranslationFactor,
+        systemHour12,
         creditsPurchaseUrl,
         vrchatPackEnabled: isVrchatPackOn(),
     }),

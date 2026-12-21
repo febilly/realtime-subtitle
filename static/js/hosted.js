@@ -70,6 +70,46 @@
         return (Math.round(number * 100) / 100).toString();
     }
 
+    function systemPrefers12Hour() {
+        try {
+            const resolved = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit' }).resolvedOptions();
+            if (typeof resolved.hour12 === 'boolean') return resolved.hour12;
+            if (resolved.hourCycle === 'h11' || resolved.hourCycle === 'h12') return true;
+            if (resolved.hourCycle === 'h23' || resolved.hourCycle === 'h24') return false;
+        } catch (_) {
+            // Fall through to 24-hour fallback below.
+        }
+        return false;
+    }
+
+    /**
+     * Formats the next UTC midnight (daily quota reset) in the local system
+     * timezone, choosing 12-hour vs 24-hour format from the system locale
+     * (or an explicit OS override) and localized AM/PM labels from ``lang``.
+     */
+    function formatDailyResetTime({ nowMs = Date.now(), lang = undefined, hour12 = null, timeZone = undefined } = {}) {
+        const ref = new Date(Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now());
+        const reset = new Date(Date.UTC(ref.getUTCFullYear(), ref.getUTCMonth(), ref.getUTCDate() + 1));
+        const use12Hour = typeof hour12 === 'boolean' ? hour12 : systemPrefers12Hour();
+        const formatOptions = {
+            hour: use12Hour ? 'numeric' : '2-digit',
+            minute: '2-digit',
+            hourCycle: use12Hour ? 'h12' : 'h23',
+        };
+        if (timeZone) formatOptions.timeZone = timeZone;
+        try {
+            return new Intl.DateTimeFormat(lang || undefined, formatOptions).format(reset);
+        } catch (_) {
+            try {
+                return new Intl.DateTimeFormat(undefined, formatOptions).format(reset);
+            } catch (_2) {
+                const hh = String(reset.getHours()).padStart(2, '0');
+                const mm = String(reset.getMinutes()).padStart(2, '0');
+                return `${hh}:${mm}`;
+            }
+        }
+    }
+
     function hasPositiveCredits(value) {
         return Number(value || 0) > 0;
     }
@@ -540,6 +580,7 @@
         parseVersion,
         compareVersions,
         formatCredits,
+        formatDailyResetTime,
         hasPositiveCredits,
         hasUsableFreePool,
         hasUsableSubscription,

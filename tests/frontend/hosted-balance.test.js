@@ -917,4 +917,67 @@ describe('HostedBalance anti-flicker & server-synchronized accounting', () => {
         expect(subNode.querySelector('.balance-value').textContent).toBe('58m 0s');
         page.dom.window.close();
     });
+
+    it('passes the localized daily reset time to balance_tooltip_daily_reset', async () => {
+        const tCalls = [];
+        const dom = new JSDOM(`<!doctype html><body>
+            <div id="balanceBar" hidden>
+                <span id="balanceLabel"></span><span id="balanceValue"></span>
+                <span id="sessionLabel"></span><span id="sessionValue"></span>
+                <div id="freePools"></div>
+                <div id="subscriptionPools"></div>
+                <div id="llmSubscriptionPools"></div>
+                <div id="balanceActionItem" hidden></div>
+                <button id="balanceOpenSettingsButton"></button>
+            </div>
+        </body>`, { url: 'http://localhost/' });
+        const document = dom.window.document;
+        const expectedTime = Hosted.Billing.formatDailyResetTime({
+            nowMs: Date.UTC(2026, 11, 21, 18, 30, 0),
+            hour12: true,
+        });
+        const controller = HostedBalance.create({
+            Billing: Hosted.Billing,
+            document,
+            fetch: vi.fn().mockResolvedValue(response(balance({
+                prepaid_balance: 100,
+                price_per_second: 0.25,
+                subscriptions: [{ period: 'daily', remaining_credits: 900, quota_credits: 7200 }],
+            }))),
+            t: (key, vars) => {
+                if (key === 'balance_tooltip_daily_reset') {
+                    tCalls.push({ key, vars });
+                    return `RESET:${vars && vars.time}`;
+                }
+                return key;
+            },
+            now: () => Date.UTC(2026, 11, 21, 18, 30, 0),
+            setInterval: vi.fn(() => 1),
+            clearInterval: vi.fn(),
+            setTimeout: vi.fn(() => 1),
+            clearTimeout: vi.fn(),
+            getRuntimeState: () => ({
+                connectionMode: 'relay',
+                backendLoggedIn: true,
+                hasToken: false,
+                translationProvider: 'gemini',
+                uiTranslationMode: 'one_way',
+                translationUiMode: 'fast',
+                sonioxNoTranslationFactor: 1,
+                systemHour12: true,
+            }),
+            elements: {
+                balanceBar: document.getElementById('balanceBar'),
+                balanceActionItem: document.getElementById('balanceActionItem'),
+                balanceOpenSettingsButton: document.getElementById('balanceOpenSettingsButton'),
+            },
+        });
+        await controller.fetchBalance({ force: true });
+        expect(tCalls.length).toBeGreaterThan(0);
+        for (const call of tCalls) {
+            expect(call).toEqual({ key: 'balance_tooltip_daily_reset', vars: { time: expectedTime } });
+        }
+        expect(document.getElementById('balanceBar').title).toContain(`RESET:${expectedTime}`);
+        dom.window.close();
+    });
 });

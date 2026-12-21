@@ -1036,6 +1036,11 @@ class WebServer:
             "obs_settings": self.get_obs_settings(),
             "obs_url": self._obs_url_for_request(request),
             "is_remote_client": not self._is_loopback_request(request),
+            "system_hour12": (
+                config.system_prefers_12_hour_clock()
+                if self._is_loopback_request(request)
+                else None
+            ),
             "settings_window_available": bool(
                 self._is_loopback_request(request) and callable(getattr(self, "open_settings_callback", None))
             ),

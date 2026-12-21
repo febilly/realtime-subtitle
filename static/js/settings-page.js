@@ -539,6 +539,9 @@
             hasToken: !!settingsStore.loadServerSettings().token,
             backendLoggedIn: !!state.uiConfig?.logged_in,
             translationProvider: state.uiConfig?.provider,
+            systemHour12: typeof state.uiConfig?.system_hour12 === 'boolean'
+                ? state.uiConfig.system_hour12
+                : null,
         }),
         onAccountSectionChanged: () => hostedAccount.updateSection(),
         onAccountBalanceChanged: () => {

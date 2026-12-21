@@ -151,6 +151,13 @@
             }
             if (typeof data.mode === 'string') accountPatch.backendMode = data.mode;
             if (typeof data.logged_in === 'boolean') accountPatch.backendLoggedIn = data.logged_in;
+            if (typeof data.system_hour12 === 'boolean' || data.system_hour12 === null) {
+                const nextSystemHour12 = typeof data.system_hour12 === 'boolean' ? data.system_hour12 : null;
+                if (nextSystemHour12 !== previous.systemHour12) {
+                    updateState({ systemHour12: nextSystemHour12 });
+                    call('renderBalanceView');
+                }
+            }
             updateState(accountPatch);
             call('updateBalanceBarVisibility');
             call('updateAccountSection');

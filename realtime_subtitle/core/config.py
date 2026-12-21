@@ -6,6 +6,7 @@ import os
 import sys
 import locale
 import threading
+from typing import Optional
 from urllib.parse import urlencode
 import requests
 from dotenv import load_dotenv
@@ -217,6 +218,29 @@ def _system_default_locale() -> str:
     except Exception:
         pass
     return ""
+
+
+def system_prefers_12_hour_clock() -> Optional[bool]:
+    """Return True for 12-hour, False for 24-hour, or None if unknown.
+
+    On Windows, queries ``LOCALE_ITIME`` for the user's default locale (without
+    ``LOCALE_NOUSEROVERRIDE`` so custom short-time overrides in Settings are
+    respected). Other platforms return ``None`` so the frontend falls back to
+    ``Intl.DateTimeFormat``'s resolved locale preference.
+    """
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            buffer = ctypes.create_unicode_buffer(16)
+            if ctypes.windll.kernel32.GetLocaleInfoEx(None, 0x00000023, buffer, len(buffer)):
+                if buffer.value == "0":
+                    return True
+                if buffer.value == "1":
+                    return False
+        except Exception:
+            pass
+    return None
 
 
 def is_system_traditional_chinese() -> bool:

@@ -919,10 +919,15 @@
             return t('balance_quota_free_today');
         }
 
-        function resetHintForPeriod(period) {
+        function resetHintForPeriod(period, atMs = now()) {
             if (period === 'weekly') return t('balance_tooltip_weekly_reset');
             if (period === 'monthly') return t('balance_tooltip_monthly_reset');
-            return t('balance_tooltip_daily_reset');
+            const current = runtimeState();
+            const hour12 = typeof current.systemHour12 === 'boolean' ? current.systemHour12 : null;
+            const time = typeof Billing.formatDailyResetTime === 'function'
+                ? Billing.formatDailyResetTime({ nowMs: atMs, lang: (root.I18N || {}).lang, hour12 })
+                : '00:00 UTC';
+            return t('balance_tooltip_daily_reset', { time });
         }
 
         function quotaRingRatio(quota) {
@@ -1021,7 +1026,7 @@
                     lines.push(t('balance_tooltip_expires', { date: expiry }));
                 }
             }
-            lines.push(resetHintForPeriod(quota.period));
+            lines.push(resetHintForPeriod(quota.period, atMs));
             return lines;
         }
 
@@ -1170,7 +1175,7 @@
                     } else if (expiry) {
                         lines.push(t('balance_tooltip_expires', { date: expiry }));
                     }
-                    lines.push(resetHintForPeriod(pool.period));
+                    lines.push(resetHintForPeriod(pool.period, atMs));
                 }
             }
             return lines;

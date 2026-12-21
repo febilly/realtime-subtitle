@@ -331,3 +331,20 @@ describe('Hosted controller orchestration', () => {
         expect(pause).toHaveBeenCalledTimes(3);
     });
 });
+
+describe('Billing.formatDailyResetTime', () => {
+    it('localizes next UTC midnight with explicit 24-hour and 12-hour preferences', () => {
+        const winterMs = Date.UTC(2026, 11, 21, 18, 30, 0);
+        const summerMs = Date.UTC(2026, 6, 15, 10, 0, 0);
+
+        expect(Billing.formatDailyResetTime({ nowMs: winterMs, lang: 'zh', hour12: false, timeZone: 'Asia/Shanghai' })).toBe('08:00');
+        expect(Billing.formatDailyResetTime({ nowMs: winterMs, lang: 'zh', hour12: true, timeZone: 'Asia/Shanghai' })).toBe('上午8:00');
+        expect(Billing.formatDailyResetTime({ nowMs: winterMs, lang: 'en', hour12: true, timeZone: 'Asia/Shanghai' })).toBe('8:00 AM');
+        expect(Billing.formatDailyResetTime({ nowMs: winterMs, lang: 'en', hour12: false, timeZone: 'Asia/Shanghai' })).toBe('08:00');
+        expect(Billing.formatDailyResetTime({ nowMs: winterMs, lang: 'en', hour12: false, timeZone: 'UTC' })).toBe('00:00');
+        expect(Billing.formatDailyResetTime({ nowMs: winterMs, lang: 'en', hour12: true, timeZone: 'UTC' })).toBe('12:00 AM');
+        expect(Billing.formatDailyResetTime({ nowMs: winterMs, lang: 'en', hour12: false, timeZone: 'America/Los_Angeles' })).toBe('16:00');
+        expect(Billing.formatDailyResetTime({ nowMs: summerMs, lang: 'en', hour12: false, timeZone: 'America/Los_Angeles' })).toBe('17:00');
+        expect(Billing.formatDailyResetTime({ nowMs: summerMs, lang: 'en', hour12: true, timeZone: 'America/Los_Angeles' })).toBe('5:00 PM');
+    });
+});
