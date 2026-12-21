@@ -353,6 +353,9 @@ class WebServer:
                     restored["enabled"] = False
                     if restored.get("asr_provider") in ("local", "remote"):
                         restored["asr_provider"] = config.LOCAL_INFERENCE_BACKEND
+                    saved_local_mode = str(stored_settings.get("localTranslationUiMode") or "").strip().lower()
+                    if saved_local_mode in ("fast", "hybrid", "accurate", "off"):
+                        restored["local_translation_mode"] = saved_local_mode
                     self.speak_session.config.apply_patch(restored)
             except Exception:
                 pass
@@ -2963,6 +2966,8 @@ class WebServer:
                 mode = "hybrid"
             if self.provider_manager is not None:
                 self.provider_manager.ui_translation_mode = mode
+            if requested_provider == "local" and getattr(self, "speak_session", None) is not None:
+                await self.speak_session.apply_config({"local_translation_mode": mode})
             return web.json_response({"status": "ok", "mode": mode, "needs_restart": False})
         if not hasattr(self.session, "set_translation_mode"):
             return web.json_response({"status": "error", "message": "unsupported"}, status=400)
@@ -2974,6 +2979,11 @@ class WebServer:
         # lost and soniox reopens with translation ON at the full billing rate.
         if self.provider_manager is not None:
             self.provider_manager.ui_translation_mode = message
+        if (
+            config.TRANSLATION_PROVIDER == "local"
+            and getattr(self, "speak_session", None) is not None
+        ):
+            await self.speak_session.apply_config({"local_translation_mode": message})
         return web.json_response({
             "status": "ok",
             "mode": self.session.get_translation_mode(),
@@ -5387,6 +5397,13 @@ class WebServer:
                 self.session._apply_machine_translation()
             elif hasattr(self.session, "_translation_suppressed_effectively"):
                 needs_restart = True
+        if (
+            new_llm_available != prev_llm_available
+            and getattr(self, "speak_session", None) is not None
+            and getattr(self.speak_session.config, "asr_provider", None) in ("local", "remote")
+            and getattr(self.speak_session.config, "local_translation_mode", None) in ("hybrid", "accurate")
+        ):
+            await self.speak_session.apply_config({"restart_stream": True})
         return web.json_response({
             "status": "ok",
             **result,

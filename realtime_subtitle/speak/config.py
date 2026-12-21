@@ -315,6 +315,7 @@ class SpeakConfig:
     hotwords_enabled: bool = True
     hotwords: str = ""
     use_international_endpoint: bool = False
+    local_translation_mode: str = "hybrid"  # "fast" | "hybrid" | "accurate" | "off"
 
     def effective_translation_backend(self) -> str:
         if self.mode == "asr_only":
@@ -427,6 +428,13 @@ class SpeakConfig:
 
         if "hotwords" in patch:
             self.hotwords = normalize_hotwords_text(patch["hotwords"])
+
+        if "local_translation_mode" in patch:
+            val = str(patch["local_translation_mode"] or "").strip().lower()
+            if val in ("fast", "hybrid", "accurate", "off") and val != self.local_translation_mode:
+                self.local_translation_mode = val
+                if self.asr_provider in ("local", "remote"):
+                    needs_restart = True
 
         if self.secondary_target_language == self.target_language and not self.smart_target_primary:
             self.secondary_target_language = ""

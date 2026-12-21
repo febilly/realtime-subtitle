@@ -974,3 +974,116 @@ def test_overlay_model_speak_does_not_split_unfinished_listen_sentence():
         "好像是这样的。",
         "じゃ四角形の場合は",
     ]
+
+
+@pytest.mark.asyncio
+async def test_speak_local_mode_follows_local_translation_mode(monkeypatch):
+    from realtime_subtitle.core import config as core_config
+    from realtime_subtitle.speak import speak_session
+
+    monkeypatch.setattr(core_config, "RELAY_MODE", False)
+    local_mt_calls = []
+
+    class FakeMT:
+        def __init__(self):
+            local_mt_calls.append(self)
+
+        async def translate(self, text, **kwargs):
+            return SpeakTranslationResult(f"mt:{text}", kwargs.get("is_partial", False), "local_mt")
+
+        def reset_sentence(self):
+            pass
+
+        async def close(self):
+            pass
+
+    class FakeLLM:
+        def __init__(self, hosted_transport=None, terminology_enabled=True):
+            self.hosted_transport = hosted_transport
+            self.fail = False
+
+        async def translate(self, text, **kwargs):
+            if self.fail:
+                return SpeakTranslationResult("", kwargs.get("is_partial", False), "cloud_llm", error="boom")
+            return SpeakTranslationResult(f"llm:{text}", kwargs.get("is_partial", False), "cloud_llm")
+
+        def reset_sentence(self):
+            pass
+
+        async def close(self):
+            pass
+
+    monkeypatch.setattr(speak_session, "LocalSpeakTranslator", FakeMT)
+    monkeypatch.setattr(speak_session, "DeepSeekStreamingTranslator", FakeLLM)
+
+    session = SpeakSession(AsyncMock(), osc_mgr=MagicMock())
+    session.config.asr_provider = "local"
+    session.config.mode = "translate"
+    session._running = True
+    session.loop = asyncio.get_running_loop()
+
+    # 1. off: neither MT nor LLM created
+    monkeypatch.setattr(core_config, "is_llm_refine_available", lambda: True)
+    session.config.local_translation_mode = "off"
+    await session._ensure_translators_locked()
+    assert session._translator is None
+    assert session._local_llm_translator is None
+    assert len(local_mt_calls) == 0
+
+    # 2. fast: MT only even when LLM is available
+    session.config.local_translation_mode = "fast"
+    await session._ensure_translators_locked()
+    assert isinstance(session._translator, FakeMT)
+    assert session._local_llm_translator is None
+
+    # 3. accurate + LLM available: LLM only, no MT created
+    local_mt_calls.clear()
+    session.config.local_translation_mode = "accurate"
+    await session._ensure_translators_locked()
+    assert isinstance(session._translator, FakeLLM)
+    assert session._local_llm_translator is None
+    assert len(local_mt_calls) == 0
+
+    # 4. accurate + LLM unavailable: falls back to fast (MT only)
+    monkeypatch.setattr(core_config, "is_llm_refine_available", lambda: False)
+    await session._ensure_translators_locked()
+    assert isinstance(session._translator, FakeMT)
+    assert session._local_llm_translator is None
+
+    # 5. hybrid + LLM unavailable: MT only (behaves like fast)
+    session.config.local_translation_mode = "hybrid"
+    await session._ensure_translators_locked()
+    assert isinstance(session._translator, FakeMT)
+    assert session._local_llm_translator is None
+
+    # 6. hybrid + LLM available: emits MT draft first, then refined LLM final
+    monkeypatch.setattr(core_config, "is_llm_refine_available", lambda: True)
+    await session._ensure_translators_locked()
+    assert isinstance(session._translator, FakeMT)
+    assert isinstance(session._local_llm_translator, FakeLLM)
+
+    events = []
+
+    async def capture(payload):
+        events.append(payload)
+
+    session._broadcast_callback = capture
+    session.config.target_language = "en"
+    session.config.source_language = "zh"
+    await session._process_utterance("你好", True, {"language": "zh"}, session._session_generation)
+    speak_updates = [e for e in events if e.get("type") == "speak_update"]
+    assert len(speak_updates) >= 2
+    assert speak_updates[0]["translation"] == "mt:你好"
+    assert speak_updates[0]["is_final"] is False
+    assert speak_updates[-1]["translation"] == "llm:你好"
+    assert speak_updates[-1]["is_final"] is True
+
+    # 7. hybrid LLM error preserves MT translation
+    events.clear()
+    session._local_llm_translator.fail = True
+    await session._process_utterance("谢谢", True, {"language": "zh"}, session._session_generation)
+    speak_updates = [e for e in events if e.get("type") == "speak_update"]
+    assert speak_updates[-1]["translation"] == "mt:谢谢"
+    assert speak_updates[-1]["is_final"] is True
+
+    await session._close_translators_locked()

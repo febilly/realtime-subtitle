@@ -1258,7 +1258,9 @@
                     : (provider === 'gemini' ? 'fast' : 'hybrid'),
                 local_translation_mode: provider === 'local'
                     ? (['fast', 'hybrid', 'accurate', 'off'].includes(cfg.translation_ui_mode) ? cfg.translation_ui_mode : 'hybrid')
-                    : loadStoredLocalTranslationMode('hybrid'),
+                    : (['fast', 'hybrid', 'accurate', 'off'].includes(sp.local_translation_mode)
+                        ? sp.local_translation_mode
+                        : loadStoredLocalTranslationMode('hybrid')),
                 speaker_labels: !cfg.hide_speaker_labels,
                 flow_dir: localStorage.getItem('subtitleFlowDirection') === 'down' ? 'down' : 'up',
                 osc_enabled: !!state.oscEnabled,
@@ -1445,7 +1447,11 @@
                 : computeByokReady().llm;
             const result = await localModelDialog.confirmLocalProvider({
                 llmAvailable,
-                needsTranslation: (localMic && d.speak.mode !== 'asr_only')
+                needsTranslation: (localMic && LocalModelDialog.needsMachineTranslation({
+                        uiTranslationMode: d.speak.mode === 'asr_only' ? 'none' : 'one_way',
+                        translationUiMode: d.listen.local_translation_mode || 'hybrid',
+                        llmAvailable,
+                    }))
                     || (checkListenModels && LocalModelDialog.needsMachineTranslation({
                         uiTranslationMode: 'one_way',
                         translationUiMode: d.listen.translation_mode,
@@ -1672,6 +1678,13 @@
         }
         if (d.listen.local_translation_mode !== b.listen.local_translation_mode) {
             saveStoredLocalTranslationMode(d.listen.local_translation_mode);
+            if (d.listen.provider !== 'local') {
+                await runStep(() => apiJson('/speak/config', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ local_translation_mode: d.listen.local_translation_mode }),
+                }));
+            }
         }
         if (d.listen.translation_mode !== b.listen.translation_mode) {
             await runStep(async () => {
@@ -2632,6 +2645,7 @@
                     draft.listen.translation_mode = val;
                     renderListenLocalStatus();
                 }
+                renderSpeakSection();
                 syncDirtyState();
             },
         });
@@ -2870,7 +2884,12 @@
 
         const speakPills = $('speakSelfHostedPills');
         if (isSelfHosted(provider)) {
-            renderModelStatus(speakPills, true, isAsrOnly);
+            const localMode = draft.listen.local_translation_mode || 'hybrid';
+            const llmAvailable = isRelay ? !!state.uiConfig?.llm_refine_available : ready.llm;
+            const speakMtNeeded = !isAsrOnly
+                && localMode !== 'off'
+                && !(localMode === 'accurate' && llmAvailable);
+            renderModelStatus(speakPills, true, !speakMtNeeded);
         } else if (!isRelay && !isOffline) {
             const missing = [];
             if (provider === 'qwen') {

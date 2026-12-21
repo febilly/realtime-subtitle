@@ -292,6 +292,11 @@ class SpeakSession:
         self._gemini_key_resolver = gemini_key_resolver
         self._gemini_transport = None
         self._qwen_transport = None
+        self._local_llm_transport = None
+        self._local_relay_link = None
+        self._local_llm_translator: Optional[SpeakTranslator] = None
+        self._local_secondary_llm_translator: Optional[SpeakTranslator] = None
+        self._translator_config_key: Any = None
         self._session_stt_credits = 0.0
         self._session_llm_credits = 0.0
         self._session_billed_credits = 0.0
@@ -554,11 +559,119 @@ class SpeakSession:
             self.config.enabled = False
             await self._stop_locked()
 
+    def _effective_local_translation_flags(self) -> tuple[bool, bool]:
+        """Return (use_mt, use_llm) for local/remote Speak following local_translation_mode.
+
+        Mirrors Listen's LocalInferenceSession:
+        - off: (False, False)
+        - fast: (True, False)
+        - hybrid: (True, llm_available)
+        - accurate: (False, True) if llm_available else (True, False)
+        """
+        from realtime_subtitle.core import config as core_config
+
+        c = self.config
+        if c.mode == "asr_only" or c.asr_provider not in ("local", "remote"):
+            return False, False
+        mode = str(getattr(c, "local_translation_mode", "hybrid") or "hybrid").strip().lower()
+        if mode == "off":
+            return False, False
+        llm_ok = bool(core_config.is_llm_refine_available())
+        if mode == "accurate":
+            return (False, True) if llm_ok else (True, False)
+        if mode == "hybrid":
+            return True, llm_ok
+        return True, False
+
+    def _handle_local_relay_frame(self, data: Any) -> None:
+        transport = self._local_llm_transport
+        if transport is not None and isinstance(data, dict):
+            transport.handle_frame(data)
+
+    def _on_local_relay_state(self, connected: bool, terminal_tag: Optional[str]) -> None:
+        if terminal_tag:
+            logger.warning("[Speak] Hosted LLM relay for local mode stopped: %s", terminal_tag)
+            return
+        transport = self._local_llm_transport
+        link = self._local_relay_link
+        if connected and transport is not None and link is not None and self.loop is not None:
+            transport.configure(self.loop, link.send)
+
+    def _start_local_relay_link_locked(self) -> None:
+        from realtime_subtitle.core import config as core_config
+        from realtime_subtitle.hosted.local_relay import LocalRelayLink
+
+        if (
+            self.config.asr_provider not in ("local", "remote")
+            or self._local_llm_transport is None
+            or self._local_relay_link is not None
+            or not core_config.RELAY_MODE
+            or not core_config.RELAY_TOKEN
+            or self.loop is None
+        ):
+            return
+        link = LocalRelayLink(
+            self._handle_local_relay_frame,
+            self._on_local_relay_state,
+            run_id=uuid.uuid4().hex,
+        )
+        self._local_relay_link = link
+        self._local_llm_transport.configure(self.loop, link.send)
+        link.start()
+
     async def _ensure_translators_locked(self) -> None:
+        from realtime_subtitle.core import config as core_config
+        from realtime_subtitle.hosted.hosted_llm import HostedLlmTransport
+
         wanted = self.config.effective_translation_backend()
+        if wanted in ("local", "remote"):
+            use_mt, use_llm = self._effective_local_translation_flags()
+            key = (wanted, use_mt, use_llm, bool(core_config.RELAY_MODE))
+            if key == self._translator_config_key and (not (use_mt or use_llm) or self._translator is not None):
+                if self._running and self._local_llm_transport is not None and self._local_relay_link is None:
+                    self._start_local_relay_link_locked()
+                return
+            await self._close_translators_locked()
+            self._translator_backend = wanted
+            self._translator_config_key = key
+            if not use_mt and not use_llm:
+                return
+            if use_llm and core_config.RELAY_MODE:
+                self._local_llm_transport = HostedLlmTransport()
+                self._local_llm_transport.on_llm_cost = self._on_speak_llm_cost
+            if use_mt:
+                if self._translator_factory is not None:
+                    self._translator = self._translator_factory(wanted)
+                    self._secondary_translator = self._translator_factory(wanted)
+                elif wanted == "remote":
+                    self._translator = RemoteSpeakTranslator()
+                    self._secondary_translator = RemoteSpeakTranslator()
+                else:
+                    self._translator = LocalSpeakTranslator()
+                    self._secondary_translator = LocalSpeakTranslator()
+                if use_llm:
+                    self._local_llm_translator = DeepSeekStreamingTranslator(
+                        hosted_transport=self._local_llm_transport, terminology_enabled=True,
+                    )
+                    self._local_secondary_llm_translator = DeepSeekStreamingTranslator(
+                        hosted_transport=self._local_llm_transport, terminology_enabled=True,
+                    )
+            else:
+                # Accurate mode: cloud LLM translates directly, no local/remote MT loaded.
+                self._translator = DeepSeekStreamingTranslator(
+                    hosted_transport=self._local_llm_transport, terminology_enabled=True,
+                )
+                self._secondary_translator = DeepSeekStreamingTranslator(
+                    hosted_transport=self._local_llm_transport, terminology_enabled=True,
+                )
+            if self._running and self._local_llm_transport is not None:
+                self._start_local_relay_link_locked()
+            return
+
         if wanted == self._translator_backend and (wanted == "none" or self._translator is not None):
             return
         await self._close_translators_locked()
+        self._translator_config_key = (wanted,)
         if wanted == "none":
             self._translator_backend = "none"
             return
@@ -569,12 +682,9 @@ class SpeakSession:
             self._translator = RemoteSpeakTranslator()
             self._secondary_translator = RemoteSpeakTranslator()
         elif wanted == "gemini":
-            from realtime_subtitle.core import config
-            from realtime_subtitle.hosted.hosted_llm import HostedLlmTransport
-
             # Gemini Live supplies the fixed primary translation itself. Only
             # extra/dynamic targets need text translation on this same relay.
-            self._gemini_transport = HostedLlmTransport() if config.RELAY_MODE else None
+            self._gemini_transport = HostedLlmTransport() if core_config.RELAY_MODE else None
             if self._gemini_transport:
                 self._gemini_transport.on_llm_cost = self._on_speak_llm_cost
             self._translator = DeepSeekStreamingTranslator(
@@ -587,10 +697,7 @@ class SpeakSession:
             self._translator = LocalSpeakTranslator()
             self._secondary_translator = LocalSpeakTranslator()
         else:
-            from realtime_subtitle.core import config
-            from realtime_subtitle.hosted.hosted_llm import HostedLlmTransport
-
-            self._qwen_transport = HostedLlmTransport() if config.RELAY_MODE else None
+            self._qwen_transport = HostedLlmTransport() if core_config.RELAY_MODE else None
             if self._qwen_transport:
                 self._qwen_transport.on_llm_cost = self._on_speak_llm_cost
             self._translator = DeepSeekStreamingTranslator(
@@ -602,13 +709,22 @@ class SpeakSession:
         self._translator_backend = wanted
 
     async def _close_translators_locked(self) -> None:
+        link, self._local_relay_link = self._local_relay_link, None
+        if link is not None:
+            try:
+                await asyncio.to_thread(link.stop)
+            except Exception:
+                pass
+        if self._local_llm_transport is not None:
+            self._local_llm_transport.reset()
+            self._local_llm_transport = None
         if self._gemini_transport is not None:
             self._gemini_transport.reset()
             self._gemini_transport = None
         if self._qwen_transport is not None:
             self._qwen_transport.reset()
             self._qwen_transport = None
-        for attr in ("_translator", "_secondary_translator"):
+        for attr in ("_translator", "_secondary_translator", "_local_llm_translator", "_local_secondary_llm_translator"):
             tr = getattr(self, attr, None)
             setattr(self, attr, None)
             if tr is not None:
@@ -617,6 +733,7 @@ class SpeakSession:
                 except Exception:
                     pass
         self._translator_backend = "none"
+        self._translator_config_key = None
 
     async def _start_locked(self) -> None:
         if self._running:
@@ -679,10 +796,11 @@ class SpeakSession:
                 from .remote_asr_client import RemoteMicClient
 
                 c = self.config
-                self._remote_bundled = c.mode == "translate" and not (
+                use_mt, _use_llm = self._effective_local_translation_flags()
+                self._remote_bundled = use_mt and not (
                     c.smart_target_primary or c.smart_target_secondary or c.secondary_target_language
                 )
-                if c.mode == "translate" and not self._remote_bundled:
+                if use_mt and not self._remote_bundled:
                     from realtime_subtitle.local_inference.remote_client import probe_remote_server
                     status = await asyncio.to_thread(
                         probe_remote_server, core_config.LOCAL_INFERENCE_SERVER_URL,
@@ -772,6 +890,8 @@ class SpeakSession:
             streamer.start()
 
             self._running = True
+            if self.config.asr_provider in ("local", "remote") and self._local_llm_transport is not None:
+                self._start_local_relay_link_locked()
             logger.info(
                 "[Speak] Session started (asr=%s, translation=%s)",
                 self.config.asr_provider,
@@ -1496,6 +1616,38 @@ class SpeakSession:
                     texts[i] = result.text
                     filler |= result.filler_only
         translation, second = texts
+        if is_final and self._local_llm_translator is not None and (translation or second):
+            await self._emit_update(
+                utterance_id=uid, source=source_text,
+                source_language=detected, translated_source=segment, translation=translation,
+                target_language=primary or "", secondary_translation=second,
+                secondary_target_language=secondary or "", is_final=False,
+                expect_translation=bool(primary), send_osc=c.send_partial_to_chatbox,
+                group=group, last=last,
+            )
+
+            async def refine(target, llm_tr, mt_text, history):
+                if not target or not mt_text or llm_tr is None:
+                    return None
+                return await llm_tr.translate(
+                    segment, source_language=detected, target_language=target, is_partial=False,
+                    previous_source=segment, previous_translation=mt_text,
+                    context_pairs=list(history), formality=c.formality,
+                )
+
+            refined_results = await asyncio.gather(
+                refine(primary, self._local_llm_translator, translation, self._context_pairs),
+                refine(secondary, self._local_secondary_llm_translator, second, self._secondary_context),
+                return_exceptions=True,
+            )
+            if not self._active(generation) or self._current_utterance_id != uid:
+                return
+            for i, res in enumerate(refined_results):
+                if isinstance(res, BaseException):
+                    logger.warning("[Speak] Hybrid LLM refine failed: %s", res)
+                elif res is not None and not res.error and not res.filler_only and res.text:
+                    texts[i] = res.text
+            translation, second = texts
         if is_final:
             self._asr_context_lines.append((time.monotonic(), f"自己：{source_text[:380]}"))
             if translation:
@@ -1503,7 +1655,12 @@ class SpeakSession:
             if second:
                 self._secondary_context.append((source_text, second))
             self._reset_utterance()
-            for translator in (self._translator, self._secondary_translator):
+            for translator in (
+                self._translator,
+                self._secondary_translator,
+                self._local_llm_translator,
+                self._local_secondary_llm_translator,
+            ):
                 if translator is not None:
                     translator.reset_sentence()
         elif translation or second:
