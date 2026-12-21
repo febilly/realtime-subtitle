@@ -110,13 +110,13 @@ html, body {
 
 .settings-nav {
     overflow-y: auto;
-    width: 218px;
+    width: 224px;
     flex-shrink: 0;
     background: var(--sidebar-bg);
     border-right: 1px solid var(--border);
     display: flex;
     flex-direction: column;
-    padding: 16px 10px 14px;
+    padding: 16px 9px 14px;
     gap: 12px;
 }
 
@@ -146,14 +146,14 @@ html, body {
 .nav-item {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 7px;
     width: 100%;
-    padding: 9px 10px;
+    padding: 8px 9px;
     border: none;
     border-radius: 9px;
     background: transparent;
     color: var(--text);
-    font-size: 13.5px;
+    font-size: 13px;
     font-weight: 500;
     cursor: pointer;
     text-align: left;
@@ -178,7 +178,21 @@ html, body {
     stroke-width: 1.9;
 }
 
-.nav-item-text { flex: 1; min-width: 0; }
+.nav-item-text {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 3px;
+}
+
+.nav-item-label {
+    max-width: 100%;
+    line-height: 1.28;
+    overflow-wrap: break-word;
+    word-break: normal;
+}
 
 .nav-status-dot {
     width: 7px;
@@ -530,13 +544,19 @@ body.dark-theme .settings-nav-footer .custom-select .custom-select-button {
 
 .deployment-tag {
     flex: none;
-    border-radius: 6px;
-    font-size: 10.5px;
+    max-width: 100%;
+    border-radius: 5px;
+    font-size: 10px;
     font-weight: 600;
-    padding: 3px 6px;
+    line-height: 1.25;
+    padding: 1.5px 6px;
     background: var(--border);
     color: var(--muted);
+    display: inline-flex;
+    align-items: center;
+    white-space: nowrap;
 }
+.deployment-tag:empty { display: none; }
 .deployment-tag.active { background: var(--accent-soft); color: var(--accent); }
 .choice-card-title { overflow-wrap: anywhere; }
 .nav-item-text { overflow-wrap: break-word; word-break: normal; }
@@ -544,15 +564,17 @@ body.dark-theme .settings-nav-footer .custom-select .custom-select-button {
 
 .nav-tier-badge {
     flex: none;
-    border-radius: 6px;
+    max-width: 100%;
+    border-radius: 5px;
     font-size: 10px;
     font-weight: 600;
-    padding: 2px 5px;
+    line-height: 1.25;
+    padding: 1.5px 6px;
     background: var(--border);
     color: var(--muted);
     display: inline-flex;
     align-items: center;
-    gap: 3px;
+    gap: 4px;
     white-space: nowrap;
 }
 .nav-tier-badge:empty { display: none; }

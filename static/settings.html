@@ -37,16 +37,16 @@
                     <svg class="nav-icon" aria-hidden="true"><use href="icons/lucide-sprite.svg#volume-2"></use></svg>
                     <span class="nav-item-text">
                         <span class="nav-item-label" id="navListenLabel">Translate others</span>
+                        <span class="nav-tier-badge" id="navListenTierBadge"></span>
                     </span>
-                    <span class="nav-tier-badge" id="navListenTierBadge"></span>
                     <span class="nav-status-dot" id="navListenDot"></span>
                 </button>
                 <button class="nav-item" type="button" role="tab" data-section="speak" id="navSpeak" aria-selected="false" hidden>
                     <svg class="nav-icon" aria-hidden="true"><use href="icons/lucide-sprite.svg#mic"></use></svg>
                     <span class="nav-item-text">
                         <span class="nav-item-label" id="navSpeakLabel">Translate my voice</span>
+                        <span class="nav-tier-badge" id="navSpeakTierBadge"></span>
                     </span>
-                    <span class="nav-tier-badge" id="navSpeakTierBadge"></span>
                     <span class="nav-status-dot" id="navSpeakDot"></span>
                 </button>
                 <button class="nav-item" type="button" role="tab" data-section="output" id="navOutput" aria-selected="false">
@@ -69,8 +69,10 @@
                 </button>
                 <button class="nav-item" type="button" role="tab" data-section="models" id="navModels" aria-selected="false">
                     <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><path d="M7 6.5h.01M7 17.5h.01"/></svg>
-                    <span class="nav-item-text" id="navModelsLabel">Self-hosted models</span>
-                    <span id="deploymentTag" class="deployment-tag"></span>
+                    <span class="nav-item-text">
+                        <span class="nav-item-label" id="navModelsLabel">Self-hosted models</span>
+                        <span id="deploymentTag" class="deployment-tag"></span>
+                    </span>
                 </button>
                 <button class="nav-item" type="button" role="tab" data-section="packs" id="navPacks" aria-selected="false">
                     <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/><path d="M14 6.5h7M17.5 3v7"/></svg>
