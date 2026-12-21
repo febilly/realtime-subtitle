@@ -3151,7 +3151,7 @@ class WebServer:
                     print(f"[Server] Failed to restart: {message}")
                     return web.json_response({"status": "error", "message": message}, status=503)
 
-                # Translation may have been toggled on/off; keep IPC in sync.
+                # Keep IPC in sync with the restarted session state.
                 if self.provider_manager is not None:
                     try:
                         await self.provider_manager._sync_ipc(True)

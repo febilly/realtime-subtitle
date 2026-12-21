@@ -359,7 +359,7 @@ class ProviderManager:
     # ----- IPC lifecycle -----
     async def _sync_ipc(self, session_running: bool):
         from realtime_subtitle.core.config import IPC_ENABLED
-        want = bool(IPC_ENABLED) and self.translation_mode != "none" and session_running
+        want = bool(IPC_ENABLED) and session_running
         if want and not self._ipc_started:
             try:
                 await self.ipc_server.start()

@@ -353,3 +353,28 @@ async def test_listen_off_survives_seed_and_hot_switch_without_key_or_stream(mon
         assert not manager.web_server.session.started
         manager._sync_ipc.assert_awaited_with(False)
     key.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_sync_ipc_starts_in_transcribe_only_mode(monkeypatch):
+    config = _get_real_config()
+    monkeypatch_module(monkeypatch, "realtime_subtitle.core.config", config)
+    monkeypatch.setattr(config, "IPC_ENABLED", True)
+
+    ipc_server = SimpleNamespace(start=AsyncMock(), stop=AsyncMock())
+    manager = ProviderManager(MagicMock(), ipc_server, MagicMock(), AsyncMock())
+    manager.translation_mode = "none"
+
+    await manager._sync_ipc(True)
+    ipc_server.start.assert_awaited_once()
+    assert manager._ipc_started is True
+
+    await manager._sync_ipc(False)
+    ipc_server.stop.assert_awaited_once()
+    assert manager._ipc_started is False
+
+    ipc_server.start.reset_mock()
+    monkeypatch.setattr(config, "IPC_ENABLED", False)
+    await manager._sync_ipc(True)
+    ipc_server.start.assert_not_awaited()
+    assert manager._ipc_started is False
