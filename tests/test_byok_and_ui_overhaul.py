@@ -220,6 +220,71 @@ async def test_vrchat_pack_toggle_preserves_listen_and_speak_states(monkeypatch)
 
 
 @pytest.mark.asyncio
+async def test_speak_enabled_state_persists_and_restores_once_on_startup(monkeypatch):
+    stored = {"vrchatSpeakEnabled": "false"}
+    monkeypatch.setattr(web_server_mod.local_store, "load", lambda: dict(stored))
+    monkeypatch.setattr(
+        web_server_mod.local_store,
+        "merge",
+        lambda updates=None, removals=None: stored.update(updates or {}) or dict(stored),
+    )
+
+    ws_srv = WebServer(_make_dummy_session(), MagicMock())
+    ws_srv.feature_packs["vrchat"] = True
+
+    async def _fake_apply_config(patch):
+        if "enabled" in patch:
+            ws_srv.speak_session.config.enabled = bool(patch["enabled"])
+        return {"config": ws_srv.speak_session.config.to_dict()}
+
+    ws_srv.speak_session.apply_config = AsyncMock(side_effect=_fake_apply_config)
+    app = ws_srv.create_app()
+
+    async with TestClient(TestServer(app)) as client:
+        # Turning Speak ON persists vrchatSpeakEnabled=true via /speak/config.
+        resp = await client.post("/speak/config", json={"enabled": True})
+        assert resp.status == 200
+        assert stored["vrchatSpeakEnabled"] == "true"
+
+        # Turning Speak OFF persists vrchatSpeakEnabled=false via /speak/toggle.
+        resp = await client.post("/speak/toggle", json={"enabled": False})
+        assert resp.status == 200
+        assert stored["vrchatSpeakEnabled"] == "false"
+
+        # Turn back ON so a simulated restart sees vrchatSpeakEnabled=true.
+        resp = await client.post("/speak/toggle", json={"enabled": True})
+        assert resp.status == 200
+        assert stored["vrchatSpeakEnabled"] == "true"
+
+    # Simulate app restart reading the persisted store.
+    restarted = WebServer(_make_dummy_session(), MagicMock())
+    restarted.feature_packs["vrchat"] = True
+    restarted._ensure_listen_audio_source_system_for_vrchat = AsyncMock()
+    restarted.speak_session.toggle = AsyncMock(
+        side_effect=lambda on: setattr(restarted.speak_session.config, "enabled", bool(on))
+    )
+
+    assert await restarted.restore_saved_speak_if_needed() is True
+    restarted.speak_session.toggle.assert_awaited_once_with(True)
+    # Runs at most once per process launch.
+    assert await restarted.restore_saved_speak_if_needed() is False
+    restarted.speak_session.toggle.assert_awaited_once_with(True)
+
+
+@pytest.mark.asyncio
+async def test_restore_saved_speak_skips_cloud_provider_in_offline_mode(monkeypatch):
+    monkeypatch.setattr(web_server_mod.local_store, "load", lambda: {"vrchatSpeakEnabled": "true"})
+    ws_srv = WebServer(_make_dummy_session(), MagicMock())
+    ws_srv.feature_packs["vrchat"] = True
+    ws_srv.offline_mode = True
+    ws_srv.speak_session.config.asr_provider = "qwen"
+    ws_srv.speak_session.toggle = AsyncMock()
+
+    assert await ws_srv.restore_saved_speak_if_needed() is False
+    ws_srv.speak_session.toggle.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_announcements_returns_empty_list_when_relay_unavailable(monkeypatch):
     monkeypatch.setattr(web_server_mod.local_store, "load", lambda: {})
     monkeypatch.setattr(web_server_mod.local_store, "merge", lambda updates=None, removals=None: {})

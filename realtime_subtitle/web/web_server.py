@@ -315,6 +315,9 @@ class WebServer:
         self._saved_vrchat_speak_enabled = str(
             (stored_settings or {}).get("vrchatSpeakEnabled", "false")
         ).strip().lower() == "true"
+        self._speak_startup_restore_pending = bool(
+            self._saved_vrchat_speak_enabled and not LOCK_MANUAL_CONTROLS
+        )
         self._global_paused = False
         self._usage_limit_pause_kind: str | None = None
         # A cloud Listen provider never submits local_config at startup.
@@ -372,6 +375,37 @@ class WebServer:
             except (ValueError, TypeError, AttributeError):
                 pass
         return key or get_api_key()
+
+    def _persist_vrchat_speak_enabled(self, enabled: bool) -> None:
+        self._saved_vrchat_speak_enabled = bool(enabled)
+        try:
+            local_store.merge(updates={
+                "vrchatSpeakEnabled": "true" if self._saved_vrchat_speak_enabled else "false"
+            })
+        except Exception:
+            logger.warning("Could not persist Speak switch", exc_info=True)
+
+    async def restore_saved_speak_if_needed(self) -> bool:
+        """Restore a previously enabled Speak session once after startup auth/config is ready."""
+        if not self._speak_startup_restore_pending:
+            return False
+        self._speak_startup_restore_pending = False
+        if LOCK_MANUAL_CONTROLS or self._global_paused:
+            return False
+        if not self.is_pack_enabled("vrchat"):
+            return False
+        speak = getattr(self, "speak_session", None)
+        if speak is None or speak.config.enabled:
+            return False
+        if getattr(self, "offline_mode", False) and speak.config.asr_provider != "local":
+            return False
+        try:
+            await self._ensure_listen_audio_source_system_for_vrchat()
+            await speak.toggle(True)
+            return bool(speak.config.enabled)
+        except Exception as err:
+            logger.warning("Could not restore Speak state on startup: %s", err)
+            return False
 
     def effective_listen_enabled(self) -> bool:
         """Whether the Listen/unified recognition stream should be active.
@@ -1308,6 +1342,8 @@ class WebServer:
                      "boot_id": manager.boot_id},
                     status=503,
                 )
+            if payload.get("startup") is True and not result.get("setup_required"):
+                await self.restore_saved_speak_if_needed()
             if not result.get("started") and result.get("error"):
                 if provider == "local":
                     return web.json_response(
@@ -1358,6 +1394,8 @@ class WebServer:
             speak = getattr(self, "speak_session", None)
             if speak and speak.config.enabled and speak.config.asr_provider != "local":
                 await speak.toggle(False)
+        if payload.get("startup") is True and not result.get("setup_required"):
+            await self.restore_saved_speak_if_needed()
         if not result.get("started") and result.get("error") and api_key is None:
             # No key provided and env had none either.
             return web.json_response(
@@ -3896,6 +3934,8 @@ class WebServer:
         if patch.get("enabled"):
             await self._ensure_listen_audio_source_system_for_vrchat()
         state = await self.speak_session.apply_config(patch)
+        if "enabled" in patch:
+            self._persist_vrchat_speak_enabled(self.speak_session.config.enabled)
         return web.json_response({"status": "ok", **state})
 
     async def speak_toggle_handler(self, request):
@@ -3920,6 +3960,7 @@ class WebServer:
             state = await self.speak_session.apply_config({"enabled": True, "asr_provider": "local"})
         else:
             state = await self.speak_session.toggle(enabled)
+        self._persist_vrchat_speak_enabled(self.speak_session.config.enabled)
         return web.json_response({"status": "ok", **state})
 
     async def speak_target_language_handler(self, request):
@@ -4214,13 +4255,7 @@ class WebServer:
         speak = getattr(self, "speak_session", None)
         if was_vrchat and not now_vrchat:
             if speak is not None:
-                self._saved_vrchat_speak_enabled = bool(speak.config.enabled)
-                try:
-                    local_store.merge(updates={
-                        "vrchatSpeakEnabled": "true" if self._saved_vrchat_speak_enabled else "false"
-                    })
-                except Exception:
-                    pass
+                self._persist_vrchat_speak_enabled(speak.config.enabled)
                 if speak.config.enabled:
                     await speak.toggle(False)
             # In unified mode (VRChat pack off), recognition is always enabled

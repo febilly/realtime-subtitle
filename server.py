@@ -1285,7 +1285,13 @@ def main():
         if getattr(web_server, "speak_session", None) is not None:
             web_server.speak_session.loop = loop
         # 启动 seeding：用环境变量里的 key 起 session；没有就保持等待（前端弹设置面板）。
-        await provider_manager.seed_start()
+        seed_result = await provider_manager.seed_start()
+        if (
+            seed_result
+            and seed_result.get("started")
+            and hasattr(web_server, "restore_saved_speak_if_needed")
+        ):
+            await web_server.restore_saved_speak_if_needed()
 
     async def cleanup_background_tasks(app_instance):
         try:
