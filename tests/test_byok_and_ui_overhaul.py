@@ -233,6 +233,51 @@ async def test_announcements_returns_empty_list_when_relay_unavailable(monkeypat
     ws_srv._server_request.assert_not_awaited()
 
 
+def test_accurate_and_hybrid_behave_like_fast_without_llm_credentials(monkeypatch):
+    from realtime_subtitle.sessions import gemini_session as gemini_mod
+    from realtime_subtitle.sessions import local_session as local_mod
+    from realtime_subtitle.sessions import soniox_session as soniox_mod
+
+    monkeypatch.setattr(soniox_mod, "is_llm_refine_available", lambda: False)
+    monkeypatch.setattr(gemini_mod, "is_llm_refine_available", lambda: False)
+
+    soniox = soniox_mod.SonioxSession(MagicMock(), AsyncMock())
+    ok, mode, needs_restart = soniox.set_translation_mode("accurate")
+    assert ok is True
+    assert mode == "accurate"
+    assert needs_restart is False
+    assert soniox.get_translation_mode() == "accurate"
+    assert soniox._translation_suppressed_effectively() is False
+    assert soniox._live_osc_preview_suppressed() is False
+    ok_seg, _ = soniox.set_segment_mode("translation")
+    assert ok_seg is True
+    # Explicit "off" stays suppressed even without LLM.
+    ok_off, _, needs_restart_off = soniox.set_translation_mode("off")
+    assert ok_off is True
+    assert needs_restart_off is True
+    assert soniox._translation_suppressed_effectively() is True
+
+    gemini = gemini_mod.GeminiSession(MagicMock(), AsyncMock())
+    ok_g, mode_g, _ = gemini.set_translation_mode("accurate")
+    assert ok_g is True
+    assert mode_g == "accurate"
+    assert gemini.get_translation_mode() == "accurate"
+    assert gemini._live_osc_preview_suppressed() is False
+
+    local = local_mod.LocalInferenceSession(MagicMock(), AsyncMock())
+    ok_l, mode_l, _ = local.set_translation_mode("accurate")
+    assert ok_l is True
+    assert mode_l == "accurate"
+    assert local.get_translation_mode() == "accurate"
+    assert local._machine_translation_wanted() is True
+
+    # When LLM becomes available later, accurate resumes suppressing built-in translation.
+    monkeypatch.setattr(soniox_mod, "is_llm_refine_available", lambda: True)
+    monkeypatch.setattr(gemini_mod, "is_llm_refine_available", lambda: True)
+    assert local._machine_translation_wanted() is False
+    assert gemini._live_osc_preview_suppressed() is True
+
+
 def test_settings_form_topmost_follows_focus_only_when_main_is_topmost():
     import server as server_mod
 

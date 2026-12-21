@@ -777,7 +777,7 @@ const subtitleRenderer = SubtitleRenderer.create({
         displayMode,
         suppressTranslationDisplay,
         translateMode: controlPorts.isLlmTranslateMode(),
-        translationUiMode: translationModeController.getTranslationUiMode(),
+        translationUiMode: translationModeController.getEffectiveTranslationUiMode(),
         llmRefineDiffMode,
         currentTranslationTargetLang,
         furiganaEnabled: furiganaToggleController.isEnabled(),
@@ -793,7 +793,7 @@ const subtitleRuntimeController = SubtitleRuntimeController.create({
     renderer: subtitleRenderer,
     getState: () => ({
         translateMode: controlPorts.isLlmTranslateMode(),
-        translationUiMode: translationModeController.getTranslationUiMode(),
+        translationUiMode: translationModeController.getEffectiveTranslationUiMode(),
     }),
 });
 

@@ -67,6 +67,7 @@
         }
 
         let llmRefineAvailable = false;
+        let llmAvailabilityKnown = false;
         let defaultLlmRefineMode = null;
         let translationUiMode = normalizeTranslationUiMode(
             settingsStore.readTranslationUiMode() || DEFAULT_TRANSLATION_UI_MODE,
@@ -122,9 +123,20 @@
             const normalized = normalizeTranslationUiMode(mode);
             const previous = translationUiMode;
             translationUiMode = normalized;
-            session().noteHybridBoundary(normalized, previous);
+            const llmEffective = llmAvailabilityKnown && !llmRefineAvailable
+                ? 'off'
+                : TRANSLATION_UI_MODE_TO_LLM[normalized];
+            const effectiveMode = llmAvailabilityKnown && !llmRefineAvailable
+                && (normalized === 'hybrid' || normalized === 'accurate')
+                ? 'fast'
+                : normalized;
+            const effectivePrevious = llmAvailabilityKnown && !llmRefineAvailable
+                && (previous === 'hybrid' || previous === 'accurate')
+                ? 'fast'
+                : previous;
+            session().noteHybridBoundary(effectiveMode, effectivePrevious);
             persistTranslationUiMode(normalized);
-            applyLlmRefineMode(TRANSLATION_UI_MODE_TO_LLM[normalized]);
+            applyLlmRefineMode(llmEffective);
             updateTranslationModeHint();
             if (typeof actions.updateLanguageControl === 'function') actions.updateLanguageControl();
             if (setOptions.silent) return true;
@@ -156,6 +168,7 @@
         }
 
         function applyBackendConfig(data = {}, configOptions = {}) {
+            llmAvailabilityKnown = true;
             llmRefineAvailable = !!data.llm_refine_available;
             if (!llmRefineAvailable) {
                 forceUnavailable();
@@ -169,7 +182,6 @@
                 ? data.translation_ui_mode
                 : (backendOff ? 'off' : (settingsStore.readTranslationUiMode() || DEFAULT_TRANSLATION_UI_MODE)));
             if (!local && translationUiMode === 'off' && !backendOff) translationUiMode = 'fast';
-            if (local && !llmRefineAvailable && !waitingForHosted && !['fast', 'off'].includes(translationUiMode)) translationUiMode = 'fast';
             renderTranslationModePicker();
 
             const nextBootId = typeof data.boot_id === 'string' ? data.boot_id : '';
@@ -237,6 +249,10 @@
                 ? (getRuntimeState().offlineTranslationAvailable ? ['fast', 'off'] : ['off'])
                 : [...TRANSLATION_UI_MODES],
             getDebugState,
+            getEffectiveTranslationUiMode: () => (
+                llmAvailabilityKnown && !llmRefineAvailable
+                    && (translationUiMode === 'hybrid' || translationUiMode === 'accurate')
+            ) ? 'fast' : translationUiMode,
             getLlmRefineMode: () => llmRefineMode,
             getTranslationUiMode: () => translationUiMode,
             isAvailable: () => llmRefineAvailable,

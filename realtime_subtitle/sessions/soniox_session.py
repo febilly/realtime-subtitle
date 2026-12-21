@@ -256,11 +256,24 @@ class SonioxSession(RealtimeSessionBase):
     def _two_way_pair(self) -> tuple[str, str]:
         return self.target_lang_1, self.target_lang_2
 
+    def _translation_suppressed_effectively(self) -> bool:
+        """True when built-in translation should actually be suppressed.
+
+        'off' always suppresses it. 'accurate' suppresses it only while LLM
+        credentials/availability are complete; otherwise it runs built-in
+        ('fast') translation without mutating the user's selected mode.
+        """
+        if not self._suppress_soniox_translation:
+            return False
+        if self._llm_refine_mode == "off":
+            return True
+        return is_llm_refine_available()
+
     def _live_osc_preview_suppressed(self) -> bool:
         # 准确 mode suppresses soniox's built-in translation, so there is no live
         # translation stream to preview here (the LLM handles it at finalize).
         # 混合 keeps the built-in translation and previews it live as usual.
-        return self._suppress_soniox_translation
+        return self._translation_suppressed_effectively()
 
     def _on_llm_refine_mode_changed(self, mode: str) -> None:
         if mode == "translate" and self._segment_mode == "translation":
@@ -471,7 +484,7 @@ class SonioxSession(RealtimeSessionBase):
         - the speech is already in the target language (built-in translation
           empty), the source-as-output case.
         """
-        if self._suppress_soniox_translation:
+        if self._translation_suppressed_effectively():
             return False
         if not self._translation_enabled():
             return False
@@ -1058,10 +1071,10 @@ class SonioxSession(RealtimeSessionBase):
         if normalized not in mapping:
             return False, f"Invalid translation mode: {mode}", False
         llm_mode, suppress = mapping[normalized]
-        prev_suppress = self._suppress_soniox_translation
+        prev_effective_suppress = self._translation_suppressed_effectively()
         self._llm_refine_mode = llm_mode
         self._suppress_soniox_translation = bool(suppress)
-        if suppress and self._segment_mode == "translation":
+        if self._translation_suppressed_effectively() and self._segment_mode == "translation":
             # 准确 mode has no soniox translation stream to segment on. Left in
             # "translation" segment mode the pairer closes once per BATCH, so
             # every complete sentence a batch carries glues into one entry
@@ -1077,7 +1090,7 @@ class SonioxSession(RealtimeSessionBase):
             translation_active=self._is_same_lang_protection_applicable(),
             target_changed=False,
         )
-        needs_restart = bool(suppress) != bool(prev_suppress)
+        needs_restart = self._translation_suppressed_effectively() != prev_effective_suppress
         return True, normalized, needs_restart
 
     def get_translation_mode(self) -> str:
@@ -1094,7 +1107,7 @@ class SonioxSession(RealtimeSessionBase):
 
         # 准确 mode disables soniox's built-in translation, so there is no
         # translation stream to segment on. 混合 keeps it, so it is allowed.
-        if mode == "translation" and self._suppress_soniox_translation:
+        if mode == "translation" and self._translation_suppressed_effectively():
             return False, "Segment mode 'translation' is disabled in 准确 (accurate) mode"
 
         self._segment_mode = mode
@@ -1143,7 +1156,7 @@ class SonioxSession(RealtimeSessionBase):
     ) -> _StreamState:
         # Disable Soniox's built-in translation for any STT-only stream: either
         # the user selected no translation, or accurate mode lets the LLM handle it.
-        effective_translation = "none" if self._suppress_soniox_translation else translation
+        effective_translation = "none" if self._translation_suppressed_effectively() else translation
         stream_config = get_config(
             api_key,
             "ogg",
@@ -1556,7 +1569,7 @@ class SonioxSession(RealtimeSessionBase):
             segment_mode=self._segment_mode,
             translation_mode=self.get_translation_mode(),
             llm_refine_mode=self._llm_refine_mode,
-            suppress_soniox_translation=bool(self._suppress_soniox_translation),
+            suppress_soniox_translation=bool(self._translation_suppressed_effectively()),
             # Session translation config, so a recording replays faithfully
             # (tools/segmentation_replay.py) without inferring it.
             translation=self.translation,

@@ -286,7 +286,9 @@
                 ? data.llm_refine_mode.trim().toLowerCase()
                 : '';
             const llmAvailable = !!data.llm_refine_available;
-            uiState.translationUiMode = translationUiMode;
+            uiState.translationUiMode = !llmAvailable && (translationUiMode === 'hybrid' || translationUiMode === 'accurate')
+                ? 'fast'
+                : translationUiMode;
             uiState.translateMode = llmAvailable && (translationUiMode === 'accurate' || llmRefineMode === 'translate');
             uiState.suppressTranslationDisplay = provider === 'gemini' && translationMode === 'none';
             if (typeof data.translation_target_lang === 'string' && data.translation_target_lang.trim()) {

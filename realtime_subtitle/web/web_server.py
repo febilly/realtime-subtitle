@@ -5371,14 +5371,27 @@ class WebServer:
             return web.json_response({"status": "error", "message": "Invalid JSON payload"}, status=400)
         if not isinstance(payload, dict):
             return web.json_response({"status": "error", "message": "Invalid JSON payload"}, status=400)
+        prev_llm_available = bool(config.is_llm_refine_available())
         try:
             result = self._apply_byok_config(payload)
         except (ValueError, TypeError) as err:
             return web.json_response({"status": "error", "message": str(err)}, status=400)
+        new_llm_available = bool(config.is_llm_refine_available())
+        needs_restart = False
+        if (
+            new_llm_available != prev_llm_available
+            and hasattr(self.session, "get_translation_mode")
+            and self.session.get_translation_mode() == "accurate"
+        ):
+            if hasattr(self.session, "_apply_machine_translation"):
+                self.session._apply_machine_translation()
+            elif hasattr(self.session, "_translation_suppressed_effectively"):
+                needs_restart = True
         return web.json_response({
             "status": "ok",
             **result,
-            "llm_refine_available": bool(config.is_llm_refine_available()),
+            "llm_refine_available": new_llm_available,
+            "needs_restart": needs_restart,
         })
 
     async def _test_dashscope_key(

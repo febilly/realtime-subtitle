@@ -222,7 +222,7 @@ class GeminiSession(RealtimeSessionBase):
         return TARGET_LANG_1, TARGET_LANG_2
 
     def _live_osc_preview_suppressed(self) -> bool:
-        return self.get_llm_refine_mode() == "translate"
+        return self.get_llm_refine_mode() == "translate" and is_llm_refine_available()
 
     def set_translation_target_lang(self, lang: str) -> tuple[bool, str]:
         from realtime_subtitle.core.config import canonicalize_language_code, is_supported_language_code

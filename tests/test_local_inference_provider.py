@@ -820,7 +820,9 @@ def _running_local_session(translation_mode="hybrid"):
     return session
 
 
-def test_switching_to_accurate_unloads_hymt2_immediately():
+def test_switching_to_accurate_unloads_hymt2_immediately(monkeypatch):
+    from realtime_subtitle.sessions import soniox_session
+    monkeypatch.setattr(soniox_session, "is_llm_refine_available", lambda: True)
     session = _running_local_session("hybrid")
     translator = Mock()
     session._translator = translator
@@ -862,6 +864,8 @@ def test_switching_back_to_fast_loads_hymt2_in_the_background(monkeypatch):
 
 
 def test_load_finishing_after_a_newer_switch_is_discarded(monkeypatch):
+    from realtime_subtitle.sessions import soniox_session
+    monkeypatch.setattr(soniox_session, "is_llm_refine_available", lambda: True)
     session = _running_local_session("accurate")
     release = threading.Event()
     loaded = Mock()
@@ -897,7 +901,9 @@ def test_missing_hymt2_reports_an_error_instead_of_loading(monkeypatch):
     session._make_row_translator.assert_not_called()
 
 
-def test_mode_switch_while_stopped_only_records_the_mode():
+def test_mode_switch_while_stopped_only_records_the_mode(monkeypatch):
+    from realtime_subtitle.sessions import soniox_session
+    monkeypatch.setattr(soniox_session, "is_llm_refine_available", lambda: True)
     session = _session()
     session._make_row_translator = Mock()
 

@@ -1620,6 +1620,13 @@
                 if (state.uiConfig && typeof res.llm_refine_available === 'boolean') {
                     state.uiConfig.llm_refine_available = res.llm_refine_available;
                 }
+                if (res.needs_restart && d.listen.translation_mode === b.listen.translation_mode && !setupChanged) {
+                    await apiJson('/restart', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ auto: true }),
+                    });
+                }
                 const saved = settingsStore.loadProviderSettings();
                 if (payload.soniox_api_key) saved.keys.soniox = payload.soniox_api_key;
                 else delete saved.keys.soniox;

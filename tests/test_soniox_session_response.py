@@ -166,6 +166,7 @@ def test_soniox_response_capture_includes_raw_batch_and_active_modes(monkeypatch
     import realtime_subtitle.sessions.soniox_session as module
 
     capture = MagicMock()
+    monkeypatch.setattr(module, "is_llm_refine_available", lambda: True)
     monkeypatch.setattr(module.soniox_response_log, "log_response", capture)
     session = module.SonioxSession(MagicMock(), MagicMock())
     session._segment_mode = "punctuation"
@@ -1369,6 +1370,7 @@ def test_accurate_mode_cross_language_source_segments_in_punctuation_mode(monkey
     async def broadcast(data):
         updates.append(data)
 
+    monkeypatch.setattr(module, "is_llm_refine_available", lambda: True)
     monkeypatch.setattr(module.asyncio, "run_coroutine_threadsafe", _run_immediately)
 
     session = module.SonioxSession(MagicMock(), broadcast)
@@ -1395,6 +1397,7 @@ def test_accurate_mode_segments_period_on_fragmented_word_suffix(monkeypatch):
     async def broadcast(data):
         updates.append(data)
 
+    monkeypatch.setattr(module, "is_llm_refine_available", lambda: True)
     monkeypatch.setattr(module.asyncio, "run_coroutine_threadsafe", _run_immediately)
 
     session = module.SonioxSession(MagicMock(), broadcast)
@@ -1457,6 +1460,7 @@ def test_accurate_mode_cross_language_source_segments_in_translation_mode(monkey
     async def broadcast(data):
         updates.append(data)
 
+    monkeypatch.setattr(module, "is_llm_refine_available", lambda: True)
     monkeypatch.setattr(module.asyncio, "run_coroutine_threadsafe", _run_immediately)
 
     session = module.SonioxSession(MagicMock(), broadcast)
@@ -1481,6 +1485,7 @@ def test_accurate_translation_mode_forces_punctuation_segmentation(monkeypatch):
     _install_soniox_session_import_mocks(monkeypatch)
     import realtime_subtitle.sessions.soniox_session as module
 
+    monkeypatch.setattr(module, "is_llm_refine_available", lambda: True)
     session = module.SonioxSession(MagicMock(), MagicMock())
     session._segment_mode = "translation"
 
@@ -1500,6 +1505,7 @@ def test_accurate_quota_exhaustion_turns_translation_off_without_restart(monkeyp
     _install_soniox_session_import_mocks(monkeypatch)
     import realtime_subtitle.sessions.soniox_session as module
 
+    monkeypatch.setattr(module, "is_llm_refine_available", lambda: True)
     session = module.SonioxSession(MagicMock(), MagicMock())
     assert session.set_translation_mode("accurate") == (True, "accurate", True)
     session.loop = MagicMock()

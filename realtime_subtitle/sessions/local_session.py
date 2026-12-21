@@ -71,7 +71,7 @@ class LocalInferenceSession(SonioxSession):
 
     def _machine_translation_wanted(self) -> bool:
         mode = str(self.translation or "one_way").strip().lower()
-        return mode != "none" and not self._translation_disabled and not self._suppress_soniox_translation
+        return mode != "none" and not self._translation_disabled and not self._translation_suppressed_effectively()
 
     def set_translation_target_lang(self, lang: str) -> tuple[bool, str]:
         normalized = config.canonicalize_target_lang(lang, "local")
@@ -674,7 +674,7 @@ class LocalInferenceSession(SonioxSession):
         self._remote_timeout = getattr(config, "LOCAL_INFERENCE_REMOTE_TIMEOUT_SECONDS", 10)
         self._translation_device = config.LOCAL_TRANSLATION_DEVICE
         requested_translation = str(translation or "one_way").strip().lower()
-        self._check_models(requested_translation != "none" and not self._suppress_soniox_translation)
+        self._check_models(requested_translation != "none" and not self._translation_suppressed_effectively())
         if translation_target_lang is not None:
             ok, message = self.set_translation_target_lang(translation_target_lang)
             if not ok:
