@@ -113,4 +113,104 @@ describe('BYOK provider tags and Speak hotwords toggle', () => {
             page.close();
         }
     });
+
+    it('shows engine cost hints only in hosted mode, with quota prefix and qwen/local copy', async () => {
+        const directPage = await createSettingsPage({
+            provider: 'soniox',
+            mode: 'direct',
+            relay_available: true,
+            env_key_present: { soniox: true, gemini: true },
+        });
+        try {
+            expect(directPage.document.getElementById('listenEngineCostHint').hidden).toBe(true);
+            expect(directPage.document.getElementById('speakEngineCostHint').hidden).toBe(true);
+        } finally {
+            directPage.close();
+        }
+
+        const balancePayload = {
+            prepaid_balance: 500,
+            provider: 'soniox',
+            provider_summaries: {
+                soniox: { provider: 'soniox', price_per_second: 1.2, subscriptions: [], free: null },
+                gemini: {
+                    provider: 'gemini',
+                    price_per_second: 0.3,
+                    subscriptions: [],
+                    free: { pools: [{ period: 'daily', remaining: 100, max_credits: 300 }] },
+                },
+                qwen: {
+                    provider: 'qwen',
+                    price_per_second: 0.5,
+                    subscriptions: [{ period: 'monthly', remaining_credits: 100, quota_credits: 500 }],
+                    free: null,
+                },
+            },
+        };
+        const hostedPage = await createPageHarness({
+            page: 'settings',
+            featurePacks: { vrchat: true },
+            balancePayload,
+            localStorage: {
+                'subtitleServer.v1': JSON.stringify({ mode: 'relay', modeChosen: true, token: 'tok' }),
+            },
+            uiConfig: {
+                provider: 'soniox',
+                mode: 'relay',
+                relay_available: true,
+                server_url: 'https://relay.example',
+                logged_in: true,
+            },
+            fetch: async (url, req = {}) => defaultFetchResponse(url, {
+                ...req,
+                balancePayload,
+                featurePacks: { vrchat: true },
+                uiConfig: {
+                    provider: 'soniox',
+                    mode: 'relay',
+                    relay_available: true,
+                    server_url: 'https://relay.example',
+                    logged_in: true,
+                },
+            }),
+        });
+        try {
+            await hostedPage.flush(8);
+            const doc = hostedPage.document;
+            const listenHint = doc.getElementById('listenEngineCostHint');
+            const speakHint = doc.getElementById('speakEngineCostHint');
+            expect(listenHint.hidden).toBe(false);
+            expect(speakHint.hidden).toBe(false);
+
+            // Soniox uses live server price (1.2/s = 72/min, no periodic quota)
+            expect(listenHint.textContent).toBe('Uses about 72 credits per minute');
+            // Qwen uses live server price + 15/min for LLM (0.5/s = 30 + 15 = 45/min, has subscription quota)
+            expect(speakHint.textContent).toBe(
+                'Billed only while speaking; silence uses no credits. Uses your plan quota first; after it runs out, uses about 45 credits per minute',
+            );
+
+            // Switch Listen to Gemini (0.3/s = 18/min, has free pool -> quota prefix + 18)
+            doc.getElementById('listenProviderGeminiBtn').click();
+            expect(listenHint.textContent).toBe(
+                'Uses your plan quota first; after it runs out, uses about 18 credits per minute',
+            );
+
+            // Switch Listen & Speak to Local and verify clickable translation mode link
+            doc.getElementById('listenProviderLocalBtn').click();
+            expect(listenHint.textContent).toBe(
+                'Speech recognition uses no credits. Depending on your translation mode, cloud LLM usage may consume a small amount of credits.',
+            );
+            doc.getElementById('speakAsrSelfHostedBtn').click();
+            expect(speakHint.textContent).toBe(listenHint.textContent);
+
+            const modeLink = listenHint.querySelector('.engine-cost-link');
+            expect(modeLink).not.toBeNull();
+            expect(modeLink.textContent).toBe('translation mode');
+            modeLink.click();
+            expect(doc.getElementById('pageModels').classList.contains('active')).toBe(true);
+            expect(doc.getElementById('localTranslationModeField').classList.contains('setting-highlight-flash')).toBe(true);
+        } finally {
+            hostedPage.close();
+        }
+    });
 });

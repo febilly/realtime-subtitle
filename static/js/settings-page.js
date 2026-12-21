@@ -25,6 +25,7 @@
     const FOCUS_TARGET_ELEMENT_IDS = {
         max_session: { card: 'listenMaxSessionDurationCard', input: 'listenMaxSessionDurationRange' },
         max_same_lang: { card: 'listenMaxSameLangDurationCard', input: 'listenMaxSameLangDurationRange' },
+        local_translation_mode: { card: 'localTranslationModeField', input: 'localTranslationModeHost' },
     };
 
     function buildUsageLimitNormalStops() {
@@ -311,6 +312,99 @@
             const el = $(id);
             if (el) el.hidden = false;
         }
+        const listenGeminiDesc = $('listenGeminiDesc');
+        if (listenGeminiDesc) {
+            listenGeminiDesc.textContent = t(hosted ? 'tier_listen_standard_desc' : 'tier_gemini_byok_desc');
+        }
+        const speakGeminiDesc = $('speakGeminiDesc');
+        if (speakGeminiDesc) {
+            speakGeminiDesc.textContent = t(hosted ? 'tier_speak_standard_desc' : 'tier_gemini_byok_desc');
+        }
+        renderEngineCostHints();
+    }
+
+    const DEFAULT_ENGINE_CREDITS_PER_MINUTE = { soniox: 60, qwen: 30, gemini: 15 };
+    const QWEN_LLM_EXTRA_CREDITS_PER_MINUTE = 15;
+
+    function getProviderBalanceSlice(provider) {
+        const view = hostedBalance.currentBalanceView() || hostedBalance.getLastBalanceData();
+        if (!view || typeof view !== 'object') return null;
+        return view.provider_summaries?.[provider]
+            || (provider === 'gemini' ? view.gemini_summary : null)
+            || (view.provider === provider ? view : null);
+    }
+
+    function providerHasPeriodicQuota(slice, provider) {
+        if (!slice || typeof TierPolicy === 'undefined' || typeof TierPolicy.resolveProviderQuotaSlice !== 'function') {
+            return false;
+        }
+        return !!TierPolicy.resolveProviderQuotaSlice(slice, provider);
+    }
+
+    function providerCreditsPerMinute(slice, provider) {
+        const serverPps = Number(slice?.price_per_second);
+        const sttPerMinute = Number.isFinite(serverPps) && serverPps > 0
+            ? Math.round(serverPps * 60 * 100) / 100
+            : DEFAULT_ENGINE_CREDITS_PER_MINUTE[provider];
+        const extra = provider === 'qwen' ? QWEN_LLM_EXTRA_CREDITS_PER_MINUTE : 0;
+        return Math.round((sttPerMinute + extra) * 100) / 100;
+    }
+
+    function formatEngineCostHint(provider) {
+        if (isSelfHosted(provider)) return t('engine_cost_local');
+        const normalized = provider === 'gemini' ? 'gemini' : (provider === 'qwen' ? 'qwen' : 'soniox');
+        const slice = getProviderBalanceSlice(normalized);
+        const base = t(
+            providerHasPeriodicQuota(slice, normalized) ? 'engine_cost_per_minute_after_quota' : 'engine_cost_per_minute',
+            { credits: String(providerCreditsPerMinute(slice, normalized)) },
+        );
+        return normalized === 'qwen' ? `${t('engine_cost_qwen_prefix')}${base}` : base;
+    }
+
+    function renderEngineCostHintElement(el, provider) {
+        if (!el) return;
+        const show = isHostedMode() && !state.uiConfig?.offline_mode;
+        el.hidden = !show;
+        if (!show || !draft) return;
+        if (!isSelfHosted(provider)) {
+            el.textContent = formatEngineCostHint(provider);
+            return;
+        }
+        el.replaceChildren();
+        const template = t('engine_cost_local');
+        const linkLabel = t('engine_cost_local_link');
+        const parts = template.split('{link}');
+        el.appendChild(document.createTextNode(parts[0] || ''));
+        if (parts.length > 1) {
+            const linkBtn = document.createElement('button');
+            linkBtn.type = 'button';
+            linkBtn.className = 'engine-cost-link';
+            linkBtn.textContent = linkLabel;
+            linkBtn.addEventListener('click', () => {
+                selectSection('models', { focus: 'local_translation_mode' });
+            });
+            el.appendChild(linkBtn);
+            el.appendChild(document.createTextNode(parts.slice(1).join('{link}')));
+        }
+    }
+
+    function renderEngineCostHints() {
+        renderEngineCostHintElement($('listenEngineCostHint'), draft?.listen.provider || 'soniox');
+        renderEngineCostHintElement($('speakEngineCostHint'), draft?.speak.asr_provider || 'qwen');
+    }
+
+    function shouldShowAnnouncementsTab() {
+        return isHostedMode() && !state.uiConfig?.offline_mode;
+    }
+
+    function renderAnnouncementsNav() {
+        const show = shouldShowAnnouncementsTab();
+        const navBtn = $('navAnnouncements');
+        if (navBtn) navBtn.hidden = !show;
+        if (!show && $('pageAnnouncements')?.classList.contains('active')) {
+            selectSection('listen');
+        }
+        if (show) updateAnnouncementsUnreadDot();
     }
 
     const isSelfHosted = (value) => value === 'local' || value === 'remote';
@@ -447,7 +541,10 @@
             translationProvider: state.uiConfig?.provider,
         }),
         onAccountSectionChanged: () => hostedAccount.updateSection(),
-        onAccountBalanceChanged: () => hostedAccount.updateBalance(),
+        onAccountBalanceChanged: () => {
+            hostedAccount.updateBalance();
+            renderEngineCostHints();
+        },
     });
     const hostedAccount = HostedAccount.create({
         t,
@@ -2063,7 +2160,8 @@
         });
         void card.offsetWidth;
         card.classList.add('setting-highlight-flash');
-        const input = $(spec.input);
+        const rawInput = $(spec.input);
+        const input = rawInput?.querySelector?.('.custom-select-button') || rawInput;
         if (input && typeof input.focus === 'function') {
             try { input.focus({ preventScroll: true }); } catch (_) {}
         }
@@ -2077,7 +2175,8 @@
 
     function selectSection(section, options = {}) {
         const packs = draft ? draft.packs : state.packs;
-        const valid = ['listen', 'output', 'models', 'packs', 'account', 'announcements', 'about'];
+        const valid = ['listen', 'output', 'models', 'packs', 'account', 'about'];
+        if (shouldShowAnnouncementsTab()) valid.push('announcements');
         if (packs.vrchat) valid.push('speak');
         if (packs.obs) valid.push('obs');
         if (packs.transcript) valid.push('transcript');
@@ -2109,10 +2208,10 @@
         }
         const contentEl = document.querySelector('.settings-content');
         if (contentEl && !focused) contentEl.scrollTop = 0;
-        if (target === 'account') refreshVisibleBalance();
+        if (target === 'account' || target === 'listen' || target === 'speak') refreshVisibleBalance();
         else hostedBalance.showAccountBalance(false);
         if (target === 'obs') ensureObsPreviewLoaded();
-        if (target === 'announcements') void loadAnnouncementsTab({ force: !announcementsLoadedOnce });
+        if (target === 'announcements' && shouldShowAnnouncementsTab()) void loadAnnouncementsTab({ force: !announcementsLoadedOnce });
     }
 
     function applyStaticI18n() {
@@ -3155,6 +3254,7 @@
         }
         $('accountModeCard').hidden = !relayAvail || !!cfg.offline_mode;
         setSegActive('accountModeSeg', draft.account.mode || 'direct');
+        renderAnnouncementsNav();
         $('accountHostedCard').hidden = !relayAvail || draft.account.mode !== 'relay' || !!cfg.offline_mode;
         const signedIn = hostedAccount.isSignedIn();
         for (const id of ['accountRedeemRow', 'copyInviteButton', 'openUserWebButton', 'logoutButton']) {
@@ -3453,8 +3553,26 @@
         renderAllSections();
         syncDirtyState();
         revealShell();
-        if ($('pageAccount').classList.contains('active')) refreshVisibleBalance();
+        if (
+            $('pageAccount').classList.contains('active')
+            || $('pageListen').classList.contains('active')
+            || $('pageSpeak').classList.contains('active')
+        ) refreshVisibleBalance();
         if (!draft.listen.local_config) void loadLocalConfig();
+        if (announcements && shouldShowAnnouncementsTab() && !announcementsLoadedOnce) {
+            void announcements.check({ autoPopup: false }).then(() => {
+                announcementsLoadedOnce = true;
+                updateAnnouncementsUnreadDot();
+                if ($('pageAnnouncements').classList.contains('active')) {
+                    announcements.renderInto($('announcementsList'), {
+                        loading: false,
+                        markRead: true,
+                        onRetry: () => { void loadAnnouncementsTab({ force: true }); },
+                    });
+                    updateAnnouncementsUnreadDot();
+                }
+            });
+        }
     }
 
     function revealShell() {
@@ -4338,20 +4456,6 @@
         selectSection(initialNav.section || 'listen', initialNav.focus ? { focus: initialNav.focus } : {});
         if (hydrated) revealShell();
         void loadAll();
-        if (announcements) {
-            void announcements.check({ autoPopup: false }).then(() => {
-                announcementsLoadedOnce = true;
-                updateAnnouncementsUnreadDot();
-                if ($('pageAnnouncements').classList.contains('active')) {
-                    announcements.renderInto($('announcementsList'), {
-                        loading: false,
-                        markRead: true,
-                        onRetry: () => { void loadAnnouncementsTab({ force: true }); },
-                    });
-                    updateAnnouncementsUnreadDot();
-                }
-            });
-        }
         connectWs();
     });
 })();

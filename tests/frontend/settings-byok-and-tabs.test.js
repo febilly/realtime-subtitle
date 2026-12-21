@@ -1,15 +1,23 @@
 const { createPageHarness, defaultFetchResponse } = require('./helpers/page-harness');
 
 describe('Settings overhaul: BYOK centralization, tabs, tooltips, and trimmed OBS modal', () => {
-    it('renames Output tab, shows inline Announcements tab, and gates OBS/Transcript tabs on feature packs', async () => {
+    it('renames Output tab, shows inline Announcements tab in hosted mode, and gates OBS/Transcript tabs on feature packs', async () => {
         const page = await createPageHarness({
             page: 'settings',
             featurePacks: { vrchat: true, obs: true, transcript: true },
+            uiConfig: { relay_available: true, mode: 'relay' },
+            localStorage: {
+                'subtitleServer.v1': JSON.stringify({ mode: 'relay', modeChosen: true, token: 'tok' }),
+            },
             fetch: async (url, req = {}) => {
                 if (url === '/account/announcements') {
                     return { ok: true, status: 200, json: async () => ({ announcements: [] }) };
                 }
-                return defaultFetchResponse(url, { ...req, featurePacks: { vrchat: true, obs: true, transcript: true } });
+                return defaultFetchResponse(url, {
+                    ...req,
+                    featurePacks: { vrchat: true, obs: true, transcript: true },
+                    uiConfig: { relay_available: true, mode: 'relay' },
+                });
             },
         });
         try {
@@ -18,6 +26,9 @@ describe('Settings overhaul: BYOK centralization, tabs, tooltips, and trimmed OB
             expect(doc.getElementById('navObs').hidden).toBe(false);
             expect(doc.getElementById('navTranscript').hidden).toBe(false);
             expect(doc.getElementById('navAnnouncements').hidden).toBe(false);
+            expect(doc.getElementById('listenGeminiDesc').textContent).toContain('covered by plan');
+            expect(doc.getElementById('speakGeminiDesc').textContent).toContain('covered by plan');
+            expect(doc.getElementById('listenSonioxDesc').textContent).toContain('uses hybrid translation mode by default');
 
             doc.getElementById('navAnnouncements').click();
             await page.flush(6);
@@ -27,6 +38,56 @@ describe('Settings overhaul: BYOK centralization, tabs, tooltips, and trimmed OB
             doc.getElementById('navObs').click();
             expect(doc.getElementById('pageObs').classList.contains('active')).toBe(true);
             expect(doc.getElementById('obsSettingsPreviewFrame')).not.toBeNull();
+        } finally {
+            page.close();
+        }
+    });
+
+    it('hides Announcements tab, updates Gemini copy, and preserves selected hybrid/accurate mode when LLM creds are missing in BYOK mode', async () => {
+        const page = await createPageHarness({
+            page: 'settings',
+            translationUiMode: 'accurate',
+            uiConfig: {
+                provider: 'soniox',
+                mode: 'direct',
+                relay_available: true,
+                translation_ui_mode: 'accurate',
+                llm_refine_available: false,
+            },
+            fetch: async (url, req = {}) => defaultFetchResponse(url, {
+                ...req,
+                translationUiMode: 'accurate',
+                uiConfig: {
+                    provider: 'soniox',
+                    mode: 'direct',
+                    relay_available: true,
+                    translation_ui_mode: 'accurate',
+                    llm_refine_available: false,
+                },
+            }),
+        });
+        try {
+            const doc = page.document;
+            expect(doc.getElementById('navAnnouncements').hidden).toBe(true);
+            expect(doc.getElementById('listenGeminiDesc').textContent).toContain('free tier available');
+            expect(doc.getElementById('speakGeminiDesc').textContent).toContain('free tier available');
+
+            // Selecting announcements section directly falls back to listen in BYOK mode.
+            page.window.SettingsApp.selectSection('announcements');
+            expect(doc.getElementById('pageListen').classList.contains('active')).toBe(true);
+            expect(doc.getElementById('pageAnnouncements').classList.contains('active')).toBe(false);
+
+            // Open translation mode dropdown: hybrid and accurate are disabled, yet accurate stays selected.
+            doc.getElementById('listenCustomizeBtn').click();
+            const trigger = doc.querySelector('#listenTranslationModeHost .custom-select-button');
+            expect(trigger.textContent).toContain('Accurate');
+            trigger.click();
+            const options = Array.from(doc.querySelectorAll('.custom-select-option'));
+            const byVal = Object.fromEntries(options.map((el) => [el.dataset.value, el]));
+            expect(byVal.fast.getAttribute('aria-disabled')).not.toBe('true');
+            expect(byVal.hybrid.getAttribute('aria-disabled')).toBe('true');
+            expect(byVal.accurate.getAttribute('aria-disabled')).toBe('true');
+            expect(byVal.off.getAttribute('aria-disabled')).not.toBe('true');
         } finally {
             page.close();
         }

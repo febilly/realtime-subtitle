@@ -686,6 +686,37 @@ body.dark-theme .settings-nav-footer .custom-select .custom-select-button {
     padding-top: 10px;
     border-top: 1px solid var(--border);
 }
+.engine-cost-hint {
+    margin: 0;
+    font-size: 12px;
+    line-height: 1.45;
+    color: var(--muted);
+}
+.engine-cost-hint[hidden] { display: none !important; }
+.engine-cost-link {
+    display: inline;
+    padding: 0;
+    margin: 0;
+    border: none;
+    background: transparent;
+    color: var(--accent);
+    font: inherit;
+    cursor: pointer;
+    text-decoration: underline;
+    text-decoration-color: transparent;
+    text-underline-offset: 2px;
+    transition: text-decoration-color 0.14s ease, color 0.14s ease;
+}
+.engine-cost-link:hover,
+.engine-cost-link:focus-visible {
+    color: var(--accent-hover);
+    text-decoration-color: currentColor;
+}
+.engine-cost-link:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 2px;
+    border-radius: 3px;
+}
 
 /* ── Pattern B: Compact 2-Column Fields & Language Flow ── */
 .compact-2col {
