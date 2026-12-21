@@ -136,6 +136,16 @@
         nowMs = Date.now(),
     } = {}) {
         if (!balance || typeof balance !== 'object') return { shouldPrompt: false };
+        // When prepaid credits are already exhausted, the red "Credits exhausted"
+        // toast takes over with the same remaining-time info and switch action.
+        if (
+            balance.prepaid_balance !== undefined
+            && balance.prepaid_balance !== null
+            && Number.isFinite(Number(balance.prepaid_balance))
+            && Number(balance.prepaid_balance) <= 0
+        ) {
+            return { shouldPrompt: false };
+        }
         // Only prompt for an actual Gemini subscription (from gemini_summary or a Gemini-scoped balance),
         // never a Soniox/other-provider subscription row.
         const geminiSource = (balance.gemini_summary && typeof balance.gemini_summary === 'object')

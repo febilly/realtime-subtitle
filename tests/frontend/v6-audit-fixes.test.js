@@ -795,6 +795,107 @@ describe('v6 audit fixes — Group 5: Subscription switch prompt and balanceBar 
         expect(unlimited.shouldPrompt).toBe(true);
     });
 
+    it('detectSubscriptionSwitchPrompt suppresses the blue prompt when prepaid credits are exhausted', () => {
+        const nowMs = Date.parse('2026-12-18T00:00:00Z');
+        const sub = {
+            subscription_id: 3,
+            period: 'daily',
+            remaining_credits: 7200,
+            quota_credits: 7200,
+            expires_at: '2027-01-18T00:00:00Z',
+        };
+        const zeroPrepaid = TierPolicy.detectSubscriptionSwitchPrompt({
+            balance: {
+                prepaid_balance: 0,
+                gemini_summary: { price_per_second: 0.25, subscriptions: [sub] },
+            },
+            listenProvider: 'soniox',
+            nowMs,
+        });
+        expect(zeroPrepaid.shouldPrompt).toBe(false);
+
+        const positivePrepaid = TierPolicy.detectSubscriptionSwitchPrompt({
+            balance: {
+                prepaid_balance: 50,
+                gemini_summary: { price_per_second: 0.25, subscriptions: [sub] },
+            },
+            listenProvider: 'soniox',
+            nowMs,
+        });
+        expect(positivePrepaid.shouldPrompt).toBe(true);
+    });
+
+    it('dismisses an existing subscription switch toast when premium credits are exhausted without marking seen', async () => {
+        const hostedConfig = {
+            provider: 'soniox',
+            translation_ui_mode: 'hybrid',
+            relay_available: true,
+            server_url: 'https://relay.example',
+            mode: 'relay',
+            logged_in: true,
+            credits_purchase_url: 'https://relay.example/topup',
+        };
+        const geminiSubBalance = {
+            provider: 'gemini',
+            prepaid_balance: 0,
+            price_per_second: 0.25,
+            subscriptions: [{
+                subscription_id: 9,
+                period: 'daily',
+                plan_name: 'Gemini Medium',
+                remaining_credits: 7170,
+                quota_credits: 7200,
+                expires_at: '2027-01-18T00:00:00Z',
+            }],
+        };
+        const page = await createPageHarness({
+            initialUiConfig: hostedConfig,
+            uiConfig: hostedConfig,
+            featurePacks: { vrchat: false },
+            localStorage: {
+                'subtitleServer.v1': JSON.stringify({ mode: 'relay', modeChosen: true, token: 'tok' }),
+                'featurePacks.v1': JSON.stringify({ version: 1, confirmed: true, enabled: { vrchat: false } }),
+                [TierPolicy.MIGRATION_NOTICE_KEY]: '1',
+            },
+            fetch: async (url, req = {}) => {
+                const parsed = new URL(String(url), 'http://localhost/');
+                if (parsed.pathname === '/account/balance') {
+                    if (parsed.searchParams.get('provider') === 'gemini') {
+                        return makeJsonResponse(geminiSubBalance);
+                    }
+                    return makeJsonResponse({
+                        provider: 'soniox',
+                        prepaid_balance: 10,
+                        price_per_second: 1,
+                        subscriptions: [],
+                        free: { pools: [] },
+                        gemini_summary: {
+                            price_per_second: 0.25,
+                            subscriptions: geminiSubBalance.subscriptions,
+                        },
+                    });
+                }
+                return defaultFetchResponse(url, { ...req, uiConfig: hostedConfig, featurePacks: { vrchat: false } });
+            },
+        });
+        try {
+            const doc = page.document;
+            await page.flush(8);
+            expect(doc.querySelectorAll('#toast .toast')).toHaveLength(1);
+            expect(doc.querySelector('#toast .toast.error')).toBeNull();
+
+            // Now prepaid credits hit zero and exhaustion frame arrives.
+            await page.emitFrame({ type: 'session_disconnected', code: 'billing_exhausted', relay_terminal: true });
+            await page.flush(8);
+            const toasts = doc.querySelectorAll('#toast .toast');
+            expect(toasts).toHaveLength(1);
+            expect(toasts[0].classList.contains('error')).toBe(true);
+            expect(page.window.localStorage.getItem(TierPolicy.SUB_SWITCH_SEEN_KEY)).toBeNull();
+        } finally {
+            page.close();
+        }
+    });
+
     it('subscription switch toast does not mark seen on popup, marks seen on Keep/Switch, and skips Speak when vrchat pack is off', async () => {
         const speakPatchCalls = [];
         const hostedConfig = {

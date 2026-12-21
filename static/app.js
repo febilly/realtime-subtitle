@@ -1396,6 +1396,10 @@ async function handleBillingExhausted(frame = null, { stream = 'listen' } = {}) 
         lines.push(t(plan.bodyKey));
     }
 
+    if (exhaustedTier === 'premium') {
+        dismissSubscriptionSwitchPrompt();
+    }
+
     showToast(lines.join('\n'), true, {
         title: t(plan.titleKey),
         actions: buildExhaustionToastActions(plan),
@@ -1637,6 +1641,15 @@ async function quickSwitchSpeakTier(tier) {
 }
 
 let subSwitchPromptShownKey = null;
+let activeSubSwitchToastMessage = null;
+
+function dismissSubscriptionSwitchPrompt() {
+    if (activeSubSwitchToastMessage !== null) {
+        uiFeedbackController.dismissToast(activeSubSwitchToastMessage);
+        activeSubSwitchToastMessage = null;
+    }
+    subSwitchPromptShownKey = null;
+}
 
 async function switchBothTiersToStandard() {
     let switched = false;
@@ -1684,15 +1697,19 @@ function maybePromptSubscriptionSwitch() {
     const bodyKey = (prompt.listenIsPremium && (prompt.speakIsPremium || (isVrchatPackOn() && speakProvider === 'qwen')))
         ? 'v6_sub_switch_body_both'
         : 'v6_sub_switch_body';
-    showToast(t(bodyKey, { time: timeText }), false, {
+    const message = t(bodyKey, { time: timeText });
+    activeSubSwitchToastMessage = message;
+    showToast(message, false, {
         title: t('v6_sub_switch_title'),
         onDismiss: () => {
+            if (activeSubSwitchToastMessage === message) activeSubSwitchToastMessage = null;
             TierPolicy.markSubscriptionSwitchSeen(localStorage, prompt.subKey);
         },
         actions: [
             {
                 label: t('v6_sub_switch_confirm'),
                 onAction: async () => {
+                    if (activeSubSwitchToastMessage === message) activeSubSwitchToastMessage = null;
                     const ok = await switchBothTiersToStandard();
                     if (ok) {
                         TierPolicy.markSubscriptionSwitchSeen(localStorage, prompt.subKey);
@@ -1704,6 +1721,7 @@ function maybePromptSubscriptionSwitch() {
             {
                 label: t('v6_sub_switch_keep'),
                 onAction: () => {
+                    if (activeSubSwitchToastMessage === message) activeSubSwitchToastMessage = null;
                     TierPolicy.markSubscriptionSwitchSeen(localStorage, prompt.subKey);
                 },
             },
