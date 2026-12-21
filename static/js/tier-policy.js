@@ -524,11 +524,13 @@
 
     /**
      * Detects whether this launch is an existing 5.x user upgrading to 6.0.0.
-     * Brand-new users (no saved 5.x settings) skip the migration card silently.
+     * Brand-new users (no saved 5.x settings) and users without the VRChat
+     * feature pack enabled skip the migration card silently.
      */
     function detectV6Migration({
         storage = null,
         hadPriorSettings = null,
+        vrchatPackEnabled = false,
         currentListenProvider = 'soniox',
         currentTranslationMode = 'hybrid',
         currentModel = '',
@@ -551,7 +553,7 @@
                 || read('subtitleServer.v1')
                 || read('speakSettings.v1')
             );
-        if (!hasPriorSettings) {
+        if (!hasPriorSettings || !vrchatPackEnabled) {
             try {
                 if (storage && typeof storage.setItem === 'function') {
                     storage.setItem(MIGRATION_NOTICE_KEY, '1');

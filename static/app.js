@@ -2444,6 +2444,7 @@ function maybeShowV6MigrationCard() {
     const info = TierPolicy.detectV6Migration({
         storage: localStorage,
         hadPriorSettings: hadPriorSettingsAtStartup,
+        vrchatPackEnabled: isVrchatPackOn(),
         currentListenProvider: translationProvider,
         currentTranslationMode: translationModeController.getTranslationUiMode(),
         currentModel,

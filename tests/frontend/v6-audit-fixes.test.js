@@ -464,6 +464,103 @@ describe('v6 audit fixes — Group 3: v6MigrationDialog trigger, serialization, 
         }
     });
 
+    it('does not show v6MigrationDialog for brand-new 6.0 users even if they enable the VRChat pack in the startup picker', async () => {
+        const page = await createPageHarness({
+            uiConfig: {
+                relay_available: false,
+                mode: 'direct',
+                provider: 'soniox',
+            },
+            // Empty localStorage -> brand-new user
+            localStorage: {},
+        });
+        try {
+            const doc = page.document;
+            const vrchatCheckbox = doc.querySelector('#featurePackList input[value="vrchat"]');
+            if (vrchatCheckbox && !vrchatCheckbox.checked) {
+                vrchatCheckbox.checked = true;
+                vrchatCheckbox.dispatchEvent(new page.window.Event('change', { bubbles: true }));
+            }
+            doc.getElementById('featurePackConfirmButton').click();
+            await page.flush(4);
+            expect(doc.getElementById('v6MigrationDialog').hidden).toBe(true);
+            expect(page.window.localStorage.getItem(TierPolicy.MIGRATION_NOTICE_KEY)).toBe('1');
+        } finally {
+            page.close();
+        }
+    });
+
+    it('does not show v6MigrationDialog for existing users whose VRChat feature pack is disabled', async () => {
+        const page = await createPageHarness({
+            uiConfig: {
+                relay_available: false,
+                mode: 'direct',
+                provider: 'soniox',
+            },
+            featurePacks: { vrchat: false },
+            localStorage: {
+                'providerSettings.v1': JSON.stringify({ providerOverride: 'soniox', keys: { soniox: 'sk-1' } }),
+                'featurePacks.v1': JSON.stringify({ version: 1, confirmed: true, isUpgrade: true, enabled: { vrchat: false } }),
+            },
+        });
+        try {
+            expect(page.document.getElementById('featurePackDialog').hidden).toBe(true);
+            expect(page.document.getElementById('v6MigrationDialog').hidden).toBe(true);
+            expect(page.window.localStorage.getItem(TierPolicy.MIGRATION_NOTICE_KEY)).toBe('1');
+        } finally {
+            page.close();
+        }
+    });
+
+    it('shows v6MigrationDialog for existing users whose VRChat feature pack is already enabled', async () => {
+        const page = await createPageHarness({
+            uiConfig: {
+                relay_available: false,
+                mode: 'direct',
+                provider: 'soniox',
+            },
+            featurePacks: { vrchat: true },
+            localStorage: {
+                'providerSettings.v1': JSON.stringify({ providerOverride: 'soniox', keys: { soniox: 'sk-1' } }),
+                'featurePacks.v1': JSON.stringify({ version: 1, confirmed: true, isUpgrade: true, enabled: { vrchat: true } }),
+            },
+        });
+        try {
+            expect(page.document.getElementById('featurePackDialog').hidden).toBe(true);
+            expect(page.document.getElementById('v6MigrationDialog').hidden).toBe(false);
+        } finally {
+            page.close();
+        }
+    });
+
+    it('does not show v6MigrationDialog if an upgrading user unchecks the VRChat pack in the startup picker', async () => {
+        const page = await createPageHarness({
+            uiConfig: {
+                relay_available: false,
+                mode: 'direct',
+                provider: 'soniox',
+            },
+            localStorage: {
+                'providerSettings.v1': JSON.stringify({ providerOverride: 'soniox', keys: { soniox: 'sk-1' } }),
+            },
+        });
+        try {
+            const doc = page.document;
+            expect(doc.getElementById('featurePackDialog').hidden).toBe(false);
+            const vrchatCheckbox = doc.querySelector('#featurePackList input[value="vrchat"]');
+            expect(vrchatCheckbox).not.toBeNull();
+            vrchatCheckbox.checked = false;
+            vrchatCheckbox.dispatchEvent(new page.window.Event('change', { bubbles: true }));
+            doc.getElementById('featurePackConfirmButton').click();
+            await page.flush(4);
+            expect(doc.getElementById('featurePackDialog').hidden).toBe(true);
+            expect(doc.getElementById('v6MigrationDialog').hidden).toBe(true);
+            expect(page.window.localStorage.getItem(TierPolicy.MIGRATION_NOTICE_KEY)).toBe('1');
+        } finally {
+            page.close();
+        }
+    });
+
     it('serializes featurePackDialog and v6MigrationDialog on startup, and supports Escape dismissal', async () => {
         const page = await createPageHarness({
             uiConfig: {
