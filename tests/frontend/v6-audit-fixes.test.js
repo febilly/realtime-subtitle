@@ -1002,4 +1002,81 @@ describe('v6 audit fixes — Group 5: Subscription switch prompt and balanceBar 
             dom.window.close();
         }
     });
+
+    it('settings-page folds target_lang and translation_mode into /setup without firing a follow-up /restart', async () => {
+        const calls = [];
+        const hostedConfig = {
+            relay_available: true,
+            server_url: 'https://relay.example',
+            mode: 'relay',
+            logged_in: true,
+            provider: 'soniox',
+            target_lang: 'zh',
+            translation_mode: 'hybrid',
+            setup_required: false,
+            env_key_present: { soniox: false, gemini: false },
+        };
+        const page = await createPageHarness({
+            page: 'settings',
+            initialUiConfig: hostedConfig,
+            uiConfig: hostedConfig,
+            localStorage: {
+                'subtitleServer.v1': JSON.stringify({ mode: 'relay', modeChosen: true, token: 'relay-tok' }),
+            },
+            fetch: async (url, req = {}) => {
+                const parsed = new URL(String(url), 'http://localhost/');
+                const method = (req.method || 'GET').toUpperCase();
+                let body = null;
+                if (req.body) {
+                    try { body = JSON.parse(req.body); } catch (_) { body = req.body; }
+                }
+                calls.push({ path: parsed.pathname, method, body });
+                if (parsed.pathname === '/setup' && method === 'POST') {
+                    return makeJsonResponse({
+                        status: 'ok',
+                        provider: body.provider,
+                        mode: body.mode,
+                        logged_in: true,
+                        setup_required: false,
+                    });
+                }
+                if (parsed.pathname === '/translation-mode' && method === 'POST') {
+                    return makeJsonResponse({ status: 'ok', mode: body.mode, needs_restart: true });
+                }
+                return defaultFetchResponse(url, {
+                    ...req,
+                    uiConfig: hostedConfig,
+                });
+            },
+        });
+        try {
+            const doc = page.document;
+            // Switch provider to Gemini AND change target language AND translation mode.
+            const geminiBtn = doc.querySelector('#listenProviderSeg [data-val="gemini"]');
+            expect(geminiBtn).toBeTruthy();
+            geminiBtn.click();
+            await page.flush(4);
+
+            const langTrigger = doc.querySelector('#listenTargetLangHost .lang-picker-trigger, #listenTargetLangHost button');
+            if (langTrigger) langTrigger.click();
+            await page.flush(2);
+            const enOption = doc.querySelector('.lang-picker-option[data-value="en"], #listenTargetLangHost [data-val="en"], #listenTargetLangHost [data-value="en"], #listenTargetLangHost [data-code="en"]');
+            if (enOption) enOption.click();
+
+            await page.flush(4);
+            calls.length = 0;
+            doc.getElementById('unsavedConfirmBtn').click();
+            await page.flush(10);
+
+            const setupCall = calls.find((c) => c.path === '/setup' && c.method === 'POST');
+            expect(setupCall).toBeTruthy();
+            expect(setupCall.body.provider).toBe('gemini');
+            expect(setupCall.body.ui_translation_mode).toBe('fast');
+            if (enOption) expect(setupCall.body.target_lang).toBe('en');
+            expect(calls.some((c) => c.path === '/restart' && c.method === 'POST')).toBe(false);
+            expect(calls.some((c) => c.path === '/translation-mode' && c.method === 'POST')).toBe(false);
+        } finally {
+            page.close();
+        }
+    });
 });

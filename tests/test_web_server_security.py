@@ -332,6 +332,76 @@ class TestWebServerSecurity:
             manager.apply_provider.assert_awaited_once()
 
     @async_test
+    async def test_setup_returns_503_when_provider_switch_busy(self):
+        with patch_modules({
+            "aiohttp": MagicMock(),
+            "aiohttp.web": MagicMock(),
+            "realtime_subtitle.core.config": MagicMock(),
+            "realtime_subtitle.llm.llm_client": MagicMock(),
+        }):
+            import realtime_subtitle.web.web_server as ws_module
+            ws_module.LOCK_MANUAL_CONTROLS = False
+            from realtime_subtitle.web.web_server import WebServer
+            import aiohttp.web as web
+
+            ws = WebServer(self.mock_session(), self.mock_logger())
+            manager = self.mock_manager()
+            manager.apply_provider = AsyncMock(return_value={
+                "started": False,
+                "setup_required": False,
+                "downgraded_two_way": False,
+                "busy": True,
+                "error": "Previous recognition session is still shutting down; please retry.",
+            })
+            ws.provider_manager = manager
+
+            request = AsyncMock()
+            request.remote = "127.0.0.1"
+            request.json.return_value = {"provider": "gemini"}
+            web.json_response.side_effect = lambda data, status=200: (data, status)
+
+            response_data, status = await ws.setup_handler(request)
+
+            assert status == 503
+            assert response_data["status"] == "error"
+
+    @async_test
+    async def test_setup_forwards_target_lang_and_ui_translation_mode(self):
+        config_mock = MagicMock()
+        config_mock.canonicalize_language_code = lambda v: "ja" if v == "jp" else v
+        config_mock.is_supported_language_code = lambda v: v in ("zh", "en", "ja")
+        with patch_modules({
+            "aiohttp": MagicMock(),
+            "aiohttp.web": MagicMock(),
+            "realtime_subtitle.core.config": config_mock,
+            "realtime_subtitle.llm.llm_client": MagicMock(),
+        }):
+            import realtime_subtitle.web.web_server as ws_module
+            ws_module.LOCK_MANUAL_CONTROLS = False
+            from realtime_subtitle.web.web_server import WebServer
+            import aiohttp.web as web
+
+            ws = WebServer(self.mock_session(), self.mock_logger())
+            manager = self.mock_manager()
+            ws.provider_manager = manager
+
+            request = AsyncMock()
+            request.remote = "127.0.0.1"
+            request.json.return_value = {
+                "provider": "gemini",
+                "target_lang": "jp",
+                "ui_translation_mode": "fast",
+            }
+            web.json_response.side_effect = lambda data, status=200: (data, status)
+
+            response_data, status = await ws.setup_handler(request)
+
+            assert status == 200
+            assert response_data["status"] == "ok"
+            assert manager.apply_provider.await_args.kwargs["target_lang"] == "ja"
+            assert manager.apply_provider.await_args.kwargs["ui_translation_mode"] == "fast"
+
+    @async_test
     async def test_local_startup_setup_stays_paused_in_both_connection_modes(self):
         with patch_modules({
             "aiohttp": MagicMock(), "aiohttp.web": MagicMock(),

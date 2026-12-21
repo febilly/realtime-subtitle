@@ -1246,6 +1246,24 @@ class WebServer:
         # Recognition model of the chosen provider; omitted keeps the current one.
         model = str(payload.get("model") or "").strip() or None
 
+        apply_extra_kwargs = {}
+        if payload.get("target_lang") is not None:
+            requested_target_lang = config.canonicalize_language_code(payload.get("target_lang"))
+            if not config.is_supported_language_code(requested_target_lang):
+                return web.json_response(
+                    {"status": "error", "message": f"Unsupported translation target language: {payload.get('target_lang')}"},
+                    status=400,
+                )
+            apply_extra_kwargs["target_lang"] = requested_target_lang
+        if payload.get("ui_translation_mode") is not None:
+            requested_ui_mode = str(payload.get("ui_translation_mode") or "").strip().lower()
+            if requested_ui_mode not in ("off", "fast", "accurate", "hybrid"):
+                return web.json_response(
+                    {"status": "error", "message": "Invalid translation mode"},
+                    status=400,
+                )
+            apply_extra_kwargs["ui_translation_mode"] = requested_ui_mode
+
         if mode == "relay":
             if not config.RELAY_AVAILABLE:
                 return web.json_response(
@@ -1282,7 +1300,14 @@ class WebServer:
                 provider, mode="relay", relay_token=token, soniox_region=soniox_region,
                 model=model,
                 start_paused=payload.get("start_paused") is True,
+                **apply_extra_kwargs,
             )
+            if result.get("busy"):
+                return web.json_response(
+                    {"status": "error", "message": result.get("error") or "Previous recognition session is still shutting down; please retry.",
+                     "boot_id": manager.boot_id},
+                    status=503,
+                )
             if not result.get("started") and result.get("error"):
                 if provider == "local":
                     return web.json_response(
@@ -1320,7 +1345,14 @@ class WebServer:
             soniox_region=soniox_region,
             model=model,
             start_paused=payload.get("start_paused") is True,
+            **apply_extra_kwargs,
         )
+        if result.get("busy"):
+            return web.json_response(
+                {"status": "error", "message": result.get("error") or "Previous recognition session is still shutting down; please retry.",
+                 "boot_id": manager.boot_id},
+                status=503,
+            )
         if offline and not result.get("error"):
             self.offline_mode = True
             speak = getattr(self, "speak_session", None)

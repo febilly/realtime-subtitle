@@ -1663,16 +1663,21 @@
                     && !state.uiConfig?.env_key_present?.[provider]) {
                     throw new Error(t('disabled_reason_configure_key_in_account'));
                 }
+                const setupBody = SettingsPolicy.buildSetupBody(provider, apiKey, {
+                    region: state.uiConfig?.soniox_custom_url ? null : d.byok.soniox_region,
+                    model: d.listen.model || null,
+                    mode: d.account.mode,
+                    token: account.token,
+                    localConfig: d.listen.local_config || saved.localConfig,
+                });
+                const includeTargetLang = d.listen.target_lang !== b.listen.target_lang;
+                const includeUiTranslationMode = d.listen.translation_mode !== b.listen.translation_mode;
+                if (includeTargetLang) setupBody.target_lang = d.listen.target_lang;
+                if (includeUiTranslationMode) setupBody.ui_translation_mode = d.listen.translation_mode;
                 const result = await apiJson('/setup', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify(SettingsPolicy.buildSetupBody(provider, apiKey, {
-                        region: state.uiConfig?.soniox_custom_url ? null : d.byok.soniox_region,
-                        model: d.listen.model || null,
-                        mode: d.account.mode,
-                        token: account.token,
-                        localConfig: d.listen.local_config || saved.localConfig,
-                    })),
+                    body: JSON.stringify(setupBody),
                 });
                 if (result.setup_required) throw new Error(t('setup_required_hint'));
                 if (!state.uiConfig?.offline_mode) {
@@ -1694,6 +1699,17 @@
                 if (state.uiConfig) {
                     state.uiConfig.provider = provider;
                     if (result.provider_models) state.uiConfig.provider_models = result.provider_models;
+                }
+                if (includeTargetLang) {
+                    b.listen.target_lang = d.listen.target_lang;
+                }
+                if (includeUiTranslationMode) {
+                    const effectiveMode = (provider !== 'local' && d.listen.translation_mode === 'off')
+                        ? 'hybrid'
+                        : d.listen.translation_mode;
+                    settingsStore.saveTranslationUiMode(effectiveMode);
+                    if (provider === 'local') saveStoredLocalTranslationMode(effectiveMode);
+                    b.listen.translation_mode = d.listen.translation_mode;
                 }
                 b.listen.provider = provider;
                 b.listen.model = d.listen.model;
@@ -1772,7 +1788,7 @@
         }
 
         // Listen target language & display options
-        if (d.listen.target_lang !== b.listen.target_lang) {
+        if (!errors.length && d.listen.target_lang !== b.listen.target_lang) {
             await runStep(() => apiJson('/restart', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
@@ -1789,7 +1805,7 @@
                 }));
             }
         }
-        if (d.listen.translation_mode !== b.listen.translation_mode) {
+        if (!errors.length && d.listen.translation_mode !== b.listen.translation_mode) {
             await runStep(async () => {
                 const result = await apiJson('/translation-mode', {
                     method: 'POST',

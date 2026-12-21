@@ -348,10 +348,14 @@ class RealtimeSessionBase:
         if self.logger.enabled and self.logger.log_file is None:
             self.logger.init_log_file()
 
+        run_stop_event = threading.Event()
+        with self._stream_close_lock:
+            self.stop_event = run_stop_event
         self.thread = threading.Thread(
             target=self._run_session,
             args=(api_key, audio_format, translation, self.translation_target_lang, loop),
-            daemon=True
+            kwargs={"stop_event": run_stop_event},
+            daemon=True,
         )
         self.thread.start()
         return True
@@ -363,6 +367,7 @@ class RealtimeSessionBase:
         translation: str,
         translation_target_lang: str,
         loop: asyncio.AbstractEventLoop,
+        stop_event: Optional[threading.Event] = None,
     ) -> None:
         """Session thread body: the shared stream lifecycle (rollover, silence
         sleep) of stream_session_runtime, wired to this provider's hooks."""
@@ -403,6 +408,7 @@ class RealtimeSessionBase:
             settings=settings,
             hooks=hooks,
             audio_router_factory=self._audio_router_factory(),
+            stop_event=stop_event,
         )
 
     def stop(self):
@@ -440,7 +446,9 @@ class RealtimeSessionBase:
             self.thread = None
 
         if self.thread is None:
-            self.stop_event = None
+            with self._stream_close_lock:
+                if self.thread is None:
+                    self.stop_event = None
             if hasattr(osc_manager, "clear_others_history"):
                 osc_manager.clear_others_history()
             else:

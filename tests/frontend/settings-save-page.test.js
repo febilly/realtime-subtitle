@@ -97,6 +97,7 @@ describe('full-page settings save orchestration', () => {
                 provider: 'gemini',
                 mode: 'direct',
                 api_key: 'gemini-key',
+                ui_translation_mode: 'fast',
             });
             const provider = JSON.parse(page.window.localStorage.getItem('providerSettings.v1'));
             expect(provider).toMatchObject({
@@ -220,6 +221,7 @@ describe('full-page settings save orchestration', () => {
                 provider: 'gemini',
                 mode: 'relay',
                 token: 'relay-token',
+                ui_translation_mode: 'fast',
             });
             const provider = JSON.parse(page.window.localStorage.getItem('providerSettings.v1'));
             expect(provider.providerOverride).toBe('gemini');

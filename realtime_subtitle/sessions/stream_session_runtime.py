@@ -173,6 +173,7 @@ def run_stream_session(
     settings: StreamRuntimeSettings,
     hooks: StreamSessionHooks,
     audio_router_factory: Callable[..., Any],
+    stop_event: threading.Event | None = None,
 ) -> None:
     """Run one provider session, including sleep and rollover lifecycle."""
     provider_name = settings.provider_name
@@ -203,7 +204,12 @@ def run_stream_session(
             f"{float(settings.sleep_wake_speech_window_seconds):.2f}s wake window"
         )
 
-    session.stop_event = threading.Event()
+    if stop_event is None:
+        run_stop_event = threading.Event()
+        with session._stream_close_lock:
+            session.stop_event = run_stop_event
+    else:
+        run_stop_event = stop_event
     disconnect_reason = "connection ended"
     notify_disconnect = True
     relay_close = None  # (tag, terminal, message) when a relay code closes us
@@ -233,6 +239,9 @@ def run_stream_session(
     )
 
     try:
+        if run_stop_event.is_set():
+            notify_disconnect = False
+            return
         try:
             active_stream = hooks.open_stream(
                 current_api_key,
@@ -258,6 +267,9 @@ def run_stream_session(
                 disconnect_reason = f"connection error: {error}"
             print(f"Error connecting to {provider_name}: {error}")
             return
+        if run_stop_event.is_set():
+            notify_disconnect = False
+            return
         session.ws = active_stream.ws
         session.last_sent_count = 0
         session._attach_relay_feature_usage(active_stream.ws)
@@ -278,7 +290,7 @@ def run_stream_session(
             on_stream_active()
 
         while True:
-            if session.stop_event and session.stop_event.is_set():
+            if run_stop_event.is_set():
                 notify_disconnect = False
                 break
 
@@ -312,6 +324,10 @@ def run_stream_session(
                                 translation,
                                 translation_target_lang,
                             )
+                            if run_stop_event.is_set():
+                                hooks.close_stream(resumed_stream, "user_stop")
+                                notify_disconnect = False
+                                break
                             if not audio_router.set_target(resumed_stream.ws):
                                 hooks.close_stream(resumed_stream)
                                 disconnect_reason = "failed to attach audio after silence sleep"
@@ -350,8 +366,7 @@ def run_stream_session(
                             resume_reopen_failures += 1
                             if (
                                 resume_reopen_failures < 3
-                                and session.stop_event
-                                and not session.stop_event.is_set()
+                                and not run_stop_event.is_set()
                             ):
                                 print(
                                     f"⚠️  Failed to reopen {provider_name} stream after silence "
@@ -620,8 +635,7 @@ def run_stream_session(
                 disconnect_reason = "interrupted by user"
                 notify_disconnect = False
                 print("\n⏹️ Interrupted by user.")
-                if session.stop_event:
-                    session.stop_event.set()
+                run_stop_event.set()
                 break
             except Exception as error:
                 disconnect_reason = f"connection error: {error}"
@@ -720,9 +734,8 @@ def run_stream_session(
         # Serialize this decision with stop(): whichever path claims the
         # close first determines whether it is a natural end or user_stop.
         with session._stream_close_lock:
-            stop_requested = bool(session.stop_event and session.stop_event.is_set())
-            if session.stop_event:
-                session.stop_event.set()
+            stop_requested = bool(run_stop_event.is_set())
+            run_stop_event.set()
             close_reason = "user_stop" if stop_requested else "stream_close"
             if warmup_stream is not None:
                 session._notify_relay_stream_event(loop, "relay_stream_ended", warmup_stream)
@@ -731,9 +744,13 @@ def run_stream_session(
                 session._notify_relay_stream_event(loop, "relay_stream_ended", active_stream)
                 hooks.close_stream(active_stream, close_reason)
             session._active_relay_session_id = None
-            session.stop_event = None
-            session.ws = None
-        session.thread = None
+            if session.stop_event is run_stop_event:
+                session.stop_event = None
+                session.ws = None
+            elif active_stream is not None and session.ws is active_stream.ws:
+                session.ws = None
+        if session.thread is threading.current_thread():
+            session.thread = None
         if notify_disconnect and not stop_requested:
             try:
                 disconnect_payload = {

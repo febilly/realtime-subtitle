@@ -465,11 +465,35 @@ class ProviderManager:
         mode=None,
         relay_token=None,
         translation_mode=None,
+        ui_translation_mode=None,
         target_lang=None,
         target_lang_1=None,
         target_lang_2=None,
         start_paused=False,
     ) -> dict:
+        # Stop old session before mutating provider/mode/key config so a
+        # timed-out drain never leaves global state pointing at a provider
+        # that failed to replace the live session.
+        old_session = self.web_server.session if self.web_server else None
+        self._capture_audio_preferences(old_session)
+        if old_session is not None:
+            try:
+                from realtime_subtitle.sessions.lifecycle import stop_session
+                stopped = await stop_session(old_session)
+            except Exception as e:
+                print(f"⚠️  Error stopping previous session: {e}")
+                stopped = True
+            if not stopped:
+                message = "Previous recognition session is still shutting down; please retry."
+                print(f"⚠️  Failed to switch provider: {message}")
+                return {
+                    "started": False,
+                    "setup_required": self.setup_required,
+                    "downgraded_two_way": False,
+                    "busy": True,
+                    "error": message,
+                }
+
         provider = self.config.set_active_provider(provider)
         self.provider = provider
 
@@ -509,6 +533,14 @@ class ProviderManager:
 
         if translation_mode is not None:
             self.translation_mode = translation_mode
+        if ui_translation_mode is not None:
+            normalized_ui_mode = str(ui_translation_mode).strip().lower()
+            if normalized_ui_mode in ("off", "fast", "accurate", "hybrid"):
+                self.ui_translation_mode = (
+                    "hybrid"
+                    if provider != "local" and normalized_ui_mode == "off"
+                    else normalized_ui_mode
+                )
         if target_lang is not None:
             self.target_lang = target_lang
         if target_lang_1 is not None:
@@ -525,17 +557,6 @@ class ProviderManager:
                 self.target_lang = self.target_lang_1
             downgraded_two_way = True
 
-        # Stop old session. stop() joins the session/audio threads (up to
-        # ~4.5s); run it in a worker thread so the event loop keeps serving
-        # other requests (same reasoning as the restart/pause handlers).
-        old_session = self.web_server.session if self.web_server else None
-        self._capture_audio_preferences(old_session)
-        if old_session is not None:
-            try:
-                from realtime_subtitle.sessions.lifecycle import stop_session
-                await stop_session(old_session)
-            except Exception as e:
-                print(f"⚠️  Error stopping previous session: {e}")
         try:
             await asyncio.to_thread(self.logger.close_log_file)
         except Exception:
