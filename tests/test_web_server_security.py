@@ -416,6 +416,80 @@ class TestWebServerSecurity:
             assert session.resume.call_args.kwargs["translation"] == "two_way"
 
     @async_test
+    async def test_pause_and_usage_limit_stop_ipc_and_sync_osc_state(self):
+        with patch_modules({
+            "aiohttp": MagicMock(), "aiohttp.web": MagicMock(),
+            "realtime_subtitle.core.config": MagicMock(), "realtime_subtitle.llm.llm_client": MagicMock(),
+        }):
+            import realtime_subtitle.web.web_server as ws_module
+            from realtime_subtitle.web.web_server import WebServer
+            import aiohttp.web as web
+
+            ws_module.LOCK_MANUAL_CONTROLS = False
+            session = self.mock_session()
+            session.is_paused = False
+            session.pause.return_value = True
+            ws = WebServer(session, self.mock_logger())
+            ws.provider_manager = self.mock_manager()
+            ws.provider_manager._sync_ipc = AsyncMock()
+            ws.ipc_server = MagicMock()
+            ws.ipc_server.broadcast_osc_state = AsyncMock()
+            ws.broadcast_to_clients = AsyncMock()
+            request = AsyncMock()
+            request.remote = "127.0.0.1"
+            web.json_response.side_effect = lambda data, status=200: (data, status)
+
+            _, status = await ws.pause_handler(request)
+            assert status == 200
+            ws.provider_manager._sync_ipc.assert_awaited_once_with(False)
+            ws.ipc_server.broadcast_osc_state.assert_awaited_once_with()
+
+            ws.provider_manager._sync_ipc.reset_mock()
+            ws.ipc_server.broadcast_osc_state.reset_mock()
+            from unittest.mock import patch
+            with patch.object(ws_module, "stop_session", new=AsyncMock()):
+                await ws.handle_usage_limit_pause("max_session")
+            ws.provider_manager._sync_ipc.assert_awaited_once_with(False)
+            ws.ipc_server.broadcast_osc_state.assert_awaited_once_with()
+
+    @async_test
+    async def test_listen_toggle_syncs_ipc_osc_state_after_updating_flag(self):
+        with patch_modules({
+            "aiohttp": MagicMock(), "aiohttp.web": MagicMock(),
+            "realtime_subtitle.core.config": MagicMock(), "realtime_subtitle.llm.llm_client": MagicMock(),
+        }):
+            import realtime_subtitle.web.web_server as ws_module
+            from realtime_subtitle.web.web_server import WebServer
+            import aiohttp.web as web
+
+            ws_module.LOCK_MANUAL_CONTROLS = False
+            session = self.mock_session()
+            session.is_paused = False
+            session.get_osc_translation_enabled.return_value = True
+            ws = WebServer(session, self.mock_logger())
+            ws.feature_packs = {"vrchat": True, "obs": False, "transcript": False}
+            ws.listen_enabled = False
+            ws._global_paused = False
+            ws.provider_manager = self.mock_manager()
+            ws.provider_manager._sync_ipc = AsyncMock()
+            observed = []
+
+            async def record_osc():
+                observed.append(ws._is_others_sending_osc())
+
+            ws.ipc_server = MagicMock()
+            ws.ipc_server.broadcast_osc_state = AsyncMock(side_effect=record_osc)
+            ws.broadcast_to_clients = AsyncMock()
+            request = AsyncMock()
+            request.remote = "127.0.0.1"
+            request.json.return_value = {"enabled": True}
+            web.json_response.side_effect = lambda data, status=200: (data, status)
+
+            _, status = await ws.listen_enabled_post_handler(request)
+            assert status == 200
+            assert observed == [True]
+
+    @async_test
     async def test_setup_invalid_provider(self):
         with patch_modules({
             "aiohttp": MagicMock(),

@@ -183,7 +183,8 @@ class RealtimeSessionBase:
 
         self._ipc_lock = threading.Lock()
         self._ipc_ongoing_text = ""
-        self._ipc_pending_final = ""
+        self._ipc_pending_finals: list[str] = []
+        self._has_active_listen_non_final = False
         self.transcript_recorder = None
         self.feature_usage = None
         self._run_start_monotonic = time.monotonic()
@@ -448,7 +449,8 @@ class RealtimeSessionBase:
             self._reset_osc_live_state()
             with self._ipc_lock:
                 self._ipc_ongoing_text = ""
-                self._ipc_pending_final = ""
+                self._ipc_pending_finals.clear()
+            self._has_active_listen_non_final = False
         self._end_transcript_run()
         self._on_session_stopped(preserve_run=bool(self._preserve_usage_protection_once))
 
@@ -510,8 +512,64 @@ class RealtimeSessionBase:
             if ongoing:
                 self._ipc_ongoing_text = safe_text
             else:
-                self._ipc_pending_final = safe_text
+                self._ipc_pending_finals.append(safe_text)
                 self._ipc_ongoing_text = ""
+        self._flush_ipc_update(ongoing=ongoing)
+
+    def _flush_ipc_update(self, *, ongoing: bool) -> None:
+        """Immediately push IPC subtitle updates when an event loop is live."""
+        loop = getattr(self, "loop", None)
+        callback = getattr(self, "broadcast_callback", None)
+        if loop is None or loop.is_closed() or not callable(callback):
+            return
+        has_listen_non_final = bool(getattr(self, "_has_active_listen_non_final", False))
+        if not ongoing:
+            with self._ipc_lock:
+                pending_finals = list(self._ipc_pending_finals)
+                self._ipc_pending_finals.clear()
+            if not pending_finals:
+                return
+            payload: dict = {
+                "type": "update",
+                "final_tokens": [
+                    self._minify_token({
+                        "text": item,
+                        "speaker": "0",
+                        "translation_status": "original",
+                        "is_final": True,
+                    }, is_final=True)
+                    for item in pending_finals
+                ],
+            }
+            if not has_listen_non_final:
+                payload["non_final_tokens"] = []
+        else:
+            if has_listen_non_final:
+                return
+            with self._ipc_lock:
+                ongoing_text = self._ipc_ongoing_text
+            if not ongoing_text:
+                return
+            payload = {
+                "type": "update",
+                "non_final_tokens": [
+                    self._minify_token({
+                        "text": ongoing_text,
+                        "speaker": "0",
+                        "translation_status": "original",
+                        "is_final": False,
+                    }, is_final=False)
+                ],
+            }
+        coro = callback(payload)
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+        if running_loop is loop:
+            loop.create_task(coro)
+        else:
+            asyncio.run_coroutine_threadsafe(coro, loop)
 
     def get_translation_target_lang(self) -> str:
         return str(self.translation_target_lang or "en")
@@ -1043,7 +1101,10 @@ class RealtimeSessionBase:
         
         if ipc_server and hasattr(ipc_server, "broadcast_osc_state"):
             try:
-                asyncio.create_task(ipc_server.broadcast_osc_state(value))
+                if callable(getattr(ipc_server, "is_others_sending_osc", None)):
+                    asyncio.create_task(ipc_server.broadcast_osc_state())
+                else:
+                    asyncio.create_task(ipc_server.broadcast_osc_state(value))
             except Exception as e:
                 logger.warning("[IPC] Failed to broadcast OSC state: %s", e)
 
@@ -1072,21 +1133,23 @@ class RealtimeSessionBase:
         ipc_final_tokens = []
         ipc_non_final_tokens = []
         with self._ipc_lock:
-            if self._ipc_pending_final:
-                ipc_final_tokens.append(self._minify_token({
-                    "text": self._ipc_pending_final,
-                    "speaker": "0",
-                    "translation_status": "original",
-                    "is_final": True,
-                }, is_final=True))
-                self._ipc_pending_final = ""
-            if self._ipc_ongoing_text:
-                ipc_non_final_tokens.append(self._minify_token({
-                    "text": self._ipc_ongoing_text,
-                    "speaker": "0",
-                    "translation_status": "original",
-                    "is_final": False,
-                }, is_final=False))
+            pending_finals = list(self._ipc_pending_finals)
+            self._ipc_pending_finals.clear()
+            ongoing_text = self._ipc_ongoing_text
+        for pending in pending_finals:
+            ipc_final_tokens.append(self._minify_token({
+                "text": pending,
+                "speaker": "0",
+                "translation_status": "original",
+                "is_final": True,
+            }, is_final=True))
+        if ongoing_text:
+            ipc_non_final_tokens.append(self._minify_token({
+                "text": ongoing_text,
+                "speaker": "0",
+                "translation_status": "original",
+                "is_final": False,
+            }, is_final=False))
         return ipc_final_tokens, ipc_non_final_tokens
 
     def _broadcast_token_update(
@@ -1098,6 +1161,10 @@ class RealtimeSessionBase:
     ) -> bool:
         """Send one "update" frame (IPC messages mixed in as speaker 0) when
         there is anything to show. Returns whether a frame was sent."""
+        visible_non_final_tokens = [
+            self._minify_non_final_token(t) for t in non_final_tokens if not self._is_internal_token(t)
+        ]
+        self._has_active_listen_non_final = bool(visible_non_final_tokens)
         ipc_final_tokens, ipc_non_final_tokens = self._take_ipc_tokens()
         if not (outgoing_final_tokens or separator_tokens or non_final_tokens
                 or ipc_final_tokens or ipc_non_final_tokens):
@@ -1106,7 +1173,7 @@ class RealtimeSessionBase:
             self.broadcast_callback({
                 "type": "update",
                 "final_tokens": outgoing_final_tokens + [self._minify_token(t) for t in separator_tokens] + ipc_final_tokens,
-                "non_final_tokens": [self._minify_non_final_token(t) for t in non_final_tokens if not self._is_internal_token(t)] + ipc_non_final_tokens
+                "non_final_tokens": visible_non_final_tokens + ipc_non_final_tokens
             }),
             loop
         )

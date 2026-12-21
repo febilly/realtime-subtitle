@@ -7,6 +7,7 @@ to all connected clients so that yakutan can display foreign-language
 subtitles detected by the realtime-subtitle pipeline.
 """
 import asyncio
+import atexit
 import logging
 import os
 from typing import Optional, List
@@ -19,7 +20,9 @@ from realtime_subtitle.shared.vrchat_bridge import (
     OscState,
     serialize_message,
     deserialize_message,
-    start_server_with_discovery,
+    start_bridge_server,
+    _write_discovery_file,
+    _cleanup_discovery_file,
     get_discovery_path,
 )
 from realtime_subtitle.outputs.osc_manager import osc_manager
@@ -27,6 +30,7 @@ from realtime_subtitle.outputs.osc_manager import osc_manager
 logger = logging.getLogger(__name__)
 
 DEFAULT_PORT_RANGE = range(17353, 17364)
+_REGISTERED_DISCOVERY_CLEANUPS: set[str] = set()
 
 
 class IPCServer:
@@ -57,6 +61,18 @@ class IPCServer:
         if callback is not None and callback not in self._foreign_speech_listeners:
             self._foreign_speech_listeners.append(callback)
 
+    def _current_osc_state(self) -> bool:
+        """Return whether Listen is actively sending OSC to VRChat."""
+        if callable(self.is_others_sending_osc):
+            try:
+                return bool(self.is_others_sending_osc())
+            except Exception as exc:
+                logger.warning("[IPC] Failed to check others OSC state: %s", exc)
+                return False
+        if self._session is not None:
+            return bool(self._session.get_osc_translation_enabled())
+        return False
+
     async def start(
         self,
         host: Optional[str] = None,
@@ -69,15 +85,19 @@ class IPCServer:
             return
 
         self._host = host or config.IPC_HOST
-        self._discovery_file = config.IPC_DISCOVERY_FILE
+        self._discovery_file = config.IPC_DISCOVERY_FILE or get_discovery_path()
         actual_port_range = port_range if port_range is not None else config.IPC_PORT_RANGE
 
-        self._server, self._port = await start_server_with_discovery(
+        self._server, self._port = await start_bridge_server(
             host=self._host,
             port_range=actual_port_range,
-            discovery_file=self._discovery_file,
             client_handler=self._handle_client,
         )
+        _write_discovery_file(self._discovery_file, self._host, self._port)
+        cleanup_key = os.path.abspath(self._discovery_file)
+        if cleanup_key not in _REGISTERED_DISCOVERY_CLEANUPS:
+            atexit.register(_cleanup_discovery_file, self._discovery_file)
+            _REGISTERED_DISCOVERY_CLEANUPS.add(cleanup_key)
         self._running = True
         logger.info(
             "IPC server started on port %d for yakutan delegation (discovery=%s)",
@@ -95,9 +115,8 @@ class IPCServer:
         async with self._lock:
             self._clients.append(writer)
 
-        if self._session is not None:
-            enabled = self._session.get_osc_translation_enabled()
-            await self.send_osc_state_to_client(writer, enabled)
+        if callable(self.is_others_sending_osc) or self._session is not None:
+            await self.send_osc_state_to_client(writer, self._current_osc_state())
 
         try:
             while self._running:
@@ -178,10 +197,11 @@ class IPCServer:
         except Exception as exc:
             logger.warning("[IPC] Failed to send OSC state to client: %s", exc)
 
-    async def broadcast_osc_state(self, enabled):
+    async def broadcast_osc_state(self, enabled: Optional[bool] = None):
         if not self._clients:
             return
-        payload = serialize_message(OscState(enabled=enabled)).encode("utf-8")
+        state = self._current_osc_state() if enabled is None else bool(enabled)
+        payload = serialize_message(OscState(enabled=state)).encode("utf-8")
         disconnected = []
         for writer in list(self._clients):
             try:

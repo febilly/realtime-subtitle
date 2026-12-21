@@ -456,17 +456,14 @@ class LocalInferenceSession(SonioxSession):
                 self._local_live_rows.pop(row["id"], None)
             else:
                 self._local_live_rows[row["id"]] = row
-        with self._ipc_lock:
-            if self._ipc_pending_final:
-                frame["final_tokens"] = [self._minify_token({
-                    "text": self._ipc_pending_final, "speaker": "0",
-                    "translation_status": "original", "is_final": True,
-                }, is_final=True)]
-                self._ipc_pending_final = ""
-            frame["non_final_tokens"] = ([self._minify_token({
-                "text": self._ipc_ongoing_text, "speaker": "0",
-                "translation_status": "original", "is_final": False,
-            }, is_final=False)] if self._ipc_ongoing_text else [])
+        ipc_final_tokens, ipc_non_final_tokens = self._take_ipc_tokens()
+        if ipc_final_tokens:
+            frame["final_tokens"] = list(frame.get("final_tokens") or []) + ipc_final_tokens
+        existing_non_final = frame.get("non_final_tokens")
+        if ipc_non_final_tokens:
+            frame["non_final_tokens"] = list(existing_non_final or []) + ipc_non_final_tokens
+        elif existing_non_final is None:
+            frame["non_final_tokens"] = []
         asyncio.run_coroutine_threadsafe(self.broadcast_callback(frame), loop)
         if self.get_osc_translation_enabled():
             lines = []

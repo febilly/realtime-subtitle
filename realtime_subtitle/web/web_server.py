@@ -406,6 +406,14 @@ class WebServer:
             return bool(getter())
         return bool(getattr(self.session, "osc_translation_enabled", False))
 
+    async def _sync_ipc_osc_state(self) -> None:
+        """Broadcast the effective Listen OSC state to connected IPC peers."""
+        if self.ipc_server is not None and hasattr(self.ipc_server, "broadcast_osc_state"):
+            try:
+                await self.ipc_server.broadcast_osc_state()
+            except Exception as exc:
+                logger.warning("[IPC] Failed to broadcast OSC state: %s", exc)
+
     async def _ensure_listen_audio_source_system_for_vrchat(self) -> None:
         """In VRChat split mode, Speak owns the microphone; keep Listen on system audio."""
         if self.session is None or not hasattr(self.session, "get_audio_source"):
@@ -2844,8 +2852,11 @@ class WebServer:
                 await stop_session(self.session)
                 if hasattr(self.session, "reset_usage_protection"):
                     self.session.reset_usage_protection()
+            if self.provider_manager is not None:
+                await self.provider_manager._sync_ipc(False)
             if getattr(self, "speak_session", None) is not None and self.speak_session.config.enabled:
                 await self.speak_session.set_paused(True)
+        await self._sync_ipc_osc_state()
 
         await self.broadcast_to_clients({
             "type": "recognition_paused",
@@ -3267,8 +3278,11 @@ class WebServer:
             self._global_paused = True
             self._usage_limit_pause_kind = None
             paused = await asyncio.to_thread(self.session.pause)
+            if self.provider_manager is not None:
+                await self.provider_manager._sync_ipc(False)
             if getattr(self, "speak_session", None) is not None and self.speak_session.config.enabled:
                 await self.speak_session.set_paused(True)
+        await self._sync_ipc_osc_state()
 
         # 广播暂停状态给所有 WebSocket 客户端
         await self.broadcast_to_clients({
@@ -3363,6 +3377,7 @@ class WebServer:
                 return web.json_response({"status": "error", "message": str(error)}, status=500)
             if resumed and self.provider_manager is not None:
                 await self.provider_manager._sync_ipc(True)
+            await self._sync_ipc_osc_state()
 
             # 广播恢复状态给所有 WebSocket 客户端
             await self.broadcast_to_clients({
@@ -3420,6 +3435,7 @@ class WebServer:
                 local_store.merge(updates={"listenEnabled": "true" if enabled else "false"})
             except Exception:
                 logger.warning("Could not persist Listen switch", exc_info=True)
+        await self._sync_ipc_osc_state()
         await self.broadcast_to_clients({
             "type": "listen_enabled",
             "paused": self._recognition_paused(),
@@ -4207,6 +4223,8 @@ class WebServer:
         self.transcript_recorder.set_pack_enabled(packs_state.get("transcript", False))
         if self.session is not None and hasattr(self.session, "set_vrchat_pack_enabled"):
             self.session.set_vrchat_pack_enabled(packs_state.get("vrchat", False))
+        if was_vrchat != now_vrchat:
+            await self._sync_ipc_osc_state()
         self.feature_usage.report_packs_changed()
         await self.broadcast_to_clients({
             "type": "feature_packs",
