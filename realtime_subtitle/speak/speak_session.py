@@ -784,6 +784,7 @@ class SpeakSession:
             self._handle_local_relay_frame,
             self._on_local_relay_state,
             run_id=uuid.uuid4().hex,
+            stream_purpose="speak",
         )
         self._local_relay_link = link
         self._local_llm_transport.configure(self.loop, link.send)

@@ -1181,6 +1181,7 @@ class SonioxSession(RealtimeSessionBase):
                 model=stream_config.get("model"),
                 translation="none" if effective_translation == "none" else None,
                 run_id=self.relay_run_id,
+                stream_purpose=self._stream_purpose(),
             )
             relay_session_id = relay_info.get("session_id")
             if effective_translation == "none":

@@ -224,7 +224,12 @@ class LocalInferenceSession(SonioxSession):
         if not config.RELAY_MODE or not config.RELAY_TOKEN or self._relay_link is not None:
             return
         self.relay_run_id = uuid.uuid4().hex
-        link = LocalRelayLink(self._handle_local_relay_frame, self._on_relay_link_state, self.relay_run_id)
+        link = LocalRelayLink(
+            self._handle_local_relay_frame,
+            self._on_relay_link_state,
+            self.relay_run_id,
+            stream_purpose=self._stream_purpose(),
+        )
         self._relay_link = link
         link.start()
 

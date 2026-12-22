@@ -356,6 +356,7 @@ class GeminiMicClient:
             "one_way" if self.target else "none", self.target or None,
             run_id=self._run_id, hosted=self._hosted,
             model=self.model or None,
+            stream_purpose="speak",
         )
 
     def _close_stream(self, stream, reason: str) -> None:

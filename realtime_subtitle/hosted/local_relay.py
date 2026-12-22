@@ -35,12 +35,14 @@ class LocalRelayLink:
         on_frame: Callable[[Any], None],
         on_state: Callable[[bool, Optional[str]], None],
         run_id: Optional[str] = None,
+        stream_purpose: Optional[str] = None,
     ) -> None:
         self._on_frame = on_frame
         # on_state(connected, terminal_tag): terminal_tag is set when the link
         # stopped for good (e.g. "forbidden").
         self._on_state = on_state
         self._run_id = run_id
+        self._stream_purpose = stream_purpose
         self._stop = threading.Event()
         self._ws = None
         self.session_id: Optional[str] = None
@@ -85,7 +87,12 @@ class LocalRelayLink:
         while not self._stop.is_set():
             ws = None
             try:
-                info = config.relay_connect_info("local", model=LOCAL_RELAY_MODEL, run_id=self._run_id)
+                info = config.relay_connect_info(
+                    "local",
+                    model=LOCAL_RELAY_MODEL,
+                    run_id=self._run_id,
+                    stream_purpose=self._stream_purpose,
+                )
                 headers = info.get("headers") or {}
                 session_id = info.get("session_id")
                 ws = sync_connect(info["url"], additional_headers=headers or None, open_timeout=10)

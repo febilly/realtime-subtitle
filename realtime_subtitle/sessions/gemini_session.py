@@ -981,6 +981,7 @@ class GeminiSession(RealtimeSessionBase):
             translation_target_lang=translation_target_lang,
             sample_rate=self.sample_rate,
             run_id=self.relay_run_id,
+            stream_purpose=self._stream_purpose(),
         )
         state = _StreamState(
             ws=ws,

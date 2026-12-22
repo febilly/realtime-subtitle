@@ -850,6 +850,10 @@ class RealtimeSessionBase:
         vrchat_pack = bool(getattr(self, "_vrchat_pack_enabled", True))
         return bool(MUTE_MIC_WHEN_VRCHAT_SELF_MUTED) and vrchat_pack and follow
 
+    def _stream_purpose(self) -> str:
+        """Report 'listen' when the VRChat pack separates Listen/Speak, else 'general'."""
+        return "listen" if getattr(self, "_vrchat_pack_enabled", True) else "general"
+
     def _sync_vrchat_mic_mute_state(self) -> None:
         effective = self._effective_mute_mic_when_vrchat_muted()
         with self.audio_lock:

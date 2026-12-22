@@ -668,3 +668,50 @@ def test_speak_gemini_model_override_independent_from_listen(monkeypatch):
     assert cfg.gemini_model == "gemini-alt-model"
 
 
+
+
+def test_relay_connect_url_includes_stream_purpose_and_ignores_invalid():
+    with patch.object(config, "SUBTITLE_SERVER_URL", "https://relay.example"):
+        assert "stream_purpose=listen" in config._relay_connect_url("soniox", stream_purpose="listen")
+        assert "stream_purpose=speak" in config._relay_connect_url("qwen", stream_purpose="speak")
+        assert "stream_purpose=general" in config._relay_connect_url("gemini", stream_purpose="general")
+        assert "stream_purpose=" not in config._relay_connect_url("soniox", stream_purpose="unknown")
+        assert "stream_purpose=" not in config._relay_connect_url("soniox")
+
+
+def test_session_stream_purpose_tracks_vrchat_pack():
+    from realtime_subtitle.sessions.realtime_session_base import RealtimeSessionBase
+
+    sess = object.__new__(RealtimeSessionBase)
+    sess._vrchat_pack_enabled = True
+    assert sess._stream_purpose() == "listen"
+    sess._vrchat_pack_enabled = False
+    assert sess._stream_purpose() == "general"
+
+
+def test_speak_gemini_and_qwen_report_speak_stream_purpose():
+    from realtime_subtitle.speak.qwen_asr_client import resolve_hosted_qwen_endpoint
+
+    captured = {}
+
+    def _fake_relay_connect(provider=None, **kwargs):
+        captured["provider"] = provider
+        captured["kwargs"] = kwargs
+        return {"url": "wss://relay.example/ws", "headers": {}, "session_id": "s1"}
+
+    with patch.object(config, "relay_connect_info", side_effect=_fake_relay_connect):
+        resolve_hosted_qwen_endpoint(run_id="abc12345", model="qwen3-asr")
+    assert captured["provider"] == "qwen"
+    assert captured["kwargs"]["stream_purpose"] == "speak"
+
+    with patch.object(config, "RELAY_MODE", True):
+        mic = GeminiMicClient(
+            target="en",
+            key_resolver=lambda: "k",
+            on_result=lambda *a, **k: None,
+            on_error=lambda *a, **k: None,
+            on_state=lambda *a, **k: None,
+        )
+    with patch("realtime_subtitle.speak.gemini_asr_client.gemini_client.connect_live") as mock_connect:
+        mic._connect()
+    assert mock_connect.call_args.kwargs["stream_purpose"] == "speak"

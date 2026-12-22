@@ -664,7 +664,7 @@ async def test_gemini_mic_has_own_stream_turn_and_relay(monkeypatch, hosted):
     monkeypatch.setattr(config, "RELAY_MODE", hosted)
     monkeypatch.setattr(speak_session, "AudioStreamer", MagicMock())
     other = gemini_session.GeminiSession._open_stream_state(
-        SimpleNamespace(sample_rate=16000, relay_run_id="listen-run"),
+        SimpleNamespace(sample_rate=16000, relay_run_id="listen-run", _stream_purpose=lambda: "listen"),
         "listen", 1, "pcm_s16le", "one_way", "ko",
     )
     key = MagicMock(return_value="mic-key")

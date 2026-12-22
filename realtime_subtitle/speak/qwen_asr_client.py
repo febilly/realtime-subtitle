@@ -109,11 +109,11 @@ def resolve_direct_qwen_endpoint(
     )
 
 
-def resolve_hosted_qwen_endpoint(*, run_id: str, model: str) -> QwenEndpointInfo:
+def resolve_hosted_qwen_endpoint(*, run_id: str, model: str, stream_purpose: str = "speak") -> QwenEndpointInfo:
     """Request a short-lived relay ticket for Qwen ASR from subtitle-server."""
     from realtime_subtitle.core import config as core_config
 
-    info = core_config.relay_connect_info("qwen", model=model, run_id=run_id)
+    info = core_config.relay_connect_info("qwen", model=model, run_id=run_id, stream_purpose=stream_purpose)
     return QwenEndpointInfo(
         url=str(info["url"]),
         headers=dict(info.get("headers") or {}),

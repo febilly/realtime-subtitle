@@ -270,6 +270,7 @@ def connect_live(
     *,
     hosted: bool | None = None,
     model: str | None = None,
+    stream_purpose: str | None = None,
 ) -> GeminiLiveStream:
     """连接Gemini Live API并完成setup握手，返回可用的流包装对象。
 
@@ -293,7 +294,11 @@ def connect_live(
         else:
             relay_model = _config.relay_model_name("gemini")
         relay_info = _config.relay_connect_info(
-            "gemini", model=relay_model, run_id=run_id, audio_codec="opus",
+            "gemini",
+            model=relay_model,
+            run_id=run_id,
+            audio_codec="opus",
+            stream_purpose=stream_purpose,
         )
         relay_session_id = relay_info.get("session_id")
         url = relay_info["url"]
