@@ -1493,7 +1493,7 @@
                 show_self_in_main: sp.show_self_in_main !== false,
                 show_self_in_overlay: sp.show_self_in_overlay !== false,
                 show_original_in_chatbox: sp.show_original_in_chatbox !== false,
-                follow_vrchat_mute: sp.follow_vrchat_mute !== false,
+                follow_vrchat_mute: !!sp.follow_vrchat_mute,
                 vad_enabled: sp.vad_enabled !== false,
                 vad_threshold: Number(sp.vad_threshold ?? 0.5),
                 vad_silence_duration: Number(sp.vad_silence_duration ?? 0.8),

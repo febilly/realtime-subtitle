@@ -24,7 +24,7 @@
         show_self_in_main: true,
         show_self_in_overlay: true,
         send_partial_to_chatbox: true,
-        follow_vrchat_mute: true,
+        follow_vrchat_mute: false,
         vad_enabled: true,
         vad_threshold: 0.5,
         vad_silence_duration: 0.8,

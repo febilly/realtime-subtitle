@@ -127,7 +127,7 @@ describe('SpeakUI single-line status bar and symmetric popover', () => {
         await new Promise((r) => setTimeout(r, 0));
         expect(currentCfg.enabled).toBe(true);
         expect(currentCfg.show_original_in_chatbox).toBe(false);
-        expect(currentCfg.follow_vrchat_mute).toBe(false);
+        expect(currentCfg.follow_vrchat_mute).toBe(true);
         expect(speakUi.isOpen()).toBe(false);
         expect(document.getElementById('speakBar').hidden).toBe(false);
 

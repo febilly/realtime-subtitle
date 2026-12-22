@@ -306,7 +306,7 @@ class SpeakConfig:
     show_self_in_main: bool = True
     show_self_in_overlay: bool = True
     send_partial_to_chatbox: bool = True
-    follow_vrchat_mute: bool = True
+    follow_vrchat_mute: bool = False
     vad_enabled: bool = True
     vad_threshold: float = 0.50
     vad_silence_duration: float = 0.8
