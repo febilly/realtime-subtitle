@@ -495,8 +495,11 @@
             scrollBody.appendChild(showOriginalRow);
 
             const followMuteRow = node('label', 'settings-row popover-osc-row');
-            const followMuteText = node('span', 'settings-row-text', t('settings_speak_follow_mute'));
+            followMuteRow.title = t('settings_speak_follow_mute_tooltip');
+            const followMuteText = node('span', 'settings-row-text');
             followMuteText.id = 'speakFollowMutePopoverLabel';
+            const followMuteLabel = node('span', 'audio-tooltip-underline', t('settings_speak_follow_mute'));
+            followMuteText.appendChild(followMuteLabel);
             const followMuteToggle = ui.buildToggleSwitch({
                 value: String(!!draft.follow_vrchat_mute),
                 disabled: busy,

@@ -109,6 +109,9 @@ describe('SpeakUI single-line status bar and symmetric popover', () => {
         expect(document.getElementById('speakMasterToggle')).not.toBeNull();
         expect(document.getElementById('speakShowOriginalPopoverToggle')).not.toBeNull();
         expect(document.getElementById('speakFollowMutePopoverToggle')).not.toBeNull();
+        expect(document.getElementById('speakFollowMutePopoverLabel').closest('label').getAttribute('title'))
+            .toBe('settings_speak_follow_mute_tooltip');
+        expect(document.querySelector('#speakFollowMutePopoverLabel .audio-tooltip-underline')).not.toBeNull();
         expect(document.getElementById('applySpeakSettings')).not.toBeNull();
         expect(document.querySelector('.speak-env-warning')).toBeNull();
 
