@@ -391,7 +391,7 @@ def test_recognizer_selects_cohere_engine(monkeypatch):
             pass
 
     monkeypatch.setattr(recognizer_mod, "is_asr_cached", lambda eng: eng == "cohere-transcribe-2")
-    monkeypatch.setattr(recognizer_mod, "CohereTranscribe2ASREngine", FakeCohereEngine)
+    monkeypatch.setattr(recognizer_mod, "SharedCohereStream", FakeCohereEngine)
 
     rec = recognizer_mod.LocalQwenRecognizer(
         Mock(), Mock(), source_language="ja", corpus_text="terms", asr_model="cohere-transcribe-2"
@@ -1087,3 +1087,44 @@ def test_extract_transcribe_archive_preserves_linux_symlinks(tmp_path, monkeypat
     assert (dest / "libtranscribe.so.0.6.0").read_bytes() == b"ELF_real"
     assert (dest / "contract.json").read_bytes() == b'{"version":"0.6.0-1"}'
     assert symlinks_created == [("libtranscribe.so.0.6.0", "libtranscribe.so")]
+
+def test_shared_cohere_isolates_stream_state_and_unloads_last(monkeypatch):
+    import threading
+    worker = Mock(_references=0, _lock=threading.RLock())
+    worker._proc.poll.return_value = None
+    factory = Mock(return_value=worker)
+    monkeypatch.setattr(asr_cohere, "CohereTranscribe2ASREngine", factory)
+
+    def decode(audio, update_context):
+        before = worker.language, worker._draft_tokens
+        worker._draft_tokens = [audio]
+        return before
+
+    worker.transcribe.side_effect = decode
+    listen = asr_cohere.SharedCohereStream()
+    speak = asr_cohere.SharedCohereStream()
+    try:
+        factory.assert_called_once()
+        listen.set_language("ja")
+        speak.set_language("en")
+        assert listen.transcribe(11) == ("ja", [])
+        assert speak.transcribe(22) == ("en", [])
+        assert listen.transcribe(33) == ("ja", [11])
+        listen.unload()
+        worker.unload.assert_not_called()
+        assert speak.transcribe(44) == ("en", [22])
+    finally:
+        listen.unload()
+        speak.unload()
+    worker.unload.assert_called_once()
+
+
+def test_hung_cohere_worker_is_killed(tmp_path, monkeypatch):
+    model = tmp_path / "test.gguf"
+    model.write_bytes(b"stub")
+    monkeypatch.setattr(asr_cohere, "_worker_command", lambda: [sys.executable, "-c", "import time; time.sleep(20)"])
+    monkeypatch.setattr(asr_cohere, "resolve_device", lambda dev: (0, 0, "cpu"))
+    monkeypatch.setitem(asr_cohere._WORKER_TIMEOUTS, "init", 0.3)
+    monkeypatch.setitem(asr_cohere._WORKER_TIMEOUTS, "shutdown", 0.3)
+    with pytest.raises(TimeoutError, match="init timed out"):
+        asr_cohere.CohereTranscribe2ASREngine(model_path=model, runtime_dir=tmp_path)

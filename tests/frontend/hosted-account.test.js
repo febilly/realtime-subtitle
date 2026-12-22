@@ -268,7 +268,7 @@ describe('HostedAccount presentation', () => {
 
 describe('HostedAccount actions', () => {
     it('redeems a code, clears the input, refreshes bonus state, and fetches balance', async () => {
-        const fetch = vi.fn().mockResolvedValue(response({
+        const fetch = vi.fn().mockResolvedValueOnce(response({ conversion: null })).mockResolvedValue(response({
             success: true,
             granted_credits: 10,
             new_balance: 130,
@@ -296,7 +296,7 @@ describe('HostedAccount actions', () => {
     });
 
     it('reports an activated plan rather than a credit balance for a subscription code', async () => {
-        const fetch = vi.fn().mockResolvedValue(response({
+        const fetch = vi.fn().mockResolvedValueOnce(response({ conversion: null })).mockResolvedValue(response({
             success: true,
             kind: 'subscription',
             plan_name: 'Monthly',
@@ -365,6 +365,32 @@ describe('HostedAccount actions', () => {
             expect.any(Array),
             { detailed: true, llm: true },
         );
+        page.dom.window.close();
+    });
+
+    it.each(['upgrade', 'downgrade_convert'])('requires confirmation for %s', async direction => {
+        const conversion = {
+            direction, from_plan_name: 'Existing', incoming_plan_name: 'Code', to_plan_name: 'Large',
+            incoming_days: 30, from_remaining_days: 15, converted_days: 12, total_days: 42,
+        };
+        const fetch = vi.fn().mockResolvedValue(response({ conversion }));
+        const showConfirm = vi.fn().mockResolvedValue(false);
+        const page = setup({ fetch, showConfirm });
+        page.document.getElementById('redeemInput').value = 'sub-code';
+        await page.controller.handleRedeem();
+        expect(showConfirm.mock.calls[0][0]).toContain(direction === 'upgrade' ? 'from_plan=Existing' : 'from_plan=Code');
+        expect(showConfirm.mock.calls[0][0]).toContain('incoming_days=C30');
+        expect(fetch).toHaveBeenCalledOnce();
+        page.dom.window.close();
+    });
+
+    it('never submits when preview fails', async () => {
+        const fetch = vi.fn().mockResolvedValue(response({}, { ok: false, status: 503 }));
+        const page = setup({ fetch });
+        page.document.getElementById('redeemInput').value = 'sub-code';
+        await page.controller.handleRedeem();
+        expect(fetch).toHaveBeenCalledOnce();
+        expect(page.actions.showToast).toHaveBeenCalledOnce();
         page.dom.window.close();
     });
 
@@ -555,8 +581,16 @@ describe('HostedAccount actions', () => {
         page.dom.window.close();
     });
 
-    it('clears local credentials even when the logout request fails', async () => {
-        const fetch = vi.fn().mockRejectedValue(new Error('offline'));
+    it('keeps login state while the backend is still draining', async () => {
+        const fetch = vi.fn().mockResolvedValue(response({}, { ok: false, status: 503 }));
+        const page = setup({ fetch });
+        await expect(page.controller.handleLogout()).resolves.toBe(false);
+        expect(page.saveServerSettings).not.toHaveBeenCalled();
+        page.dom.window.close();
+    });
+
+    it('clears local credentials after logout succeeds', async () => {
+        const fetch = vi.fn().mockResolvedValue(response({ status: 'ok' }));
         const page = setup({ fetch });
 
         await expect(page.controller.handleLogout()).resolves.toBe(true);

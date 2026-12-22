@@ -328,7 +328,7 @@ async def test_speak_session_osc_formats_single_vs_combined_and_sync():
     mgr.clear_history()
     orig_send = mgr.send_text_sync
     orig_typing = mgr.set_typing_sync
-    mgr.send_text_sync = lambda text, ongoing: sent_texts.append((text, ongoing))
+    mgr.send_text_sync = lambda text, ongoing, **kwargs: sent_texts.append((text, ongoing))
     mgr.set_typing_sync = lambda val: typing_calls.append(val)
 
     try:
@@ -385,7 +385,7 @@ async def test_speak_session_never_sends_bare_source_before_translation():
     typing_calls = []
     orig_send = mgr.send_text_sync
     orig_typing = mgr.set_typing_sync
-    mgr.send_text_sync = lambda text, ongoing: sent_texts.append((text, ongoing))
+    mgr.send_text_sync = lambda text, ongoing, **kwargs: sent_texts.append((text, ongoing))
     mgr.set_typing_sync = lambda val: typing_calls.append(val)
 
     class _EmptyTranslator(SpeakTranslator):
@@ -844,6 +844,7 @@ async def test_remote_mic_uses_bundled_translation_without_local_model(monkeypat
     session = SpeakSession(AsyncMock(), osc_mgr=MagicMock())
     try:
         await session.apply_config({"enabled": True, "asr_provider": "remote",
+                                    "local_translation_mode": "fast",
                                     "target_language": "ja", "fallback_language": "en"})
         assert session._running, session._error_message
         options = factory.call_args.kwargs
@@ -1087,3 +1088,29 @@ async def test_speak_local_mode_follows_local_translation_mode(monkeypatch):
     assert speak_updates[-1]["is_final"] is True
 
     await session._close_translators_locked()
+
+def test_mute_discards_pending_speak_but_preserves_listen(monkeypatch):
+    mgr = object.__new__(OSCManager)
+    mgr.__init__()
+    sent = []
+    monkeypatch.setattr(mgr, "_send_message_immediately", lambda text, ongoing: sent.append(text))
+    monkeypatch.setattr(mgr, "_schedule_pending_send_locked", lambda: None)
+    session = SpeakSession(AsyncMock(), osc_mgr=mgr)
+    session._running = True
+    mgr._last_send_time = time.time()
+    mgr.add_speak_lines_and_send(["draft"], can_send=session._can_send_osc, record_history=False)
+    assert mgr._pending_message is not None
+    session._apply_vrchat_mute(True)
+    assert mgr._pending_message is None
+    mgr.send_text_sync("listen", False)
+    session._apply_vrchat_mute(True)
+    mgr._last_send_time = 0
+    mgr._flush_pending_message()
+    assert sent == ["listen"]
+    mgr.add_speak_lines_and_send(["secret"], ongoing=False)
+    mgr.add_message_and_send("others", ongoing=False)
+    assert "secret" in mgr._pending_message.text
+    session._apply_vrchat_mute(True)
+    mgr._last_send_time = 0
+    mgr._flush_pending_message()
+    assert "others" in sent[-1] and "secret" not in sent[-1]

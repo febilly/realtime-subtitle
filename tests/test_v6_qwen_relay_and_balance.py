@@ -855,6 +855,14 @@ async def test_qwen_speak_syncs_relay_mode_and_rebuilds_hosted_transport(monkeyp
         assert await session.sync_relay_mode() is False
         assert session._qwen_transport is prev_transport
 
+        monkeypatch.setenv("SPEAK_QWEN_ASR_MODEL", "byok-only")
+        await session.apply_config({"mode": "asr_only"})
+        assert session._asr_client._transport is None
+        await session.apply_config({"mode": "translate"})
+        assert session._asr_client._model == "qwen-audio-3.1-asr-flash-streaming"
+        assert session._asr_client._transport is session._qwen_transport
+        assert session._qwen_transport is not None and session._qwen_transport is not prev_transport
+
         # Switching back to direct mode clears the hosted transport.
         monkeypatch.setattr(config, "RELAY_MODE", False)
         assert await session.sync_relay_mode() is True
@@ -945,6 +953,21 @@ async def test_provider_manager_apply_provider_syncs_speak_relay_mode(monkeypatc
 
         await pm.apply_provider("soniox", mode="relay", relay_token="ss_test", start_paused=True)
         assert observed == [True]
+        previous_epoch = pm.relay_epoch
+        pm.web_server.speak_session.stop = AsyncMock(return_value=False)
+        pm.web_server.session = None
+        assert not await pm.replace_relay_token("ss_test_2")
+        assert pm.relay_token == "ss_test"
+        pm.web_server.speak_session.stop = AsyncMock(return_value=True)
+        assert await pm.replace_relay_token("ss_test_2")
+        pm.web_server.speak_session.stop.assert_awaited_once()
+        assert config.RELAY_TOKEN == "ss_test_2"
+        pm.web_server.session = None
+        await pm.apply_provider("soniox", mode="relay", relay_token="", start_paused=True)
+        assert pm.web_server.speak_session.stop.await_count == 2
+        assert not config.RELAY_TOKEN
+        assert not await pm.replace_relay_token("ss_test", expected_epoch=previous_epoch)
+        assert not config.RELAY_TOKEN
     finally:
         config.set_relay_mode(prev_relay)
         config.set_relay_token(prev_token)
@@ -1028,3 +1051,23 @@ async def test_setup_handler_relay_refreshes_hosted_llm_before_restoring_speak(m
 
 
 
+
+@pytest.mark.asyncio
+async def test_fatal_speak_error_publishes_stopped_state(monkeypatch):
+    from unittest.mock import MagicMock
+    from realtime_subtitle.speak import speak_session as speak_mod
+
+    monkeypatch.setattr(speak_mod, "AudioStreamer", MagicMock())
+    monkeypatch.setattr(QwenAudio3WsClient, "start", lambda self, loop=None: None)
+    stopped = asyncio.Event()
+
+    async def broadcast(frame):
+        if frame["type"] == "speak_status" and not frame["enabled"]:
+            stopped.set()
+
+    session = SpeakSession(broadcast, osc_mgr=MagicMock())
+    await session.apply_config({"enabled": True, "asr_provider": "qwen", "mode": "asr_only"})
+    assert session._running
+    session._on_qwen_asr_error("billing_exhausted", "test")
+    await asyncio.wait_for(stopped.wait(), 2)
+    assert not session.config.enabled and not session._running

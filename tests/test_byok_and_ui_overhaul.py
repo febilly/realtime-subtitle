@@ -413,3 +413,39 @@ def test_settings_form_topmost_follows_focus_only_when_main_is_topmost():
     assert cf.TopMost is False
     assert u32_normal.pos_calls == []
 
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("paused,offline", [(True, False), (False, True)])
+async def test_vrchat_pack_restore_respects_session_state(monkeypatch, paused, offline):
+    monkeypatch.setattr(web_server_mod.local_store, "load", lambda: {})
+    monkeypatch.setattr(web_server_mod.local_store, "merge", lambda **kw: {})
+    ws = WebServer(_make_dummy_session(), MagicMock())
+    ws.feature_packs["vrchat"] = False
+    ws._global_paused = paused
+    ws.offline_mode = offline
+    ws._saved_vrchat_speak_enabled = True
+    ws.speak_session.config.asr_provider = "qwen"
+    ws.speak_session.toggle = AsyncMock()
+    async with TestClient(TestServer(ws.create_app())) as client:
+        response = await client.post("/feature-packs", json={"packs": {"vrchat": True}})
+        assert response.status == 200
+        ws.speak_session.toggle.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["local", "remote", "gemini", "qwen"])
+async def test_byok_model_change_refreshes_active_translators(monkeypatch, provider):
+    monkeypatch.setattr(web_server_mod.local_store, "load", lambda: {})
+    ws = WebServer(_make_dummy_session(), MagicMock())
+    ws.speak_session.config.asr_provider = provider
+    ws.speak_session.config.enabled = True
+    ws.speak_session.refresh_byok_translators = AsyncMock()
+    monkeypatch.setattr(config, "RELAY_MODE", False)
+    monkeypatch.setattr(config, "is_llm_refine_available", lambda: True)
+    current = {"model": "old"}
+    monkeypatch.setattr(config, "get_llm_runtime_overrides", lambda: dict(current))
+    monkeypatch.setattr(ws, "_apply_byok_config", lambda patch: current.update(model=patch["llm_model"]) or {})
+    async with TestClient(TestServer(ws.create_app())) as client:
+        response = await client.post("/byok-config", json={"llm_model": "new"})
+        assert response.status == 200
+        ws.speak_session.refresh_byok_translators.assert_awaited_once()

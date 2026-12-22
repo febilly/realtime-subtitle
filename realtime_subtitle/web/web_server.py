@@ -391,6 +391,9 @@ class WebServer:
         if not self._speak_startup_restore_pending:
             return False
         self._speak_startup_restore_pending = False
+        return await self._restore_speak()
+
+    async def _restore_speak(self) -> bool:
         if LOCK_MANUAL_CONTROLS or self._global_paused:
             return False
         if not self.is_pack_enabled("vrchat"):
@@ -402,10 +405,17 @@ class WebServer:
             return False
         try:
             await self._ensure_listen_audio_source_system_for_vrchat()
-            await speak.toggle(True)
-            return bool(speak.config.enabled)
+            async with self._session_lifecycle_lock():
+                if self._global_paused or not self.is_pack_enabled("vrchat") or speak.config.enabled:
+                    return False
+                if getattr(self, "offline_mode", False) and speak.config.asr_provider != "local":
+                    return False
+                if speak.get_status_payload()["paused"]:
+                    await speak.set_paused(False)
+                await speak.toggle(True)
+                return bool(speak.config.enabled)
         except Exception as err:
-            logger.warning("Could not restore Speak state on startup: %s", err)
+            logger.warning("Could not restore Speak state: %s", err)
             return False
 
     def effective_listen_enabled(self) -> bool:
@@ -1305,6 +1315,8 @@ class WebServer:
                 return web.json_response(
                     {"status": "error", "message": "Subtitle server not configured"}, status=400
                 )
+            # Validation can finish after a logout or a different login.
+            epoch = getattr(manager, "relay_epoch", None)
             # The relay token (ss_ account key) may come from the request or from
             # a prior login already held in memory.
             token = str(payload.get("token") or payload.get("api_key") or "").strip()
@@ -1333,7 +1345,7 @@ class WebServer:
                 # we keep the saved token and proceed, so a brief server outage
                 # at startup doesn't log the user out.
             result = await manager.apply_provider(
-                provider, mode="relay", relay_token=token, soniox_region=soniox_region,
+                provider, mode="relay", relay_token=token, expected_relay_epoch=epoch, soniox_region=soniox_region,
                 model=model,
                 start_paused=payload.get("start_paused") is True,
                 **apply_extra_kwargs,
@@ -2183,14 +2195,15 @@ class WebServer:
         code = str((payload or {}).get("code") or "").strip()
         if not code:
             return web.json_response({"status": "error", "message": "Missing code"}, status=400)
+        epoch = getattr(self.provider_manager, "relay_epoch", None)
         status, data = await self._server_request("POST", "/auth/login-code", json_body={"code": code})
         if (
             status == 200 and isinstance(data, dict)
             and data.get("success") and data.get("api_key")
             and self.provider_manager is not None
         ):
-            self.provider_manager.relay_token = str(data["api_key"]).strip()
-            config.set_relay_token(self.provider_manager.relay_token)
+            if not await self.provider_manager.replace_relay_token(data["api_key"], expected_epoch=epoch):
+                return web.json_response({"status": "error", "message": "Previous session is still stopping"}, status=503)
         return web.json_response(data, status=status)
 
     def _prune_login_states(self):
@@ -2231,14 +2244,19 @@ class WebServer:
             entry["result"] = {"message": "Missing code"}
             entry["ts"] = time.monotonic()
             return web.Response(text=self._login_callback_page(lang, False), content_type="text/html")
+        epoch = getattr(self.provider_manager, "relay_epoch", None)
         status, data = await self._server_request("POST", "/auth/login-code", json_body={"code": code})
         if (
             status == 200 and isinstance(data, dict)
             and data.get("success") and data.get("api_key")
         ):
-            if self.provider_manager is not None:
-                self.provider_manager.relay_token = str(data["api_key"]).strip()
-                config.set_relay_token(self.provider_manager.relay_token)
+            if self._login_states.get(state) is not entry:
+                return web.Response(text=self._login_callback_page(lang, False), content_type="text/html", status=409)
+            if self.provider_manager is not None and not await self.provider_manager.replace_relay_token(
+                data["api_key"], expected_epoch=epoch,
+            ):
+                entry.update(status="error", result={"message": "Previous session is still stopping"}, ts=time.monotonic())
+                return web.Response(text=self._login_callback_page(lang, False), content_type="text/html", status=503)
             entry["status"] = "done"
             entry["result"] = {
                 "api_key": data.get("api_key"),
@@ -2658,7 +2676,10 @@ class WebServer:
         if manager is None:
             return web.json_response({"status": "error", "message": "Setup unavailable"}, status=503)
         # Clear the token and stop any running relay session.
-        await manager.apply_provider(manager.provider, mode="relay", relay_token="")
+        result = await manager.apply_provider(manager.provider, mode="relay", relay_token="", start_paused=True)
+        if result.get("busy") or manager.relay_token:
+            return web.json_response({"status": "error", "message": result.get("error") or "Logout failed"}, status=503)
+        self._login_states.clear()
         return web.json_response({"status": "ok", "boot_id": manager.boot_id})
 
     async def segment_mode_get_handler(self, request):
@@ -4348,16 +4369,8 @@ class WebServer:
                     await asyncio.to_thread(self.session.pause)
                     if self.provider_manager is not None:
                         await self.provider_manager._sync_ipc(False)
-            if (
-                self._saved_vrchat_speak_enabled
-                and speak is not None
-                and not speak.config.enabled
-                and not LOCK_MANUAL_CONTROLS
-            ):
-                try:
-                    await speak.toggle(True)
-                except Exception as err:
-                    logger.warning("Could not restore Speak state on VRChat pack on: %s", err)
+            if self._saved_vrchat_speak_enabled:
+                await self._restore_speak()
         elif not now_vrchat and speak is not None and speak.config.enabled:
             await speak.toggle(False)
         self.transcript_recorder.set_pack_enabled(packs_state.get("transcript", False))
@@ -5511,6 +5524,7 @@ class WebServer:
             return web.json_response({"status": "error", "message": "Invalid JSON payload"}, status=400)
         if not isinstance(payload, dict):
             return web.json_response({"status": "error", "message": "Invalid JSON payload"}, status=400)
+        prev_overrides = config.get_llm_runtime_overrides()
         prev_llm_available = bool(config.is_llm_refine_available())
         try:
             result = self._apply_byok_config(payload)
@@ -5527,13 +5541,10 @@ class WebServer:
                 self.session._apply_machine_translation()
             elif hasattr(self.session, "_translation_suppressed_effectively"):
                 needs_restart = True
-        if (
-            new_llm_available != prev_llm_available
-            and getattr(self, "speak_session", None) is not None
-            and getattr(self.speak_session.config, "asr_provider", None) in ("local", "remote")
-            and getattr(self.speak_session.config, "local_translation_mode", None) in ("hybrid", "accurate")
-        ):
-            await self.speak_session.apply_config({"restart_stream": True})
+        speak = getattr(self, "speak_session", None)
+        if (speak is not None and speak.config.enabled and not config.RELAY_MODE
+                and prev_overrides != config.get_llm_runtime_overrides()):
+            await speak.refresh_byok_translators()
         return web.json_response({
             "status": "ok",
             **result,

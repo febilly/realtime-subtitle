@@ -29,6 +29,7 @@ import websockets
 
 from .config import (
     DASHSCOPE_LANGUAGE_HINTS,
+    QWEN_AUDIO3_MODEL,
     resolve_dashscope_api_key,
     resolve_dashscope_model,
     resolve_dashscope_ws_url,
@@ -168,7 +169,9 @@ class QwenAudio3WsClient:
         self._on_task_ended = on_task_ended
         self._endpoint_resolver = endpoint_resolver
         self._transport = transport
-        self._model = model or resolve_dashscope_model()
+        from realtime_subtitle.core import config as core_config
+
+        self._model = QWEN_AUDIO3_MODEL if core_config.RELAY_MODE else (model or resolve_dashscope_model())
         self._sample_rate = int(sample_rate or 16000)
         self._source_language = str(source_language or "auto").strip()
         self._max_sentence_silence_ms = max(200, min(6000, int(max_sentence_silence_ms or 800)))
@@ -424,6 +427,8 @@ class QwenAudio3WsClient:
                     break
             try:
                 endpoint = await asyncio.to_thread(self._resolve_endpoint)
+                if self._stop_event.is_set():
+                    break
                 self.relay_session_id = endpoint.session_id
             except Exception as exc:
                 if self._stop_event.is_set():

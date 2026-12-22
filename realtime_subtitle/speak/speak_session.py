@@ -295,6 +295,7 @@ class SpeakSession:
         self._qwen_transport = None
         self._local_llm_transport = None
         self._local_relay_link = None
+        self._draining_clients = []
         self._local_llm_translator: Optional[SpeakTranslator] = None
         self._local_secondary_llm_translator: Optional[SpeakTranslator] = None
         self._translator_config_key: Any = None
@@ -458,6 +459,10 @@ class SpeakSession:
             was_enabled = self.config.enabled
             previous = self.config.to_dict()
             needs_restart = self.config.apply_patch(patch) or bool(patch.get("restart_stream"))
+            if (self._session_relay_mode and self.config.asr_provider == "qwen"
+                    and previous["mode"] != self.config.mode):
+                # The socket binds its LLM transport at construction time.
+                needs_restart = True
             if any(previous[k] != getattr(self.config, k) for k in (
                 "target_language", "secondary_target_language", "mode", "fallback_language",
                 "smart_target_primary", "smart_target_secondary", "formality",
@@ -579,10 +584,32 @@ class SpeakSession:
         except Exception:
             logger.debug("[Speak] Failed to record transcript entry", exc_info=True)
 
-    async def stop(self) -> None:
+    async def refresh_byok_translators(self) -> None:
         async with self._lifecycle_lock:
+            if not self._running or self._session_relay_mode or self.config.mode == "asr_only":
+                return
+            if self.config.asr_provider in ("local", "remote") and self.config.local_translation_mode in ("fast", "off"):
+                return
+            self._session_generation += 1
+            self._reset_utterance()
+            if self.config.asr_provider == "remote" and self._should_use_remote_bundled() != self._remote_bundled:
+                await self._stop_locked()
+                await self._start_locked()
+            else:
+                await self._ensure_translators_locked(refresh_byok=True)
+                if self.config.asr_provider == "remote":
+                    self._push_remote_config_locked()
+            await self._broadcast(self.get_status_payload())
+
+    async def stop(self, *, expected_client=None) -> bool:
+        async with self._lifecycle_lock:
+            if expected_client is not None and expected_client is not self._asr_client:
+                return False
             self.config.enabled = False
             await self._stop_locked()
+            await self._broadcast({"type": "speak_config", "config": self.config.to_dict()})
+            await self._broadcast(self.get_status_payload())
+            return not self._draining_clients
 
     def _effective_local_translation_flags(self) -> tuple[bool, bool]:
         """Return (use_mt, use_llm) for local/remote Speak following local_translation_mode.
@@ -791,7 +818,7 @@ class SpeakSession:
         self._local_llm_transport.configure(self.loop, link.send)
         link.start()
 
-    async def _ensure_translators_locked(self) -> None:
+    async def _ensure_translators_locked(self, *, refresh_byok: bool = False) -> None:
         from realtime_subtitle.core import config as core_config
         from realtime_subtitle.hosted.hosted_llm import HostedLlmTransport
 
@@ -799,7 +826,7 @@ class SpeakSession:
         if wanted in ("local", "remote"):
             use_mt, use_llm = self._effective_local_translation_flags()
             key = (wanted, use_mt, use_llm, bool(core_config.RELAY_MODE))
-            if key == self._translator_config_key and (not (use_mt or use_llm) or self._translator is not None):
+            if not refresh_byok and key == self._translator_config_key and (not (use_mt or use_llm) or self._translator is not None):
                 if self._running and self._local_llm_transport is not None and self._local_relay_link is None:
                     self._start_local_relay_link_locked()
                 return
@@ -903,12 +930,13 @@ class SpeakSession:
         if wanted == "gemini":
             use_native, use_llm_refine, use_llm_only = self._effective_gemini_translation_flags()
             key = ("gemini", use_native, use_llm_refine, use_llm_only, bool(core_config.RELAY_MODE))
-            if key == self._translator_config_key and self._translator is not None:
+            if not refresh_byok and key == self._translator_config_key and self._translator is not None:
                 return
             prev_key = self._translator_config_key
             can_reuse_gemini = (
                 isinstance(prev_key, tuple)
                 and len(prev_key) == 5
+                and not refresh_byok
                 and prev_key[0] == "gemini"
                 and prev_key[4] == bool(core_config.RELAY_MODE)
                 and self._translator is not None
@@ -956,7 +984,8 @@ class SpeakSession:
 
         key = (wanted, bool(core_config.RELAY_MODE)) if wanted == "cloud" else (wanted,)
         if (
-            wanted == self._translator_backend
+            not refresh_byok
+            and wanted == self._translator_backend
             and key == self._translator_config_key
             and (wanted == "none" or self._translator is not None)
         ):
@@ -988,13 +1017,20 @@ class SpeakSession:
             )
         self._translator_backend = wanted
 
+    async def _drain_client(self, client) -> None:
+        try:
+            await asyncio.to_thread(client.stop)
+            thread = getattr(client, "_thread", None)
+            if not isinstance(thread, threading.Thread) or not thread.is_alive():
+                return
+        except Exception:
+            logger.warning("[Speak] Client shutdown failed", exc_info=True)
+        self._draining_clients.append(client)
+
     async def _close_translators_locked(self) -> None:
         link, self._local_relay_link = self._local_relay_link, None
         if link is not None:
-            try:
-                await asyncio.to_thread(link.stop)
-            except Exception:
-                pass
+            await self._drain_client(link)
         if self._local_llm_transport is not None:
             self._local_llm_transport.reset()
             self._local_llm_transport = None
@@ -1220,11 +1256,7 @@ class SpeakSession:
                 self._osc_manager.set_typing_sync(False)
             except Exception:
                 pass
-        if hasattr(self._osc_manager, "cancel_pending"):
-            try:
-                self._osc_manager.cancel_pending()
-            except Exception:
-                pass
+        self._cancel_speak_osc()
         if self._audio_sink is not None:
             self._audio_sink.set_muted(True)
         self._mic_level = 0.0
@@ -1242,12 +1274,12 @@ class SpeakSession:
                 pass
         self._audio_sink = None
 
+        pending, self._draining_clients = self._draining_clients, []
+        for client in pending:
+            await self._drain_client(client)
         asr, self._asr_client = self._asr_client, None
         if asr is not None:
-            try:
-                await asyncio.to_thread(asr.stop)
-            except Exception:
-                pass
+            await self._drain_client(asr)
 
         await self._close_translators_locked()
         self._session_relay_mode = None
@@ -1262,11 +1294,17 @@ class SpeakSession:
         if self.loop and not self.loop.is_closed():
             self.loop.call_soon_threadsafe(self._apply_vrchat_mute, bool(muted))
 
+    def _cancel_speak_osc(self) -> None:
+        cancel = getattr(self._osc_manager, "cancel_pending_speak", None)
+        if cancel is not None:
+            cancel()
+
     def _apply_vrchat_mute(self, muted: bool) -> None:
         self._muted_by_vrchat = bool(muted)
         effective_mute = self._paused or self._muted_by_vrchat
         pending_snapshot = None
         if effective_mute:
+            self._cancel_speak_osc()
             if self._current_utterance_id and self._latest_source:
                 pending_snapshot = (
                     self._current_utterance_id,
@@ -1517,7 +1555,7 @@ class SpeakSession:
             })
         self._broadcast_async(self.get_status_payload())
         if code in ("missing_api_key", "auth_or_balance", "billing_exhausted") and self.loop and not self.loop.is_closed():
-            asyncio.run_coroutine_threadsafe(self.stop(), self.loop)
+            asyncio.run_coroutine_threadsafe(self.stop(expected_client=self._asr_client), self.loop)
 
     def _on_local_asr_result(self, text: str, is_final: bool, raw: Optional[dict]) -> None:
         self._handle_asr_result(text, is_final, raw or {})
@@ -1553,7 +1591,7 @@ class SpeakSession:
             return
         loop = self.loop
         if loop is not None and not loop.is_closed():
-            fut = asyncio.run_coroutine_threadsafe(self.stop(), loop)
+            fut = asyncio.run_coroutine_threadsafe(self.stop(expected_client=self._asr_client), loop)
             fut.add_done_callback(self._log_future_exception)
 
     @staticmethod
@@ -2134,6 +2172,7 @@ class SpeakSession:
                             ongoing=not is_final,
                             combined_with_others=combined_with_others,
                             record_history=is_final,
+                            can_send=self._can_send_osc,
                         )
                         sent_to_osc = bool(res)
                     else:

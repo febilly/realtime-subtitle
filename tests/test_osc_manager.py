@@ -75,7 +75,7 @@ def _fresh_osc_manager():
 
 def test_speak_groups_roll_together_and_previews_are_replaced(monkeypatch):
     osc = _fresh_osc_manager()
-    monkeypatch.setattr(osc, "send_text_sync", lambda *_: None)
+    monkeypatch.setattr(osc, "send_text_sync", lambda *_, **kwargs: None)
     send = osc.add_speak_lines_and_send
     assert send(["hello", "你好"]) == "hello\n你好"
     assert send(["draft", "草稿"], ongoing=True, record_history=False).endswith("draft\n草稿")
@@ -93,7 +93,7 @@ def test_speak_groups_roll_together_and_previews_are_replaced(monkeypatch):
 def test_speak_arrows_follow_mixed_mode_for_history_and_drafts(monkeypatch):
     osc = _fresh_osc_manager()
     sent = []
-    monkeypatch.setattr(osc, "send_text_sync", lambda text, ongoing: sent.append(text))
+    monkeypatch.setattr(osc, "send_text_sync", lambda text, ongoing, **kwargs: sent.append(text))
     send = osc.add_speak_lines_and_send
     assert send(["one", "一"]) == "one\n一"
     osc.add_message_and_send("other", speaker="1")

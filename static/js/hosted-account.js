@@ -331,40 +331,46 @@
             const code = String((redeemInput && redeemInput.value) || '').trim();
             if (!code) return;
             try {
-                try {
-                    const previewResp = await fetchRef('/account/redeem/preview', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ code }),
-                    });
-                    if (previewResp && previewResp.ok) {
-                        const preview = await previewResp.json().catch(() => null);
-                        const conv = preview && preview.conversion;
-                        if (conv && (conv.mode === 'upgrade' || conv.mode === 'downgrade_convert')) {
-                            const lang = (root.I18N || {}).lang || 'en';
-                            const loc = (obj, field, fallback) => (
-                                root.ContentI18n && obj ? root.ContentI18n.localizedField(obj, field, lang) : fallback
-                            );
-                            const confirmKey = conv.mode === 'upgrade'
-                                ? 'account_redeem_upgrade_confirm'
-                                : 'account_redeem_downgrade_confirm';
-                            const msg = t(confirmKey, {
-                                from_plan: loc(conv.from_plan, 'name', String(conv.from_plan_name || '')),
-                                to_plan: loc(conv.to_plan, 'name', String(conv.to_plan_name || '')),
-                                from_days: formatCredits(conv.from_remaining_days ?? conv.incoming_days),
-                                incoming_days: formatCredits(conv.incoming_days),
-                                converted_days: formatCredits(conv.converted_days),
-                                total_days: formatCredits(conv.total_days),
-                            });
-                            const ok = await showConfirm(msg, {
-                                okLabel: t('account_redeem'),
-                                cancelLabel: t('cancel'),
-                            });
-                            if (!ok) return;
+                const previewResp = await fetchRef('/account/redeem/preview', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ code }),
+                });
+                // 404 also covers legacy servers and channel order numbers.
+                if (previewResp.status !== 404) {
+                    const preview = await previewResp.json();
+                    if (!previewResp.ok) {
+                        if (preview && preview.remaining_days != null && preview.max_accumulated_days != null) {
+                            call('showToast', t('account_redeem_subscription_capped', {
+                                remaining: formatCredits(preview.remaining_days),
+                                max: formatCredits(preview.max_accumulated_days),
+                            }), true);
+                            return;
                         }
+                        throw new Error(localizeBackendMessage(preview?.detail || preview?.message || t('connection_error_try_again')));
                     }
-                } catch (_) {
-                    // Older servers without /redeem/preview proceed directly.
+                    if (!preview || !('conversion' in preview)) throw new Error(t('connection_error_try_again'));
+                    const conv = preview.conversion;
+                    if (conv !== null) {
+                        const upgrade = conv.direction === 'upgrade';
+                        if (!upgrade && conv.direction !== 'downgrade_convert') throw new Error(t('connection_error_try_again'));
+                        const plan = prefix => {
+                            const plan_name = conv[prefix + '_plan_name'];
+                            const i18n = conv[prefix + '_plan_i18n'];
+                            return root.ContentI18n
+                                ? root.ContentI18n.localizedField({ plan_name, i18n }, 'plan_name', root.I18N?.lang || 'en')
+                                : plan_name;
+                        };
+                        const msg = t(upgrade ? 'account_redeem_upgrade_confirm' : 'account_redeem_downgrade_confirm', {
+                            from_plan: plan(upgrade ? 'from' : 'incoming'),
+                            to_plan: plan('to'),
+                            from_days: formatCredits(conv.from_remaining_days),
+                            incoming_days: formatCredits(conv.incoming_days ?? conv.added_days),
+                            converted_days: formatCredits(conv.converted_days),
+                            total_days: formatCredits(conv.total_days),
+                        });
+                        if (!await showConfirm(msg, { okLabel: t('account_redeem'), cancelLabel: t('cancel') })) return;
+                    }
                 }
                 const response = await fetchRef('/account/redeem', {
                     method: 'POST',
@@ -449,9 +455,11 @@
             });
             if (!confirmed) return false;
             try {
-                await fetchRef('/account/logout', { method: 'POST' });
+                const response = await fetchRef('/account/logout', { method: 'POST' });
+                if (!response.ok) throw new Error(t('connection_error_try_again'));
             } catch (error) {
-                // Local credentials must still be cleared when the relay is unreachable.
+                call('showToast', t('connection_error_try_again'), true);
+                return false;
             }
             const server = loadServerSettings();
             server.token = '';

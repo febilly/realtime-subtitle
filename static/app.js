@@ -1325,7 +1325,7 @@ async function switchExhaustedStreamsToStandard() {
     const switchListen = pendingExhaustedStreams.has('listen')
         || TierPolicy.tierForListenProvider(translationProvider) === 'premium';
     const switchSpeak = pendingExhaustedStreams.has('speak')
-        && speakUi && isVrchatPackOn() && speakUi.getConfig().enabled;
+        && speakUi && isVrchatPackOn() && !offlineMode;
     if (switchListen) {
         await switchHostedProvider('gemini');
     }

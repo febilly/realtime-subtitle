@@ -19,6 +19,9 @@ describe('full-page hosted account wiring', () => {
         };
         const fetch = vi.fn(async (url) => {
             const pathname = new URL(String(url), 'http://localhost/').pathname;
+            if (pathname === '/account/redeem/preview') {
+                return { ok: true, status: 200, json: async () => ({ kind: 'credits', conversion: null }) };
+            }
             if (pathname === '/account/redeem') {
                 return {
                     ok: true,

@@ -7,7 +7,7 @@ import logging
 import time
 import threading
 import os
-from typing import Optional
+from typing import Callable, Optional
 from dataclasses import dataclass
 try:
     from vrchat_oscquery.common import dict_to_dispatcher, vrc_client
@@ -56,6 +56,8 @@ class QueuedMessage:
     ongoing: bool
     priority: int
     timestamp: float
+    can_send: Optional[Callable[[], bool]] = None
+    listen_only: str = ""
 
 
 @dataclass
@@ -112,6 +114,7 @@ class OSCManager:
             self._cooldown_seconds = 1.5  # 发送冷却时间（秒）
             self._last_send_time = 0.0  # 上次发送时间
             self._pending_message: Optional[QueuedMessage] = None
+            self._speak_epoch = 0
             self._pending_timer: Optional[threading.Timer] = None
             self._state_lock = threading.Lock()
             self._truncate_enabled = True
@@ -690,6 +693,29 @@ class OSCManager:
         with self._state_lock:
             self._cancel_pending_locked()
 
+    def cancel_pending_speak(self) -> None:
+        with self._state_lock:
+            self._speak_epoch += 1
+            queued = self._pending_message
+            if queued is not None and queued.can_send is not None:
+                if queued.listen_only:
+                    queued.text = queued.listen_only
+                    queued.can_send = None
+                else:
+                    self._cancel_pending_locked()
+            self._message_history = [m for m in self._message_history if m.prefix is None]
+
+    def _mixed_send_options(self, history: list[HistoryMessage]) -> dict:
+        """Snapshot the Listen-only version before releasing the history lock."""
+        others = [msg for msg in history if msg.prefix is None]
+        if len(others) == len(history):
+            return {}
+        epoch = self._speak_epoch
+        return {
+            "can_send": lambda: epoch == self._speak_epoch,
+            "listen_only": self._build_combined_history_from_messages(others) if others else "",
+        }
+
     def clear_history(self, source: Optional[str] = None):
         """清空历史消息（线程安全）。
 
@@ -754,9 +780,10 @@ class OSCManager:
                 return False
             target.text = safe_text
             combined = self._build_combined_history_locked()
+            options = self._mixed_send_options(self._message_history)
 
         if combined:
-            self.send_text_sync(combined, ongoing)
+            self.send_text_sync(combined, ongoing, **options)
         return True
 
     def add_external_message(self, text: str, ongoing: bool = False):
@@ -790,9 +817,10 @@ class OSCManager:
                 preview_history = list(self._message_history)
                 preview_history.append(HistoryMessage(text=safe_text, timestamp=now, speaker=speaker_label, own=own))
                 combined = self._build_combined_history_from_messages(preview_history)
+            options = self._mixed_send_options(self._message_history if record_history else preview_history)
 
         if combined:
-            self.send_text_sync(combined, ongoing)
+            self.send_text_sync(combined, ongoing, **options)
         return msg_id
 
     def send_preview_message_with_history(self, text: str, ongoing: bool = True, speaker: Optional[str] = None, own: bool = False):
@@ -807,6 +835,7 @@ class OSCManager:
         combined_with_others: bool = False,
         record_history: bool = True,
         own_prefix: str = ">>> ",
+        can_send: Optional[Callable[[], bool]] = None,
     ) -> str:
         """Keep a sentence and all its language lines in one history entry."""
         safe_lines = [" ".join(str(line or "").splitlines()).strip() for line in lines]
@@ -822,11 +851,15 @@ class OSCManager:
             if not combined_with_others:
                 # Never replay Listen messages after Listen stops sending.
                 history[:] = [m for m in history if m.prefix is not None]
+            epoch = self._speak_epoch
             history.append(HistoryMessage(text=text, timestamp=now, prefix=own_prefix))
             combined = self._build_combined_history_from_messages(history, combined_with_others=combined_with_others)
 
         if combined:
-            self.send_text_sync(combined, ongoing)
+            def allowed() -> bool:
+                return epoch == self._speak_epoch and (can_send is None or can_send())
+
+            self.send_text_sync(combined, ongoing, can_send=allowed)
         return combined
 
     def send_preview_messages_with_history(self, texts, ongoing: bool = True, speaker: Optional[str] = None, own: bool = False):
@@ -853,9 +886,10 @@ class OSCManager:
             for text in safe_texts:
                 preview_history.append(HistoryMessage(text=text, timestamp=now, speaker=speaker_label, own=own))
             combined = self._build_combined_history_from_messages(preview_history)
+            options = self._mixed_send_options(preview_history)
 
         if combined:
-            self.send_text_sync(combined, ongoing)
+            self.send_text_sync(combined, ongoing, **options)
     
     def _schedule_pending_send_locked(self):
         """在锁内调用，安排发送待处理消息"""
@@ -894,10 +928,13 @@ class OSCManager:
             self._pending_message = None
             self._pending_timer = None
             self._last_send_time = time.time()
-            text = message.text
-            ongoing = message.ongoing
 
-        self._send_message_immediately(text, ongoing)
+        self._deliver_queued(message)
+
+    def _deliver_queued(self, message: QueuedMessage) -> None:
+        text = message.text if message.can_send is None or message.can_send() else message.listen_only
+        if text:
+            self._send_message_immediately(text, message.ongoing)
     
     def _send_message_immediately(self, text: str, ongoing: bool):
         """
@@ -935,7 +972,7 @@ class OSCManager:
         except Exception as e:
             logger.error(f"[OSC] Failed to set typing state: {e}")
     
-    def send_text_sync(self, text: str, ongoing: bool):
+    def send_text_sync(self, text: str, ongoing: bool, *, can_send: Optional[Callable[[], bool]] = None, listen_only: str = ""):
         """发送文本到 VRChat（带冷却，最多保留一个待发消息）"""
         text = self._prepare_outgoing_text_for_osc(text)
         
@@ -946,6 +983,8 @@ class OSCManager:
             text=text,
             ongoing=ongoing,
             priority=priority,
+            can_send=can_send,
+            listen_only=self._prepare_outgoing_text_for_osc(listen_only) if listen_only else "",
             timestamp=time.time(),
         )
 
@@ -976,7 +1015,7 @@ class OSCManager:
                 self._schedule_pending_send_locked()
 
         if send_now is not None:
-            self._send_message_immediately(send_now.text, send_now.ongoing)
+            self._deliver_queued(send_now)
 
 
 # 创建全局单例实例

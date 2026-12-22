@@ -170,6 +170,9 @@ def _worker_command() -> list[str]:
     return [sys.executable, "-m", "realtime_subtitle.local_inference.cohere_asr_worker"]
 
 
+_WORKER_TIMEOUTS = {"init": 180.0, "transcribe": 60.0, "shutdown": 3.0}
+
+
 class CohereTranscribe2ASREngine:
     """Speech-to-text using Cohere Transcribe 2.0 (Q5_K_M GGUF) via transcribe.cpp."""
 
@@ -197,6 +200,7 @@ class CohereTranscribe2ASREngine:
         self._corpus_text = (corpus_text or "").strip()
         self._draft_tokens: list[int] = []
         self._lock = threading.RLock()
+        self._references = 0
         self._proc: subprocess.Popen[bytes] | None = None
         self._stderr_lines: deque[str] = deque(maxlen=40)
         self._stderr_thread: threading.Thread | None = None
@@ -259,6 +263,9 @@ class CohereTranscribe2ASREngine:
                     },
                     silence.tobytes(),
                 )
+        except TimeoutError:
+            self.unload()
+            raise
         except Exception as exc:
             logger.warning("Cohere Transcribe 2.0 Vulkan warmup failed (continuing): %s", exc)
             return
@@ -321,9 +328,31 @@ class CohereTranscribe2ASREngine:
         proc = self._proc
         if proc is None or proc.stdin is None or proc.stdout is None:
             raise RuntimeError("Cohere Transcribe 2.0 worker is not running")
+        cmd = header["cmd"]
+        timeout = _WORKER_TIMEOUTS[cmd]
+        timed_out = threading.Event()
+
+        def abort() -> None:
+            timed_out.set()
+            try:
+                proc.kill()  # unblocks both a stalled pipe write and a partial read
+            except OSError:
+                pass
+
+        watchdog = threading.Timer(timeout, abort)
+        watchdog.daemon = True
+        watchdog.start()
         try:
-            write_frame(proc.stdin, header, payload)
-            response_frame = read_frame(proc.stdout)
+            try:
+                write_frame(proc.stdin, header, payload)
+                response_frame = read_frame(proc.stdout)
+            finally:
+                watchdog.cancel()
+                watchdog.join()
+                if timed_out.is_set():
+                    raise TimeoutError(f"{cmd} timed out after {timeout:g}s")
+        except TimeoutError:
+            raise
         except Exception as exc:
             tail = " | ".join(list(self._stderr_lines)[-5:])
             detail = f" ({tail})" if tail else ""
@@ -481,32 +510,97 @@ class CohereTranscribe2ASREngine:
 
     def unload(self) -> None:
         with self._lock:
-            proc, self._proc = self._proc, None
+            proc = self._proc
             if proc is None:
                 return
             try:
                 if proc.poll() is None and proc.stdin is not None and proc.stdout is not None:
                     try:
-                        write_frame(proc.stdin, {"cmd": "shutdown"})
-                        read_frame(proc.stdout)
+                        self._request({"cmd": "shutdown"})
                     except Exception:
                         pass
             finally:
-                for pipe in (proc.stdin, proc.stdout, proc.stderr):
-                    if pipe is not None:
-                        try:
-                            pipe.close()
-                        except Exception:
-                            pass
+                self._proc = None
                 try:
                     proc.wait(timeout=3.0)
-                except Exception:
-                    try:
-                        proc.terminate()
-                        proc.wait(timeout=2.0)
-                    except Exception:
-                        try:
-                            proc.kill()
-                        except Exception:
-                            pass
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=2.0)
+                finally:
+                    for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                        if pipe is not None:
+                            try:
+                                pipe.close()
+                            except OSError:
+                                pass
             logger.info("Cohere Transcribe 2.0 engine unloaded")
+
+_registry_lock = threading.Lock()
+_workers: dict[tuple[str, str, str], CohereTranscribe2ASREngine] = {}
+
+
+class SharedCohereStream:
+    """One worker per model/runtime/device, with per-stream decoding state."""
+
+    def __init__(self, *, corpus_text: str | None = None) -> None:
+        self._key = (str(get_cohere_transcribe_2_model_path()), str(transcribe_bin_dir()),
+                     str(getattr(config, "LOCAL_INFERENCE_DEVICE", "auto")))
+        with _registry_lock:
+            worker = _workers.get(self._key)
+            if worker is None or worker._proc is None or worker._proc.poll() is not None:
+                worker = CohereTranscribe2ASREngine(corpus_text=corpus_text)
+                _workers[self._key] = worker
+            worker._references += 1
+            self._worker = worker
+        self._closed = False
+        self.language: str | None = None
+        self._draft_tokens: list[int] = []
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._worker, name)
+
+    def set_language(self, language: str) -> None:
+        with self._worker._lock:
+            self.language = normalize_cohere_language(language)
+
+    def set_corpus_text(self, text: str | None) -> None:
+        # Cohere does not accept a prompt.
+        pass
+
+    def reset_draft(self) -> None:
+        with self._worker._lock:
+            self._draft_tokens = []
+
+    def transcribe(self, audio: np.ndarray, *, update_context: bool = True) -> dict | None:
+        return self._decode(audio, update_context, probe=False)
+
+    def probe_transcribe(self, audio: np.ndarray) -> dict | None:
+        return self._decode(audio, False, probe=True)
+
+    def _decode(self, audio: np.ndarray, update_context: bool, *, probe: bool) -> dict | None:
+        worker = self._worker
+        with worker._lock:
+            if self._closed:
+                return None
+            worker.language = self.language
+            worker._draft_tokens = self._draft_tokens
+            try:
+                if probe:
+                    return worker.probe_transcribe(audio)
+                return worker.transcribe(audio, update_context=update_context)
+            finally:
+                self._draft_tokens = worker._draft_tokens
+                worker._draft_tokens = []
+                worker.language = None
+
+    def unload(self) -> None:
+        with _registry_lock:
+            if self._closed:
+                return
+            self._closed = True
+            worker = self._worker
+            worker._references -= 1
+            if not worker._references:
+                if _workers.get(self._key) is worker:
+                    del _workers[self._key]
+                worker.unload()

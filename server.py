@@ -243,6 +243,7 @@ class ProviderManager:
         # priority over the optional env fallback.
         self.mode = "direct"
         self.relay_token = config.SUBTITLE_SERVER_TOKEN or ""
+        self.relay_epoch = 0
 
         self.provider = config.TRANSLATION_PROVIDER
         self.translation_mode = config.TRANSLATION_MODE
@@ -449,6 +450,23 @@ class ProviderManager:
                 print(f"⚠️  Failed to restore audio source selection: {error}")
 
     # ----- hot switch -----
+    async def replace_relay_token(self, token: str, *, expected_epoch=None) -> bool:
+        """Login callbacks can precede the UI provider switch. Drain the old identity first."""
+        token = str(token).strip()
+        async with self.lifecycle_lock:
+            if expected_epoch is not None and expected_epoch != self.relay_epoch:
+                return False
+            if self.mode == "relay" and token != self.relay_token:
+                result = await self._apply_provider_locked(
+                    self.provider, mode="relay", relay_token=token, start_paused=True,
+                )
+                return not result.get("busy") and self.relay_token == token
+            if token != self.relay_token:
+                self.relay_epoch += 1
+            self.relay_token = token
+            self.config.set_relay_token(token)
+            return True
+
     async def apply_provider(self, provider, **kwargs) -> dict:
         """Switch provider/key/mode (and optionally translation) in-process."""
         async with self.lifecycle_lock:
@@ -464,6 +482,7 @@ class ProviderManager:
         model=None,
         mode=None,
         relay_token=None,
+        expected_relay_epoch=None,
         translation_mode=None,
         ui_translation_mode=None,
         target_lang=None,
@@ -471,6 +490,8 @@ class ProviderManager:
         target_lang_2=None,
         start_paused=False,
     ) -> dict:
+        if expected_relay_epoch is not None and expected_relay_epoch != self.relay_epoch:
+            return {"started": False, "busy": True, "error": "Account changed. Please retry."}
         # Stop old session before mutating provider/mode/key config so a
         # timed-out drain never leaves global state pointing at a provider
         # that failed to replace the live session.
@@ -482,7 +503,7 @@ class ProviderManager:
                 stopped = await stop_session(old_session)
             except Exception as e:
                 print(f"⚠️  Error stopping previous session: {e}")
-                stopped = True
+                stopped = False
             if not stopped:
                 message = "Previous recognition session is still shutting down; please retry."
                 print(f"⚠️  Failed to switch provider: {message}")
@@ -493,6 +514,14 @@ class ProviderManager:
                     "busy": True,
                     "error": message,
                 }
+
+        speak = getattr(self.web_server, "speak_session", None)
+        if (self.mode == "relay" and relay_token is not None
+                and (not relay_token or self.relay_token != str(relay_token).strip())
+                and speak is not None):
+            # This includes local ASR with an authenticated LLM-only connection.
+            if await speak.stop() is False:
+                return {"started": False, "busy": True, "error": "Previous Speak session is still stopping."}
 
         provider = self.config.set_active_provider(provider)
         self.provider = provider
@@ -507,11 +536,12 @@ class ProviderManager:
             if m in ("direct", "relay"):
                 self.mode = m
         if relay_token is not None:
+            if not relay_token or self.relay_token != str(relay_token).strip():
+                self.relay_epoch += 1
             self.relay_token = str(relay_token).strip()
         # Push relay state into config so the sessions connect appropriately.
         self.config.set_relay_mode(self.mode == "relay")
         self.config.set_relay_token(self.relay_token)
-        speak = getattr(self.web_server, "speak_session", None)
         if speak is not None and hasattr(speak, "sync_relay_mode"):
             try:
                 await speak.sync_relay_mode()
