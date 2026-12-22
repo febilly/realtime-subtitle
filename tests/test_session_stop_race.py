@@ -58,6 +58,9 @@ class _FakeRouter:
     def reset_sleep_tracking(self):
         pass
 
+    def set_idle_timeout_seconds(self, _seconds):
+        pass
+
     def sleep_ready(self):
         return self._sleep_ready
 

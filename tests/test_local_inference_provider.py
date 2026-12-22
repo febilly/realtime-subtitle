@@ -954,8 +954,9 @@ def test_hosted_mode_opens_the_relay_link_and_routes_llm_frames_through_it(monke
     links = []
 
     class FakeLink:
-        def __init__(self, on_frame, on_state, run_id):
+        def __init__(self, on_frame, on_state, run_id, stream_purpose=None):
             self.on_frame, self.on_state, self.run_id = on_frame, on_state, run_id
+            self.stream_purpose = stream_purpose
             self.sent, self.stopped = [], False
             links.append(self)
 

@@ -26,10 +26,11 @@ def test_resolve_hosted_qwen_endpoint_calls_relay_connect_info(monkeypatch):
     monkeypatch.setattr(config, "RELAY_MODE", True)
     called = {}
 
-    def fake_relay_connect_info(provider=None, model=None, run_id=None, warmup=False):
+    def fake_relay_connect_info(provider=None, model=None, run_id=None, warmup=False, stream_purpose=None):
         called["provider"] = provider
         called["model"] = model
         called["run_id"] = run_id
+        called["stream_purpose"] = stream_purpose
         return {
             "url": "wss://relay.example/relay/qwen?ticket=abc",
             "headers": {"Authorization": "Bearer st-ephemeral", "X-Client-Version": "6.0.0"},
@@ -42,6 +43,7 @@ def test_resolve_hosted_qwen_endpoint_calls_relay_connect_info(monkeypatch):
         "provider": "qwen",
         "model": "qwen-audio-3.1-asr-flash-streaming",
         "run_id": "run-1",
+        "stream_purpose": "speak",
     }
     assert ep.hosted is True
     assert ep.url == "wss://relay.example/relay/qwen?ticket=abc"

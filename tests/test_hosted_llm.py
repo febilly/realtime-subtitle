@@ -279,6 +279,8 @@ async def test_realtime_session_handles_billing_state_control_frame():
     assert broadcasts == [
         {
             "type": "relay_billing_state",
+            "peer_usage": None,
+            "settled_session_id": None,
             "session_id": "session_abc",
             "duration_seconds": 15.0,
             "price_per_second": 0.67,
