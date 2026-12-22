@@ -316,6 +316,9 @@ class SpeakConfig:
     hotwords: str = ""
     use_international_endpoint: bool = False
     local_translation_mode: str = "hybrid"  # "fast" | "hybrid" | "accurate" | "off"
+    gemini_translation_mode: str = "fast"   # "fast" | "hybrid" | "accurate"
+    gemini_model: str = ""                  # "" = default GEMINI_MODEL
+    sleep_idle_seconds: int = 120           # 0 = off, 5..600 = auto-sleep idle seconds
 
     def effective_translation_backend(self) -> str:
         if self.mode == "asr_only":
@@ -433,11 +436,30 @@ class SpeakConfig:
             val = str(patch["local_translation_mode"] or "").strip().lower()
             if val in ("fast", "hybrid", "accurate", "off") and val != self.local_translation_mode:
                 self.local_translation_mode = val
-                if self.asr_provider in ("local", "remote"):
+
+        if "gemini_translation_mode" in patch:
+            val = str(patch["gemini_translation_mode"] or "").strip().lower()
+            if val in ("fast", "hybrid", "accurate") and val != self.gemini_translation_mode:
+                self.gemini_translation_mode = val
+
+        if "gemini_model" in patch:
+            val = str(patch["gemini_model"] or "").strip()
+            if val != self.gemini_model:
+                self.gemini_model = val
+                if self.asr_provider == "gemini":
                     needs_restart = True
+
+        if "sleep_idle_seconds" in patch:
+            raw_sleep = patch["sleep_idle_seconds"]
+            if not isinstance(raw_sleep, bool):
+                try:
+                    num = int(round(float(raw_sleep)))
+                    self.sleep_idle_seconds = 0 if num <= 0 else max(5, min(600, num))
+                except (TypeError, ValueError):
+                    pass
 
         if self.secondary_target_language == self.target_language and not self.smart_target_primary:
             self.secondary_target_language = ""
         route = (self.mode, self.target_language, self.secondary_target_language,
                  self.fallback_language, self.smart_target_primary, self.smart_target_secondary)
-        return needs_restart or (self.asr_provider in ("gemini", "remote") and route != old_route)
+        return needs_restart or (self.asr_provider == "gemini" and route != old_route)

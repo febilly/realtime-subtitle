@@ -621,16 +621,22 @@ body.dark-theme .settings-nav-footer .custom-select .custom-select-button {
     color: var(--ok);
 }
 
+.card-header-bar:has(.customize-toggle-btn) {
+    min-height: 28px;
+}
+
 .customize-toggle-btn {
     display: inline-flex;
     align-items: center;
     gap: 6px;
+    min-height: 28px;
     padding: 4px 10px;
     border-radius: 7px;
     border: 1px solid var(--tile-border);
     background: var(--tile-bg);
     color: var(--text);
     font-size: 12px;
+    line-height: 1.2;
     font-weight: 600;
     cursor: pointer;
     transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
@@ -814,6 +820,44 @@ body.dark-theme .settings-nav-footer .custom-select .custom-select-button {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 8px;
+}
+
+.sleep-range-tile.range-field,
+.sleep-range-full.range-field {
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    gap: 6px;
+    padding: 9px 11px;
+    border-radius: 10px;
+    border: 1px solid var(--tile-border);
+    background: var(--tile-bg);
+    margin: 0;
+    min-width: 0;
+    transition: border-color 0.14s ease, background 0.14s ease;
+}
+
+.sleep-range-full.range-field {
+    margin-top: 8px;
+}
+
+.sleep-range-tile .range-field-header,
+.sleep-range-full .range-field-header {
+    font-size: 12.5px;
+    font-weight: 500;
+    color: var(--text);
+}
+
+.sleep-range-tile:has(input:disabled),
+.sleep-range-full:has(input:disabled) {
+    opacity: .52;
+    cursor: not-allowed;
+}
+
+.sleep-range-tile:not(:has(input:disabled)):hover,
+.sleep-range-full:not(:has(input:disabled)):hover {
+    border-color: rgba(96, 165, 250, 0.42);
+    background: var(--tile-bg-hover);
 }
 
 .toggle-tile {

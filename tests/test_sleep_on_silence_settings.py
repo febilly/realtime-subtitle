@@ -55,12 +55,18 @@ async def test_sleep_on_silence_setting_hot_applies_and_reports_effective_state(
             assert _json(response) == {
                 "status": "ok",
                 "enabled": False,
+                "idle_seconds": int(round(config.get_sleep_idle_seconds())),
                 "effective": False,
             }
 
             response = await server.sleep_on_silence_get_handler(_Request(None))
             assert response.status == 200
             assert _json(response)["enabled"] is False
+
+            response = await server.sleep_on_silence_set_handler(_Request({"idle_seconds": 60}))
+            assert response.status == 200
+            assert _json(response)["idle_seconds"] == 60
+            assert _json(response)["enabled"] is True
     finally:
         config.set_sleep_on_silence_enabled(previous)
 

@@ -24,6 +24,9 @@ from realtime_subtitle.outputs.osc_manager import osc_manager
 from realtime_subtitle.outputs.osc_draft import OscDraftPublisher
 from realtime_subtitle.sessions.realtime_session_base import RealtimeSessionBase
 
+# Proactively warm up and roll over before Gemini Live's ~10-minute hard cap.
+DEFAULT_GEMINI_STREAM_DURATION_SECONDS = 510.0
+
 # Half-width ASCII punctuation -> full-width, applied only when wedged between
 # two CJK (Han) characters (see fix_fullwidth_punctuation_between_cjk).
 HALFWIDTH_TO_FULLWIDTH_PUNCT = {",": "，", ".": "。", "?": "？", "!": "！"}
@@ -945,14 +948,17 @@ class GeminiSession(RealtimeSessionBase):
 
     def _stream_rollover_seconds(self) -> float | None:
         if GEMINI_STREAM_DURATION_SECONDS is None:
-            return None
+            return DEFAULT_GEMINI_STREAM_DURATION_SECONDS
         try:
             value = float(GEMINI_STREAM_DURATION_SECONDS)
         except Exception:
-            return None
+            return DEFAULT_GEMINI_STREAM_DURATION_SECONDS
         if value <= 0:
-            return None
+            return DEFAULT_GEMINI_STREAM_DURATION_SECONDS
         return value
+
+    def _max_transient_reconnects(self) -> int:
+        return 2
 
     def _open_stream_state(
         self,

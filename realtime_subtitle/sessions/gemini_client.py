@@ -94,7 +94,13 @@ def get_api_key() -> str:
         raise RuntimeError(f"Failed to parse temporary API Key: {e}")
 
 
-def get_setup_message(translation: str, translation_target_lang: str | None = None, layout: str = "setup_level") -> dict:
+def get_setup_message(
+    translation: str,
+    translation_target_lang: str | None = None,
+    layout: str = "setup_level",
+    *,
+    model: str | None = None,
+) -> dict:
     """构建Gemini Live API的setup消息。
 
     translation:
@@ -150,9 +156,12 @@ def get_setup_message(translation: str, translation_target_lang: str | None = No
 
     import realtime_subtitle.core.config as _config
 
+    effective_model = str(model or _config.GEMINI_MODEL or "").strip()
+    if effective_model.startswith("models/"):
+        effective_model = effective_model[len("models/"):]
     setup = {
-        # Read at call time: the model can be switched at runtime.
-        "model": f"models/{_config.GEMINI_MODEL}",
+        # Read at call time: the model can be switched at runtime (or overridden per stream).
+        "model": f"models/{effective_model}",
         "generationConfig": {
             "responseModalities": ["AUDIO"],
         },
@@ -258,7 +267,9 @@ def connect_live(
     translation_target_lang: str | None = None,
     sample_rate: int = 16000,
     run_id: str | None = None,
-    *, hosted: bool | None = None,
+    *,
+    hosted: bool | None = None,
+    model: str | None = None,
 ) -> GeminiLiveStream:
     """连接Gemini Live API并完成setup握手，返回可用的流包装对象。
 
@@ -276,8 +287,13 @@ def connect_live(
     if hosted:
         # Mirror the model the setup frame carries (models/<GEMINI_MODEL>) so the
         # relay can authorize/meter the stream before the first setup frame.
+        override_model = str(model or "").strip()
+        if override_model:
+            relay_model = override_model if override_model.startswith("models/") else f"models/{override_model}"
+        else:
+            relay_model = _config.relay_model_name("gemini")
         relay_info = _config.relay_connect_info(
-            "gemini", model=_config.relay_model_name("gemini"), run_id=run_id, audio_codec="opus",
+            "gemini", model=relay_model, run_id=run_id, audio_codec="opus",
         )
         relay_session_id = relay_info.get("session_id")
         url = relay_info["url"]
@@ -296,7 +312,9 @@ def connect_live(
     for layout in layouts:
         ws = sync_connect(url, **connect_kwargs)
         try:
-            setup_message = get_setup_message(translation, translation_target_lang, layout=layout)
+            setup_message = get_setup_message(
+                translation, translation_target_lang, layout=layout, model=model,
+            )
             ws.send(json.dumps(setup_message))
 
             # Wait for setupComplete before streaming audio.

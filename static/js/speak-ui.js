@@ -448,8 +448,31 @@
             micCard.appendChild(micPicker);
             scrollBody.appendChild(micCard);
 
-            // Chatbox & VRChat mute quick toggles (also available in Settings)
+            // Standalone translation mode picker for Gemini Speak (independent from Listen)
             const translating = isTranslationEnabled();
+            if (config.asr_provider === 'gemini' && translating) {
+                const modeCard = node('section', 'settings-card speak-popover-card');
+                modeCard.appendChild(node('div', 'speak-field-label', t('translation_mode_setting')));
+                const modeEntries = [
+                    { value: 'fast', label: t('translation_mode_short_fast') },
+                    { value: 'hybrid', label: t('translation_mode_short_hybrid') },
+                    { value: 'accurate', label: t('translation_mode_short_accurate') },
+                ];
+                const modePicker = ui.buildCustomSelect(modeEntries, {
+                    value: draft.gemini_translation_mode || config.gemini_translation_mode || 'fast',
+                    onChange: (val) => {
+                        draft.gemini_translation_mode = val;
+                        draftTouched = true;
+                    },
+                    disabled: busy,
+                });
+                modePicker.id = 'speakGeminiTransModePopover';
+                activePickers.push(modePicker);
+                modeCard.appendChild(modePicker);
+                scrollBody.appendChild(modeCard);
+            }
+
+            // Chatbox & VRChat mute quick toggles (also available in Settings)
             const showOriginalRow = node('label', 'settings-row popover-osc-row');
             if (!translating) {
                 showOriginalRow.classList.add('is-mode-disabled');
@@ -524,6 +547,9 @@
                 };
                 if (isTranslationEnabled()) {
                     patch.show_original_in_chatbox = !!draft.show_original_in_chatbox;
+                    if (config.asr_provider === 'gemini' && draft.gemini_translation_mode) {
+                        patch.gemini_translation_mode = draft.gemini_translation_mode;
+                    }
                 }
                 const res = await pushPatch(patch);
                 if (res) hidePopover();
@@ -552,6 +578,7 @@
                 microphone_device_id: config.microphone_device_id || '',
                 show_original_in_chatbox: !!config.show_original_in_chatbox,
                 follow_vrchat_mute: !!config.follow_vrchat_mute,
+                gemini_translation_mode: config.gemini_translation_mode || 'fast',
             };
             popover = node('div', 'lang-popover speak-popover popover-flex-dialog');
             popover.setAttribute('role', 'dialog');
@@ -582,6 +609,7 @@
                     follow_vrchat_mute: c.follow_vrchat_mute !== undefined
                         ? !!c.follow_vrchat_mute
                         : !!config.follow_vrchat_mute,
+                    gemini_translation_mode: c.gemini_translation_mode || config.gemini_translation_mode || 'fast',
                 };
             }
             if (micRes.status === 'fulfilled' && micRes.value) {

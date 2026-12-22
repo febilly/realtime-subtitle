@@ -141,6 +141,62 @@
         }
     }
 
+    const SLEEP_IDLE_STOPS = Object.freeze([10, 15, 20, 30, 45, 60, 90, 120, 180, 300, 600, 0]);
+    const LISTEN_SLEEP_DEFAULT_SECONDS = 30;
+    const SPEAK_SLEEP_DEFAULT_SECONDS = 120;
+
+    function normalizeSleepIdleSeconds(value, fallbackSeconds) {
+        const num = Number(value);
+        if (!Number.isFinite(num) || num < 0) return fallbackSeconds;
+        const rounded = Math.round(num);
+        if (rounded === 0) return 0;
+        return Math.max(5, Math.min(600, rounded));
+    }
+
+    function sleepIdleSecondsToStopIndex(seconds) {
+        if (seconds === 0) return SLEEP_IDLE_STOPS.length - 1;
+        let bestIdx = 0;
+        let bestDist = Infinity;
+        for (let i = 0; i < SLEEP_IDLE_STOPS.length - 1; i += 1) {
+            const dist = Math.abs(SLEEP_IDLE_STOPS[i] - seconds);
+            if (dist < bestDist) {
+                bestDist = dist;
+                bestIdx = i;
+            }
+        }
+        return bestIdx;
+    }
+
+    function formatSleepIdleLabel(seconds) {
+        if (seconds === 0) return t('auto_sleep_disabled');
+        if (seconds < 60 || seconds % 60 !== 0) {
+            return t('auto_sleep_seconds_value', { value: seconds });
+        }
+        return t('auto_sleep_minutes_value', { value: Math.round(seconds / 60) });
+    }
+
+    function renderSleepIdleSlider(slider, output, mark, seconds, defaultSeconds) {
+        if (!slider) return;
+        const maxIdx = SLEEP_IDLE_STOPS.length - 1;
+        const idx = sleepIdleSecondsToStopIndex(seconds);
+        const defaultIdx = sleepIdleSecondsToStopIndex(defaultSeconds);
+        slider.min = '0';
+        slider.max = String(maxIdx);
+        slider.step = '1';
+        slider.dataset.default = String(defaultIdx);
+        slider.value = String(idx);
+        if (output) output.textContent = formatSleepIdleLabel(seconds);
+        if (slider.parentElement) {
+            const fill = maxIdx > 0 ? (idx / maxIdx) * 100 : 0;
+            const defaultFrac = maxIdx > 0 ? defaultIdx / maxIdx : 0;
+            slider.parentElement.style.setProperty('--fill', `${fill}%`);
+            slider.parentElement.style.setProperty('--default-frac', String(defaultFrac));
+        }
+        if (mark) {
+            mark.classList.toggle('is-current', seconds === defaultSeconds);
+        }
+    }
+
     function renderLinearRangeSlider(slider, output, mark, value, formatter) {
         if (!slider) return;
         const num = Number(value);
@@ -187,9 +243,13 @@
     let baseline = null;
     let draft = null;
     let saving = false;
+    let byokLoaded = false;
+    let uiConfigLoaded = false;
     let listenTransModePicker = null;
     let localTransModePicker = null;
+    let speakTransModePicker = null;
     let listenCustomizeExpanded = false;
+    let speakCustomizeExpanded = false;
     let obsPreviewLoadedUrl = '';
     let obsPreviewObserver = null;
     let announcementsLoadedOnce = false;
@@ -278,6 +338,16 @@
         return false;
     }
 
+    function isCurrentSpeakCustomized() {
+        if (!draft || draft.speak.asr_provider !== 'gemini') return false;
+        const defaultModel = SettingsPolicy.defaultProviderModel(state.uiConfig?.provider_models, 'gemini') || '';
+        const mode = draft.speak.gemini_translation_mode || 'fast';
+        const model = draft.speak.gemini_model || '';
+        if (mode !== 'fast') return true;
+        if (model && defaultModel && model !== defaultModel) return true;
+        return false;
+    }
+
     function renderTierBadges() {
         if (!draft) return;
         const listenBadge = $('navListenTierBadge');
@@ -290,6 +360,9 @@
         const speakBadge = $('navSpeakTierBadge');
         if (speakBadge) {
             speakBadge.textContent = tierLabelForSpeak(draft.speak.asr_provider);
+            const speakCustom = isCurrentSpeakCustomized();
+            speakBadge.classList.toggle('is-customized', speakCustom);
+            speakBadge.title = speakCustom ? t('tier_customized_badge') : '';
         }
         renderTierBillingTags();
     }
@@ -1094,7 +1167,7 @@
         // Missing-key hints ONLY appear in Own-key (BYOK) mode, never in Hosted mode.
         const isRelay = draft.account.mode === 'relay';
         const isOffline = !!state.uiConfig?.offline_mode;
-        if (isRelay || isOffline) {
+        if (isRelay || isOffline || !byokLoaded || !uiConfigLoaded) {
             banner.hidden = true;
             banner.replaceChildren();
             return;
@@ -1190,7 +1263,7 @@
         const llmHasKey = !!(String(byok.llm_api_key || '').trim() || env.llm_api_key_present);
         const llmHasUrl = !!(String(byok.llm_base_url || '').trim() || env.llm_base_url);
         const llmHasModel = !!(String(byok.llm_model || '').trim() || env.llm_model);
-        const llmReady = !!(llmHasKey && llmHasUrl && llmHasModel);
+        const llmReady = !!((llmHasKey && llmHasUrl && llmHasModel) || speakEnv.llm_env_present);
         return {
             soniox: sonioxReady,
             gemini: geminiReady,
@@ -1318,6 +1391,17 @@
         };
     }
 
+    function resolveInitialAccountMode(cfg) {
+        if (cfg && cfg.mode === 'relay') return 'relay';
+        if (cfg && cfg.relay_available && !cfg.offline_mode) {
+            const savedServer = settingsStore.loadServerSettings();
+            if (savedServer && savedServer.mode === 'relay') {
+                return 'relay';
+            }
+        }
+        return (cfg && cfg.mode) || 'direct';
+    }
+
     function buildSnapshotFromState() {
         const cfg = state.uiConfig || {};
         const provider = cfg.provider || 'soniox';
@@ -1370,6 +1454,9 @@
                 segment_mode: cfg.segment_mode || 'punctuation',
                 interrupt_repair: !!cfg.interrupt_repair_enabled,
                 sleep_on_silence: !!cfg.sleep_on_silence_enabled,
+                sleep_idle_seconds: cfg.sleep_on_silence_enabled
+                    ? normalizeSleepIdleSeconds(cfg.sleep_idle_seconds, LISTEN_SLEEP_DEFAULT_SECONDS)
+                    : 0,
                 auto_restart: localStorage.getItem('autoRestartEnabled') !== 'false',
                 max_session_seconds: normalizeUsageLimitSeconds(
                     cfg.soniox_max_session_seconds ?? (
@@ -1407,6 +1494,11 @@
                 use_international_endpoint: !!sp.use_international_endpoint,
                 hotwords_enabled: sp.hotwords_enabled !== false,
                 hotwords: sp.hotwords || '',
+                gemini_translation_mode: ['fast', 'hybrid', 'accurate'].includes(sp.gemini_translation_mode)
+                    ? sp.gemini_translation_mode
+                    : 'fast',
+                gemini_model: sp.gemini_model || '',
+                sleep_idle_seconds: normalizeSleepIdleSeconds(sp.sleep_idle_seconds, SPEAK_SLEEP_DEFAULT_SECONDS),
             },
             shared: {
                 sensitive_filter: !!cfg.osc_sensitive_filter_enabled,
@@ -1424,7 +1516,7 @@
             },
             obs: loadObsSettingsFromStorage(),
             account: {
-                mode: cfg.mode || 'direct',
+                mode: resolveInitialAccountMode(cfg),
             },
             learning: { ...learningLanguages.getEnabledMap(), ...state.learning },
             packs: {
@@ -1862,14 +1954,24 @@
                 localStorage.setItem('interruptRepairEnabled', String(d.listen.interrupt_repair));
             });
         }
-        if (d.listen.provider !== 'local' && d.listen.sleep_on_silence !== b.listen.sleep_on_silence) {
+        if (
+            d.listen.provider !== 'local'
+            && (d.listen.sleep_on_silence !== b.listen.sleep_on_silence
+                || d.listen.sleep_idle_seconds !== b.listen.sleep_idle_seconds)
+        ) {
             await runStep(async () => {
+                const payload = d.listen.sleep_idle_seconds === 0
+                    ? { enabled: false, idle_seconds: 0 }
+                    : { enabled: true, idle_seconds: d.listen.sleep_idle_seconds };
                 await apiJson('/sleep-on-silence', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ enabled: d.listen.sleep_on_silence }),
+                    body: JSON.stringify(payload),
                 });
-                localStorage.setItem('sleepOnSilenceEnabled', String(d.listen.sleep_on_silence));
+                localStorage.setItem('sleepOnSilenceEnabled', String(d.listen.sleep_idle_seconds > 0));
+                if (d.listen.sleep_idle_seconds > 0) {
+                    localStorage.setItem('sleepIdleSeconds', String(d.listen.sleep_idle_seconds));
+                }
             });
         }
         if (d.listen.auto_restart !== b.listen.auto_restart) {
@@ -2375,6 +2477,11 @@
             speakHotwordsEnabledLabel: 'settings_speak_hotwords_enabled',
             speakHotwordsLabel: 'settings_speak_hotwords',
             speakHotwordsHint: 'settings_speak_hotwords_hint',
+            speakSleepSilenceLabel: 'auto_sleep_setting',
+            speakCustomizeBtnLabel: 'tier_customize_btn',
+            speakResetCustomizeBtn: 'tier_reset_defaults',
+            speakModelSelectLabel: 'provider_model',
+            speakGeminiTransModeLabel: 'translation_mode_setting',
 
             outputPageTitle: 'settings_nav_output',
             outputMainWindowCardTitle: 'settings_card_appearance',
@@ -2807,6 +2914,52 @@
         }
     }
 
+    function renderSpeakGeminiTransModePicker() {
+        const host = $('speakGeminiTransModeHost');
+        if (!host || !draft) return;
+        const hadFocus = host.contains(document.activeElement);
+        const modes = buildTranslationModeOptions().filter((opt) => opt.value !== 'off');
+        if (speakTransModePicker && typeof speakTransModePicker.close === 'function') {
+            speakTransModePicker.close();
+        }
+        host.replaceChildren();
+        speakTransModePicker = settingsUi.buildCustomSelect(modes, {
+            value: ['fast', 'hybrid', 'accurate'].includes(draft.speak.gemini_translation_mode)
+                ? draft.speak.gemini_translation_mode
+                : 'fast',
+            ariaLabelledBy: 'speakGeminiTransModeLabel',
+            disabled: draft.speak.mode === 'asr_only',
+            onChange: (val) => {
+                draft.speak.gemini_translation_mode = val;
+                renderSpeakCustomizeState();
+                syncDirtyState();
+            },
+        });
+        host.appendChild(speakTransModePicker);
+        if (hadFocus && speakTransModePicker.trigger && !speakTransModePicker.trigger.disabled) {
+            try { speakTransModePicker.trigger.focus({ preventScroll: true }); } catch (_) { speakTransModePicker.trigger.focus(); }
+        }
+    }
+
+    function renderSpeakCustomizeState() {
+        if (!draft) return;
+        const isGemini = draft.speak.asr_provider === 'gemini';
+        const customized = isCurrentSpeakCustomized();
+        const btn = $('speakCustomizeBtn');
+        if (btn) {
+            btn.hidden = !isGemini;
+            btn.classList.toggle('active', isGemini && speakCustomizeExpanded);
+            btn.setAttribute('aria-expanded', String(isGemini && speakCustomizeExpanded));
+        }
+        const dot = $('speakCustomizedDot');
+        if (dot) dot.hidden = !isGemini || !customized;
+        const subfields = $('speakCloudSubfields');
+        if (subfields) subfields.hidden = !isGemini || !speakCustomizeExpanded;
+        const footer = $('speakCustomizeFooter');
+        if (footer) footer.hidden = !isGemini || !customized;
+        renderTierBadges();
+    }
+
     function renderListenCustomizeState() {
         if (!draft) return;
         const provider = draft.listen.provider || 'soniox';
@@ -2922,11 +3075,20 @@
 
         setTileDisabledState(
             $('listenSleepSilenceTile'),
-            $('listenSleepSilenceToggle'),
+            $('listenSleepSilenceRange'),
             provider === 'local',
             t('disabled_reason_sleep_local'),
         );
-        $('listenSleepSilenceToggle').checked = provider !== 'local' && !!dl.sleep_on_silence;
+        const listenSleepSeconds = provider === 'local'
+            ? 0
+            : (dl.sleep_on_silence ? normalizeSleepIdleSeconds(dl.sleep_idle_seconds, LISTEN_SLEEP_DEFAULT_SECONDS) : 0);
+        renderSleepIdleSlider(
+            $('listenSleepSilenceRange'),
+            $('listenSleepSilenceOut'),
+            $('listenSleepSilenceDefaultMark'),
+            listenSleepSeconds,
+            LISTEN_SLEEP_DEFAULT_SECONDS,
+        );
         $('listenAutoRestartToggle').checked = !!dl.auto_restart;
         const usageCard = $('listenUsageProtectionCard');
         if (usageCard) {
@@ -3023,8 +3185,9 @@
         const offlineReason = t('disabled_reason_offline_mode');
 
         const qwenNeedsLlm = !isAsrOnly;
-        const qwenDisabled = isOffline || (!isRelay && (!ready.dashscope || (qwenNeedsLlm && !ready.llm)));
-        const geminiDisabled = isOffline || (!isRelay && !ready.gemini);
+        const byokKnown = byokLoaded && uiConfigLoaded;
+        const qwenDisabled = isOffline || (byokKnown && !isRelay && (!ready.dashscope || (qwenNeedsLlm && !ready.llm)));
+        const geminiDisabled = isOffline || (byokKnown && !isRelay && !ready.gemini);
         setButtonDisabledState($('speakAsrQwenBtn'), qwenDisabled, isOffline ? offlineReason : keyReason);
         setButtonDisabledState($('speakAsrGeminiBtn'), geminiDisabled, isOffline ? offlineReason : keyReason);
         setButtonDisabledState($('speakAsrSelfHostedBtn'), false, '');
@@ -3042,7 +3205,7 @@
                 && localMode !== 'off'
                 && !(localMode === 'accurate' && llmAvailable);
             renderModelStatus(speakPills, true, !speakMtNeeded);
-        } else if (!isRelay && !isOffline) {
+        } else if (!isRelay && !isOffline && byokLoaded && uiConfigLoaded) {
             const missing = [];
             if (provider === 'qwen') {
                 if (!ready.dashscope) missing.push('DashScope');
@@ -3168,6 +3331,48 @@
             (v) => `${v} ms`,
         );
         setSegActive('speakFormalitySeg', c.formality || 'medium');
+        const cfg = state.uiConfig || {};
+        const geminiModelInfo = (cfg.provider_models || {}).gemini;
+        const geminiModelOptions = geminiModelInfo && Array.isArray(geminiModelInfo.options)
+            ? geminiModelInfo.options
+            : [];
+        const showSpeakModel = provider === 'gemini' && geminiModelOptions.length > 1;
+        const speakModelRow = $('speakModelRow');
+        if (speakModelRow) speakModelRow.hidden = !showSpeakModel;
+        if (showSpeakModel) {
+            const selectedSpeakModel = geminiModelOptions.some((m) => m.id === c.gemini_model)
+                ? c.gemini_model
+                : (geminiModelInfo.current || SettingsPolicy.defaultProviderModel(cfg.provider_models, 'gemini') || geminiModelOptions[0].id);
+            populateSelect(
+                $('speakModelSelect'),
+                geminiModelOptions.map((m) => ({
+                    value: m.id,
+                    label: SettingsPolicy.formatProviderModelLabel(m, {
+                        t,
+                        lang: (window.I18N && window.I18N.lang) || 'en',
+                    }),
+                })),
+                selectedSpeakModel,
+            );
+        }
+        renderSpeakGeminiTransModePicker();
+        renderSpeakCustomizeState();
+        const speakSleepDisabled = isSelfHosted(provider);
+        setTileDisabledState(
+            $('speakSleepSilenceTile'),
+            $('speakSleepSilenceRange'),
+            speakSleepDisabled,
+            t('disabled_reason_sleep_local'),
+        );
+        renderSleepIdleSlider(
+            $('speakSleepSilenceRange'),
+            $('speakSleepSilenceOut'),
+            $('speakSleepSilenceDefaultMark'),
+            speakSleepDisabled
+                ? 0
+                : normalizeSleepIdleSeconds(c.sleep_idle_seconds, SPEAK_SLEEP_DEFAULT_SECONDS),
+            SPEAK_SLEEP_DEFAULT_SECONDS,
+        );
         if (document.activeElement !== $('speakHotwordsInput')) {
             $('speakHotwordsInput').value = c.hotwords || '';
         }
@@ -3516,7 +3721,10 @@
     function hydrateFromInitialData() {
         const init = window.__INITIAL_SETTINGS_DATA__;
         if (!init || typeof init !== 'object') return false;
-        if (init.uiConfig) state.uiConfig = init.uiConfig;
+        if (init.uiConfig) {
+            state.uiConfig = init.uiConfig;
+            uiConfigLoaded = true;
+        }
         if (init.audioSource) state.audioSource = init.audioSource;
         if (init.speak) state.speak = init.speak;
         if (init.packs) state.packs = init.packs;
@@ -3533,7 +3741,10 @@
         if (init.learning && init.learning.initialized) {
             state.learning = init.learning.languages;
         }
-        if (init.byok) state.byok = init.byok;
+        if (init.byok) {
+            state.byok = init.byok;
+            byokLoaded = true;
+        }
 
         baseline = buildSnapshotFromState();
         draft = deepClone(baseline);
@@ -3573,7 +3784,10 @@
             apiJson('/byok-config', { cache: 'no-store' }),
         ]);
 
-        if (results[0].status === 'fulfilled') state.uiConfig = results[0].value;
+        if (results[0].status === 'fulfilled') {
+            state.uiConfig = results[0].value;
+            uiConfigLoaded = true;
+        }
         if (results[1].status === 'fulfilled') state.audioSource = results[1].value;
         if (results[2].status === 'fulfilled') state.outputs = results[2].value;
         if (results[3].status === 'fulfilled') state.windows = results[3].value;
@@ -3595,6 +3809,7 @@
         }
         if (results[11].status === 'fulfilled') {
             state.byok = results[11].value;
+            byokLoaded = true;
         }
 
         const wasDirty = isDirty();
@@ -3878,9 +4093,19 @@
             syncDirtyState();
         });
 
-        $('listenSleepSilenceToggle').addEventListener('change', (e) => {
+        $('listenSleepSilenceRange').addEventListener('input', (e) => {
             if (!draft) return;
-            draft.listen.sleep_on_silence = e.target.checked;
+            const idx = Math.max(0, Math.min(SLEEP_IDLE_STOPS.length - 1, Math.round(Number(e.target.value))));
+            const seconds = SLEEP_IDLE_STOPS[idx];
+            draft.listen.sleep_idle_seconds = seconds;
+            draft.listen.sleep_on_silence = seconds > 0;
+            renderSleepIdleSlider(
+                e.target,
+                $('listenSleepSilenceOut'),
+                $('listenSleepSilenceDefaultMark'),
+                seconds,
+                LISTEN_SLEEP_DEFAULT_SECONDS,
+            );
             syncDirtyState();
         });
 
@@ -3976,8 +4201,31 @@
 
         bindSeg('speakAsrProviderSeg', (val) => {
             if (!draft) return;
-            draft.speak.asr_provider = val === 'self_hosted' ? deployment() : val;
+            const nextProvider = val === 'self_hosted' ? deployment() : val;
+            if (draft.speak.asr_provider !== nextProvider) {
+                speakCustomizeExpanded = false;
+            }
+            draft.speak.asr_provider = nextProvider;
             renderSpeakSection();
+            syncDirtyState();
+        });
+        $('speakCustomizeBtn').addEventListener('click', () => {
+            if (!draft || draft.speak.asr_provider !== 'gemini') return;
+            speakCustomizeExpanded = !speakCustomizeExpanded;
+            renderSpeakCustomizeState();
+        });
+        $('speakResetCustomizeBtn').addEventListener('click', () => {
+            if (!draft || draft.speak.asr_provider !== 'gemini') return;
+            draft.speak.gemini_translation_mode = 'fast';
+            const defaultModel = SettingsPolicy.defaultProviderModel(state.uiConfig?.provider_models, 'gemini');
+            draft.speak.gemini_model = defaultModel || '';
+            renderSpeakSection();
+            syncDirtyState();
+        });
+        $('speakModelSelect').addEventListener('change', (e) => {
+            if (!draft) return;
+            draft.speak.gemini_model = e.target.value;
+            renderSpeakCustomizeState();
             syncDirtyState();
         });
 
@@ -4055,6 +4303,20 @@
         bindSeg('speakFormalitySeg', (val) => {
             if (!draft) return;
             draft.speak.formality = val;
+            syncDirtyState();
+        });
+        $('speakSleepSilenceRange').addEventListener('input', (e) => {
+            if (!draft) return;
+            const idx = Math.max(0, Math.min(SLEEP_IDLE_STOPS.length - 1, Math.round(Number(e.target.value))));
+            const seconds = SLEEP_IDLE_STOPS[idx];
+            draft.speak.sleep_idle_seconds = seconds;
+            renderSleepIdleSlider(
+                e.target,
+                $('speakSleepSilenceOut'),
+                $('speakSleepSilenceDefaultMark'),
+                seconds,
+                SPEAK_SLEEP_DEFAULT_SECONDS,
+            );
             syncDirtyState();
         });
         $('speakHotwordsEnabledToggle').addEventListener('change', (e) => {

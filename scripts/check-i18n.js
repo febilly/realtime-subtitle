@@ -31,10 +31,14 @@ const SAME_AS_ENGLISH = {
         speak_formality_high: 'Formal',
         speak_status_error_fmt: 'Error: {error}',
         usage_protection_minutes_value: '{value} min',
+        auto_sleep_seconds_value: '{value} s',
+        auto_sleep_minutes_value: '{value} min',
     },
     pt: {
         provider_local: 'Local', login_method_status: 'Status', speak_formality_high: 'Formal',
         usage_protection_minutes_value: '{value} min',
+        auto_sleep_seconds_value: '{value} s',
+        auto_sleep_minutes_value: '{value} min',
     },
 };
 

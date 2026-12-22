@@ -1503,12 +1503,12 @@ class RealtimeSessionBase:
         return getattr(live_config, f"{self.CONFIG_PREFIX}_{suffix}")
 
     def _sleep_idle_seconds(self) -> float | None:
-        # Read dynamically: the active key (and thus whether silence-sleep is
-        # enabled) can change at runtime via provider/key hot-switch.
+        # Read dynamically: the active key and slider timeout can change at runtime.
         if not self._provider_config("SLEEP_ON_SILENCE"):
             return None
         try:
-            value = float(SLEEP_IDLE_SECONDS)
+            import realtime_subtitle.core.config as live_config
+            value = float(getattr(live_config, "SLEEP_IDLE_SECONDS", SLEEP_IDLE_SECONDS))
         except Exception:
             return None
         if value <= 0:

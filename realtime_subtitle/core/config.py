@@ -897,6 +897,25 @@ def get_sleep_on_silence_enabled(provider: str | None = None) -> bool:
     return override if override is not None else True
 
 
+def get_sleep_idle_seconds() -> float:
+    """Return the active Listen auto-sleep idle timeout in seconds."""
+    try:
+        value = float(SLEEP_IDLE_SECONDS)
+    except Exception:
+        return 30.0
+    return max(5.0, min(600.0, value)) if value > 0 else 30.0
+
+
+def set_sleep_idle_seconds(seconds: float) -> float:
+    """Hot-apply the Listen auto-sleep idle timeout (clamped 5..600 s)."""
+    global SLEEP_IDLE_SECONDS
+    value = float(seconds)
+    if value != value:
+        raise ValueError("Invalid idle_seconds")
+    SLEEP_IDLE_SECONDS = max(5.0, min(600.0, value))
+    return SLEEP_IDLE_SECONDS
+
+
 def set_sleep_on_silence_enabled(enabled: bool) -> bool:
     """Hot-apply the shared auto-sleep preference to both providers."""
     global _RUNTIME_SLEEP_ON_SILENCE_OVERRIDE

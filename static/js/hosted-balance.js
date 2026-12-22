@@ -1588,6 +1588,13 @@
                     recordLlmCost(stream, Number(update.credits) || 0, {
                         prepaidCredits: update.prepaid_credits, subscriptionCredits: update.subscription_credits,
                     });
+                } else if (update.type === 'session_connected') {
+                    stream.active = true;
+                    if (update.billing_factor != null && Number.isFinite(Number(update.billing_factor))) {
+                        stream.billingFactor = Math.max(0, Number(update.billing_factor));
+                    }
+                } else if (update.type === 'session_idle') {
+                    return handleRelayStreamEnded({ session_id: id });
                 } else if (update.type !== 'local.progress') {
                     return handleRelayBillingState({
                         ...update, session_id: id, provider: frame.provider, side: 'speak',

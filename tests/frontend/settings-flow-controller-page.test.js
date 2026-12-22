@@ -129,7 +129,7 @@ describe('Listen and Speak preferences', () => {
             const labels = doc.getElementById('listenSpeakerLabelsToggle');
             expect(labels.disabled).toBe(true);
             expect(labels.closest('[hidden]')).toBeNull();
-            expect(doc.getElementById('listenSleepSilenceToggle').closest('details')).toBeNull();
+            expect(doc.getElementById('listenSleepSilenceRange').closest('details')).toBeNull();
             expect(doc.getElementById('accountByokSection').hidden).toBe(true);
             expect(doc.getElementById('speakQwenPills')).toBeNull();
             doc.querySelector('#listenProviderSeg [data-val="soniox"]').click();
@@ -253,7 +253,7 @@ describe('Listen and Speak preferences', () => {
         try {
             const doc = page.document;
             expect(doc.querySelectorAll('#speakAsrProviderSeg button[aria-disabled="true"]')).toHaveLength(2);
-            expect(doc.getElementById('listenSleepSilenceToggle').disabled).toBe(true);
+            expect(doc.getElementById('listenSleepSilenceRange').disabled).toBe(true);
             expect(doc.querySelector('#speakAsrProviderSeg .active').dataset.val).toBe('self_hosted');
             expect(doc.getElementById('speakQwenPills')).toBeNull();
             expect(doc.getElementById('accountByokSection').hidden).toBe(true);

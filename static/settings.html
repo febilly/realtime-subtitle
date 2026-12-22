@@ -295,17 +295,21 @@
                             </span>
                             <input type="checkbox" class="switch-input" id="listenInterruptRepairToggle">
                         </label>
-                        <label class="toggle-tile" id="listenSleepSilenceTile" for="listenSleepSilenceToggle">
-                            <span class="tile-text">
-                                <span class="tile-label" id="listenSleepSilenceLabel">Sleep on silence</span>
-                            </span>
-                            <input type="checkbox" class="switch-input" id="listenSleepSilenceToggle">
-                        </label>
                         <label class="toggle-tile" for="listenAutoRestartToggle">
                             <span class="tile-text">
                                 <span class="tile-label" id="listenAutoRestartLabel">Auto-restart on disconnect</span>
                             </span>
                             <input type="checkbox" class="switch-input" id="listenAutoRestartToggle">
+                        </label>
+                        <label class="form-field range-field sleep-range-tile" id="listenSleepSilenceTile" for="listenSleepSilenceRange">
+                            <span class="range-field-header">
+                                <span id="listenSleepSilenceLabel">Sleep when no speech</span>
+                                <output id="listenSleepSilenceOut" for="listenSleepSilenceRange">30 s</output>
+                            </span>
+                            <span class="range-track" style="--default-frac: 0.272727">
+                                <input type="range" id="listenSleepSilenceRange" min="0" max="11" step="1" value="3" data-default="3" aria-labelledby="listenSleepSilenceLabel">
+                                <span class="range-default-mark is-current" id="listenSleepSilenceDefaultMark" aria-hidden="true"></span>
+                            </span>
                         </label>
                     </div>
                 </div>
@@ -365,7 +369,13 @@
 
                 <!-- 3-Column Visual Engine Selector -->
                 <div class="card">
-                    <div class="card-title" id="speakEngineCardTitle">Recognition engine</div>
+                    <div class="card-header-bar">
+                        <div class="card-title" id="speakEngineCardTitle">Recognition engine</div>
+                        <button class="customize-toggle-btn" type="button" id="speakCustomizeBtn" aria-expanded="false" hidden>
+                            <span id="speakCustomizeBtnLabel">Customize</span>
+                            <span class="customized-dot" id="speakCustomizedDot" hidden></span>
+                        </button>
+                    </div>
                     <div class="choice-grid choice-grid-3" id="speakAsrProviderSeg">
                         <button class="choice-card seg-btn active" type="button" data-val="qwen" id="speakAsrQwenBtn">
                             <div class="choice-card-top">
@@ -401,6 +411,21 @@
                     <p class="engine-cost-hint" id="speakEngineCostHint" hidden></p>
 
                     <div class="status-pill-row" id="speakSelfHostedPills" hidden></div>
+                    <div class="engine-subfields" id="speakCloudSubfields" hidden>
+                        <div class="compact-2col">
+                            <div class="compact-field speak-translate-only" id="speakGeminiTransModeRow">
+                                <span class="compact-label" id="speakGeminiTransModeLabel">Translation mode</span>
+                                <div class="lang-picker-host lang-picker-full" id="speakGeminiTransModeHost"></div>
+                            </div>
+                            <div class="compact-field" id="speakModelRow" hidden>
+                                <label class="compact-label" id="speakModelSelectLabel" for="speakModelSelect">Model version</label>
+                                <select class="select-input" id="speakModelSelect"></select>
+                            </div>
+                        </div>
+                        <div class="customize-footer-row" id="speakCustomizeFooter" hidden>
+                            <button class="btn btn-secondary btn-xs" type="button" id="speakResetCustomizeBtn">Reset to default</button>
+                        </div>
+                    </div>
                 </div>
 
                 <!-- Visual Translation Flow Card -->
@@ -497,6 +522,16 @@
                             <input type="checkbox" class="switch-input" id="sharedSensitiveNoticeToggle">
                         </label>
                     </div>
+                    <label class="form-field range-field sleep-range-full" id="speakSleepSilenceTile" for="speakSleepSilenceRange">
+                        <span class="range-field-header">
+                            <span id="speakSleepSilenceLabel">Sleep when no speech</span>
+                            <output id="speakSleepSilenceOut" for="speakSleepSilenceRange">120 s</output>
+                        </span>
+                        <span class="range-track" style="--default-frac: 0.636364">
+                            <input type="range" id="speakSleepSilenceRange" min="0" max="11" step="1" value="7" data-default="7" aria-labelledby="speakSleepSilenceLabel">
+                            <span class="range-default-mark is-current" id="speakSleepSilenceDefaultMark" aria-hidden="true"></span>
+                        </span>
+                    </label>
                 </div>
 
                 <details class="more-details" id="speakMoreDetails">

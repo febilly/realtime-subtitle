@@ -439,4 +439,93 @@ describe('Main window 6.0.0 Quick Settings, Dual-Stream Debounce & Migration Car
             page.close();
         }
     });
+
+    it('shows Speak Customize button only for Gemini and places sleep sliders cleanly', async () => {
+        const page = await createPageHarness({
+            page: 'settings',
+            featurePacks: { vrchat: true },
+            uiConfig: {
+                provider: 'gemini',
+                mode: 'relay',
+                relay_available: true,
+                llm_refine_available: true,
+                provider_models: {
+                    gemini: {
+                        current: 'gemini-a',
+                        default: 'gemini-a',
+                        options: [
+                            { id: 'gemini-a', label: 'Gemini A' },
+                            { id: 'gemini-b', label: 'Gemini B' },
+                        ],
+                    },
+                },
+            },
+        });
+        try {
+            const doc = page.document;
+
+            // Listen sleep slider shares the same tile-grid row as auto-restart
+            const listenTileGrid = doc.getElementById('listenAutoRestartToggle').closest('.tile-grid');
+            expect(listenTileGrid).not.toBeNull();
+            expect(listenTileGrid.contains(doc.getElementById('listenSleepSilenceTile'))).toBe(true);
+
+            // Speak sleep slider sits in the VRChat Chatbox card right after its 2x2 tile-grid
+            const speakChatboxCard = doc.getElementById('speakChatboxCardTitle').closest('.card');
+            expect(speakChatboxCard).not.toBeNull();
+            const speakSleepTile = doc.getElementById('speakSleepSilenceTile');
+            expect(speakChatboxCard.contains(speakSleepTile)).toBe(true);
+            expect(speakSleepTile.closest('.tile-grid')).toBeNull();
+
+            // Speak Customize button is hidden on Qwen and Self-hosted, shown ONLY on Gemini
+            const customizeBtn = doc.getElementById('speakCustomizeBtn');
+            const subfields = doc.getElementById('speakCloudSubfields');
+            expect(customizeBtn.hidden).toBe(true);
+            expect(subfields.hidden).toBe(true);
+
+            doc.getElementById('speakAsrGeminiBtn').click();
+            expect(customizeBtn.hidden).toBe(false);
+            expect(subfields.hidden).toBe(true);
+
+            customizeBtn.click();
+            expect(subfields.hidden).toBe(false);
+            expect(doc.getElementById('speakGeminiTransModeHost').children.length).toBeGreaterThan(0);
+            expect(doc.getElementById('speakModelRow').hidden).toBe(false);
+
+            doc.getElementById('speakAsrSelfHostedBtn').click();
+            expect(customizeBtn.hidden).toBe(true);
+            expect(subfields.hidden).toBe(true);
+        } finally {
+            page.close();
+        }
+    });
+
+    it('never flashes BYOK missing-key pills on hosted startup while mode is still settling', async () => {
+        const page = await createPageHarness({
+            page: 'settings',
+            featurePacks: { vrchat: true },
+            localStorage: {
+                'subtitleServer.v1': JSON.stringify({
+                    mode: 'relay',
+                    modeChosen: true,
+                    servers: { 'https://relay.example': { token: 'ss_tok' } },
+                }),
+            },
+            uiConfig: {
+                provider: 'soniox',
+                mode: 'direct', // backend initial default before startup /setup settles
+                relay_available: true,
+                server_url: 'https://relay.example',
+                server_official_url: 'https://relay.example',
+                logged_in: false,
+            },
+        });
+        try {
+            const doc = page.document;
+            expect(doc.getElementById('speakSelfHostedPills').hidden).toBe(true);
+            expect(doc.getElementById('listenLocalStatusBanner').hidden).toBe(true);
+            expect(doc.getElementById('accountByokSection').hidden).toBe(true);
+        } finally {
+            page.close();
+        }
+    });
 });

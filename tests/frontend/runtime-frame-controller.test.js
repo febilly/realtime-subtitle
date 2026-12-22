@@ -265,4 +265,53 @@ describe('RuntimeFrameController direct runtime delegation', () => {
         expect(page.actions.handleSegmentModeChanged).toHaveBeenCalledWith(segmentFrame);
         expect(page.actions.handleSpeakerLabelsChanged).toHaveBeenCalledWith(speakerFrame);
     });
+
+    it('deduplicates simultaneous relay_error and translation_mode_fallback toasts across Listen and Speak', () => {
+        const page = createHarness();
+
+        expect(page.controller.handle({
+            type: 'error',
+            code: 'relay_error',
+            message: '托管服务器连接已断开（forbidden），LLM 翻译不可用',
+        })).toBe(true);
+        expect(page.controller.handle({
+            type: 'error',
+            side: 'speak',
+            code: 'relay_error',
+            message: '托管服务器连接已断开（forbidden），LLM 翻译不可用',
+        })).toBe(true);
+        expect(page.actions.displayErrorMessage).toHaveBeenCalledOnce();
+        expect(page.actions.showToast).not.toHaveBeenCalled();
+
+        expect(page.controller.handle({
+            type: 'translation_mode_fallback',
+            mode: 'off',
+        })).toBe(true);
+        expect(page.controller.handle({
+            type: 'translation_mode_fallback',
+            side: 'speak',
+            mode: 'off',
+            needs_restart: true,
+        })).toBe(true);
+        expect(page.actions.showToast).toHaveBeenCalledOnce();
+        expect(page.actions.setTranslationUiMode).toHaveBeenCalledOnce();
+        expect(page.actions.restartRecognition).not.toHaveBeenCalled();
+    });
+
+    it('does not touch Listen translation mode when only Speak falls back', () => {
+        const page = createHarness();
+
+        expect(page.controller.handle({
+            type: 'translation_mode_fallback',
+            side: 'speak',
+            mode: 'fast',
+            needs_restart: true,
+        })).toBe(true);
+        expect(page.actions.setTranslationUiMode).not.toHaveBeenCalled();
+        expect(page.actions.renderTranslationModePicker).not.toHaveBeenCalled();
+        expect(page.actions.restartRecognition).not.toHaveBeenCalled();
+        expect(page.actions.showToast).toHaveBeenCalledWith(
+            'label:translation_mode_fallback_toast', false,
+        );
+    });
 });

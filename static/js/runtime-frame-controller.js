@@ -26,6 +26,17 @@
         const t = typeof options.t === 'function' ? options.t : (key) => key;
         const getState = typeof options.getState === 'function' ? options.getState : () => ({});
         const actions = options.actions || {};
+        const nowFn = typeof options.now === 'function' ? options.now : () => Date.now();
+        const dedupeWindowMs = 5000;
+        const recentRelayErrors = new Map();
+        const recentFallbacks = new Map();
+        const isDuplicate = (map, key) => {
+            const ts = nowFn();
+            const prev = map.get(key);
+            if (typeof prev === 'number' && ts - prev < dedupeWindowMs) return true;
+            map.set(key, ts);
+            return false;
+        };
         const call = (name, ...args) => {
             if (typeof actions[name] !== 'function') return undefined;
             return actions[name](...args);
@@ -63,6 +74,13 @@
                 if (frame.code === 'api_key' && call('handleApiKeyFailure', frame) === true) {
                     return true;
                 }
+                if (frame.code === 'relay_error' && isDuplicate(recentRelayErrors, String(frame.message || ''))) {
+                    return true;
+                }
+                if (frame.side === 'speak' && frame.code === 'relay_error') {
+                    call('showToast', frame.message, true);
+                    return true;
+                }
                 call('displayErrorMessage', frame.message, { code: frame.code });
                 if (frame.code === 'api_key' && !(getState() || {}).lockManualControls) {
                     call('openSettings', { forced: true });
@@ -97,12 +115,17 @@
             }
             if (frame.type === 'translation_mode_fallback') {
                 const targetMode = frame.mode === 'off' ? 'off' : 'fast';
-                call('setTranslationUiMode', targetMode, { restartIfNeeded: false });
-                call('renderTranslationModePicker');
-                call('showToast', t(targetMode === 'off'
-                    ? 'translation_mode_fallback_off_toast'
-                    : 'translation_mode_fallback_toast'), false);
-                if (targetMode !== 'off' && frame.needs_restart) {
+                const isSpeakOnly = frame.side === 'speak';
+                if (!isSpeakOnly) {
+                    call('setTranslationUiMode', targetMode, { restartIfNeeded: false });
+                    call('renderTranslationModePicker');
+                }
+                if (!isDuplicate(recentFallbacks, targetMode)) {
+                    call('showToast', t(targetMode === 'off'
+                        ? 'translation_mode_fallback_off_toast'
+                        : 'translation_mode_fallback_toast'), false);
+                }
+                if (!isSpeakOnly && targetMode !== 'off' && frame.needs_restart) {
                     call('restartRecognition', { auto: true });
                 }
                 return true;

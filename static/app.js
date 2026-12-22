@@ -635,12 +635,16 @@ function applyOscSensitiveFilterNoticeConfig(data = {}) {
     }
 }
 
-async function setSleepOnSilenceEnabled(enabled) {
+async function setSleepOnSilenceEnabled(enabled, idleSeconds = null) {
     try {
+        const body = { enabled: !!enabled };
+        if (typeof idleSeconds === 'number' && Number.isFinite(idleSeconds) && idleSeconds > 0) {
+            body.idle_seconds = Math.round(idleSeconds);
+        }
         const response = await fetch('/sleep-on-silence', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ enabled: !!enabled }),
+            body: JSON.stringify(body),
         });
         if (!response.ok) return false;
         const data = await response.json().catch(() => ({}));
@@ -656,13 +660,19 @@ async function setSleepOnSilenceEnabled(enabled) {
 function applySleepOnSilenceConfig(data = {}) {
     if (typeof data.sleep_on_silence_enabled !== 'boolean') return;
     const stored = settingsStore.readSleepOnSilenceEnabled();
+    let storedIdle = null;
+    try {
+        const raw = localStorage.getItem('sleepIdleSeconds');
+        if (raw !== null) {
+            const parsed = Number(raw);
+            if (Number.isFinite(parsed) && parsed > 0) storedIdle = Math.round(parsed);
+        }
+    } catch (_) {}
     sleepOnSilenceEnabled = stored === null ? data.sleep_on_silence_enabled : stored;
-    if (
-        stored !== null
-        && !lockManualControls
-        && stored !== data.sleep_on_silence_enabled
-    ) {
-        void setSleepOnSilenceEnabled(stored);
+    const needsSync = stored !== null && stored !== data.sleep_on_silence_enabled;
+    const needsIdleSync = storedIdle !== null && storedIdle !== Number(data.sleep_idle_seconds || 30);
+    if (!lockManualControls && (needsSync || needsIdleSync)) {
+        void setSleepOnSilenceEnabled(sleepOnSilenceEnabled, storedIdle);
     }
 }
 

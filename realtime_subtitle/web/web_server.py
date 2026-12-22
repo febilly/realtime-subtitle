@@ -345,6 +345,7 @@ class WebServer:
             is_others_sending_osc=self._is_others_sending_osc,
             transcript_recorder=self.transcript_recorder,
             can_send_osc=lambda: self.is_pack_enabled("vrchat"),
+            feature_usage=self.feature_usage,
         )
         raw_speak = stored_settings.get("speakSettings.v1") if isinstance(stored_settings, dict) else None
         if isinstance(raw_speak, str) and raw_speak.strip():
@@ -1026,6 +1027,7 @@ class WebServer:
             ),
             "interrupt_repair_enabled": bool(config.SONIOX_INTERRUPT_REPAIR_ENABLED),
             "sleep_on_silence_enabled": config.get_sleep_on_silence_enabled(provider),
+            "sleep_idle_seconds": int(round(config.get_sleep_idle_seconds())),
             "soniox_max_session_seconds": int(config.SONIOX_MAX_SESSION_SECONDS),
             "soniox_max_same_lang_seconds": int(config.SONIOX_MAX_SAME_LANG_SECONDS),
             "osc_sensitive_filter_enabled": osc_manager.get_sensitive_filter_enabled(),
@@ -1803,6 +1805,11 @@ class WebServer:
                 self.session.reload_asr()
             except Exception as error:
                 logger.warning("Failed to reload local ASR model in place: %s", error)
+        if asr_model_id and getattr(self, "speak_session", None) is not None and hasattr(self.speak_session, "reload_asr"):
+            try:
+                self.speak_session.reload_asr()
+            except Exception as error:
+                logger.warning("Failed to reload Speak local ASR model in place: %s", error)
 
         if (
             translation_model_id
@@ -1814,6 +1821,15 @@ class WebServer:
                 self.session.reload_machine_translation()
             except Exception as error:
                 logger.warning("Failed to reload local translation model in place: %s", error)
+        if (
+            translation_model_id
+            and getattr(self, "speak_session", None) is not None
+            and hasattr(self.speak_session, "reload_machine_translation")
+        ):
+            try:
+                self.speak_session.reload_machine_translation()
+            except Exception as error:
+                logger.warning("Failed to reload Speak local translation model in place: %s", error)
 
         from realtime_subtitle.local_inference.model_manager import get_all_local_models_status
         return web.json_response({
@@ -2732,7 +2748,7 @@ class WebServer:
         return web.json_response(response)
 
     async def sleep_on_silence_get_handler(self, request):
-        """Return the user-facing auto-sleep preference and current effect."""
+        """Return the user-facing auto-sleep preference, idle timeout, and current effect."""
         provider = config.TRANSLATION_PROVIDER
         effective = (
             config.GEMINI_SLEEP_ON_SILENCE
@@ -2742,11 +2758,12 @@ class WebServer:
         return web.json_response({
             "status": "ok",
             "enabled": config.get_sleep_on_silence_enabled(provider),
+            "idle_seconds": int(round(config.get_sleep_idle_seconds())),
             "effective": bool(effective),
         })
 
     async def sleep_on_silence_set_handler(self, request):
-        """Hot-apply auto sleep without rebuilding the provider session."""
+        """Hot-apply auto sleep enabled state and/or idle timeout without rebuilding the session."""
         if not self._is_loopback_request(request):
             return web.json_response({"status": "error", "message": "localhost only"}, status=403)
         if LOCK_MANUAL_CONTROLS:
@@ -2758,13 +2775,45 @@ class WebServer:
             payload = await request.json()
         except Exception:
             return web.json_response({"status": "error", "message": "Invalid JSON"}, status=400)
-        if not isinstance(payload, dict) or not isinstance(payload.get("enabled"), bool):
+        if not isinstance(payload, dict):
+            return web.json_response({"status": "error", "message": "Invalid payload"}, status=400)
+        has_enabled = "enabled" in payload
+        has_idle = "idle_seconds" in payload
+        if not has_enabled and not has_idle:
             return web.json_response(
                 {"status": "error", "message": "Missing or invalid 'enabled' field"},
                 status=400,
             )
-
-        enabled = config.set_sleep_on_silence_enabled(payload["enabled"])
+        if has_enabled and not isinstance(payload.get("enabled"), bool):
+            return web.json_response(
+                {"status": "error", "message": "Missing or invalid 'enabled' field"},
+                status=400,
+            )
+        if has_idle:
+            raw_idle = payload.get("idle_seconds")
+            if isinstance(raw_idle, bool):
+                return web.json_response(
+                    {"status": "error", "message": "Invalid 'idle_seconds' field"},
+                    status=400,
+                )
+            try:
+                idle_val = float(raw_idle)
+                if idle_val != idle_val or idle_val < 0:
+                    raise ValueError("negative")
+            except (TypeError, ValueError):
+                return web.json_response(
+                    {"status": "error", "message": "Invalid 'idle_seconds' field"},
+                    status=400,
+                )
+            if idle_val == 0:
+                enabled = config.set_sleep_on_silence_enabled(False)
+            else:
+                config.set_sleep_idle_seconds(idle_val)
+                enabled = config.set_sleep_on_silence_enabled(
+                    payload["enabled"] if has_enabled else True
+                )
+        else:
+            enabled = config.set_sleep_on_silence_enabled(payload["enabled"])
         provider = config.TRANSLATION_PROVIDER
         effective = (
             config.GEMINI_SLEEP_ON_SILENCE
@@ -2774,6 +2823,7 @@ class WebServer:
         return web.json_response({
             "status": "ok",
             "enabled": enabled,
+            "idle_seconds": int(round(config.get_sleep_idle_seconds())),
             "effective": bool(effective),
         })
 
@@ -5731,6 +5781,7 @@ class WebServer:
             "interrupt_repair_supported": bool(provider == "soniox" and config.ENABLE_SPEAKER_DIARIZATION),
             "interrupt_repair_enabled": bool(config.SONIOX_INTERRUPT_REPAIR_ENABLED),
             "sleep_on_silence_enabled": config.get_sleep_on_silence_enabled(provider),
+            "sleep_idle_seconds": int(round(config.get_sleep_idle_seconds())),
             "soniox_max_session_seconds": int(config.SONIOX_MAX_SESSION_SECONDS),
             "soniox_max_same_lang_seconds": int(config.SONIOX_MAX_SAME_LANG_SECONDS),
             "osc_sensitive_filter_enabled": osc_manager.get_sensitive_filter_enabled(),
@@ -5779,6 +5830,7 @@ class WebServer:
             "uiConfig": ui_cfg,
             "audioSource": audio_source,
             "speak": speak_state,
+            "byok": self._build_byok_config_payload(),
             "packs": self.get_feature_packs_state(),
             "oscEnabled": bool(
                 self.session.get_osc_translation_enabled()

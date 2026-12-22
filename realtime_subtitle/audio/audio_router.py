@@ -388,6 +388,11 @@ class AudioSendRouter:
                 silence_hold_seconds=silence_hold_seconds,
             )
 
+    def set_idle_timeout_seconds(self, idle_timeout_seconds: float) -> None:
+        with self._lock:
+            if self._sleep_gate is not None:
+                self._sleep_gate.idle_timeout_seconds = max(1.0, float(idle_timeout_seconds))
+
     def _buffer_locked(self, payload: bytes) -> None:
         if len(self._buffered_chunks) >= self._max_buffered_chunks:
             self._buffered_chunks.popleft()

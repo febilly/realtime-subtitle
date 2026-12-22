@@ -219,6 +219,14 @@ def run_stream_session(
     warmup_stream: StreamState | None = None
     dormant_for_silence = False
     resume_reopen_failures = 0
+    transient_reconnect_failures = 0
+    transient_reconnect_backoff = (0.2, 1.0, 2.0)
+    max_transient_reconnects_fn = getattr(session, "_max_transient_reconnects", None)
+    max_transient_reconnects = (
+        max(0, int(max_transient_reconnects_fn()))
+        if callable(max_transient_reconnects_fn)
+        else 0
+    )
     next_prepare_attempt_at = 0.0
     warmup_future: concurrent.futures.Future | None = None
     key_fetch_executor = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix=settings.key_thread_prefix)
@@ -304,7 +312,10 @@ def run_stream_session(
                 if record_usage is not None:
                     record_usage()
 
-            current_sleep_enabled = session._sleep_idle_seconds() is not None
+            current_sleep_idle_seconds = session._sleep_idle_seconds()
+            current_sleep_enabled = current_sleep_idle_seconds is not None
+            if current_sleep_idle_seconds is not None:
+                audio_router.set_idle_timeout_seconds(current_sleep_idle_seconds)
             if current_sleep_enabled != sleep_enabled:
                 sleep_enabled = current_sleep_enabled
                 audio_router.reset_sleep_tracking()
@@ -628,8 +639,73 @@ def run_stream_session(
                 if info is not None:
                     relay_close = info
                     disconnect_reason = f"relay: {info[0]}"
-                else:
-                    disconnect_reason = f"connection closed: {error}"
+                    break
+                if (
+                    max_transient_reconnects > 0
+                    and transient_reconnect_failures < max_transient_reconnects
+                    and not run_stop_event.is_set()
+                    and not is_api_key_error_reason(str(error))
+                ):
+                    transient_reconnect_failures += 1
+                    delay = transient_reconnect_backoff[
+                        min(transient_reconnect_failures - 1, len(transient_reconnect_backoff) - 1)
+                    ]
+                    print(
+                        f"⚠️  {provider_name} stream #{active_stream.index} disconnected transiently "
+                        f"({error}); reconnecting silently in {delay:.1f}s "
+                        f"({transient_reconnect_failures}/{max_transient_reconnects})..."
+                    )
+                    audio_router.clear_target(active_stream.ws)
+                    session._detach_relay_feature_usage(active_stream.ws)
+                    session._notify_relay_stream_event(loop, "relay_stream_ended", active_stream)
+                    hooks.close_stream(active_stream, "reconnect")
+                    if run_stop_event.wait(delay):
+                        notify_disconnect = False
+                        active_stream = None
+                        break
+                    try:
+                        next_api_key = session._fetch_api_key_for_next_stream(current_api_key)
+                        reconnected = hooks.open_stream(
+                            next_api_key,
+                            stream_index + 1,
+                            audio_format,
+                            translation,
+                            translation_target_lang,
+                        )
+                        if run_stop_event.is_set():
+                            hooks.close_stream(reconnected, "user_stop")
+                            notify_disconnect = False
+                            active_stream = None
+                            break
+                        if not audio_router.set_target(reconnected.ws):
+                            hooks.close_stream(reconnected, "reconnect")
+                            disconnect_reason = f"failed to reattach audio to {provider_name} stream"
+                            active_stream = None
+                            break
+                        active_stream = reconnected
+                        stream_index = active_stream.index
+                        current_api_key = active_stream.api_key
+                        session.ws = active_stream.ws
+                        session.last_sent_count = active_stream.sent_count
+                        session._attach_relay_feature_usage(active_stream.ws)
+                        session._notify_relay_session(
+                            loop,
+                            "session_connected",
+                            session_id=active_stream.relay_session_id,
+                            billing_factor=active_stream.relay_billing_factor,
+                        )
+                        disconnect_reason = "stream reconnect"
+                        continue
+                    except Exception as reconnect_error:
+                        info = relay_error_info(reconnect_error)
+                        if info is not None:
+                            relay_close = info
+                            disconnect_reason = f"relay: {info[0]}"
+                        else:
+                            disconnect_reason = f"connection closed and silent reconnect failed: {reconnect_error}"
+                        active_stream = None
+                        break
+                disconnect_reason = f"connection closed: {error}"
                 break
             except KeyboardInterrupt:
                 disconnect_reason = "interrupted by user"
@@ -649,8 +725,10 @@ def run_stream_session(
                 continue
 
             if isinstance(res, dict) and session._handle_relay_control_frame(res, loop):
+                transient_reconnect_failures = 0
                 continue
 
+            transient_reconnect_failures = 0
             active_stream.sent_count, should_end, reason = hooks.process_response(
                 res,
                 active_stream.all_final_tokens,

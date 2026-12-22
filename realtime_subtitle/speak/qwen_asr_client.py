@@ -159,6 +159,7 @@ class QwenAudio3WsClient:
         use_international: bool = False,
         use_opus: bool = True,
         idle_park_seconds: float = DEFAULT_IDLE_PARK_SECONDS,
+        sleep_idle_seconds: Optional[float] = 120.0,
     ) -> None:
         self._on_result = on_result
         self._on_error = on_error
@@ -177,6 +178,7 @@ class QwenAudio3WsClient:
         self._use_international = bool(use_international)
         self._use_opus = bool(use_opus)
         self._idle_park_seconds = max(0.0, float(idle_park_seconds))
+        self._sleep_idle_seconds = self._normalize_sleep_idle(sleep_idle_seconds)
 
         # Independent per-session relay state (never touches Listen globals)
         self.relay_session_id: Optional[str] = None
@@ -193,6 +195,21 @@ class QwenAudio3WsClient:
         self._audio_sent_in_task = False
         self._pending_wake_audio: List[bytes] = []
         self._muted_task_ids: set[str] = set()
+
+    @staticmethod
+    def _normalize_sleep_idle(value: Optional[float]) -> Optional[float]:
+        if value is None:
+            return None
+        try:
+            num = float(value)
+        except (TypeError, ValueError):
+            return None
+        if num != num or num <= 0:
+            return None
+        return max(5.0, min(600.0, num))
+
+    def set_sleep_idle_seconds(self, seconds: Optional[float]) -> None:
+        self._sleep_idle_seconds = self._normalize_sleep_idle(seconds)
 
     def set_hotwords(self, hot_words: Optional[Iterable[Any]]) -> None:
         self._vocabulary = build_vocabulary(hot_words)
@@ -730,10 +747,11 @@ class QwenAudio3WsClient:
                     try:
                         kind, data = await asyncio.wait_for(q.get(), timeout=0.15)
                     except asyncio.TimeoutError:
+                        idle_elapsed = time.monotonic() - last_audio_at
                         if (
                             task_active
                             and self._idle_park_seconds > 0
-                            and (time.monotonic() - last_audio_at) >= self._idle_park_seconds
+                            and idle_elapsed >= self._idle_park_seconds
                         ):
                             had_audio = self._audio_sent_in_task
                             await park_active_task(send_finish=True)
@@ -744,6 +762,27 @@ class QwenAudio3WsClient:
                                     except asyncio.TimeoutError:
                                         pass
                                 return "standby"
+                        if (
+                            self._sleep_idle_seconds is not None
+                            and idle_elapsed >= self._sleep_idle_seconds
+                        ):
+                            had_audio = self._audio_sent_in_task
+                            if task_active:
+                                await park_active_task(send_finish=True)
+                                if had_audio and not endpoint.hosted:
+                                    try:
+                                        await asyncio.wait_for(task_finished_event.wait(), timeout=2.0)
+                                    except asyncio.TimeoutError:
+                                        pass
+                            if endpoint.session_id and callable(self._on_billing_state):
+                                try:
+                                    self._on_billing_state({
+                                        "type": "session_idle",
+                                        "session_id": endpoint.session_id,
+                                    })
+                                except Exception:
+                                    pass
+                            return "standby"
                         continue
 
                     if kind == "__STOP__":
