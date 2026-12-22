@@ -1981,6 +1981,7 @@ body.dark-theme .local-model-dialog-row {
 
 .local-model-dialog-row-head {
     display: flex;
+    flex-wrap: wrap;
     justify-content: space-between;
     align-items: flex-start;
     gap: 6px 8px;
@@ -2256,6 +2257,7 @@ body.dark-theme .local-model-manager-item.is-active {
 .local-model-badge {
     display: inline-flex;
     align-items: center;
+    max-width: 100%;
     padding: 1px 7px;
     border-radius: 999px;
     font-size: 11px;
@@ -2263,7 +2265,8 @@ body.dark-theme .local-model-manager-item.is-active {
     line-height: 1.45;
     background: rgba(0, 0, 0, 0.07);
     color: #4b5563;
-    white-space: nowrap;
+    white-space: normal;
+    overflow-wrap: anywhere;
 }
 
 body.dark-theme .local-model-badge {
@@ -3242,6 +3245,15 @@ body.dark-theme .balance-action-button {
 .account-free-pools .balance-item {
     font-size: 12px;
     opacity: 0.85;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    column-gap: 5px;
+    row-gap: 1px;
+    max-width: 100%;
+    min-width: 0;
+    white-space: normal;
+    overflow-wrap: anywhere;
 }
 
 /* First-launch connection-mode chooser. */

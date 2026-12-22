@@ -259,6 +259,7 @@ body.dark-theme .settings-nav-footer .custom-select .custom-select-button {
     display: none;
     max-width: 630px;
     margin: 0 auto;
+    min-width: 0;
     flex-direction: column;
     gap: 13px;
 }
@@ -307,6 +308,8 @@ body.dark-theme .settings-nav-footer .custom-select .custom-select-button {
     font-size: 19px;
     font-weight: 700;
     letter-spacing: -0.015em;
+    min-width: 0;
+    overflow-wrap: anywhere;
 }
 
 .master-switch-pill {
@@ -341,6 +344,7 @@ body.dark-theme .settings-nav-footer .custom-select .custom-select-button {
     display: flex;
     flex-direction: column;
     gap: 11px;
+    min-width: 0;
 }
 
 .card-title {
@@ -348,12 +352,14 @@ body.dark-theme .settings-nav-footer .custom-select .custom-select-button {
     font-weight: 700;
     letter-spacing: 0.04em;
     color: var(--muted);
+    overflow-wrap: anywhere;
 }
 
 .card-title-block {
     display: flex;
     flex-direction: column;
     gap: 3px;
+    min-width: 0;
 }
 
 .card-desc {
@@ -361,6 +367,7 @@ body.dark-theme .settings-nav-footer .custom-select .custom-select-button {
     font-size: 12px;
     line-height: 1.45;
     color: var(--muted);
+    overflow-wrap: anywhere;
 }
 
 .card-header-bar {
@@ -433,17 +440,22 @@ body.dark-theme .settings-nav-footer .custom-select .custom-select-button {
     gap: 10px;
 }
 .capture-inputs:has(#listenMicField[hidden]) #listenSourceModeSeg { align-self: center; }
-.capture-hint { margin: 0; font-size: 12px; line-height: 1.5; color: var(--muted); }
+.capture-hint { margin: 0; font-size: 12px; line-height: 1.5; color: var(--muted); overflow-wrap: anywhere; }
 .capture-remember {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 10px;
+    min-width: 0;
     padding-top: 10px;
     border-top: 1px solid var(--border);
     font-size: 12.5px;
     font-weight: 600;
     cursor: pointer;
+}
+.capture-remember > span {
+    min-width: 0;
+    overflow-wrap: anywhere;
 }
 @media (max-width: 760px) {
     .capture-inputs:has(#listenMicField[hidden]) #listenDesktopField { grid-template-columns: minmax(0, 1fr); }
@@ -502,7 +514,8 @@ body.dark-theme .settings-nav-footer .custom-select .custom-select-button {
     font-size: 13.5px;
     font-weight: 700;
     color: var(--text);
-    white-space: nowrap;
+    white-space: normal;
+    min-width: 0;
 }
 
 .choice-check {
@@ -554,7 +567,8 @@ body.dark-theme .settings-nav-footer .custom-select .custom-select-button {
     color: var(--muted);
     display: inline-flex;
     align-items: center;
-    white-space: nowrap;
+    white-space: normal;
+    overflow-wrap: anywhere;
 }
 .deployment-tag:empty { display: none; }
 .deployment-tag.active { background: var(--accent-soft); color: var(--accent); }
@@ -575,7 +589,8 @@ body.dark-theme .settings-nav-footer .custom-select .custom-select-button {
     display: inline-flex;
     align-items: center;
     gap: 4px;
-    white-space: nowrap;
+    white-space: normal;
+    overflow-wrap: anywhere;
 }
 .nav-tier-badge:empty { display: none; }
 .nav-item.active .nav-tier-badge {
@@ -605,8 +620,11 @@ body.dark-theme .settings-nav-footer .custom-select .custom-select-button {
     border-radius: 999px;
     line-height: 1.3;
     letter-spacing: 0.01em;
-    white-space: nowrap;
-    flex-shrink: 0;
+    max-width: 100%;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    flex-shrink: 1;
+    min-width: 0;
 }
 .tier-billing-tag--payg {
     background: rgba(245, 158, 11, 0.16);
@@ -719,6 +737,7 @@ body.dark-theme .settings-nav-footer .custom-select .custom-select-button {
     font-size: 12px;
     line-height: 1.45;
     color: var(--muted);
+    overflow-wrap: anywhere;
 }
 .engine-cost-hint[hidden] { display: none !important; }
 .engine-cost-link {
@@ -771,9 +790,10 @@ body.dark-theme .settings-nav-footer .custom-select .custom-select-button {
 
 .compact-label-row {
     display: flex;
+    flex-wrap: wrap;
     align-items: baseline;
     justify-content: space-between;
-    gap: 8px;
+    gap: 2px 8px;
 }
 
 .compact-label {
@@ -786,6 +806,7 @@ body.dark-theme .settings-nav-footer .custom-select .custom-select-button {
     font-size: 11px;
     color: var(--muted);
     opacity: 0.85;
+    overflow-wrap: anywhere;
 }
 
 .lang-flow-row {
@@ -813,6 +834,7 @@ body.dark-theme .settings-nav-footer .custom-select .custom-select-button {
     color: var(--accent);
     line-height: 1.35;
     margin-top: 2px;
+    overflow-wrap: anywhere;
 }
 
 /* ── Pattern C: Compact 2-Column Toggle Tiles (ZERO 500px voids!) ── */
@@ -1109,8 +1131,10 @@ body.dark-theme .settings-nav-footer .custom-select .custom-select-button {
 
 .overlay-card-sub {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 6px;
+    min-width: 0;
     padding-top: 8px;
     border-top: 1px solid var(--border);
 }
@@ -1161,11 +1185,18 @@ body.dark-theme .overlay-card-sub .custom-select .custom-select-button {
     transition: border-color 0.25s ease, box-shadow 0.25s ease, background-color 0.25s ease;
 }
 
+.range-field .range-field-header {
+    flex-wrap: wrap;
+    gap: 4px 12px;
+}
+
 .range-field .range-field-header > span {
     color: var(--text);
     font-size: 13px;
     font-weight: 600;
     line-height: 1.35;
+    min-width: 0;
+    overflow-wrap: anywhere;
 }
 
 :root .range-field .range-field-header output {
@@ -1197,6 +1228,7 @@ body.dark-theme .overlay-card-sub .custom-select .custom-select-button {
     font-weight: 400;
     line-height: 1.45;
     color: var(--muted);
+    overflow-wrap: anywhere;
 }
 
 .setting-highlight-flash {
@@ -1516,6 +1548,7 @@ input[type="range"] {
     flex-direction: column;
     justify-content: center;
     gap: 6px;
+    min-width: 0;
     padding: 14px;
     border-radius: 10px;
     background: var(--tile-bg);
@@ -1524,14 +1557,40 @@ input[type="range"] {
 }
 .account-summary p { margin: 0; }
 #accountIdentityHint, #accountBalanceHint { color: var(--text); font-weight: 600; font-size: 13px; }
+.account-usage > div {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+}
 .account-usage > div:empty { display: none; }
+/* Override the main window's top balance-bar nowrap rule inside the stacked Account card. */
+.account-usage .balance-item {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    column-gap: 5px;
+    row-gap: 1px;
+    max-width: 100%;
+    min-width: 0;
+    white-space: normal;
+    overflow-wrap: anywhere;
+}
+.account-usage .balance-label,
+.account-usage .balance-value {
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+.account-usage .quota-ring {
+    align-self: center;
+}
 .account-summary:has(.account-usage[hidden]) { grid-template-columns: 1fr; }
 #accountRedeemRow .settings-inline-actions { margin: 0; flex-wrap: nowrap; }
 #redeemInput { flex: 1; min-width: 0; }
 .account-actions { grid-template-columns: repeat(auto-fit, minmax(112px, 1fr)); }
 .account-actions .btn { white-space: normal; height: auto; min-height: 34px; }
-#localInferenceSection .form-field { color: var(--muted); gap: 6px; margin: 0; }
-#localRemoteControls, #localNativeControls { display: grid; gap: 12px; }
+#localInferenceSection .form-field { color: var(--muted); gap: 6px; margin: 0; min-width: 0; }
+#localRemoteControls, #localNativeControls { display: grid; gap: 12px; min-width: 0; }
 #localInferenceSection .form-field input:not([type="range"]) {
     background: var(--input-bg);
     border-color: var(--input-border);
@@ -1540,8 +1599,30 @@ input[type="range"] {
 #localInferenceSection .local-model-card {
     background: var(--tile-bg);
     border-color: var(--tile-border);
+    min-width: 0;
 }
-#localInferenceSection .local-model-header { align-items: center; }
+#localInferenceSection .local-model-header {
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px 12px;
+    min-width: 0;
+}
+#localInferenceSection .local-model-summary-row {
+    flex-wrap: wrap;
+    gap: 6px 10px;
+    min-width: 0;
+}
+#localInferenceSection .local-model-status {
+    white-space: normal;
+    overflow-wrap: anywhere;
+    min-width: 0;
+}
+#localInferenceSection .local-model-header .local-model-status {
+    flex: 1 1 180px;
+}
+#localInferenceSection .local-model-header .secondary-button {
+    flex-shrink: 0;
+}
 
 /* ── Centralized BYOK groups ── */
 .byok-groups {
@@ -1594,6 +1675,7 @@ input[type="range"] {
     display: flex;
     flex-direction: column;
     gap: 12px;
+    min-width: 0;
 }
 .announcement-card-title {
     font-size: 15px;
@@ -1601,6 +1683,7 @@ input[type="range"] {
     color: var(--text);
     margin: 0;
     line-height: 1.4;
+    overflow-wrap: anywhere;
 }
 .announcement-card-time {
     display: block;
@@ -1661,9 +1744,11 @@ input[type="range"] {
 
 .env-diag-item {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
     gap: 8px;
+    min-width: 0;
     padding: 8px 11px;
     border-radius: 9px;
     background: var(--tile-bg);
@@ -1710,9 +1795,11 @@ input[type="range"] {
     background: var(--tile-bg);
     border: 1px solid var(--border);
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
+    gap: 6px 8px;
+    min-width: 0;
 }
 
 .version-badge {
@@ -1722,6 +1809,8 @@ input[type="range"] {
     border-radius: 6px;
     background: var(--input-bg);
     border: 1px solid var(--border);
+    max-width: 100%;
+    overflow-wrap: anywhere;
 }
 
 .link-anchor {
@@ -1729,19 +1818,21 @@ input[type="range"] {
     text-decoration: none;
     font-weight: 600;
     font-size: 12.5px;
+    overflow-wrap: anywhere;
 }
 .link-anchor:hover { text-decoration: underline; }
 
-.field-label { font-size: 13px; font-weight: 600; color: var(--text); }
-.field-hint { font-size: 11.5px; color: var(--muted); margin-top: 2px; line-height: 1.4; }
+.field-label { font-size: 13px; font-weight: 600; color: var(--text); overflow-wrap: anywhere; }
+.field-hint { font-size: 11.5px; color: var(--muted); margin-top: 2px; line-height: 1.4; overflow-wrap: anywhere; }
 .field-info { flex: 1; min-width: 0; }
 
 .danger-card { border-color: rgba(239, 68, 68, 0.28); }
 .danger-strip {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 14px;
+    gap: 10px 14px;
 }
 
 /* ── Collapsible "More settings" ── */
@@ -1963,6 +2054,8 @@ body.dark-theme .custom-select-menu {
     position: fixed;
     right: 22px;
     bottom: 20px;
+    max-width: calc(100vw - 44px);
+    overflow-wrap: anywhere;
     background: #111827;
     color: #f8fafc;
     padding: 9px 14px;
@@ -1995,6 +2088,7 @@ body.dark-theme .custom-select-menu {
 
 .modal-dialog {
     width: min(420px, 100%);
+    min-width: 0;
     background: #ffffff;
     border: 1px solid var(--border);
     border-radius: 14px;
@@ -2008,12 +2102,12 @@ body.dark-theme .custom-select-menu {
     background: var(--surface);
     border-color: var(--tile-border);
 }
-.modal-title { font-size: 16px; font-weight: 700; }
-.modal-body { font-size: 13px; color: var(--muted); line-height: 1.5; }
-.modal-progress { display: flex; flex-direction: column; gap: 6px; }
+.modal-title { font-size: 16px; font-weight: 700; overflow-wrap: anywhere; }
+.modal-body { font-size: 13px; color: var(--muted); line-height: 1.5; overflow-wrap: anywhere; }
+.modal-progress { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 .modal-progress-bar { width: 100%; height: 7px; border-radius: 999px; background: var(--input-bg); overflow: hidden; }
 .modal-progress-fill { height: 100%; width: 0%; background: var(--accent); transition: width 0.25s ease; }
-.modal-progress-text { font-size: 12px; color: var(--muted); }
+.modal-progress-text { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
 .modal-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
 
 /* ── Unsaved changes bottom bar ── */
@@ -2023,12 +2117,13 @@ body.dark-theme .custom-select-menu {
     right: 0;
     bottom: 0;
     z-index: 1500;
-    height: 54px;
-    padding: 0 22px;
+    min-height: 54px;
+    padding: 8px 22px;
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 14px;
+    gap: 8px 14px;
     background: rgba(255, 255, 255, 0.98);
     border-top: 1px solid var(--border);
     box-shadow: 0 -8px 28px rgba(15, 23, 42, 0.12);
@@ -2039,10 +2134,10 @@ body.dark-theme .custom-select-menu {
     border-top-color: var(--tile-border);
     box-shadow: 0 -10px 30px rgba(0, 0, 0, 0.42);
 }
-.unsaved-bar-info { display: flex; align-items: center; gap: 9px; min-width: 0; }
+.unsaved-bar-info { display: flex; align-items: center; gap: 9px; min-width: 0; flex: 1 1 auto; }
 .unsaved-bar-dot { width: 8px; height: 8px; border-radius: 50%; background: #f59e0b; flex-shrink: 0; }
-.unsaved-bar-text { font-size: 13px; font-weight: 600; color: var(--text); }
-.unsaved-bar-actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+.unsaved-bar-text { font-size: 13px; font-weight: 600; color: var(--text); min-width: 0; overflow-wrap: anywhere; }
+.unsaved-bar-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; flex-shrink: 0; }
 
 body.has-unsaved-bar .settings-shell { height: calc(100vh - 54px); }
 body.has-unsaved-bar .settings-toast { bottom: 70px; }
