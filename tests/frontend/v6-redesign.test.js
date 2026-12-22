@@ -528,4 +528,104 @@ describe('Main window 6.0.0 Quick Settings, Dual-Stream Debounce & Migration Car
             page.close();
         }
     });
+
+    it('renders full Listen translation language controls, moves display options to Output, and restores Soniox features after switching back from Gemini', async () => {
+        let serverProvider = 'soniox';
+        const makeUiConfig = (provider) => ({
+            provider,
+            mode: 'relay',
+            relay_available: true,
+            logged_in: true,
+            translation_mode: provider === 'gemini' ? 'one_way' : 'one_way',
+            translation_target_lang: 'zh',
+            target_lang_1: 'en',
+            target_lang_2: 'zh',
+            soniox_diarization_available: true,
+            speaker_diarization_enabled: provider === 'soniox',
+            interrupt_repair_supported: provider === 'soniox',
+            capabilities: {
+                segment_mode: provider === 'soniox',
+                speaker_diarization: provider === 'soniox',
+                two_way_translation: provider !== 'gemini',
+            },
+            provider_languages: {
+                soniox: ['en', 'zh', 'ja'],
+                gemini: ['en', 'zh', 'ja'],
+            },
+        });
+        const page = await createPageHarness({
+            page: 'settings',
+            featurePacks: { vrchat: true },
+            uiConfig: makeUiConfig('soniox'),
+            localStorage: {
+                'subtitleServer.v1': JSON.stringify({
+                    mode: 'relay',
+                    modeChosen: true,
+                    token: 'ss_tok',
+                }),
+            },
+            fetch: async (url, req = {}) => {
+                if (url === '/setup' && req.method === 'POST') {
+                    const body = JSON.parse(req.body || '{}');
+                    serverProvider = body.provider || serverProvider;
+                    return {
+                        ok: true,
+                        status: 200,
+                        json: async () => ({ status: 'ok', provider: serverProvider }),
+                    };
+                }
+                if (url === '/ui-config') {
+                    return {
+                        ok: true,
+                        status: 200,
+                        json: async () => makeUiConfig(serverProvider),
+                    };
+                }
+                return defaultFetchResponse(url, { ...req, uiConfig: makeUiConfig(serverProvider), featurePacks: { vrchat: true } });
+            },
+        });
+        try {
+            const doc = page.document;
+
+            // 1. Subtitle flow & Speaker labels live in Output tab ("Display & appearance"), NOT Listen tab
+            const pageOutput = doc.getElementById('pageOutput');
+            const pageListen = doc.getElementById('pageListen');
+            expect(pageOutput.contains(doc.getElementById('listenFlowDirSeg'))).toBe(true);
+            expect(pageOutput.contains(doc.getElementById('listenSpeakerLabelsTile'))).toBe(true);
+            expect(pageListen.contains(doc.getElementById('listenFlowDirSeg'))).toBe(false);
+            expect(pageListen.contains(doc.getElementById('listenSpeakerLabelsTile'))).toBe(false);
+
+            // 2. Full Listen translation language controls: none / one_way / two_way
+            expect(doc.getElementById('listenLangModeTwoWayBtn').hidden).toBe(false);
+            expect(doc.getElementById('listenOneWayLangRow').hidden).toBe(false);
+            expect(doc.getElementById('listenTwoWayLangRow').hidden).toBe(true);
+            doc.getElementById('listenLangModeTwoWayBtn').click();
+            expect(doc.getElementById('listenOneWayLangRow').hidden).toBe(true);
+            expect(doc.getElementById('listenTwoWayLangRow').hidden).toBe(false);
+            expect(doc.querySelector('#listenTargetLang1Host .custom-select')).not.toBeNull();
+            expect(doc.querySelector('#listenTargetLang2Host .custom-select')).not.toBeNull();
+
+            // 3. Switch Soniox -> Gemini and save (updates serverProvider + uiConfig to Gemini)
+            doc.getElementById('listenProviderGeminiBtn').click();
+            expect(doc.getElementById('listenLangModeTwoWayBtn').hidden).toBe(true);
+            expect(doc.getElementById('listenSegmentModeRow').hidden).toBe(true);
+            expect(doc.getElementById('listenInterruptRepairRow').hidden).toBe(true);
+            expect(doc.getElementById('listenSpeakerLabelsToggle').disabled).toBe(true);
+            doc.getElementById('unsavedSaveBtn').click();
+            await page.flush(10);
+            expect(serverProvider).toBe('gemini');
+
+            // 4. Switch Gemini -> Soniox and save -> refreshed /ui-config MUST restore all Soniox-only features
+            doc.getElementById('listenProviderSonioxBtn').click();
+            doc.getElementById('unsavedSaveBtn').click();
+            await page.flush(10);
+            expect(serverProvider).toBe('soniox');
+            expect(doc.getElementById('listenSpeakerLabelsToggle').disabled).toBe(false);
+            expect(doc.getElementById('listenSegmentModeRow').hidden).toBe(false);
+            expect(doc.getElementById('listenInterruptRepairRow').hidden).toBe(false);
+            expect(doc.getElementById('listenLangModeTwoWayBtn').hidden).toBe(false);
+        } finally {
+            page.close();
+        }
+    });
 });

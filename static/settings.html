@@ -235,40 +235,34 @@
 
                 <!-- Languages & Translation -->
                 <div class="card">
-                    <div class="card-title" id="listenLangCardTitle">Languages &amp; translation</div>
-                    <div class="compact-field">
+                    <div class="card-header-bar">
+                        <div class="card-title" id="listenLangCardTitle">Languages &amp; translation</div>
+                        <div class="seg-group" id="listenLangModeSeg">
+                            <button class="seg-btn" type="button" data-val="none" id="listenLangModeNoneBtn">Don't translate</button>
+                            <button class="seg-btn active" type="button" data-val="one_way" id="listenLangModeOneWayBtn">One target language</button>
+                            <button class="seg-btn" type="button" data-val="two_way" id="listenLangModeTwoWayBtn">Two languages</button>
+                        </div>
+                    </div>
+                    <div class="compact-field" id="listenOneWayLangRow">
                         <span class="compact-label" id="listenTargetLangLabel">Target language</span>
                         <div class="lang-picker-host lang-picker-full" id="listenTargetLangHost"></div>
+                    </div>
+                    <div class="compact-2col" id="listenTwoWayLangRow" hidden>
+                        <div class="compact-field">
+                            <span class="compact-label" id="listenTargetLang1Label">Primary language</span>
+                            <div class="lang-picker-host lang-picker-full" id="listenTargetLang1Host"></div>
+                        </div>
+                        <div class="compact-field">
+                            <span class="compact-label" id="listenTargetLang2Label">Secondary language</span>
+                            <div class="lang-picker-host lang-picker-full" id="listenTargetLang2Host"></div>
+                        </div>
                     </div>
                 </div>
 
                 <!-- Display & Chatbox -->
-                <div class="card">
+                <div class="card" id="listenDisplayCard">
                     <div class="card-title" id="listenDisplayCardTitle">Display &amp; chatbox</div>
-                    <div class="compact-field">
-                        <span class="compact-label" id="listenFlowDirLabel">Subtitle flow</span>
-                        <div class="seg-group seg-group-2 flow-seg-bar" id="listenFlowDirSeg">
-                            <button class="seg-btn active" type="button" data-val="up">
-                                <svg class="flow-seg-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5"/><path d="m5 12 7-7 7 7"/></svg>
-                                <span id="listenFlowUpBtn">Upward (newest at bottom)</span>
-                            </button>
-                            <button class="seg-btn" type="button" data-val="down">
-                                <svg class="flow-seg-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14"/><path d="m19 12-7 7-7-7"/></svg>
-                                <span id="listenFlowDownBtn">Downward (newest at top)</span>
-                            </button>
-                        </div>
-                    </div>
-
-                    <div class="card-divider"></div>
-
                     <div class="tile-grid">
-                        <label class="toggle-tile" id="listenSpeakerLabelsTile" for="listenSpeakerLabelsToggle">
-                            <span class="tile-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg></span>
-                            <span class="tile-text">
-                                <span class="tile-label" id="listenSpeakerLabelsLabel">Speaker labels</span>
-                            </span>
-                            <input type="checkbox" class="switch-input" id="listenSpeakerLabelsToggle">
-                        </label>
                         <label class="toggle-tile" id="listenOscRow" for="listenOscToggle">
                             <span class="tile-icon"><svg aria-hidden="true"><use href="icons/lucide-sprite.svg#send-horizontal"></use></svg></span>
                             <span class="tile-text">
@@ -643,6 +637,22 @@
 
                     <div class="card-divider"></div>
 
+                    <div class="compact-field">
+                        <span class="compact-label" id="listenFlowDirLabel">Subtitle flow</span>
+                        <div class="seg-group seg-group-2 flow-seg-bar" id="listenFlowDirSeg">
+                            <button class="seg-btn active" type="button" data-val="up">
+                                <svg class="flow-seg-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5"/><path d="m5 12 7-7 7 7"/></svg>
+                                <span id="listenFlowUpBtn">Upward (newest at bottom)</span>
+                            </button>
+                            <button class="seg-btn" type="button" data-val="down">
+                                <svg class="flow-seg-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14"/><path d="m19 12-7 7-7-7"/></svg>
+                                <span id="listenFlowDownBtn">Downward (newest at top)</span>
+                            </button>
+                        </div>
+                    </div>
+
+                    <div class="card-divider"></div>
+
                     <div class="tile-grid">
                         <label class="toggle-tile" for="outputAlwaysOnTopToggle">
                             <span class="tile-text">
@@ -655,6 +665,13 @@
                                 <span class="tile-label" id="outputCjkFontLabel">Use bundled CJK font</span>
                             </span>
                             <input type="checkbox" class="switch-input" id="outputCjkFontToggle">
+                        </label>
+                        <label class="toggle-tile" id="listenSpeakerLabelsTile" for="listenSpeakerLabelsToggle">
+                            <span class="tile-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg></span>
+                            <span class="tile-text">
+                                <span class="tile-label" id="listenSpeakerLabelsLabel">Speaker labels</span>
+                            </span>
+                            <input type="checkbox" class="switch-input" id="listenSpeakerLabelsToggle">
                         </label>
                     </div>
                 </div>

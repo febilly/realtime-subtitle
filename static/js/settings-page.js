@@ -1439,7 +1439,15 @@
                 provider,
                 model: currentModel,
                 local_config: baseline?.listen.local_config || null,
+                lang_mode: (() => {
+                    const raw = ['none', 'one_way', 'two_way'].includes(cfg.translation_mode)
+                        ? cfg.translation_mode
+                        : 'one_way';
+                    return (provider === 'gemini' && raw === 'two_way') ? 'one_way' : raw;
+                })(),
                 target_lang: cfg.translation_target_lang || 'zh',
+                target_lang_1: cfg.target_lang_1 || 'en',
+                target_lang_2: cfg.target_lang_2 || 'zh',
                 translation_mode: ['fast', 'hybrid', 'accurate', 'off'].includes(cfg.translation_ui_mode)
                     ? cfg.translation_ui_mode
                     : (provider === 'gemini' ? 'fast' : 'hybrid'),
@@ -1648,7 +1656,7 @@
                         llmAvailable,
                     }))
                     || (checkListenModels && LocalModelDialog.needsMachineTranslation({
-                        uiTranslationMode: 'one_way',
+                        uiTranslationMode: d.listen.lang_mode || 'one_way',
                         translationUiMode: d.listen.translation_mode,
                         llmAvailable,
                     })),
@@ -1762,7 +1770,8 @@
                     token: account.token,
                     localConfig: d.listen.local_config || saved.localConfig,
                 });
-                const includeTargetLang = d.listen.target_lang !== b.listen.target_lang;
+                const includeTargetLang = (d.listen.lang_mode || 'one_way') === 'one_way'
+                    && d.listen.target_lang !== b.listen.target_lang;
                 const includeUiTranslationMode = d.listen.translation_mode !== b.listen.translation_mode;
                 if (includeTargetLang) setupBody.target_lang = d.listen.target_lang;
                 if (includeUiTranslationMode) setupBody.ui_translation_mode = d.listen.translation_mode;
@@ -1792,6 +1801,16 @@
                     state.uiConfig.provider = provider;
                     if (result.provider_models) state.uiConfig.provider_models = result.provider_models;
                 }
+                // Re-fetch /ui-config so provider-specific capabilities (speaker
+                // diarization, segment mode, interrupt repair, translation mode)
+                // never stay stale after switching Soniox -> Gemini -> Soniox.
+                try {
+                    const freshUiCfg = await apiJson('/ui-config', { cache: 'no-store' });
+                    if (freshUiCfg && typeof freshUiCfg === 'object') {
+                        state.uiConfig = freshUiCfg;
+                        uiConfigLoaded = true;
+                    }
+                } catch (_) {}
                 if (includeTargetLang) {
                     b.listen.target_lang = d.listen.target_lang;
                 }
@@ -1879,13 +1898,42 @@
             });
         }
 
-        // Listen target language & display options
-        if (!errors.length && d.listen.target_lang !== b.listen.target_lang) {
-            await runStep(() => apiJson('/restart', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ target_lang: d.listen.target_lang, auto: true }),
-            }));
+        // Listen translation language mode & targets
+        const langMode = d.listen.lang_mode || 'one_way';
+        const langModeChanged = langMode !== (b.listen.lang_mode || 'one_way');
+        const targetLangChanged = d.listen.target_lang !== b.listen.target_lang;
+        const twoWayLangsChanged = d.listen.target_lang_1 !== b.listen.target_lang_1
+            || d.listen.target_lang_2 !== b.listen.target_lang_2;
+        if (!errors.length && langMode === 'two_way' && d.listen.target_lang_1 === d.listen.target_lang_2) {
+            errors.push(t('two_way_same_language'));
+        } else if (!errors.length && (langModeChanged || (langMode === 'one_way' && targetLangChanged) || (langMode === 'two_way' && twoWayLangsChanged))) {
+            const isGeminiNone = d.listen.provider === 'gemini' && langMode === 'none';
+            if (!isGeminiNone) {
+                const restartBody = { auto: true, translation_mode: langMode };
+                if (langMode === 'one_way') {
+                    restartBody.target_lang = d.listen.target_lang;
+                } else if (langMode === 'two_way') {
+                    restartBody.target_lang_1 = d.listen.target_lang_1;
+                    restartBody.target_lang_2 = d.listen.target_lang_2;
+                }
+                await runStep(() => apiJson('/restart', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(restartBody),
+                }));
+            }
+            try {
+                const savedLangPrefs = JSON.parse(localStorage.getItem('translationLanguagePreferences.v1') || 'null');
+                if (savedLangPrefs && savedLangPrefs.remember === true) {
+                    localStorage.setItem('translationLanguagePreferences.v1', JSON.stringify({
+                        ...savedLangPrefs,
+                        mode: langMode,
+                        targetLang: d.listen.target_lang,
+                        targetLang1: d.listen.target_lang_1,
+                        targetLang2: d.listen.target_lang_2,
+                    }));
+                }
+            } catch (_) {}
         }
         if (d.listen.local_translation_mode !== b.listen.local_translation_mode) {
             saveStoredLocalTranslationMode(d.listen.local_translation_mode);
@@ -2181,6 +2229,7 @@
         baseline = deepClone(d);
         draft = deepClone(d);
         if (draft.listen.local_config) localInference.resetLocalDraft(draft.listen.local_config);
+        renderAllSections();
         syncDirtyState();
 
         if (closeOnSuccess) {
@@ -2411,7 +2460,12 @@
             listenLocalDesc: 'tier_listen_local_desc',
             listenModelSelectLabel: 'provider_model',
             listenLangCardTitle: 'settings_card_translation_flow',
+            listenLangModeNoneBtn: 'translate_mode_none',
+            listenLangModeOneWayBtn: 'translate_mode_one_way',
+            listenLangModeTwoWayBtn: 'translate_mode_two_way',
             listenTargetLangLabel: 'target_language',
+            listenTargetLang1Label: 'language_a',
+            listenTargetLang2Label: 'language_b',
             listenTranslationModeLabel: 'translation_mode_setting',
             localTranslationModeLabel: 'local_translation_mode_label',
             localTranslationModeHint: 'local_translation_mode_hint',
@@ -3040,10 +3094,36 @@
 
         const languages = cfg.provider_languages?.[provider] || cfg.languages;
         if (langCatalog) langCatalog.setCodes(languages);
+        const twoWaySupported = provider !== 'gemini'
+            && (provider !== cfg.provider || cfg.capabilities?.two_way_translation !== false);
+        const twoWayBtn = $('listenLangModeTwoWayBtn');
+        if (twoWayBtn) twoWayBtn.hidden = !twoWaySupported;
+        const effectiveLangMode = (dl.lang_mode === 'two_way' && !twoWaySupported)
+            ? 'one_way'
+            : (dl.lang_mode || 'one_way');
+        setSegActive('listenLangModeSeg', effectiveLangMode);
+        const oneWayRow = $('listenOneWayLangRow');
+        const twoWayRow = $('listenTwoWayLangRow');
+        if (oneWayRow) oneWayRow.hidden = effectiveLangMode !== 'one_way';
+        if (twoWayRow) twoWayRow.hidden = effectiveLangMode !== 'two_way';
         mountStarredLangPicker('listenTargetLangHost', dl.target_lang || 'zh', {
             fallback: 'zh',
             onChange: (lang) => {
                 draft.listen.target_lang = lang;
+                syncDirtyState();
+            },
+        });
+        mountStarredLangPicker('listenTargetLang1Host', dl.target_lang_1 || 'en', {
+            fallback: 'en',
+            onChange: (lang) => {
+                draft.listen.target_lang_1 = lang;
+                syncDirtyState();
+            },
+        });
+        mountStarredLangPicker('listenTargetLang2Host', dl.target_lang_2 || 'zh', {
+            fallback: 'zh',
+            onChange: (lang) => {
+                draft.listen.target_lang_2 = lang;
                 syncDirtyState();
             },
         });
@@ -3124,6 +3204,8 @@
         }
         $('listenOscToggle').checked = !!dl.osc_enabled;
         $('listenOscRow').hidden = !vrchatOn;
+        const listenDisplayCard = $('listenDisplayCard');
+        if (listenDisplayCard) listenDisplayCard.hidden = !vrchatOn;
         const displayCardTitle = $('listenDisplayCardTitle');
         if (displayCardTitle) {
             if (vrchatOn) {
@@ -4019,13 +4101,19 @@
             } else {
                 draft.listen.translation_mode = provider === 'gemini' ? 'fast' : 'hybrid';
             }
+            if (provider === 'gemini' && draft.listen.lang_mode === 'two_way') {
+                draft.listen.lang_mode = 'one_way';
+            }
             const codes = state.uiConfig?.provider_languages?.[provider];
             if (codes?.length) {
-                const current = draft.listen.target_lang;
-                const base = current.split('-')[0];
-                const original = baseline.listen.target_lang;
-                draft.listen.target_lang = [current, original.split('-')[0] === base && original,
-                    base, codes.find((code) => code.startsWith(base + '-')), 'en'].find((code) => codes.includes(code)) || codes[0];
+                const coerceForProvider = (current, original) => {
+                    const base = String(current || '').split('-')[0];
+                    return [current, String(original || '').split('-')[0] === base && original,
+                        base, codes.find((code) => code.startsWith(base + '-')), 'en'].find((code) => codes.includes(code)) || codes[0];
+                };
+                draft.listen.target_lang = coerceForProvider(draft.listen.target_lang, baseline.listen.target_lang);
+                draft.listen.target_lang_1 = coerceForProvider(draft.listen.target_lang_1, baseline.listen.target_lang_1);
+                draft.listen.target_lang_2 = coerceForProvider(draft.listen.target_lang_2, baseline.listen.target_lang_2);
             }
             const modelInfo = (state.uiConfig?.provider_models || {})[provider];
             const opts = modelInfo && Array.isArray(modelInfo.options) ? modelInfo.options : [];
@@ -4033,9 +4121,22 @@
                 ? (modelInfo.current || SettingsPolicy.defaultProviderModel(state.uiConfig?.provider_models, provider) || opts[0].id)
                 : '';
             renderListenSection();
+            renderOutputSection();
             renderSpeakSection();
             syncDirtyState();
             if (provider === 'local' && !draft.listen.local_config) void loadLocalConfig();
+        });
+
+        bindSeg('listenLangModeSeg', (mode) => {
+            if (!draft) return;
+            const cfg = state.uiConfig || {};
+            const provider = draft.listen.provider || 'soniox';
+            const twoWaySupported = provider !== 'gemini'
+                && (provider !== cfg.provider || cfg.capabilities?.two_way_translation !== false);
+            if (mode === 'two_way' && !twoWaySupported) return;
+            draft.listen.lang_mode = mode;
+            renderListenSection();
+            syncDirtyState();
         });
 
         $('listenCustomizeBtn').addEventListener('click', () => {

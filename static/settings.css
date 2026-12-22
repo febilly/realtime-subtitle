@@ -2047,9 +2047,8 @@ body.dark-theme .custom-select-menu {
 body.has-unsaved-bar .settings-shell { height: calc(100vh - 54px); }
 body.has-unsaved-bar .settings-toast { bottom: 70px; }
 
-/* Keep paired settings full-width when the VRChat pack is off. */
-.overlay-cards-grid:has(#outputVrRow[hidden]),
-.tile-grid:has(#listenOscRow[hidden]) {
+/* Keep paired overlay cards full-width when the VRChat pack is off. */
+.overlay-cards-grid:has(#outputVrRow[hidden]) {
     grid-template-columns: minmax(0, 1fr);
 }
 
