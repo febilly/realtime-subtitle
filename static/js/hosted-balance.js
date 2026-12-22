@@ -116,6 +116,16 @@
         let speakBillingSessionId = '';
         const runStreamIds = new Set();
         let runSettledSttCost = 0;
+        let runSettledNonSubSttCost = 0;
+        let runSettledNonSubLlmCost = 0;
+        let legacySettledNonSubSttCost = 0;
+        let legacyNonSubLlmPrepaid = 0;
+        let legacyNonSubLlmUnclassified = 0;
+        let legacyNonSubLlmSettled = 0;
+        let settledSpeakNonSubCost = 0;
+        let speakSettledLegacyNonSubStt = 0;
+        let speakSettledLegacyNonSubLlm = 0;
+        let speakLegacyBaselineLlmCost = 0;
 
         // Server balance snapshot & unsettled stream ledger.
         let lastBalanceData = null;
@@ -880,26 +890,282 @@
             return applySpeakBillingDelta(applyPeers(view, atMs), atMs);
         }
 
-        function reanchorBalance(data) {
+        function sumFreeCredits(freeCredits) {
+            if (!freeCredits || typeof freeCredits !== 'object') return 0;
+            let total = 0;
+            for (const value of Object.values(freeCredits)) {
+                const num = Number(value);
+                if (Number.isFinite(num) && num > 0) total += num;
+            }
+            return total;
+        }
+
+        function sliceAllowanceRemaining(slice, atMs) {
+            if (!slice || typeof slice !== 'object') return 0;
+            const subs = Array.isArray(slice.subscriptions) ? slice.subscriptions : [];
+            const hasActiveSub = subs.some((pool) => pool && !Billing.isPoolExpired(pool, atMs));
+            if (hasActiveSub) {
+                let total = 0;
+                for (const pool of subs) {
+                    if (!pool || Billing.isPoolExpired(pool, atMs)) continue;
+                    const remaining = Billing.subscriptionRemaining(pool);
+                    if (!Number.isFinite(remaining)) return Infinity;
+                    total += remaining;
+                }
+                return total;
+            }
+            const freePools = slice.free && Array.isArray(slice.free.pools) ? slice.free.pools : [];
+            let total = 0;
+            for (const pool of freePools) {
+                if (!pool) continue;
+                if (pool.unlimited || pool.remaining === null || Number(pool.max_credits) < 0) {
+                    return Infinity;
+                }
+                total += Math.max(0, Number(pool.remaining) || 0);
+            }
+            return total;
+        }
+
+        function providerSliceInSnapshot(base, provider) {
+            if (!base || typeof base !== 'object') return null;
+            const baseProvider = base.provider ? String(base.provider).trim().toLowerCase() : '';
+            const target = provider ? String(provider).trim().toLowerCase() : baseProvider;
+            const summaries = base.provider_summaries && typeof base.provider_summaries === 'object'
+                ? base.provider_summaries
+                : null;
+            if (target && summaries && summaries[target] && typeof summaries[target] === 'object') {
+                return summaries[target];
+            }
+            if (target === 'gemini' && base.gemini_summary && typeof base.gemini_summary === 'object') {
+                return base.gemini_summary;
+            }
+            if (!target || !baseProvider || target === baseProvider) {
+                return base;
+            }
+            return null;
+        }
+
+        // Tracks remaining free/subscription allowance across streams sharing a pool
+        // so displayed session usage excludes both free-tier and subscription-covered
+        // credits without flickering between billing.state ticks.
+        function createSubscriptionBudget(base, atMs) {
+            const sttRemainingByProvider = new Map();
+            let llmRemaining = Billing.llmSubscriptionTotalRemaining
+                ? Billing.llmSubscriptionTotalRemaining(base, { nowMs: atMs })
+                : 0;
+            const baseProvider = base && base.provider ? String(base.provider).trim().toLowerCase() : '';
+
+            function resolveKey(provider) {
+                const normalized = provider ? String(provider).trim().toLowerCase() : '';
+                return normalized || baseProvider || '';
+            }
+
+            function getSttRemaining(provider) {
+                const key = resolveKey(provider);
+                if (!sttRemainingByProvider.has(key)) {
+                    const slice = providerSliceInSnapshot(base, key || undefined);
+                    sttRemainingByProvider.set(key, sliceAllowanceRemaining(slice, atMs));
+                }
+                return sttRemainingByProvider.get(key);
+            }
+
+            function consumeStt(provider, amount) {
+                const amt = Math.max(0, Number(amount) || 0);
+                if (amt <= 0) return 0;
+                const avail = getSttRemaining(provider);
+                if (!Number.isFinite(avail)) return 0;
+                const taken = Math.min(avail, amt);
+                if (taken > 0) sttRemainingByProvider.set(resolveKey(provider), Math.max(0, avail - taken));
+                return Math.max(0, amt - taken);
+            }
+
+            function deductSttSubscription(provider, subCredits) {
+                const amt = Math.max(0, Number(subCredits) || 0);
+                if (amt <= 0) return;
+                const avail = getSttRemaining(provider);
+                if (!Number.isFinite(avail)) return;
+                sttRemainingByProvider.set(resolveKey(provider), Math.max(0, avail - amt));
+            }
+
+            function consumeLlm(amount) {
+                const amt = Math.max(0, Number(amount) || 0);
+                if (amt <= 0) return 0;
+                if (!Number.isFinite(llmRemaining)) return 0;
+                const taken = Math.min(llmRemaining, amt);
+                if (taken > 0) llmRemaining = Math.max(0, llmRemaining - taken);
+                return Math.max(0, amt - taken);
+            }
+
+            function deductLlmSubscription(subCredits) {
+                const amt = Math.max(0, Number(subCredits) || 0);
+                if (amt <= 0 || !Number.isFinite(llmRemaining)) return;
+                llmRemaining = Math.max(0, llmRemaining - amt);
+            }
+
+            return { consumeStt, deductSttSubscription, consumeLlm, deductLlmSubscription };
+        }
+
+        function consumeSyncedSubscriptionBudget(budget) {
+            for (const { item } of peers.values()) {
+                if (!item) continue;
+                const peerCovered = Math.max(0, Number(item.stt_subscription_credits) || 0)
+                    + sumFreeCredits(item.stt_free_credits);
+                budget.deductSttSubscription(item.provider, peerCovered);
+                budget.deductLlmSubscription(item.llm_subscription_credits);
+            }
+            for (const stream of trackedStreams.values()) {
+                if (stream.serverSyncedAt != null && stream.serverSttBreakdown) {
+                    const streamCovered = Math.max(0, Number(stream.serverSttBreakdown.subscriptionCredits) || 0)
+                        + sumFreeCredits(stream.serverSttBreakdown.freeCredits);
+                    budget.deductSttSubscription(stream.provider, streamCovered);
+                }
+                const llm = streamLlmSpend(stream);
+                if (llm.breakdown) {
+                    budget.deductLlmSubscription(llm.breakdown.subscriptionCredits);
+                }
+            }
+            if (legacyLlmSubscription > 0) {
+                budget.deductLlmSubscription(legacyLlmSubscription);
+            }
+        }
+
+        function streamNonSubSttCost(stream, atMs, budget) {
+            const sttTotal = streamSttCost(stream, atMs);
+            if (sttTotal <= 0) return 0;
+            if (stream.serverSyncedAt != null && stream.serverSttBreakdown) {
+                const syncedCost = Math.max(0, Number(stream.serverSttCost) || 0);
+                const syncedSub = Math.max(0, Number(stream.serverSttBreakdown.subscriptionCredits) || 0);
+                const syncedFree = sumFreeCredits(stream.serverSttBreakdown.freeCredits);
+                const syncedNonSub = Math.max(0, syncedCost - syncedSub - syncedFree);
+                const extraDelta = Math.max(0, sttTotal - syncedCost);
+                return syncedNonSub + (extraDelta > 0 ? budget.consumeStt(stream.provider, extraDelta) : 0);
+            }
+            return budget.consumeStt(stream.provider, sttTotal);
+        }
+
+        function streamNonSubLlmCost(stream, budget) {
+            const llm = streamLlmSpend(stream);
+            if (llm.total <= 0) return 0;
+            if (llm.breakdown) {
+                const prepaid = Math.max(0, Number(llm.breakdown.prepaidCredits) || 0);
+                const unclassified = Math.max(0, Number(llm.breakdown.unclassifiedCredits) || 0);
+                return prepaid + (unclassified > 0 ? budget.consumeLlm(unclassified) : 0);
+            }
+            return budget.consumeLlm(llm.total);
+        }
+
+        function computeDisplayedSessionCosts(atMs = now()) {
+            syncPiecewiseRate(atMs);
+            const base = balanceBaseline || lastBalanceData;
+            const budget = createSubscriptionBudget(base, atMs);
+            consumeSyncedSubscriptionBudget(budget);
+
+            let listenStt = runSettledNonSubSttCost;
+            let listenLlm = runSettledNonSubLlmCost;
+            let speakTotal = settledSpeakNonSubCost;
+
+            for (const stream of trackedStreams.values()) {
+                const sttNonSub = streamNonSubSttCost(stream, atMs, budget);
+                const llmNonSub = streamNonSubLlmCost(stream, budget);
+                if (runStreamIds.has(stream.id)) {
+                    listenStt += sttNonSub;
+                    listenLlm += llmNonSub;
+                }
+                if (stream.speak && stream.run === speakRun) {
+                    speakTotal += sttNonSub + llmNonSub;
+                }
+            }
+
+            if (runStreamIds.size === 0 && runSettledSttCost === 0) {
+                const pendingStt = Math.max(0, estimatedSessionCost(atMs) - balanceBaselineSttCost);
+                const baseProvider = (base && base.provider) || runtimeState().translationProvider;
+                listenStt = legacySettledNonSubSttCost
+                    + (pendingStt > 0 ? budget.consumeStt(baseProvider, pendingStt) : 0);
+            }
+
+            if (legacyNonSubLlmSettled > 0 || legacyNonSubLlmPrepaid > 0 || legacyNonSubLlmUnclassified > 0) {
+                listenLlm += legacyNonSubLlmSettled
+                    + legacyNonSubLlmPrepaid
+                    + (legacyNonSubLlmUnclassified > 0 ? budget.consumeLlm(legacyNonSubLlmUnclassified) : 0);
+            }
+
+            if (speakRun == null) {
+                const speakTracked = !!(speakBillingSessionId
+                    && (trackedStreams.has(speakBillingSessionId) || settledIds.has(speakBillingSessionId)));
+                const hasComponent = speakSessionSttCost > 0
+                    || speakSessionLlmCost > 0
+                    || speakSettledLegacyNonSubStt > 0
+                    || speakSettledLegacyNonSubLlm > 0;
+                if (hasComponent) {
+                    const speakProvider = String(speakBillingProvider || runtimeState().speakProvider || '').trim().toLowerCase();
+                    const speakSttDelta = speakTracked ? 0 : Math.max(0, speakSessionSttCost - speakBaselineSttCost);
+                    const speakLlmDelta = speakTracked ? 0 : Math.max(0, speakSessionLlmCost - speakLegacyBaselineLlmCost);
+                    speakTotal = speakSettledLegacyNonSubStt
+                        + speakSettledLegacyNonSubLlm
+                        + (speakSttDelta > 0 ? budget.consumeStt(speakProvider, speakSttDelta) : 0)
+                        + (speakLlmDelta > 0 ? budget.consumeLlm(speakLlmDelta) : 0);
+                } else {
+                    speakTotal = Math.max(0, speakSessionTotalCost);
+                }
+            }
+
+            listenStt = Math.max(0, listenStt);
+            listenLlm = Math.max(0, listenLlm);
+            speakTotal = Math.max(0, speakTotal);
+            return {
+                listenStt,
+                listenLlm,
+                listenTotal: listenStt + listenLlm,
+                speakTotal,
+            };
+        }
+
+        function reanchorBalance(data, { freezeLegacyListen = true } = {}) {
             const atMs = now();
+            if (balanceBaseline) {
+                const budget = createSubscriptionBudget(balanceBaseline, atMs);
+                consumeSyncedSubscriptionBudget(budget);
+                if (freezeLegacyListen && runStreamIds.size === 0 && runSettledSttCost === 0) {
+                    const pendingStt = Math.max(0, estimatedSessionCost(atMs) - balanceBaselineSttCost);
+                    if (pendingStt > 0) {
+                        const baseProvider = balanceBaseline.provider || runtimeState().translationProvider;
+                        legacySettledNonSubSttCost += budget.consumeStt(baseProvider, pendingStt);
+                    }
+                }
+                if (freezeLegacyListen && legacyNonSubLlmUnclassified > 0) {
+                    legacyNonSubLlmSettled += budget.consumeLlm(legacyNonSubLlmUnclassified);
+                }
+                const speakTracked = !!(speakBillingSessionId
+                    && (trackedStreams.has(speakBillingSessionId) || settledIds.has(speakBillingSessionId)));
+                if (speakRun == null && !speakTracked) {
+                    const speakProvider = String(speakBillingProvider || runtimeState().speakProvider || '').trim().toLowerCase();
+                    const speakSttDelta = Math.max(0, speakSessionSttCost - speakBaselineSttCost);
+                    if (speakSttDelta > 0) {
+                        speakSettledLegacyNonSubStt += budget.consumeStt(speakProvider, speakSttDelta);
+                    }
+                    const speakLlmDelta = Math.max(0, speakSessionLlmCost - speakLegacyBaselineLlmCost);
+                    if (speakLlmDelta > 0) {
+                        speakSettledLegacyNonSubLlm += budget.consumeLlm(speakLlmDelta);
+                    }
+                }
+            }
             balanceBaseline = data;
             balanceBaselineSttCost = estimatedSessionCost(atMs);
             balanceBaselineLlmCost = sessionLlmCost;
             speakBaselineSttCost = speakSessionSttCost;
+            speakLegacyBaselineLlmCost = speakSessionLlmCost;
             legacyLlmPrepaid = 0;
             legacyLlmSubscription = 0;
             legacyLlmUnclassified = 0;
+            legacyNonSubLlmUnclassified = 0;
         }
 
-        function updateSessionCostDisplay() {
-            const atMs = now();
-            const sttCost = estimatedSessionCost(atMs);
-            const sttString = formatCredits(sttCost);
-            if (sessionHadLlmCost || sessionLlmCost > 0) {
-                const llmCost = Math.max(0, sessionLlmCost);
-                const total = sttCost + llmCost;
-                const totalString = (Math.round(total * 100) / 100).toFixed(2);
-                const llmString = (Math.round(llmCost * 100) / 100).toFixed(2);
+        function updateSessionCostDisplay(displayed = null) {
+            const costs = displayed || computeDisplayedSessionCosts(now());
+            const sttString = formatCredits(costs.listenStt);
+            if (costs.listenLlm > 0) {
+                const totalString = (Math.round(costs.listenTotal * 100) / 100).toFixed(2);
+                const llmString = (Math.round(costs.listenLlm * 100) / 100).toFixed(2);
                 setText('sessionValue', `${totalString} (${sttString} + LLM ${llmString})`);
             } else {
                 setText('sessionValue', sttString);
@@ -1181,13 +1447,12 @@
             return lines;
         }
 
-        function buildBalanceTooltip(view, quotaResult) {
+        function buildBalanceTooltip(view, quotaResult, displayed = null) {
             const atMs = now();
-            const sttCost = estimatedSessionCost(atMs);
-            const listenTotal = sttCost + Math.max(0, sessionLlmCost);
-            const listenCostStr = (sessionHadLlmCost || sessionLlmCost > 0)
-                ? (Math.round(listenTotal * 100) / 100).toFixed(2)
-                : formatCredits(sttCost);
+            const costs = displayed || computeDisplayedSessionCosts(atMs);
+            const listenCostStr = costs.listenLlm > 0
+                ? (Math.round(costs.listenTotal * 100) / 100).toFixed(2)
+                : formatCredits(costs.listenStt);
             const sections = [];
             const entries = quotaResult && Array.isArray(quotaResult.entries)
                 ? quotaResult.entries
@@ -1203,7 +1468,7 @@
             ];
             const current = runtimeState();
             if (speakSessionTotalCost > 0 || current.vrchatPackEnabled) {
-                const speakStr = speakSessionTotalCost.toFixed(2);
+                const speakStr = (Math.round(costs.speakTotal * 100) / 100).toFixed(2);
                 costLines.push(t('balance_tooltip_speak', { cost: speakStr }));
             }
             sections.push(costLines.join('\n'));
@@ -1294,7 +1559,8 @@
                     }
                 }
             }
-            updateSessionCostDisplay();
+            const displayedCosts = computeDisplayedSessionCosts(now());
+            updateSessionCostDisplay(displayedCosts);
             const view = currentBalanceView();
             if (!view) return;
             setText('balanceLabel', t('balance_label'));
@@ -1356,7 +1622,7 @@
             }
             renderBalanceItems(llmContainer, []);
             if (balanceBar) {
-                const tip = buildBalanceTooltip(view, activeQuotas);
+                const tip = buildBalanceTooltip(view, activeQuotas, displayedCosts);
                 if (balanceBar.title !== tip) balanceBar.title = tip;
             }
             showToggleIfNeeded();
@@ -1416,17 +1682,24 @@
                         if (settledIds.size > 64) settledIds.delete(settledIds.values().next().value);
                     }
                 }
+                const settleBudget = createSubscriptionBudget(balanceBaseline || lastBalanceData, atMs);
+                consumeSyncedSubscriptionBudget(settleBudget);
                 for (const stream of closing) {
                     const id = stream.id;
                     if (!unsettledSet.has(id) && stream.closedAt <= cutoff) {
                         settledIds.add(id);
                         if (settledIds.size > 64) settledIds.delete(settledIds.values().next().value);
+                        const settledNonSubStt = streamNonSubSttCost(stream, atMs, settleBudget);
+                        const settledNonSubLlm = streamNonSubLlmCost(stream, settleBudget);
                         if (runStreamIds.has(id)) {
                             runSettledSttCost += streamSttCost(stream, atMs);
+                            runSettledNonSubSttCost += settledNonSubStt;
+                            runSettledNonSubLlmCost += settledNonSubLlm;
                             runStreamIds.delete(id);
                         }
                         if (stream.speak && stream.run === speakRun) {
                             settledSpeakCost += streamSttCost(stream, atMs) + streamLlmSpend(stream).total;
+                            settledSpeakNonSubCost += settledNonSubStt + settledNonSubLlm;
                         }
                         trackedStreams.delete(id);
                     }
@@ -1576,6 +1849,7 @@
                 if (speakRun == null || run > speakRun) {
                     speakRun = run;
                     settledSpeakCost = 0;
+                    settledSpeakNonSubCost = 0;
                 }
                 const stream = ensureTrackedStream(id, {
                     provider: frame.provider, speak: true, includeInRun: false,
@@ -1883,6 +2157,12 @@
             sessionHadLlmCost = false;
             runStreamIds.clear();
             runSettledSttCost = 0;
+            runSettledNonSubSttCost = 0;
+            runSettledNonSubLlmCost = 0;
+            legacySettledNonSubSttCost = 0;
+            legacyNonSubLlmPrepaid = 0;
+            legacyNonSubLlmUnclassified = 0;
+            legacyNonSubLlmSettled = 0;
 
             ensureSessionCostTimer();
             if (hadTrackedStreams) {
@@ -1900,10 +2180,10 @@
                     viewSnapshot: preResetView,
                     expiresAt: atMs + LEGACY_SETTLE_GRACE_MS,
                 };
-                reanchorBalance(preResetView);
+                reanchorBalance(preResetView, { freezeLegacyListen: false });
             } else {
                 legacyPendingHold = null;
-                reanchorBalance(lastBalanceData);
+                reanchorBalance(lastBalanceData, { freezeLegacyListen: false });
             }
 
             renderBalanceView();
@@ -1948,8 +2228,15 @@
             } else if (hasBreakdown) {
                 legacyLlmPrepaid += prepaidPart;
                 legacyLlmSubscription += subscriptionPart;
+                legacyNonSubLlmPrepaid += prepaidPart;
+                const unclassifiedPart = Math.max(0, amount - prepaidPart - subscriptionPart);
+                if (unclassifiedPart > 0) {
+                    legacyLlmUnclassified += unclassifiedPart;
+                    legacyNonSubLlmUnclassified += unclassifiedPart;
+                }
             } else {
                 legacyLlmUnclassified += amount;
+                legacyNonSubLlmUnclassified += amount;
             }
             if (!stream || runStreamIds.has(stream.id)) {
                 sessionLlmCost += stream ? Math.max(0, streamLlmSpend(stream).total - before) : amount;

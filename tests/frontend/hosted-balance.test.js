@@ -980,4 +980,242 @@ describe('HostedBalance anti-flicker & server-synchronized accounting', () => {
         expect(document.getElementById('balanceBar').title).toContain(`RESET:${expectedTime}`);
         dom.window.close();
     });
+
+    it('excludes subscription-covered STT and LLM credits from tooltip Listen/Speak session usage', async () => {
+        const formatTooltip = (key, vars) => {
+            if (key === 'balance_tooltip_listen') return `LISTEN:${vars.cost}`;
+            if (key === 'balance_tooltip_speak') return `SPEAK:${vars.cost}`;
+            return key;
+        };
+        const dom = new JSDOM(`<!doctype html><body>
+            <div id="balanceBar" hidden>
+                <span id="balanceLabel"></span><span id="balanceValue"></span>
+                <span id="sessionLabel"></span><span id="sessionValue"></span>
+                <div id="freePools"></div>
+                <div id="subscriptionPools"></div>
+                <div id="llmSubscriptionPools"></div>
+                <div id="balanceActionItem" hidden></div>
+                <button id="balanceOpenSettingsButton"></button>
+            </div>
+        </body>`, { url: 'http://localhost/' });
+        const document = dom.window.document;
+        let clock = 1000;
+        const runtime = {
+            connectionMode: 'relay',
+            backendLoggedIn: true,
+            hasToken: false,
+            translationProvider: 'gemini',
+            speakProvider: 'gemini',
+            vrchatPackEnabled: true,
+            uiTranslationMode: 'one_way',
+            translationUiMode: 'fast',
+            sonioxNoTranslationFactor: 1,
+        };
+        const controller = HostedBalance.create({
+            Billing: Hosted.Billing,
+            document,
+            fetch: vi.fn(),
+            t: formatTooltip,
+            now: () => clock,
+            setInterval: vi.fn(() => 1),
+            clearInterval: vi.fn(),
+            setTimeout: vi.fn(() => 1),
+            clearTimeout: vi.fn(),
+            getRuntimeState: () => runtime,
+            elements: {
+                balanceBar: document.getElementById('balanceBar'),
+                balanceActionItem: document.getElementById('balanceActionItem'),
+                balanceOpenSettingsButton: document.getElementById('balanceOpenSettingsButton'),
+            },
+        });
+        const bar = document.getElementById('balanceBar');
+        const snapshot = (remaining, ids, llmRemaining = 5, prepaid = 100) => balance({
+            provider: 'gemini',
+            prepaid_balance: prepaid,
+            price_per_second: 1,
+            subscriptions: [{ period: 'daily', remaining_credits: remaining, quota_credits: 20 }],
+            llm_subscription: { pools: [{ period: 'daily', remaining: llmRemaining, max_credits: 10 }] },
+            unsettled_session_ids: ids,
+        });
+
+        controller.renderBalance(snapshot(10, [], 5, 100));
+        // Before the first billing.state frame, local estimate is absorbed by the 10-credit sub.
+        controller.sessionCostResume({ session_id: 'listen_1', provider: 'gemini', billing_factor: 1 });
+        clock += 4000;
+        controller.renderBalanceView();
+        expect(bar.title).toContain('LISTEN:0');
+        expect(controller.currentBalanceView().subscriptions[0].remaining_credits).toBe(6);
+
+        // Authoritative sync reports 4 sub credits; extra tick stays at 0 while sub has quota left.
+        controller.handleRelayBillingState({
+            session_id: 'listen_1',
+            provider: 'gemini',
+            price_per_second: 1,
+            stt_credits: 4,
+            stt_subscription_credits: 4,
+            stt_prepaid_credits: 0,
+        });
+        clock += 2000;
+        controller.renderBalanceView();
+        expect(bar.title).toContain('LISTEN:0');
+
+        // Speak shares the same Gemini subscription: after 3s more, listen_1 is at 9 (4 synced + 5 extra)
+        // and speak_1 is at 3 (total 12 vs 10 sub) -> listen_1 absorbs the remaining 6, speak_1 overflows 2.
+        controller.handleSpeakBillingState({
+            session_id: 'speak_1',
+            provider: 'gemini',
+            billing_run: 1,
+            stream: { type: 'session_connected' },
+        });
+        clock += 3000;
+        controller.renderBalanceView();
+        expect(bar.title).toContain('LISTEN:0');
+        expect(bar.title).toContain('SPEAK:2.00');
+
+        // Authoritative split on listen_1 + LLM split (3 sub + 1.5 prepaid): only prepaid LLM shows.
+        controller.handleRelayBillingState({
+            session_id: 'listen_1',
+            provider: 'gemini',
+            price_per_second: 1,
+            stt_credits: 6,
+            stt_subscription_credits: 6,
+            stt_prepaid_credits: 0,
+            llm_credits: 4.5,
+            llm_subscription_credits: 3,
+            llm_prepaid_credits: 1.5,
+            final: true,
+        });
+        controller.handleSpeakBillingState({
+            session_id: 'speak_1',
+            provider: 'gemini',
+            billing_run: 1,
+            stream: {
+                price_per_second: 1,
+                stt_credits: 5,
+                stt_subscription_credits: 4,
+                stt_prepaid_credits: 1,
+                llm_credits: 2,
+                llm_subscription_credits: 2,
+                llm_prepaid_credits: 0,
+                final: true,
+            },
+        });
+        expect(bar.title).toContain('LISTEN:1.50');
+        expect(bar.title).toContain('SPEAK:1.00');
+        expect(controller.getDebugState().speakSessionTotalCost).toBe(7);
+
+        // Once settled in D1, displayed non-sub totals must stay stable (no jump when remaining drops).
+        controller.renderBalance(snapshot(0, [], 0, 97.5));
+        expect(bar.title).toContain('LISTEN:1.50');
+        expect(bar.title).toContain('SPEAK:1.00');
+
+        // Reset clears Listen only.
+        controller.sessionCostReset();
+        expect(bar.title).toContain('LISTEN:0');
+        expect(bar.title).toContain('SPEAK:1.00');
+        dom.window.close();
+    });
+
+    it('keeps legacy subscription-covered LLM and STT excluded across polls and excludes free-tier STT', async () => {
+        const formatTooltip = (key, vars) => (key === 'balance_tooltip_listen' ? `LISTEN:${vars.cost}` : key);
+        const dom = new JSDOM(`<!doctype html><body>
+            <div id="balanceBar" hidden>
+                <span id="balanceLabel"></span><span id="balanceValue"></span>
+                <span id="sessionLabel"></span><span id="sessionValue"></span>
+                <div id="freePools"></div>
+                <div id="subscriptionPools"></div>
+                <div id="llmSubscriptionPools"></div>
+                <div id="balanceActionItem" hidden></div>
+                <button id="balanceOpenSettingsButton"></button>
+            </div>
+        </body>`, { url: 'http://localhost/' });
+        const document = dom.window.document;
+        let clock = 1000;
+        const controller = HostedBalance.create({
+            Billing: Hosted.Billing,
+            document,
+            fetch: vi.fn(),
+            t: formatTooltip,
+            now: () => clock,
+            setInterval: vi.fn(() => 1),
+            clearInterval: vi.fn(),
+            setTimeout: vi.fn(() => 1),
+            clearTimeout: vi.fn(),
+            getRuntimeState: () => ({
+                connectionMode: 'relay',
+                backendLoggedIn: true,
+                hasToken: false,
+                translationProvider: 'soniox',
+                uiTranslationMode: 'one_way',
+                translationUiMode: 'hybrid',
+                sonioxNoTranslationFactor: 1,
+            }),
+            elements: {
+                balanceBar: document.getElementById('balanceBar'),
+                balanceActionItem: document.getElementById('balanceActionItem'),
+                balanceOpenSettingsButton: document.getElementById('balanceOpenSettingsButton'),
+            },
+        });
+        const bar = document.getElementById('balanceBar');
+
+        // Legacy mode (no session_id): 10 STT sub + 10 LLM sub.
+        controller.renderBalance(balance({
+            provider: 'soniox',
+            prepaid_balance: 50,
+            price_per_second: 1,
+            subscriptions: [{ period: 'daily', remaining_credits: 10, quota_credits: 10 }],
+            llm_subscription: { pools: [{ period: 'daily', remaining: 10, max_credits: 10 }] },
+        }));
+        controller.sessionCostResume();
+        clock += 12000;
+        controller.addLlmCost(3, { prepaidCredits: 0, subscriptionCredits: 3 });
+        controller.addLlmCost(8.5, { prepaidCredits: 1.5, subscriptionCredits: 7 });
+        // 12 STT - 10 sub = 2; LLM prepaid = 1.5 => 3.50
+        expect(bar.title).toContain('LISTEN:3.50');
+
+        // Poll settles the subscription down to 0 and prepaid down to 46.5: total stays 3.50.
+        controller.renderBalance(balance({
+            provider: 'soniox',
+            prepaid_balance: 46.5,
+            price_per_second: 1,
+            subscriptions: [{ period: 'daily', remaining_credits: 0, quota_credits: 10 }],
+            llm_subscription: { pools: [{ period: 'daily', remaining: 0, max_credits: 10 }] },
+        }));
+        expect(bar.title).toContain('LISTEN:3.50');
+
+        // Subsequent 3s after sub exhausted counts fully -> 6.50.
+        clock += 3000;
+        controller.renderBalanceView();
+        expect(bar.title).toContain('LISTEN:6.50');
+
+        // Free tier without a subscription is also excluded; only prepaid overflow counts.
+        controller.sessionCostReset();
+        controller.renderBalance(balance({
+            provider: 'soniox',
+            prepaid_balance: 50,
+            price_per_second: 1,
+            free: { pools: [{ period: 'daily', remaining: 5, max_credits: 5 }] },
+            subscriptions: [],
+            unsettled_session_ids: [],
+        }));
+        controller.sessionCostResume({ session_id: 'free_1', provider: 'soniox', billing_factor: 1 });
+        clock += 3000;
+        controller.renderBalanceView();
+        expect(bar.title).toContain('LISTEN:0');
+        clock += 4000;
+        controller.renderBalanceView();
+        expect(bar.title).toContain('LISTEN:2');
+        controller.handleRelayBillingState({
+            session_id: 'free_1',
+            provider: 'soniox',
+            price_per_second: 1,
+            stt_credits: 8,
+            stt_free_credits: { daily: 5 },
+            stt_subscription_credits: 0,
+            stt_prepaid_credits: 3,
+            final: true,
+        });
+        expect(bar.title).toContain('LISTEN:3');
+        dom.window.close();
+    });
 });

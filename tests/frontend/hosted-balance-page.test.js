@@ -48,8 +48,10 @@ describe('full-page hosted balance wiring', () => {
 
             await page.emitFrame({ type: 'llm_cost', credits: 1.25 });
             await page.emitFrame({ type: 'speak_billing_state', stt_credits: 2.5, llm_credits: 0.5, total_credits: 3.0 });
-            expect(bar.title).toContain('1.25');
-            expect(bar.title).toContain('3.00');
+            expect(bar.title).toContain('Listen this session: 1.25');
+            // The 2.5 STT credits are covered by the active subscription; only the 0.5 LLM credits count.
+            expect(bar.title).toContain('Speak this session: 0.50');
+            expect(bar.title).not.toContain('3.00');
             expect(bar.title).toContain('Gemini Medium Plan');
             expect(bar.title).toContain('8h 0m 0s');
             // 2.5 STT credits at 0.25 cr/s = 10s deducted from subscription quota in real time
