@@ -298,6 +298,7 @@ class SpeakSession:
         self._local_llm_translator: Optional[SpeakTranslator] = None
         self._local_secondary_llm_translator: Optional[SpeakTranslator] = None
         self._translator_config_key: Any = None
+        self._session_relay_mode: Optional[bool] = None
         self._session_stt_credits = 0.0
         self._session_llm_credits = 0.0
         self._session_billed_credits = 0.0
@@ -835,10 +836,21 @@ class SpeakSession:
                         self._local_llm_transport.reset()
                         self._local_llm_transport = None
                 else:
-                    if core_config.RELAY_MODE and self._local_llm_transport is None:
-                        self._local_llm_transport = HostedLlmTransport()
-                        self._local_llm_transport.on_llm_cost = self._on_speak_llm_cost
-                        self._local_llm_transport.on_disabled = self._on_hosted_llm_disabled
+                    if core_config.RELAY_MODE:
+                        if self._local_llm_transport is None:
+                            self._local_llm_transport = HostedLlmTransport()
+                            self._local_llm_transport.on_llm_cost = self._on_speak_llm_cost
+                            self._local_llm_transport.on_disabled = self._on_hosted_llm_disabled
+                    else:
+                        link, self._local_relay_link = self._local_relay_link, None
+                        if link is not None:
+                            try:
+                                await asyncio.to_thread(link.stop)
+                            except Exception:
+                                pass
+                        if self._local_llm_transport is not None:
+                            self._local_llm_transport.reset()
+                            self._local_llm_transport = None
                     self._local_llm_translator = DeepSeekStreamingTranslator(
                         hosted_transport=self._local_llm_transport, terminology_enabled=True,
                     )
@@ -942,10 +954,15 @@ class SpeakSession:
             self._translator_backend = "gemini"
             return
 
-        if wanted == self._translator_backend and (wanted == "none" or self._translator is not None):
+        key = (wanted, bool(core_config.RELAY_MODE)) if wanted == "cloud" else (wanted,)
+        if (
+            wanted == self._translator_backend
+            and key == self._translator_config_key
+            and (wanted == "none" or self._translator is not None)
+        ):
             return
         await self._close_translators_locked()
-        self._translator_config_key = (wanted,)
+        self._translator_config_key = key
         if wanted == "none":
             self._translator_backend = "none"
             return
@@ -998,13 +1015,37 @@ class SpeakSession:
         self._translator_backend = "none"
         self._translator_config_key = None
 
+    async def sync_relay_mode(self) -> bool:
+        """Rebuild active Speak transports/streams after RELAY_MODE changes."""
+        from realtime_subtitle.core import config as core_config
+
+        async with self._lifecycle_lock:
+            if not self.config.enabled or not self._running:
+                return False
+            current_relay = bool(core_config.RELAY_MODE)
+            if self._session_relay_mode == current_relay:
+                return False
+            if self.config.asr_provider in ("qwen", "gemini"):
+                await self._stop_locked()
+                await self._start_locked()
+                await self._broadcast(self.get_status_payload())
+                return True
+            if self.config.asr_provider in ("local", "remote"):
+                self._session_relay_mode = current_relay
+                await self._ensure_translators_locked()
+                return True
+            return False
+
     async def _start_locked(self) -> None:
+        from realtime_subtitle.core import config as core_config
+
         if self._running:
             return
         if self.loop is None:
             self.loop = asyncio.get_running_loop()
 
         self._session_generation += 1
+        self._session_relay_mode = bool(core_config.RELAY_MODE)
         self._error_code = ""
         self._error_message = ""
         self._session_stt_credits = 0.0
@@ -1209,6 +1250,7 @@ class SpeakSession:
                 pass
 
         await self._close_translators_locked()
+        self._session_relay_mode = None
         self._sleeping = False
         self._state = "idle"
 

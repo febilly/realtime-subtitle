@@ -229,6 +229,41 @@ async def test_seed_start_waits_for_hosted_sign_in_before_fetching_temp_key(monk
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("env_key_value", ["", "sk-local-env-key"])
+async def test_seed_start_ignores_env_key_when_saved_mode_is_relay(monkeypatch, env_key_value):
+    import json
+    from realtime_subtitle.core import local_store
+
+    config = _get_real_config()
+    monkeypatch_module(monkeypatch, "realtime_subtitle.core.config", config)
+    monkeypatch.setattr(config, "RELAY_AVAILABLE", True)
+    if env_key_value:
+        monkeypatch.setenv("SONIOX_API_KEY", env_key_value)
+    else:
+        monkeypatch.delenv("SONIOX_API_KEY", raising=False)
+    monkeypatch.setattr(
+        local_store,
+        "load",
+        lambda: {"subtitleServer.v1": json.dumps({"mode": "relay", "token": "ss_saved"})},
+    )
+    manager = ProviderManager(MagicMock(), MagicMock(), MagicMock(), AsyncMock())
+    manager.provider = "soniox"
+    manager.relay_token = ""
+    manager.apply_provider = AsyncMock()
+
+    result = await manager.seed_start()
+
+    assert result == {
+        "started": False,
+        "setup_required": True,
+        "downgraded_two_way": False,
+        "error": None,
+    }
+    assert manager.setup_required is True
+    manager.apply_provider.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["direct", "relay"])
 async def test_restoring_local_settings_stays_paused_until_manual_start(monkeypatch, mode):
     monkeypatch_module(monkeypatch, "realtime_subtitle.core.config", _get_real_config())

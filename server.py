@@ -511,6 +511,12 @@ class ProviderManager:
         # Push relay state into config so the sessions connect appropriately.
         self.config.set_relay_mode(self.mode == "relay")
         self.config.set_relay_token(self.relay_token)
+        speak = getattr(self.web_server, "speak_session", None)
+        if speak is not None and hasattr(speak, "sync_relay_mode"):
+            try:
+                await speak.sync_relay_mode()
+            except Exception as e:
+                print(f"⚠️  Error syncing Speak relay mode: {e}")
 
         # Soniox regional endpoint (us | eu | jp); only meaningful for Soniox.
         if provider == "soniox" and soniox_region is not None:
@@ -663,6 +669,25 @@ class ProviderManager:
             "error": error,
         }
 
+    @staticmethod
+    def _saved_hosted_mode_pending() -> bool:
+        """True when persisted UI settings already selected hosted mode with a token."""
+        try:
+            import json
+            from realtime_subtitle.core import local_store
+
+            raw = (local_store.load() or {}).get("subtitleServer.v1")
+            if not isinstance(raw, str) or not raw.strip():
+                return False
+            saved = json.loads(raw)
+            return (
+                isinstance(saved, dict)
+                and str(saved.get("mode") or "").strip().lower() == "relay"
+                and bool(str(saved.get("token") or "").strip())
+            )
+        except Exception:
+            return False
+
     async def seed_start(self):
         """Start cloud providers; leave restored local recognition paused."""
         if self.config.RELAY_AVAILABLE and self.provider != "local":
@@ -678,10 +703,10 @@ class ProviderManager:
                     relay_token=relay_token,
                     start_paused=False,
                 )
-            elif not env_key:
+            elif self._saved_hosted_mode_pending() or not env_key:
                 # The hosted UI will restore the saved account or open login.
-                # Starting the temp-key direct fallback here would fetch a key,
-                # open an audio stream, and then be torn down moments later.
+                # Do not start direct mode from local env keys or fetch a temp
+                # key only to tear it down moments later.
                 self.setup_required = True
                 print("ℹ️  Hosted account not loaded yet; waiting for the saved sign-in.")
                 return {

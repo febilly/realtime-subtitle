@@ -813,4 +813,216 @@ def test_speak_session_deduplicates_late_qwen_final_and_skips_watchdog_for_gemin
     asyncio.run(run_check())
 
 
+@pytest.mark.asyncio
+async def test_qwen_speak_syncs_relay_mode_and_rebuilds_hosted_transport(monkeypatch):
+    from unittest.mock import MagicMock
+    from realtime_subtitle.hosted.hosted_llm import HostedLlmTransport
+    from realtime_subtitle.speak import speak_session as speak_mod
+
+    monkeypatch.setattr(config, "RELAY_MODE", False)
+    monkeypatch.setattr(speak_mod, "AudioStreamer", MagicMock())
+    monkeypatch.setattr(speak_mod.QwenAudio3WsClient, "start", lambda self, loop=None: None)
+    monkeypatch.setattr(speak_mod.QwenAudio3WsClient, "stop", lambda self: None)
+
+    broadcasts = []
+
+    async def broadcast(frame):
+        broadcasts.append(frame)
+
+    session = SpeakSession(broadcast, osc_mgr=MagicMock())
+    try:
+        await session.apply_config({"enabled": True, "asr_provider": "qwen", "mode": "translate"})
+        assert session._running is True
+        assert session._qwen_transport is None
+        assert session._translator._hosted_transport is None
+        assert session._asr_client._transport is None
+        assert session._session_relay_mode is False
+
+        # Flipping to hosted mode and syncing restarts Qwen with a HostedLlmTransport
+        # wired to both the translators and the ASR client.
+        monkeypatch.setattr(config, "RELAY_MODE", True)
+        assert await session.sync_relay_mode() is True
+        assert isinstance(session._qwen_transport, HostedLlmTransport)
+        assert session._translator._hosted_transport is session._qwen_transport
+        assert session._secondary_translator._hosted_transport is session._qwen_transport
+        assert session._asr_client._transport is session._qwen_transport
+        assert session._session_relay_mode is True
+
+        # Calling again with unchanged RELAY_MODE is a no-op.
+        prev_transport = session._qwen_transport
+        assert await session.sync_relay_mode() is False
+        assert session._qwen_transport is prev_transport
+
+        # Switching back to direct mode clears the hosted transport.
+        monkeypatch.setattr(config, "RELAY_MODE", False)
+        assert await session.sync_relay_mode() is True
+        assert session._qwen_transport is None
+        assert session._translator._hosted_transport is None
+        assert session._asr_client._transport is None
+
+        # _ensure_translators_locked alone also detects RELAY_MODE changes for cloud/qwen.
+        monkeypatch.setattr(config, "RELAY_MODE", True)
+        async with session._lifecycle_lock:
+            await session._ensure_translators_locked()
+        assert isinstance(session._qwen_transport, HostedLlmTransport)
+        assert session._translator._hosted_transport is session._qwen_transport
+    finally:
+        await session.stop()
+
+
+@pytest.mark.asyncio
+async def test_local_hybrid_speak_tears_down_hosted_transport_when_relay_turns_off(monkeypatch):
+    from unittest.mock import MagicMock
+    from realtime_subtitle.hosted.hosted_llm import HostedLlmTransport
+    from realtime_subtitle.speak import speak_session as speak_mod
+
+    class _FakeMT:
+        def reset_sentence(self):
+            pass
+
+        async def close(self):
+            pass
+
+    monkeypatch.setattr(config, "RELAY_MODE", True)
+    monkeypatch.setattr(config, "is_llm_refine_available", lambda: True)
+    monkeypatch.setattr(speak_mod, "LocalSpeakTranslator", _FakeMT)
+
+    session = SpeakSession(lambda _f: None, osc_mgr=MagicMock())
+    session.config.enabled = True
+    session.config.asr_provider = "local"
+    session.config.mode = "translate"
+    session.config.local_translation_mode = "hybrid"
+    session._running = True
+    session._session_relay_mode = True
+    try:
+        async with session._lifecycle_lock:
+            await session._ensure_translators_locked()
+        mt = session._translator
+        assert isinstance(session._local_llm_transport, HostedLlmTransport)
+        assert session._local_llm_translator._hosted_transport is session._local_llm_transport
+
+        monkeypatch.setattr(config, "RELAY_MODE", False)
+        assert await session.sync_relay_mode() is True
+        assert session._translator is mt
+        assert session._local_llm_transport is None
+        assert session._local_llm_translator._hosted_transport is None
+    finally:
+        async with session._lifecycle_lock:
+            await session._close_translators_locked()
+        session._running = False
+
+
+@pytest.mark.asyncio
+async def test_provider_manager_apply_provider_syncs_speak_relay_mode(monkeypatch):
+    from unittest.mock import AsyncMock, MagicMock
+    import server as server_mod
+
+    prev_relay = config.RELAY_MODE
+    prev_token = config.RELAY_TOKEN
+    prev_provider = config.TRANSLATION_PROVIDER
+    try:
+        monkeypatch.setattr(config, "RELAY_MODE", False)
+        monkeypatch.setattr(config, "RELAY_AVAILABLE", True)
+
+        pm = server_mod.ProviderManager(MagicMock(), MagicMock(), MagicMock(), AsyncMock())
+        pm.web_server = MagicMock()
+        pm.web_server.session = None
+        pm.web_server.listen_enabled = False
+        pm.web_server._global_paused = False
+        pm.web_server.speak_session = MagicMock()
+        pm.web_server.speak_session.sync_relay_mode = AsyncMock(return_value=True)
+        monkeypatch.setattr(pm, "_sync_ipc", AsyncMock())
+
+        observed = []
+
+        async def _check_relay():
+            observed.append(bool(config.RELAY_MODE))
+            return True
+
+        pm.web_server.speak_session.sync_relay_mode.side_effect = _check_relay
+
+        await pm.apply_provider("soniox", mode="relay", relay_token="ss_test", start_paused=True)
+        assert observed == [True]
+    finally:
+        config.set_relay_mode(prev_relay)
+        config.set_relay_token(prev_token)
+        config.set_active_provider(prev_provider)
+
+
+@pytest.mark.asyncio
+async def test_hosted_deepseek_translator_never_reads_local_llm_env(monkeypatch):
+    from unittest.mock import AsyncMock
+    from realtime_subtitle.speak import translator as tr_mod
+
+    monkeypatch.delenv("LLM_API_KEY", raising=False)
+    monkeypatch.delenv("LLM_BASE_URL", raising=False)
+    monkeypatch.delenv("LLM_MODEL", raising=False)
+    monkeypatch.setattr(
+        tr_mod,
+        "resolve_speak_cloud_llm_config",
+        lambda: (_ for _ in ()).throw(AssertionError("hosted translator must not read local LLM config")),
+    )
+
+    transport = AsyncMock()
+    transport.chat.return_value = "Hello"
+    tr = tr_mod.DeepSeekStreamingTranslator(hosted_transport=transport)
+    assert tr.api_key == ""
+    assert tr.base_url == ""
+    assert tr.model == ""
+    res = await tr.translate("你好", source_language="zh", target_language="en", is_partial=False)
+    assert res.text == "Hello"
+    assert res.error is None
+    transport.chat.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_setup_handler_relay_refreshes_hosted_llm_before_restoring_speak(monkeypatch):
+    from unittest.mock import AsyncMock, MagicMock
+    from realtime_subtitle.web import web_server as web_mod
+
+    monkeypatch.setattr(config, "RELAY_AVAILABLE", True)
+    ws_srv = WebServer(MagicMock(), MagicMock())
+    order = []
+
+    async def fake_validate(_token):
+        return True, None, {}, False
+
+    async def fake_apply_provider(*args, **kwargs):
+        order.append("apply_provider")
+        return {"started": True, "setup_required": False, "downgraded_two_way": False}
+
+    async def fake_refresh():
+        order.append("refresh_hosted_llm")
+
+    async def fake_restore():
+        order.append("restore_speak")
+        return True
+
+    manager = MagicMock()
+    manager.boot_id = "boot-1"
+    manager.provider = "soniox"
+    manager.mode = "relay"
+    manager.relay_token = "ss_valid"
+    manager.translation_mode = "one_way"
+    manager.setup_required = False
+    manager.apply_provider = AsyncMock(side_effect=fake_apply_provider)
+    ws_srv.provider_manager = manager
+    ws_srv._is_loopback_request = lambda _req: True
+    ws_srv._validate_relay_token = AsyncMock(side_effect=fake_validate)
+    ws_srv._refresh_hosted_llm_config = AsyncMock(side_effect=fake_refresh)
+    ws_srv.restore_saved_speak_if_needed = AsyncMock(side_effect=fake_restore)
+
+    req = MagicMock()
+    req.json = AsyncMock(return_value={
+        "provider": "soniox",
+        "mode": "relay",
+        "token": "ss_valid",
+        "startup": True,
+    })
+
+    resp = await ws_srv.setup_handler(req)
+    assert resp.status == 200
+    assert order == ["apply_provider", "refresh_hosted_llm", "restore_speak"]
+
+
 

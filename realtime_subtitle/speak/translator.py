@@ -176,10 +176,10 @@ class DeepSeekStreamingTranslator(SpeakTranslator):
         hosted_transport=None,
         terminology_enabled: bool = False,
     ) -> None:
-        cfg = resolve_speak_cloud_llm_config()
-        self.api_key = (api_key if api_key is not None else cfg["api_key"]).strip()
-        self.base_url = (base_url if base_url is not None else cfg["base_url"]).strip().rstrip("/")
-        self.model = (model if model is not None else cfg["model"]).strip()
+        cfg = {} if hosted_transport is not None else resolve_speak_cloud_llm_config()
+        self.api_key = (api_key if api_key is not None else cfg.get("api_key", "")).strip()
+        self.base_url = (base_url if base_url is not None else cfg.get("base_url", "")).strip().rstrip("/")
+        self.model = (model if model is not None else cfg.get("model", "")).strip()
         self.extra_headers = extra_headers if extra_headers is not None else cfg.get("extra_headers")
         self.extra_json = extra_json if extra_json is not None else cfg.get("extra_json")
         self.timeout_seconds = float(timeout_seconds)

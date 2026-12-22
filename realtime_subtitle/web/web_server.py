@@ -1344,6 +1344,8 @@ class WebServer:
                      "boot_id": manager.boot_id},
                     status=503,
                 )
+            if token and not result.get("setup_required"):
+                await self._refresh_hosted_llm_config()
             if payload.get("startup") is True and not result.get("setup_required"):
                 await self.restore_saved_speak_if_needed()
             if not result.get("started") and result.get("error"):
