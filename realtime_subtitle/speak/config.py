@@ -314,6 +314,7 @@ class SpeakConfig:
     formality: str = "medium"
     hotwords_enabled: bool = True
     hotwords: str = ""
+    remove_trailing_period: bool = False
     use_international_endpoint: bool = False
     local_translation_mode: str = "hybrid"  # "fast" | "hybrid" | "accurate" | "off"
     gemini_translation_mode: str = "fast"   # "fast" | "hybrid" | "accurate"
@@ -391,6 +392,7 @@ class SpeakConfig:
             "follow_vrchat_mute",
             "vad_enabled",
             "hotwords_enabled",
+            "remove_trailing_period",
             "use_international_endpoint",
         ):
             if bool_field in patch and isinstance(patch[bool_field], bool):

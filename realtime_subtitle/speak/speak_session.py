@@ -2450,6 +2450,21 @@ class SpeakSession:
             "message": message,
         })
 
+    @staticmethod
+    def _strip_trailing_period(text: str) -> str:
+        """Remove a single trailing sentence-final period (matching Yakutan)."""
+        if not text:
+            return text
+        trimmed = text.rstrip()
+        if trimmed.endswith(("。", ".", "．")):
+            return trimmed[:-1].rstrip()
+        return text
+
+    def _apply_remove_trailing_period(self, text: str) -> str:
+        if not text or not getattr(self.config, "remove_trailing_period", False):
+            return text
+        return self._strip_trailing_period(text)
+
     def _build_chatbox_lines(
         self,
         *,
@@ -2470,23 +2485,24 @@ class SpeakSession:
           * Only fall back to ``source`` on ``is_final`` if translation failed.
         - In asr_only or same-language "do not translate": send ``[source]``.
         """
+        fmt = self._apply_remove_trailing_period
         if not expect_translation:
-            return [source] if source else []
+            return [fmt(source)] if source else []
 
         lines: List[str] = []
         if translation:
-            lines.append(translation)
+            lines.append(fmt(translation))
         if secondary_translation:
-            lines.append(secondary_translation)
+            lines.append(fmt(secondary_translation))
 
         if not lines:
             # Translation missing: on final fall back to source; on partial wait (typing indicator only).
-            return [source] if (is_final and source) else []
+            return [fmt(source)] if (is_final and source) else []
 
         if self.config.show_original_in_chatbox:
             matched_source = (translated_source or source).strip()
             if matched_source:
-                lines.append(matched_source)
+                lines.append(fmt(matched_source))
         return lines
 
     def _format_chatbox_text(
@@ -2599,6 +2615,9 @@ class SpeakSession:
                 group[key] = _join_fragment(group.get(key, ""), payload[key])
                 payload[key] = group[key]
             payload["is_final"] = last
+        if getattr(self.config, "remove_trailing_period", False):
+            for key in ("source", "translated_source", "translation", "secondary_translation"):
+                payload[key] = self._strip_trailing_period(payload[key])
         if payload["is_final"]:
             self._recent_utterances.append(payload)
             self._record_transcript_final(payload)

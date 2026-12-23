@@ -104,6 +104,10 @@ describe('BYOK provider tags and Speak hotwords toggle', () => {
             expect(doc.getElementById('speakVadSilenceRange').disabled).toBe(true);
             expect(doc.getElementById('speakVadThresholdRange').disabled).toBe(true);
             expect(doc.getElementById('speakTailProtectionRange').disabled).toBe(false);
+            const periodToggle = doc.getElementById('speakRemoveTrailingPeriodToggle');
+            expect(periodToggle).toBeTruthy();
+            expect(periodToggle.checked).toBe(false);
+            expect(periodToggle.disabled).toBe(false);
 
             doc.getElementById('speakAsrQwenBtn').click();
             expect(doc.getElementById('speakMoreDetails').hidden).toBe(false);
@@ -111,9 +115,12 @@ describe('BYOK provider tags and Speak hotwords toggle', () => {
             expect(input.disabled).toBe(false);
             expect(doc.getElementById('speakVadEnabledToggle').checked).toBe(true);
             expect(doc.getElementById('speakVadEnabledToggle').disabled).toBe(true);
+            expect(periodToggle.disabled).toBe(false);
 
             toggle.click();
             expect(toggle.checked).toBe(false);
+            periodToggle.click();
+            expect(periodToggle.checked).toBe(true);
             doc.getElementById('unsavedConfirmBtn').click();
             await page.flush(12);
             const posts = page.fetchCalls.filter(([, req]) => req?.method === 'POST');
@@ -121,6 +128,7 @@ describe('BYOK provider tags and Speak hotwords toggle', () => {
             expect(speakPost).toBeTruthy();
             const body = JSON.parse(speakPost[1].body);
             expect(body.hotwords_enabled).toBe(false);
+            expect(body.remove_trailing_period).toBe(true);
         } finally {
             page.close();
         }

@@ -32,6 +32,7 @@
         formality: 'medium',
         hotwords_enabled: true,
         hotwords: '',
+        remove_trailing_period: false,
         use_international_endpoint: false,
         effective_translation_backend: 'cloud',
     };

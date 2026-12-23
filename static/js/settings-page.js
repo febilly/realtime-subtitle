@@ -1506,6 +1506,7 @@
                 use_international_endpoint: !!sp.use_international_endpoint,
                 hotwords_enabled: sp.hotwords_enabled !== false,
                 hotwords: sp.hotwords || '',
+                remove_trailing_period: !!sp.remove_trailing_period,
                 gemini_translation_mode: ['fast', 'hybrid', 'accurate'].includes(sp.gemini_translation_mode)
                     ? sp.gemini_translation_mode
                     : 'fast',
@@ -2555,6 +2556,8 @@
             speakFormalityMediumBtn: 'speak_formality_medium',
             speakFormalityHighBtn: 'speak_formality_high',
             speakHotwordsEnabledLabel: 'settings_speak_hotwords_enabled',
+            speakRemoveTrailingPeriodLabel: 'settings_speak_remove_trailing_period',
+            speakRemoveTrailingPeriodDesc: 'settings_speak_remove_trailing_period_desc',
             speakHotwordsLabel: 'settings_speak_hotwords',
             speakHotwordsHint: 'settings_speak_hotwords_hint',
             speakSleepSilenceLabel: 'auto_sleep_setting',
@@ -3490,6 +3493,7 @@
 
         $('speakVadEnabledToggle').checked = provider !== 'gemini';
         $('speakHotwordsEnabledToggle').checked = c.hotwords_enabled !== false;
+        $('speakRemoveTrailingPeriodToggle').checked = !!c.remove_trailing_period;
         syncVadControls();
         renderLinearRangeSlider(
             $('speakVadThresholdRange'),
@@ -4555,6 +4559,11 @@
         $('speakHotwordsEnabledToggle').addEventListener('change', (e) => {
             if (!draft) return;
             draft.speak.hotwords_enabled = !!e.target.checked;
+            syncDirtyState();
+        });
+        $('speakRemoveTrailingPeriodToggle').addEventListener('change', (e) => {
+            if (!draft) return;
+            draft.speak.remove_trailing_period = !!e.target.checked;
             syncDirtyState();
         });
         $('speakHotwordsInput').addEventListener('input', (e) => {
