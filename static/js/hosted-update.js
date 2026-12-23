@@ -66,6 +66,8 @@
         const documentRef = options.document || (dialog && dialog.ownerDocument) || (windowRef && windowRef.document) || root.document;
         let resolver = null;
         let dialogFocusCleanup = null;
+        let checkedThisLaunch = false;
+        let lastCheckResult = true;
 
         function state(modeOverride = null) {
             const current = getState() || {};
@@ -224,6 +226,12 @@
 
         async function ensureVersion({ candidateMode = null, background = false } = {}) {
             const updateState = state(candidateMode);
+            if (background && updateState.forced) return true;
+            // Never stack a second update dialog on one that is already up.
+            if (resolver) return !updateState.forced;
+            // Only check once per launch; later calls must wait for a restart.
+            if (checkedThisLaunch) return lastCheckResult;
+            checkedThisLaunch = true;
             let newerThanLastCheck = false;
             if (updateState.latest) {
                 let lastCheckedVersion = '';
@@ -240,11 +248,9 @@
             if (!updateState.needed) {
                 rememberCheckedVersion(updateState.latest);
                 if (!background) await checked();
+                lastCheckResult = true;
                 return true;
             }
-            if (background && updateState.forced) return true;
-            // Never stack a second update dialog on one that is already up.
-            if (resolver) return !updateState.forced;
             let dialogPromise;
             const display = () => {
                 if (!updateState.forced) {
@@ -263,6 +269,7 @@
                 if (!newerThanLastCheck && lastShown && now() - lastShown < reminderMs) {
                     rememberCheckedVersion(updateState.latest);
                     if (!background) await checked();
+                    lastCheckResult = true;
                     return true;
                 }
             }
@@ -278,11 +285,16 @@
             });
             if (background) {
                 void settled.catch(() => {});
+                lastCheckResult = true;
                 return true;
             }
             const action = await settled;
-            if (updateState.forced && action === 'direct') return false;
-            return !updateState.forced;
+            if (updateState.forced && action === 'direct') {
+                lastCheckResult = false;
+                return false;
+            }
+            lastCheckResult = !updateState.forced;
+            return lastCheckResult;
         }
 
         function rememberCheckedVersion(version) {

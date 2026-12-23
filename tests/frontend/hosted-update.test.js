@@ -172,22 +172,23 @@ describe('HostedUpdate dialog and policy', () => {
         page.dom.window.close();
     });
 
-    it('throttles optional reminders and records the display timestamp', async () => {
+    it('throttles optional reminders across launches and records the display timestamp', async () => {
         const page = setup();
         page.storage.setItem(HostedUpdate.DEFAULT_REMINDER_KEY, '99999');
         await expect(page.controller.ensure()).resolves.toBe(true);
         expect(page.document.getElementById('dialog').hidden).toBe(true);
         expect(page.storage.getItem(HostedUpdate.DEFAULT_CHECKED_VERSION_KEY)).toBe('1.1.0');
 
-        page.advance(HostedUpdate.DEFAULT_REMINDER_MS + 1);
-        const result = page.controller.ensure();
-        page.document.getElementById('later').click();
+        const relaunched = setup({ storage: page.storage, now: 100000 + HostedUpdate.DEFAULT_REMINDER_MS + 1 });
+        const result = relaunched.controller.ensure();
+        relaunched.document.getElementById('later').click();
         await expect(result).resolves.toBe(true);
         expect(Number(page.storage.getItem(HostedUpdate.DEFAULT_REMINDER_KEY))).toBeGreaterThan(99999);
+        relaunched.dom.window.close();
         page.dom.window.close();
     });
 
-    it('bypasses the cooldown for a newer available version and restarts it', async () => {
+    it('bypasses the cooldown for a newer available version on a later launch and restarts it', async () => {
         const page = setup();
         page.storage.setItem(HostedUpdate.DEFAULT_REMINDER_KEY, '99999');
         page.storage.setItem(HostedUpdate.DEFAULT_CHECKED_VERSION_KEY, '1.1.0');
@@ -195,14 +196,48 @@ describe('HostedUpdate dialog and policy', () => {
         await expect(page.controller.ensure()).resolves.toBe(true);
         expect(page.document.getElementById('dialog').hidden).toBe(true);
 
-        page.state.latestVersion = '1.2.0';
-        const result = page.controller.ensure();
-        expect(page.document.getElementById('dialog').hidden).toBe(false);
+        const relaunched = setup({ storage: page.storage, state: { latestVersion: '1.2.0' } });
+        const result = relaunched.controller.ensure();
+        expect(relaunched.document.getElementById('dialog').hidden).toBe(false);
         expect(page.storage.getItem(HostedUpdate.DEFAULT_CHECKED_VERSION_KEY)).toBe('1.2.0');
         expect(page.storage.getItem(HostedUpdate.DEFAULT_REMINDER_KEY)).toBe('100000');
-        page.document.getElementById('later').click();
+        relaunched.document.getElementById('later').click();
         await expect(result).resolves.toBe(true);
 
+        const relaunchedAgain = setup({ storage: page.storage, state: { latestVersion: '1.2.0' } });
+        await expect(relaunchedAgain.controller.ensure()).resolves.toBe(true);
+        expect(relaunchedAgain.document.getElementById('dialog').hidden).toBe(true);
+        relaunchedAgain.dom.window.close();
+        relaunched.dom.window.close();
+        page.dom.window.close();
+    });
+
+    it('only checks once per launch even after the cooldown expires or a newer version arrives', async () => {
+        const page = setup();
+        page.storage.setItem(HostedUpdate.DEFAULT_REMINDER_KEY, '99999');
+        page.storage.setItem(HostedUpdate.DEFAULT_CHECKED_VERSION_KEY, '1.1.0');
+
+        await expect(page.controller.ensure()).resolves.toBe(true);
+        expect(page.document.getElementById('dialog').hidden).toBe(true);
+
+        page.advance(HostedUpdate.DEFAULT_REMINDER_MS + 1);
+        page.state.latestVersion = '1.2.0';
+        await expect(page.controller.ensure()).resolves.toBe(true);
+        await expect(page.controller.ensure({ background: true })).resolves.toBe(true);
+        expect(page.document.getElementById('dialog').hidden).toBe(true);
+        page.dom.window.close();
+    });
+
+    it('does not re-open an optional update dialog later in the same launch after dismissal', async () => {
+        const page = setup();
+        const first = page.controller.ensure();
+        expect(page.document.getElementById('dialog').hidden).toBe(false);
+        page.document.getElementById('later').click();
+        await expect(first).resolves.toBe(true);
+        expect(page.document.getElementById('dialog').hidden).toBe(true);
+
+        page.advance(HostedUpdate.DEFAULT_REMINDER_MS + 1);
+        page.state.latestVersion = '2.0.0';
         await expect(page.controller.ensure()).resolves.toBe(true);
         expect(page.document.getElementById('dialog').hidden).toBe(true);
         page.dom.window.close();

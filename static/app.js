@@ -2591,7 +2591,6 @@ document.addEventListener('DOMContentLoaded', () => {
     });
 });
 
-timedNotifications.addUngated('update', () => hostedUpdate.ensure({ background: true }));
 timedNotifications.add('invite', () => hostedAccount.maybeShowInviteReminder());
 
 window.addEventListener('storage', (event) => {
