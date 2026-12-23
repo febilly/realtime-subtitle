@@ -151,13 +151,13 @@ def test_speak_session_gemini_never_enables_local_vad_gate(monkeypatch):
                 sink.send(silent_pcm)
                 assert forwarded == [silent_pcm]
 
-        # Qwen retains local VAD gating when RELAY_MODE=True or vad_enabled=True.
+        # Qwen always keeps local VAD gating on (toggle is locked on for Qwen); Gemini always keeps it off.
         monkeypatch.setattr(config, "RELAY_MODE", False)
         qwen_session = SpeakSession(broadcast_callback=broadcast)
         qwen_session.config = SpeakConfig(asr_provider="qwen", vad_enabled=True)
         assert qwen_session._should_enable_vad_gate() is True
         qwen_session.config = SpeakConfig(asr_provider="qwen", vad_enabled=False)
-        assert qwen_session._should_enable_vad_gate() is False
+        assert qwen_session._should_enable_vad_gate() is True
         monkeypatch.setattr(config, "RELAY_MODE", True)
         assert qwen_session._should_enable_vad_gate() is True
 

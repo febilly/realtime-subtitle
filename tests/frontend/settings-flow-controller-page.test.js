@@ -216,9 +216,11 @@ describe('Listen and Speak preferences', () => {
             expect(doc.getElementById('speakEnabledToggle').checked).toBe(true);
             expect(doc.getElementById('outputVrAttachSelect').disabled).toBe(true);
             expect(doc.getElementById('outputVrResetBtn').disabled).toBe(true);
-            doc.getElementById('speakVadEnabledToggle').click();
-            expect(doc.getElementById('speakVadThresholdRange').disabled).toBe(true);
-            expect(doc.getElementById('speakTailProtectionRange').disabled).toBe(true);
+            const vadToggle = doc.getElementById('speakVadEnabledToggle');
+            expect(vadToggle.disabled).toBe(true);
+            expect(vadToggle.checked).toBe(true);
+            expect(doc.getElementById('speakVadThresholdRange').disabled).toBe(false);
+            expect(doc.getElementById('speakTailProtectionRange').disabled).toBe(false);
             expect(doc.getElementById('speakVadSilenceRange').disabled).toBe(false);
             for (const [id, markId, outId, nonDefault, expectedOut] of [
                 ['speakVadSilenceRange', 'speakVadSilenceDefaultMark', 'speakVadSilenceOut', '1.2', '1.2 s'],
@@ -237,9 +239,15 @@ describe('Listen and Speak preferences', () => {
                 expect(slider.parentElement.style.getPropertyValue('--fill')).toMatch(/%$/);
             }
             doc.getElementById('speakAsrSelfHostedBtn').click();
-            expect(doc.querySelector('#speakMoreDetails .slider-grid').hidden).toBe(true);
-            expect(doc.getElementById('speakHotwordsEnabledToggle').closest('[hidden]')).not.toBeNull();
-            expect(doc.getElementById('speakHotwordsInput').closest('[hidden]')).not.toBeNull();
+            expect(doc.getElementById('speakMoreDetails').hidden).toBe(false);
+            expect(doc.getElementById('speakMoreSliderGrid').hidden).toBe(false);
+            expect(vadToggle.disabled).toBe(true);
+            expect(vadToggle.checked).toBe(true);
+            expect(doc.getElementById('speakTailProtectionRange').disabled).toBe(false);
+            expect(doc.getElementById('speakVadSilenceRange').disabled).toBe(true);
+            expect(doc.getElementById('speakVadThresholdRange').disabled).toBe(true);
+            expect(doc.getElementById('speakHotwordsEnabledToggle').disabled).toBe(true);
+            expect(doc.getElementById('speakHotwordsInput').disabled).toBe(true);
         } finally {
             page.close();
         }

@@ -531,8 +531,8 @@
                 <details class="more-details" id="speakMoreDetails">
                     <summary class="more-summary" id="speakMoreSummary">More settings</summary>
                     <div class="card more-card">
-                        <div class="slider-grid qwen-only">
-                            <div class="slider-card form-field range-field">
+                        <div class="slider-grid" id="speakMoreSliderGrid">
+                            <div class="slider-card form-field range-field" id="speakVadSilenceCard">
                                 <div class="range-field-header">
                                     <span id="speakVadSilenceLabel">Pause before finalizing</span>
                                     <output id="speakVadSilenceOut" for="speakVadSilenceRange">0.8 s</output>
@@ -564,7 +564,7 @@
                             </div>
                         </div>
 
-                        <div class="compact-field speak-translate-only qwen-only">
+                        <div class="compact-field speak-translate-only" id="speakFormalityCard">
                             <span class="compact-label" id="speakFormalityLabel">Translation tone</span>
                             <div class="seg-group seg-group-full" id="speakFormalitySeg">
                                 <button class="seg-btn" type="button" data-val="low" id="speakFormalityLowBtn">Casual</button>
@@ -573,14 +573,14 @@
                             </div>
                         </div>
 
-                        <div class="tile-grid qwen-only">
-                            <label class="toggle-tile" for="speakVadEnabledToggle">
+                        <div class="tile-grid" id="speakMoreToggleGrid">
+                            <label class="toggle-tile" id="speakVadEnabledTile" for="speakVadEnabledToggle">
                                 <span class="tile-text">
                                     <span class="tile-label" id="speakVadEnabledLabel">Voice activity detection (VAD)</span>
                                 </span>
-                                <input type="checkbox" class="switch-input" id="speakVadEnabledToggle">
+                                <input type="checkbox" class="switch-input" id="speakVadEnabledToggle" disabled>
                             </label>
-                            <label class="toggle-tile" for="speakHotwordsEnabledToggle">
+                            <label class="toggle-tile" id="speakHotwordsEnabledTile" for="speakHotwordsEnabledToggle">
                                 <span class="tile-text">
                                     <span class="tile-label" id="speakHotwordsEnabledLabel">Enable hotwords</span>
                                 </span>
@@ -588,7 +588,7 @@
                             </label>
                         </div>
 
-                        <div class="compact-field qwen-only">
+                        <div class="compact-field" id="speakHotwordsCard">
                             <div class="compact-label-row">
                                 <label class="compact-label" id="speakHotwordsLabel" for="speakHotwordsInput">Hotwords / glossary</label>
                                 <span class="compact-subhint" id="speakHotwordsHint">One term per line (optional weight: term:5).</span>
@@ -1250,6 +1250,56 @@
                             <span class="compact-label">GitHub</span>
                             <a class="link-anchor" href="https://github.com/febilly/realtime-subtitle" target="_blank" rel="noopener noreferrer">febilly/realtime-subtitle ↗</a>
                         </div>
+                    </div>
+                </div>
+
+                <div class="card" id="otherVrchatToolsCard">
+                    <div class="card-title" id="otherVrchatToolsTitle">VRChat utilities</div>
+                    <div class="tile-grid">
+                        <label class="toggle-tile" id="otherDoubleMuteClearTile" for="otherDoubleMuteClearToggle">
+                            <span class="tile-text">
+                                <span class="tile-label" id="otherDoubleMuteClearLabel">Double-mute to clear chatbox</span>
+                                <span class="tile-desc" id="otherDoubleMuteClearDesc">Quickly toggling mute twice within 0.8 s clears the VRChat chatbox.</span>
+                            </span>
+                            <input type="checkbox" class="switch-input" id="otherDoubleMuteClearToggle">
+                        </label>
+                        <label class="toggle-tile" id="otherArabicReshaperTile" for="otherArabicReshaperToggle">
+                            <span class="tile-text">
+                                <span class="tile-label" id="otherArabicReshaperLabel">Arabic / Hebrew reordering</span>
+                                <span class="tile-desc" id="otherArabicReshaperDesc">Reshape and reorder Arabic/Hebrew text for VRChat chatbox display.</span>
+                            </span>
+                            <input type="checkbox" class="switch-input" id="otherArabicReshaperToggle">
+                        </label>
+                    </div>
+                </div>
+
+                <div class="card" id="otherEnvChecksCard">
+                    <div class="card-title" id="otherEnvChecksTitle">Environment checks &amp; tips</div>
+                    <div class="tile-grid">
+                        <label class="toggle-tile" id="envCheckVrchatRunningTile" for="envCheckVrchatRunningToggle">
+                            <span class="tile-text">
+                                <span class="tile-label" id="envCheckVrchatRunningLabel">Check if VRChat is running</span>
+                            </span>
+                            <input type="checkbox" class="switch-input" id="envCheckVrchatRunningToggle">
+                        </label>
+                        <label class="toggle-tile" id="envCheckUdpPortConflictTile" for="envCheckUdpPortConflictToggle">
+                            <span class="tile-text">
+                                <span class="tile-label" id="envCheckUdpPortConflictLabel">Check OSC port conflicts</span>
+                            </span>
+                            <input type="checkbox" class="switch-input" id="envCheckUdpPortConflictToggle">
+                        </label>
+                        <label class="toggle-tile" id="envCheckVrchatOscTile" for="envCheckVrchatOscToggle">
+                            <span class="tile-text">
+                                <span class="tile-label" id="envCheckVrchatOscLabel">Check VRChat OSC status &amp; port</span>
+                            </span>
+                            <input type="checkbox" class="switch-input" id="envCheckVrchatOscToggle">
+                        </label>
+                        <label class="toggle-tile" id="envCheckAcceleratorTile" for="envCheckAcceleratorToggle">
+                            <span class="tile-text">
+                                <span class="tile-label" id="envCheckAcceleratorLabel">Check accelerator process mode</span>
+                            </span>
+                            <input type="checkbox" class="switch-input" id="envCheckAcceleratorToggle">
+                        </label>
                     </div>
                 </div>
 

@@ -258,6 +258,9 @@ class WebServer:
             == "true"
         )
         osc_manager.set_sensitive_filter_notice_enabled(not notice_disabled)
+        self._vrchat_other_settings = self._load_vrchat_other_settings(stored_settings)
+        self._apply_vrchat_other_settings()
+        self._env_check_task = None
         # A client process reports its version only on its first successful
         # startup account-validation GET /me request.
         self._client_version_reported = False
@@ -1044,6 +1047,7 @@ class WebServer:
             "osc_sensitive_filter_notice_disabled": (
                 not osc_manager.get_sensitive_filter_notice_enabled()
             ),
+            "vrchat_other_settings": self.get_vrchat_other_settings(),
             "soniox_region": config.SONIOX_REGION,
             "soniox_custom_url": bool(config.SONIOX_CUSTOM_URL),
             "provider_models": self._provider_models_payload(),
@@ -3359,7 +3363,141 @@ class WebServer:
 
         enabled = bool(payload.get("enabled")) if isinstance(payload, dict) else False
         self.session.set_osc_translation_enabled(enabled)
+        if enabled:
+            self._schedule_vrchat_env_check()
         return web.json_response({"enabled": self.session.get_osc_translation_enabled()})
+
+    _VRCHAT_OTHER_SETTING_KEYS = (
+        "double_mute_clear_enabled",
+        "enable_arabic_reshaper",
+        "env_check_vrchat_running",
+        "env_check_udp_port_conflict",
+        "env_check_vrchat_osc",
+        "env_check_accelerator",
+    )
+
+    @classmethod
+    def _default_vrchat_other_settings(cls) -> dict:
+        return {key: True for key in cls._VRCHAT_OTHER_SETTING_KEYS}
+
+    @classmethod
+    def _load_vrchat_other_settings(cls, stored_settings: dict) -> dict:
+        defaults = cls._default_vrchat_other_settings()
+        raw = stored_settings.get("vrchatOtherSettings.v1") if isinstance(stored_settings, dict) else None
+        if isinstance(raw, str):
+            try:
+                parsed = json.loads(raw)
+            except Exception:
+                parsed = {}
+        elif isinstance(raw, dict):
+            parsed = raw
+        else:
+            parsed = {}
+        if isinstance(parsed, dict):
+            for key in cls._VRCHAT_OTHER_SETTING_KEYS:
+                if isinstance(parsed.get(key), bool):
+                    defaults[key] = parsed[key]
+        return defaults
+
+    def _apply_vrchat_other_settings(self) -> None:
+        settings = self._vrchat_other_settings
+        if hasattr(osc_manager, "set_double_mute_clear_enabled"):
+            osc_manager.set_double_mute_clear_enabled(bool(settings.get("double_mute_clear_enabled", True)))
+        config.ENABLE_ARABIC_RESHAPER = bool(settings.get("enable_arabic_reshaper", True))
+
+    def get_vrchat_other_settings(self) -> dict:
+        return dict(getattr(self, "_vrchat_other_settings", self._default_vrchat_other_settings()))
+
+    def _schedule_vrchat_env_check(self) -> None:
+        if os.getenv("PYTEST_CURRENT_TEST"):
+            return
+        if not self.is_pack_enabled("vrchat"):
+            return
+        settings = self.get_vrchat_other_settings()
+        if not any(
+            settings.get(k, True)
+            for k in (
+                "env_check_vrchat_running",
+                "env_check_udp_port_conflict",
+                "env_check_vrchat_osc",
+                "env_check_accelerator",
+            )
+        ):
+            return
+        existing = getattr(self, "_env_check_task", None)
+        if existing is not None and not existing.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+            self._env_check_task = loop.create_task(self._run_and_broadcast_vrchat_env_check())
+        except RuntimeError:
+            pass
+
+    async def _run_and_broadcast_vrchat_env_check(self) -> list:
+        from realtime_subtitle.outputs.vrchat_env_check import run_vrchat_env_checks
+
+        settings = self.get_vrchat_other_settings()
+        target_port = int(getattr(config, "OSC_SEND_PORT", None) or getattr(config, "OSC_SERVER_PORT", None) or 9000)
+        warnings = await asyncio.to_thread(
+            run_vrchat_env_checks,
+            osc_manager,
+            target_port=target_port,
+            check_vrchat_running=bool(settings.get("env_check_vrchat_running", True)),
+            check_udp_port_conflict=bool(settings.get("env_check_udp_port_conflict", True)),
+            check_vrchat_osc=bool(settings.get("env_check_vrchat_osc", True)),
+            check_accelerator=bool(settings.get("env_check_accelerator", True)),
+        )
+        if warnings:
+            obs_clients = getattr(self, "obs_ws_clients", ()) or ()
+            regular_clients = [
+                client for client in list(self.websocket_clients)
+                if client is not self.overlay_ws
+                and client is not self.vr_overlay_ws
+                and client is not self.speak_overlay_ws
+                and client is not self.speak_vr_overlay_ws
+                and client not in obs_clients
+            ]
+            if regular_clients:
+                payload = json.dumps({"type": "vrchat_env_warning", "warnings": warnings}, ensure_ascii=False)
+                await asyncio.gather(
+                    *[client.send_str(payload) for client in regular_clients],
+                    return_exceptions=True,
+                )
+        return warnings
+
+    async def vrchat_other_settings_get_handler(self, request):
+        return web.json_response({"status": "ok", "settings": self.get_vrchat_other_settings()})
+
+    async def vrchat_other_settings_set_handler(self, request):
+        if not self._is_loopback_request(request):
+            return web.json_response({"status": "error", "message": "localhost only"}, status=403)
+        try:
+            payload = await request.json()
+        except Exception:
+            return web.json_response({"status": "error", "message": "Invalid JSON payload"}, status=400)
+        if not isinstance(payload, dict):
+            return web.json_response({"status": "error", "message": "Payload must be an object"}, status=400)
+        if not hasattr(self, "_vrchat_other_settings"):
+            self._vrchat_other_settings = self._default_vrchat_other_settings()
+        for key in self._VRCHAT_OTHER_SETTING_KEYS:
+            if key in payload:
+                if not isinstance(payload[key], bool):
+                    return web.json_response({"status": "error", "message": f"{key} must be a boolean"}, status=400)
+                self._vrchat_other_settings[key] = payload[key]
+        self._apply_vrchat_other_settings()
+        try:
+            local_store.merge(updates={"vrchatOtherSettings.v1": json.dumps(self._vrchat_other_settings)})
+        except Exception:
+            pass
+        return web.json_response({"status": "ok", "settings": self.get_vrchat_other_settings()})
+
+    async def vrchat_env_check_handler(self, request):
+        if not self._is_loopback_request(request):
+            return web.json_response({"status": "error", "message": "localhost only"}, status=403)
+        if not self.is_pack_enabled("vrchat"):
+            return web.json_response({"status": "ok", "warnings": []})
+        warnings = await self._run_and_broadcast_vrchat_env_check()
+        return web.json_response({"status": "ok", "warnings": warnings})
 
     async def osc_sensitive_filter_get_handler(self, request):
         """Return whether outbound OSC sensitive-phrase filtering is enabled."""
@@ -4009,6 +4147,8 @@ class WebServer:
         state = await self.speak_session.apply_config(patch)
         if "enabled" in patch:
             self._persist_vrchat_speak_enabled(self.speak_session.config.enabled)
+            if self.speak_session.config.enabled:
+                self._schedule_vrchat_env_check()
         return web.json_response({"status": "ok", **state})
 
     async def speak_toggle_handler(self, request):
@@ -4034,6 +4174,8 @@ class WebServer:
         else:
             state = await self.speak_session.toggle(enabled)
         self._persist_vrchat_speak_enabled(self.speak_session.config.enabled)
+        if self.speak_session.config.enabled:
+            self._schedule_vrchat_env_check()
         return web.json_response({"status": "ok", **state})
 
     async def speak_target_language_handler(self, request):
@@ -5799,6 +5941,7 @@ class WebServer:
             "soniox_max_same_lang_seconds": int(config.SONIOX_MAX_SAME_LANG_SECONDS),
             "osc_sensitive_filter_enabled": osc_manager.get_sensitive_filter_enabled(),
             "osc_sensitive_filter_notice_disabled": not osc_manager.get_sensitive_filter_notice_enabled(),
+            "vrchat_other_settings": self.get_vrchat_other_settings(),
             "soniox_region": config.SONIOX_REGION,
             "soniox_custom_url": bool(config.SONIOX_CUSTOM_URL),
             "provider_models": self._provider_models_payload(),
@@ -6079,6 +6222,9 @@ class WebServer:
         app.router.add_post('/osc-sensitive-filter', self.osc_sensitive_filter_set_handler)
         app.router.add_get('/osc-sensitive-filter-notice', self.osc_sensitive_filter_notice_get_handler)
         app.router.add_post('/osc-sensitive-filter-notice', self.osc_sensitive_filter_notice_set_handler)
+        app.router.add_get('/vrchat-other-settings', self.vrchat_other_settings_get_handler)
+        app.router.add_post('/vrchat-other-settings', self.vrchat_other_settings_set_handler)
+        app.router.add_post('/vrchat-env-check', self.vrchat_env_check_handler)
         app.router.add_get('/audio-source', self.get_audio_source_handler)
         app.router.add_post('/audio-source', self.set_audio_source_handler)
         app.router.add_get('/audio-windows', self.audio_windows_handler)

@@ -131,6 +131,10 @@ class OSCManager:
             self._sensitive_filter_notice_emitted = False
             self._sensitive_filter_notice_enabled = True
             self._sensitive_filter_notice_lock = threading.Lock()
+            self._double_mute_clear_enabled = True
+            self._double_mute_clear_window_seconds = 0.8
+            self._last_mute_engaged_time: Optional[float] = None
+            self._double_mute_clear_listeners = []
             
             self._emit("[OSC] OSC manager initialized")
         if truncate_messages is not None:
@@ -285,6 +289,135 @@ class OSCManager:
         for listener in extra:
             self._invoke_mute_listener(listener, mute_value)
     
+    def set_double_mute_clear_enabled(self, enabled: bool) -> None:
+        self._double_mute_clear_enabled = bool(enabled)
+        if not self._double_mute_clear_enabled:
+            self._last_mute_engaged_time = None
+
+    def get_double_mute_clear_enabled(self) -> bool:
+        return bool(self._double_mute_clear_enabled)
+
+    def add_double_mute_clear_listener(self, callback) -> None:
+        if not callable(callback):
+            return
+        with self._mute_listeners_lock:
+            if callback not in self._double_mute_clear_listeners:
+                self._double_mute_clear_listeners.append(callback)
+
+    def remove_double_mute_clear_listener(self, callback) -> None:
+        with self._mute_listeners_lock:
+            try:
+                self._double_mute_clear_listeners.remove(callback)
+            except ValueError:
+                pass
+
+    def _notify_double_mute_clear_listeners(self) -> None:
+        with self._mute_listeners_lock:
+            listeners = list(self._double_mute_clear_listeners)
+        for listener in listeners:
+            try:
+                listener()
+            except Exception:
+                logger.debug("[OSC] Double-mute clear listener failed", exc_info=True)
+
+    def clear_chatbox(self) -> None:
+        """Clear VRChat chatbox history and send an empty high-priority message."""
+        with self._state_lock:
+            self._speak_epoch += 1
+            self._message_history.clear()
+            self._cancel_pending_locked()
+        self.send_text_sync("", ongoing=False)
+        self._notify_double_mute_clear_listeners()
+        self._emit("[OSC] Chatbox cleared")
+
+    def inspect_vrchat_oscquery(self, timeout: float = 1.8) -> dict:
+        """Synchronously inspect VRChat's OSCQuery service for actual OSC IP/port."""
+        import json as _json
+        import urllib.request as _urllib_request
+
+        result = {"detected": False, "endpoints": [], "osc_ip": None, "osc_port": None}
+        if os.getenv("PYTEST_CURRENT_TEST"):
+            return result
+        try:
+            from zeroconf import ServiceBrowser, ServiceListener, Zeroconf
+        except Exception:
+            return result
+
+        found: list[tuple[str, int]] = []
+        found_lock = threading.Lock()
+        done_event = threading.Event()
+
+        class _ProbeListener(ServiceListener):
+            def add_service(self, zc, type_, name):
+                if not str(name).startswith("VRChat-Client-"):
+                    return
+                try:
+                    info = zc.get_service_info(type_, name, timeout=int(max(200, timeout * 500)))
+                    if not info or not info.port:
+                        return
+                    addresses = info.parsed_addresses()
+                    host = addresses[0] if addresses else "127.0.0.1"
+                    with found_lock:
+                        pair = (host, int(info.port))
+                        if pair not in found:
+                            found.append(pair)
+                    done_event.set()
+                except Exception:
+                    pass
+
+            def remove_service(self, zc, type_, name):
+                pass
+
+            def update_service(self, zc, type_, name):
+                self.add_service(zc, type_, name)
+
+        zc = None
+        browser = None
+        try:
+            zc = Zeroconf()
+            browser = ServiceBrowser(zc, "_oscjson._tcp.local.", _ProbeListener())
+            done_event.wait(timeout=max(0.2, float(timeout)))
+        except Exception as error:
+            logger.debug("[OSCQuery] Failed to browse for VRChat: %r", error)
+            return result
+        finally:
+            if browser is not None:
+                try:
+                    browser.cancel()
+                except Exception:
+                    pass
+            if zc is not None:
+                try:
+                    zc.close()
+                except Exception:
+                    pass
+
+        with found_lock:
+            endpoints = list(found)
+        if not endpoints:
+            return result
+        result["detected"] = True
+        result["endpoints"] = endpoints
+        for host, port in endpoints:
+            host_part = f"[{host}]" if ":" in host else host
+            url = f"http://{host_part}:{port}/?HOST_INFO"
+            try:
+                with _urllib_request.urlopen(url, timeout=max(0.5, float(timeout))) as resp:
+                    host_info = _json.loads(resp.read().decode("utf-8", errors="replace"))
+            except Exception as error:
+                logger.debug("[OSCQuery] HOST_INFO query failed on %s:%s: %r", host, port, error)
+                continue
+            if not isinstance(host_info, dict):
+                continue
+            try:
+                osc_port = int(host_info.get("OSC_PORT"))
+            except (TypeError, ValueError):
+                continue
+            result["osc_ip"] = host_info.get("OSC_IP") or None
+            result["osc_port"] = osc_port
+            break
+        return result
+
     def _handle_mute_self(self, address, *args):
         """处理来自OSC的MuteSelf消息"""
         if args and len(args) > 0:
@@ -293,6 +426,16 @@ class OSCManager:
             self._last_mute_value = mute_value
             if previous == mute_value:
                 return
+            if mute_value and self._double_mute_clear_enabled:
+                now = time.monotonic()
+                window = self._double_mute_clear_window_seconds
+                last = self._last_mute_engaged_time
+                if last is not None and (now - last) <= window:
+                    self._last_mute_engaged_time = None
+                    self._emit("[OSC] Double mute detected; clearing chatbox")
+                    self.clear_chatbox()
+                else:
+                    self._last_mute_engaged_time = now
             # self._emit(f"[OSC] Received MuteSelf: {mute_value}")
             if not self._vrchat_linked_logged:
                 self._vrchat_linked_logged = True

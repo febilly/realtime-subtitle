@@ -536,12 +536,8 @@ class SpeakSession:
     # ── Lifecycle & config ────────────────────────────────────────────
 
     def _should_enable_vad_gate(self) -> bool:
-        """Local mic FireRedVAD gate is only used for Qwen ASR; Gemini Live handles its own endpointing."""
-        from realtime_subtitle.core import config as core_config
-        return (
-            self.config.asr_provider == "qwen"
-            and (bool(core_config.RELAY_MODE) or self.config.vad_enabled)
-        )
+        """Local mic FireRedVAD gate is always on for Qwen ASR and always off for Gemini."""
+        return self.config.asr_provider == "qwen"
 
     def _qwen_hotword_entries(self) -> List[Dict[str, Any]]:
         """Bundled + manual hotwords, enabled only for the Qwen ASR + LLM path."""
@@ -1326,6 +1322,8 @@ class SpeakSession:
 
             if not self._mute_listener_registered:
                 self._osc_manager.add_mute_listener(self._on_vrchat_mute_changed)
+                if hasattr(self._osc_manager, "add_double_mute_clear_listener"):
+                    self._osc_manager.add_double_mute_clear_listener(self._on_double_mute_clear)
                 self._mute_listener_registered = True
 
             # Apply current VRChat mute or global pause state immediately.
@@ -1379,6 +1377,8 @@ class SpeakSession:
 
         if self._mute_listener_registered:
             self._osc_manager.remove_mute_listener(self._on_vrchat_mute_changed)
+            if hasattr(self._osc_manager, "remove_double_mute_clear_listener"):
+                self._osc_manager.remove_double_mute_clear_listener(self._on_double_mute_clear)
             self._mute_listener_registered = False
 
         streamer, self._audio_streamer = self._audio_streamer, None
@@ -1402,6 +1402,19 @@ class SpeakSession:
         self._state = "idle"
 
     # ── VRChat MuteSelf handling ──────────────────────────────────────
+
+    def _on_double_mute_clear(self) -> None:
+        if not self._running:
+            return
+        loop = self.loop
+        if loop is not None and not loop.is_closed():
+            loop.call_soon_threadsafe(self._discard_utterance_on_clear)
+
+    def _discard_utterance_on_clear(self) -> None:
+        self._cancel_mute_tail()
+        self._invalidate_mute_drain()
+        self._session_generation += 1
+        self._reset_utterance()
 
     def _on_vrchat_mute_changed(self, muted: bool) -> None:
         if not self._running or not self.config.follow_vrchat_mute:

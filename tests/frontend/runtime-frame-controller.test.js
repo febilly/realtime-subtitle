@@ -55,6 +55,7 @@ describe('RuntimeFrameController frame boundary', () => {
             'relay_billing_state',
             'translation_mode_fallback',
             'osc_sensitive_filter_triggered',
+            'vrchat_env_warning',
             'segment_mode_changed',
             'speaker_labels_changed',
             'server_notice',

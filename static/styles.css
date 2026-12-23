@@ -2494,6 +2494,21 @@ body.dark-theme .toast.error {
     color: #fecaca;
 }
 
+.toast.warning,
+body.dark-theme .toast.warning {
+    border-left-color: #f59e0b;
+}
+
+.toast.warning {
+    background: #fffbeb;
+    color: #92400e;
+}
+
+body.dark-theme .toast.warning {
+    background: #3b2f13;
+    color: #fde68a;
+}
+
 @keyframes toast-in {
     from {
         opacity: 0;

@@ -88,17 +88,29 @@ describe('BYOK provider tags and Speak hotwords toggle', () => {
             expect(input.closest('[hidden]')).toBeNull();
 
             doc.getElementById('speakAsrSelfHostedBtn').click();
-            expect(toggle.closest('[hidden]')).not.toBeNull();
-            expect(input.closest('[hidden]')).not.toBeNull();
-
-            doc.getElementById('speakAsrGeminiBtn').click();
-            expect(doc.getElementById('speakMoreDetails').hidden).toBe(true);
-            expect(toggle.closest('[hidden]')).not.toBeNull();
-
-            doc.getElementById('speakAsrQwenBtn').click();
             expect(doc.getElementById('speakMoreDetails').hidden).toBe(false);
             expect(toggle.closest('[hidden]')).toBeNull();
             expect(input.closest('[hidden]')).toBeNull();
+            expect(toggle.disabled).toBe(true);
+            expect(input.disabled).toBe(true);
+            expect(doc.getElementById('speakTailProtectionRange').disabled).toBe(false);
+
+            doc.getElementById('speakAsrGeminiBtn').click();
+            expect(doc.getElementById('speakMoreDetails').hidden).toBe(false);
+            expect(toggle.disabled).toBe(true);
+            expect(input.disabled).toBe(true);
+            expect(doc.getElementById('speakVadEnabledToggle').checked).toBe(false);
+            expect(doc.getElementById('speakVadEnabledToggle').disabled).toBe(true);
+            expect(doc.getElementById('speakVadSilenceRange').disabled).toBe(true);
+            expect(doc.getElementById('speakVadThresholdRange').disabled).toBe(true);
+            expect(doc.getElementById('speakTailProtectionRange').disabled).toBe(false);
+
+            doc.getElementById('speakAsrQwenBtn').click();
+            expect(doc.getElementById('speakMoreDetails').hidden).toBe(false);
+            expect(toggle.disabled).toBe(false);
+            expect(input.disabled).toBe(false);
+            expect(doc.getElementById('speakVadEnabledToggle').checked).toBe(true);
+            expect(doc.getElementById('speakVadEnabledToggle').disabled).toBe(true);
 
             toggle.click();
             expect(toggle.checked).toBe(false);

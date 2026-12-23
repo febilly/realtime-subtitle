@@ -1496,7 +1496,13 @@ const runtimeFrameController = RuntimeFrameController.create({
         syncVrOverlayState: runtimeControls.syncVrOverlayState,
         syncIpcStatus: appShellController.syncIpcStatus,
         displayErrorMessage,
-        openSettings: () => { void openDedicatedSettingsWindow(); },
+        openSettings: (section, options) => {
+            if (typeof section === 'string' && section) {
+                void openDedicatedSettingsWindow(section, options);
+            } else {
+                void openDedicatedSettingsWindow();
+            }
+        },
         handleApiKeyFailure,
         addLlmCost: (credits, details) => hostedBalance.addLlmCost(credits, details),
         handleRelayStreamStarted: (frame) => hostedBalance.handleRelayStreamStarted(frame),

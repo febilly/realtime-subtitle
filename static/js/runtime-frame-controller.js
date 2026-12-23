@@ -17,6 +17,7 @@
         'relay_billing_state',
         'translation_mode_fallback',
         'osc_sensitive_filter_triggered',
+        'vrchat_env_warning',
         'segment_mode_changed',
         'speaker_labels_changed',
         'server_notice',
@@ -141,6 +142,21 @@
                 call('showToast', t('osc_sensitive_filter_triggered'), false, {
                     actionLabel: t('settings'),
                     onAction: () => call('openSettings'),
+                });
+                return true;
+            }
+            if (frame.type === 'vrchat_env_warning') {
+                const warnings = Array.isArray(frame.warnings) ? frame.warnings : [];
+                warnings.forEach((item) => {
+                    if (!item || !item.message_key) return;
+                    const msg = t(item.message_key, item.params || {});
+                    const focusKey = String(item.focus_key || '').trim();
+                    call('showToast', msg, false, {
+                        variant: 'warning',
+                        persistent: true,
+                        actionLabel: t('env_warn_dont_show_again'),
+                        onAction: () => call('openSettings', 'about', focusKey ? { focus: focusKey } : {}),
+                    });
                 });
                 return true;
             }

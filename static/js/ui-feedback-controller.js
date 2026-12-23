@@ -152,6 +152,7 @@
             });
             toast.appendChild(close);
             toast.classList.toggle('error', !!isError);
+            toast.classList.toggle('warning', !isError && toastOptions.variant === 'warning');
             toastContainer.appendChild(toast);
             const entry = { node: toast, timer: null };
             activeToasts.set(messageText, entry);

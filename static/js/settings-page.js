@@ -26,6 +26,10 @@
         max_session: { card: 'listenMaxSessionDurationCard', input: 'listenMaxSessionDurationRange' },
         max_same_lang: { card: 'listenMaxSameLangDurationCard', input: 'listenMaxSameLangDurationRange' },
         local_translation_mode: { card: 'localTranslationModeField', input: 'localTranslationModeHost' },
+        env_check_vrchat_running: { card: 'envCheckVrchatRunningTile', input: 'envCheckVrchatRunningToggle' },
+        env_check_udp_port_conflict: { card: 'envCheckUdpPortConflictTile', input: 'envCheckUdpPortConflictToggle' },
+        env_check_vrchat_osc: { card: 'envCheckVrchatOscTile', input: 'envCheckVrchatOscToggle' },
+        env_check_accelerator: { card: 'envCheckAcceleratorTile', input: 'envCheckAcceleratorToggle' },
     };
 
     function buildUsageLimitNormalStops() {
@@ -1512,6 +1516,14 @@
                 sensitive_filter: !!cfg.osc_sensitive_filter_enabled,
                 sensitive_notice_disabled: !!cfg.osc_sensitive_filter_notice_disabled,
             },
+            other: {
+                double_mute_clear_enabled: cfg.vrchat_other_settings?.double_mute_clear_enabled !== false,
+                enable_arabic_reshaper: cfg.vrchat_other_settings?.enable_arabic_reshaper !== false,
+                env_check_vrchat_running: cfg.vrchat_other_settings?.env_check_vrchat_running !== false,
+                env_check_udp_port_conflict: cfg.vrchat_other_settings?.env_check_udp_port_conflict !== false,
+                env_check_vrchat_osc: cfg.vrchat_other_settings?.env_check_vrchat_osc !== false,
+                env_check_accelerator: cfg.vrchat_other_settings?.env_check_accelerator !== false,
+            },
             output: {
                 theme: localStorage.getItem('theme') || 'dark',
                 always_on_top: !!cfg.window_on_top,
@@ -2129,6 +2141,20 @@
             });
         }
 
+        // Other / VRChat utilities & environment check toggles
+        if (JSON.stringify(d.other) !== JSON.stringify(b.other)) {
+            await runStep(async () => {
+                const res = await apiJson('/vrchat-other-settings', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ ...d.other }),
+                });
+                if (state.uiConfig) {
+                    state.uiConfig.vrchat_other_settings = { ...(res.settings || d.other) };
+                }
+            });
+        }
+
         // Output settings
         if (d.output.theme !== b.output.theme) {
             localStorage.setItem('theme', d.output.theme);
@@ -2647,6 +2673,16 @@
             aboutPageTitle: 'settings_nav_about',
             aboutInfoCardTitle: 'settings_card_application',
             aboutVersionLabel: 'settings_version_label',
+            otherVrchatToolsTitle: 'settings_card_vrchat_tools',
+            otherDoubleMuteClearLabel: 'settings_double_mute_clear_label',
+            otherDoubleMuteClearDesc: 'settings_double_mute_clear_desc',
+            otherArabicReshaperLabel: 'settings_arabic_reshaper_label',
+            otherArabicReshaperDesc: 'settings_arabic_reshaper_desc',
+            otherEnvChecksTitle: 'settings_card_env_checks',
+            envCheckVrchatRunningLabel: 'env_check_vrchat_running_label',
+            envCheckUdpPortConflictLabel: 'env_check_udp_port_conflict_label',
+            envCheckVrchatOscLabel: 'env_check_vrchat_osc_label',
+            envCheckAcceleratorLabel: 'env_check_accelerator_label',
             aboutResetLabel: 'reset_all',
             aboutResetHint: 'settings_reset_hint',
             aboutResetBtn: 'reset_all',
@@ -3223,14 +3259,78 @@
     }
 
     function syncVadControls() {
-        const vadOff = !draft.speak.vad_enabled;
-        const reason = t('disabled_reason_vad_off');
-        $('speakVadThresholdRange').disabled = vadOff;
-        $('speakTailProtectionRange').disabled = vadOff;
+        const c = draft?.speak || {};
+        const provider = c.asr_provider || 'qwen';
+        const isGemini = provider === 'gemini';
+        const isQwen = provider === 'qwen';
+        const isSelf = isSelfHosted(provider);
+
+        // VAD toggle is fixed per engine (always OFF for Gemini, always ON for Qwen & self-hosted).
+        const vadToggle = $('speakVadEnabledToggle');
+        if (vadToggle) {
+            vadToggle.checked = !isGemini;
+            vadToggle.disabled = true;
+        }
+        const vadTile = $('speakVadEnabledTile');
+        const vadToggleReason = isGemini
+            ? t('disabled_reason_vad_gemini')
+            : t('disabled_reason_vad_fixed_on');
+        if (vadTile) {
+            vadTile.classList.add('is-mode-disabled');
+            vadTile.setAttribute('aria-disabled', 'true');
+            vadTile.title = vadToggleReason;
+        }
+
+        const vadParamsDisabled = !isQwen;
+        const vadParamsReason = isGemini
+            ? t('disabled_reason_vad_gemini')
+            : (isSelf ? t('disabled_reason_vad_self_hosted') : '');
+        const silenceRange = $('speakVadSilenceRange');
+        const silenceCard = $('speakVadSilenceCard');
+        if (silenceRange) silenceRange.disabled = vadParamsDisabled;
+        if (silenceCard) {
+            silenceCard.classList.toggle('is-mode-disabled', vadParamsDisabled);
+            silenceCard.setAttribute('aria-disabled', String(vadParamsDisabled));
+            silenceCard.title = vadParamsReason;
+        }
+        const thresholdRange = $('speakVadThresholdRange');
         const thresholdCard = $('speakVadThresholdCard');
+        if (thresholdRange) thresholdRange.disabled = vadParamsDisabled;
+        if (thresholdCard) {
+            thresholdCard.classList.toggle('is-mode-disabled', vadParamsDisabled);
+            thresholdCard.setAttribute('aria-disabled', String(vadParamsDisabled));
+            thresholdCard.title = vadParamsReason;
+        }
+
+        // Tail protection is needed and editable across ALL engines.
+        const tailRange = $('speakTailProtectionRange');
         const tailCard = $('speakTailProtectionCard');
-        if (thresholdCard) thresholdCard.title = vadOff ? reason : '';
-        if (tailCard) tailCard.title = vadOff ? reason : '';
+        if (tailRange) tailRange.disabled = false;
+        if (tailCard) {
+            tailCard.classList.remove('is-mode-disabled');
+            tailCard.setAttribute('aria-disabled', 'false');
+            tailCard.title = '';
+        }
+
+        // Hotwords only apply to Qwen.
+        const hotwordsDisabled = !isQwen;
+        const hotwordsReason = hotwordsDisabled ? t('disabled_reason_qwen_only') : '';
+        const hwToggle = $('speakHotwordsEnabledToggle');
+        const hwTile = $('speakHotwordsEnabledTile');
+        const hwInput = $('speakHotwordsInput');
+        const hwCard = $('speakHotwordsCard');
+        if (hwToggle) hwToggle.disabled = hotwordsDisabled;
+        if (hwTile) {
+            hwTile.classList.toggle('is-mode-disabled', hotwordsDisabled);
+            hwTile.setAttribute('aria-disabled', String(hotwordsDisabled));
+            hwTile.title = hotwordsReason;
+        }
+        if (hwInput) hwInput.disabled = hotwordsDisabled;
+        if (hwCard) {
+            hwCard.classList.toggle('is-mode-disabled', hotwordsDisabled);
+            hwCard.setAttribute('aria-disabled', String(hotwordsDisabled));
+            hwCard.title = hotwordsReason;
+        }
     }
 
     function renderSpeakStatus() {
@@ -3277,7 +3377,7 @@
         setSegActive('speakAsrProviderSeg', isSelfHosted(provider) ? 'self_hosted' : provider);
         renderDeploymentTag();
         renderTierBadges();
-        $('speakMoreDetails').hidden = provider === 'gemini';
+        $('speakMoreDetails').hidden = false;
 
         const speakPills = $('speakSelfHostedPills');
         if (isSelfHosted(provider)) {
@@ -3388,7 +3488,7 @@
         $('sharedSensitiveFilterToggle').checked = !!draft.shared.sensitive_filter;
         $('sharedSensitiveNoticeToggle').checked = !!draft.shared.sensitive_notice_disabled;
 
-        $('speakVadEnabledToggle').checked = !!c.vad_enabled;
+        $('speakVadEnabledToggle').checked = provider !== 'gemini';
         $('speakHotwordsEnabledToggle').checked = c.hotwords_enabled !== false;
         syncVadControls();
         renderLinearRangeSlider(
@@ -3460,18 +3560,26 @@
         }
 
         const asrOnlyReason = t('disabled_reason_asr_only');
+        const isQwen = provider === 'qwen';
+        const isSelf = isSelfHosted(provider);
+        const geminiUsesLlm = provider === 'gemini' && (c.gemini_translation_mode === 'hybrid' || c.gemini_translation_mode === 'accurate');
+        const selfUsesLlm = isSelf && (draft.listen.local_translation_mode === 'hybrid' || draft.listen.local_translation_mode === 'accurate');
+        const formalityUsesLlm = isQwen || geminiUsesLlm || selfUsesLlm;
         document.querySelectorAll('.speak-translate-only').forEach((el) => {
             el.hidden = false;
-            el.classList.toggle('is-mode-disabled', isAsrOnly);
-            el.setAttribute('aria-disabled', String(isAsrOnly));
-            el.title = isAsrOnly ? asrOnlyReason : '';
+            const isFormalityCard = el.id === 'speakFormalityCard';
+            const disabled = isAsrOnly || (isFormalityCard && !formalityUsesLlm);
+            const reason = isAsrOnly
+                ? asrOnlyReason
+                : (isFormalityCard && !formalityUsesLlm ? t('disabled_reason_tone_llm_only') : '');
+            el.classList.toggle('is-mode-disabled', disabled);
+            el.setAttribute('aria-disabled', String(disabled));
+            el.title = reason;
             el.querySelectorAll('button, input, select, textarea').forEach((ctrl) => {
-                ctrl.disabled = isAsrOnly;
+                ctrl.disabled = disabled;
             });
         });
-        document.querySelectorAll('#speakMoreDetails .qwen-only').forEach((el) => {
-            el.hidden = provider !== 'qwen';
-        });
+        syncVadControls();
         syncAllEnhancedSelects();
     }
 
@@ -3744,10 +3852,33 @@
         }
     }
 
+    function syncOtherVrchatCards() {
+        if (!draft) return;
+        const vrchatOn = !!draft.packs.vrchat;
+        const toolsCard = $('otherVrchatToolsCard');
+        const envCard = $('otherEnvChecksCard');
+        if (toolsCard) toolsCard.hidden = !vrchatOn;
+        if (envCard) envCard.hidden = !vrchatOn;
+    }
+
     function renderAboutSection() {
         if (!draft) return;
         const cfg = state.uiConfig || {};
         $('aboutVersionValue').textContent = cfg.client_version || '—';
+        syncOtherVrchatCards();
+        const other = draft.other || {};
+        const setChk = (id, val) => { const el = $(id); if (el) el.checked = val !== false; };
+        setChk('otherDoubleMuteClearToggle', other.double_mute_clear_enabled);
+        setChk('otherArabicReshaperToggle', other.enable_arabic_reshaper);
+        setChk('envCheckVrchatRunningToggle', other.env_check_vrchat_running);
+        setChk('envCheckUdpPortConflictToggle', other.env_check_udp_port_conflict);
+        setChk('envCheckVrchatOscToggle', other.env_check_vrchat_osc);
+        setChk('envCheckAcceleratorToggle', other.env_check_accelerator);
+        if (pendingFocusKey && FOCUS_TARGET_ELEMENT_IDS[pendingFocusKey]) {
+            if (applySettingFocusHighlight(pendingFocusKey)) {
+                pendingFocusKey = '';
+            }
+        }
 
         const packDefs = [
             { id: 'vrchat', nameKey: 'pack_vrchat_name', descKey: 'pack_vrchat_desc' },
@@ -3781,6 +3912,7 @@
                 renderObsSection();
                 renderTranscriptSection();
                 renderAccountSection();
+                syncOtherVrchatCards();
                 syncDirtyState();
             });
             tile.append(textWrap, toggle);
@@ -4682,6 +4814,24 @@
         // Announcements tab
         $('announcementsRefreshBtn').addEventListener('click', () => {
             void loadAnnouncementsTab({ force: true });
+        });
+
+        // Other / VRChat utilities & environment check toggles
+        [
+            ['otherDoubleMuteClearToggle', 'double_mute_clear_enabled'],
+            ['otherArabicReshaperToggle', 'enable_arabic_reshaper'],
+            ['envCheckVrchatRunningToggle', 'env_check_vrchat_running'],
+            ['envCheckUdpPortConflictToggle', 'env_check_udp_port_conflict'],
+            ['envCheckVrchatOscToggle', 'env_check_vrchat_osc'],
+            ['envCheckAcceleratorToggle', 'env_check_accelerator'],
+        ].forEach(([id, key]) => {
+            const el = $(id);
+            if (!el) return;
+            el.addEventListener('change', (e) => {
+                if (!draft) return;
+                draft.other[key] = e.target.checked;
+                syncDirtyState();
+            });
         });
 
         // About reset
