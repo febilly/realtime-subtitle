@@ -535,3 +535,181 @@ async def test_stop_server_while_start_server_in_flight_cleans_up_stale_httpd():
     assert osc._oscquery_httpd is None
     fake_httpd.shutdown.assert_called_once_with()
     fake_httpd.server_close.assert_called_once_with()
+
+
+def test_parse_and_extract_oscquery_mute_value():
+    osc = _fresh_osc_manager()
+    assert osc._parse_mute_value(True) is True
+    assert osc._parse_mute_value(False) is False
+    assert osc._parse_mute_value(1) is True
+    assert osc._parse_mute_value(0) is False
+    assert osc._parse_mute_value("muted") is True
+    assert osc._parse_mute_value("off") is False
+    assert osc._parse_mute_value("unknown") is None
+
+    assert osc._extract_mute_from_node({"VALUE": [True]}) is True
+    assert osc._extract_mute_from_node({"VALUE": [False], "TYPE": "T"}) is False
+    assert osc._extract_mute_from_node({"TYPE": "T"}) is True
+    assert osc._extract_mute_from_node({"TYPE": "F"}) is False
+    assert osc._extract_mute_from_node({}) is None
+
+    tree = {
+        "CONTENTS": {
+            "avatar": {
+                "CONTENTS": {
+                    "parameters": {
+                        "CONTENTS": {
+                            "MuteSelf": {"VALUE": [True], "TYPE": "T"},
+                        }
+                    }
+                }
+            }
+        }
+    }
+    node = osc._find_oscquery_node(tree, "/avatar/parameters/MuteSelf")
+    assert osc._extract_mute_from_node(node) is True
+
+
+def test_fetch_mute_state_falls_back_to_root_tree():
+    osc = _fresh_osc_manager()
+    calls = []
+
+    def fake_http_get_json(url, timeout):
+        calls.append(url)
+        if url.endswith("/avatar/parameters/MuteSelf"):
+            raise OSError("leaf unavailable")
+        return {
+            "CONTENTS": {
+                "avatar": {
+                    "CONTENTS": {
+                        "parameters": {
+                            "CONTENTS": {
+                                "MuteSelf": {"TYPE": "T"},
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+    osc._http_get_json = fake_http_get_json
+    assert osc._fetch_mute_state_from_endpoint("127.0.0.1", 55555, 1.0) is True
+    assert calls == [
+        "http://127.0.0.1:55555/avatar/parameters/MuteSelf",
+        "http://127.0.0.1:55555/",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_probe_initial_mute_state_applies_and_does_not_trigger_double_mute_clear():
+    osc = _fresh_osc_manager()
+    received = []
+    clears = []
+    osc.set_mute_callback(received.append)
+    osc.add_double_mute_clear_listener(lambda: clears.append(True))
+    osc.clear_chatbox = lambda: clears.append("clear")
+    osc._probe_mute_state_blocking = lambda timeout: True
+
+    result = await osc.probe_initial_mute_state(timeout=1.0)
+    assert result is True
+    assert osc.get_last_mute_value() is True
+    assert osc.is_vrchat_connected() is True
+    assert received == [True]
+    # Probing initial MuteSelf=True must not arm double-mute clear.
+    assert osc._last_mute_engaged_time is None
+    assert clears == []
+
+    # A duplicate live MuteSelf=True is ignored, and unmuting notifies immediately.
+    osc._handle_mute_self("/avatar/parameters/MuteSelf", True)
+    assert received == [True]
+    osc._handle_mute_self("/avatar/parameters/MuteSelf", False)
+    assert received == [True, False]
+
+
+@pytest.mark.asyncio
+async def test_probe_initial_mute_state_yields_to_live_event():
+    import asyncio
+    import threading
+
+    osc = _fresh_osc_manager()
+    received = []
+    osc.set_mute_callback(received.append)
+    entered = threading.Event()
+    release = threading.Event()
+
+    def slow_probe(timeout):
+        entered.set()
+        assert release.wait(timeout=2.0)
+        return True
+
+    osc._probe_mute_state_blocking = slow_probe
+    probe_task = asyncio.create_task(osc.probe_initial_mute_state(timeout=1.0))
+    assert await asyncio.to_thread(entered.wait, 2.0)
+
+    # Live MuteSelf=False arrives before the probe finishes -> live value wins.
+    osc._handle_mute_self("/avatar/parameters/MuteSelf", False)
+    release.set()
+    result = await asyncio.wait_for(probe_task, timeout=2.0)
+    assert result is None
+    assert osc.get_last_mute_value() is False
+    assert received == [False]
+
+
+@pytest.mark.asyncio
+async def test_start_server_automatically_probes_initial_mute_state():
+    import asyncio
+
+    osc = _fresh_osc_manager()
+    fake_httpd = MagicMock()
+    received = []
+    osc.set_mute_callback(received.append)
+    osc._start_oscquery_service_blocking = lambda: fake_httpd
+    probe_calls = 0
+
+    def fake_probe(timeout):
+        nonlocal probe_calls
+        probe_calls += 1
+        return True
+
+    osc._probe_mute_state_blocking = fake_probe
+
+    await osc.start_server("RealtimeSubtitle")
+    probe_task = osc._mute_probe_task
+    assert probe_task is not None
+    await asyncio.wait_for(probe_task, timeout=2.0)
+
+    assert probe_calls == 1
+    assert osc.is_vrchat_connected() is True
+    assert osc.get_last_mute_value() is True
+    assert received == [True]
+
+    await osc.stop_server()
+
+
+@pytest.mark.asyncio
+async def test_start_server_when_already_running_with_unknown_mute_reprobes_without_deadlock():
+    import asyncio
+
+    osc = _fresh_osc_manager()
+    fake_httpd = MagicMock()
+    received = []
+    osc.set_mute_callback(received.append)
+    osc._start_oscquery_service_blocking = lambda: fake_httpd
+    results = iter([None, True])
+    osc._probe_mute_state_blocking = lambda timeout: next(results)
+
+    await osc.start_server("RealtimeSubtitle")
+    first_probe = osc._mute_probe_task
+    assert first_probe is not None
+    await asyncio.wait_for(first_probe, timeout=2.0)
+    assert osc.get_last_mute_value() is None
+
+    # Second call while already running and MuteSelf still unknown re-probes cleanly.
+    await asyncio.wait_for(osc.start_server("RealtimeSubtitle"), timeout=1.0)
+    second_probe = osc._mute_probe_task
+    assert second_probe is not None
+    await asyncio.wait_for(second_probe, timeout=2.0)
+    assert osc.get_last_mute_value() is True
+    assert received == [True]
+
+    await osc.stop_server()

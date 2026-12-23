@@ -3,10 +3,12 @@ OSC (Open Sound Control) 管理模块
 负责处理VRChat的OSC通信，包括接收静音消息和发送聊天框消息
 """
 import asyncio
+import json
 import logging
 import time
 import threading
 import os
+import urllib.request
 from typing import Callable, Optional
 from dataclasses import dataclass
 try:
@@ -48,6 +50,8 @@ PRIORITY_HIGH = 1  # 最终确认的消息
 PRIORITY_LOW = 2   # ongoing 消息
 
 VRCHAT_MUTE_PATH = "/avatar/parameters/MuteSelf"
+VRCHAT_OSCQUERY_SERVICE_TYPE = "_oscjson._tcp.local."
+VRCHAT_OSCQUERY_NAME_PREFIX = "VRChat-Client-"
 
 @dataclass
 class QueuedMessage:
@@ -98,6 +102,11 @@ class OSCManager:
             self._on_message_sent_callback = None
             self._oscquery_enabled = str(os.environ.get("OSC_QUERY_ENABLED", "1")).strip().lower() in ("1", "true", "yes", "on")
             self._oscquery_app_name = str(os.environ.get("OSCQUERY_APP_NAME", "DeafaultAppName")).strip() or "DeafaultAppName"
+            self._mute_probe_enabled = str(os.environ.get("OSC_MUTE_PROBE_ENABLED", "1")).strip().lower() in ("1", "true", "yes", "on")
+            try:
+                self._mute_probe_timeout_seconds = float(os.environ.get("OSC_MUTE_PROBE_TIMEOUT_SECONDS", "3.0"))
+            except (TypeError, ValueError):
+                self._mute_probe_timeout_seconds = 3.0
             
             self._last_mute_value: Optional[bool] = None
             self._oscquery_lock = threading.Lock()
@@ -105,6 +114,7 @@ class OSCManager:
             self._oscquery_httpd = None
             self._oscquery_starting = False
             self._oscquery_start_generation = 0
+            self._mute_probe_task: Optional[asyncio.Task] = None
             self._vrchat_linked_logged = False
             self._vrchat_zc = None
             self._vrchat_browser = None
@@ -214,10 +224,11 @@ class OSCManager:
                 self._handle_vrchat_disconnected()
 
     def _handle_vrchat_disconnected(self) -> None:
-        was_connected = self._oscquery_connected or self._last_mute_value is True
-        self._oscquery_connected = False
-        self._vrchat_linked_logged = False
-        self._last_mute_value = None
+        with self._oscquery_lock:
+            was_connected = self._oscquery_connected or self._last_mute_value is True
+            self._oscquery_connected = False
+            self._vrchat_linked_logged = False
+            self._last_mute_value = None
         if was_connected:
             self._emit("[OSCQuery] VRChat disconnected; clearing MuteSelf state")
             self._notify_mute_callback(False)
@@ -330,40 +341,91 @@ class OSCManager:
         self._notify_double_mute_clear_listeners()
         self._emit("[OSC] Chatbox cleared")
 
-    def inspect_vrchat_oscquery(self, timeout: float = 1.8) -> dict:
-        """Synchronously inspect VRChat's OSCQuery service for actual OSC IP/port."""
-        import json as _json
-        import urllib.request as _urllib_request
+    @staticmethod
+    def _parse_mute_value(raw_value) -> Optional[bool]:
+        if isinstance(raw_value, bool):
+            return raw_value
+        if isinstance(raw_value, (int, float)):
+            return bool(raw_value)
+        if isinstance(raw_value, str):
+            normalized = raw_value.strip().lower()
+            if normalized in ("true", "1", "on", "yes", "mute", "muted"):
+                return True
+            if normalized in ("false", "0", "off", "no", "unmute", "unmuted"):
+                return False
+        return None
 
-        result = {"detected": False, "endpoints": [], "osc_ip": None, "osc_port": None}
+    @staticmethod
+    def _http_get_json(url: str, timeout: float):
+        with urllib.request.urlopen(url, timeout=timeout) as response:
+            body = response.read()
+        return json.loads(body.decode("utf-8", errors="replace"))
+
+    @staticmethod
+    def _find_oscquery_node(root, path: str):
+        """Walk an OSCQuery tree (CONTENTS nesting) down to the node at `path`."""
+        node = root
+        for segment in path.strip("/").split("/"):
+            if not isinstance(node, dict):
+                return None
+            contents = node.get("CONTENTS")
+            if not isinstance(contents, dict):
+                return None
+            node = contents.get(segment)
+        return node
+
+    @classmethod
+    def _extract_mute_from_node(cls, node) -> Optional[bool]:
+        """Read a bool out of an OSCQuery node: VALUE first, TYPE tag as fallback."""
+        if not isinstance(node, dict):
+            return None
+
+        values = node.get("VALUE")
+        if isinstance(values, list) and values:
+            parsed = cls._parse_mute_value(values[0])
+            if parsed is not None:
+                return parsed
+
+        type_tag = node.get("TYPE")
+        if type_tag == "T":
+            return True
+        if type_tag == "F":
+            return False
+        return None
+
+    def _discover_vrchat_oscquery_endpoints(self, timeout: float) -> list[tuple[str, int]]:
+        """Browse mDNS for VRChat's own OSCQuery HTTP service (blocking)."""
         if os.getenv("PYTEST_CURRENT_TEST"):
-            return result
+            return []
         try:
             from zeroconf import ServiceBrowser, ServiceListener, Zeroconf
         except Exception:
-            return result
+            return []
 
         found: list[tuple[str, int]] = []
         found_lock = threading.Lock()
         done_event = threading.Event()
+        info_timeout_ms = int(max(200, float(timeout) * 500))
 
         class _ProbeListener(ServiceListener):
             def add_service(self, zc, type_, name):
-                if not str(name).startswith("VRChat-Client-"):
+                if not str(name).startswith(VRCHAT_OSCQUERY_NAME_PREFIX):
                     return
                 try:
-                    info = zc.get_service_info(type_, name, timeout=int(max(200, timeout * 500)))
+                    info = zc.get_service_info(type_, name, timeout=info_timeout_ms)
                     if not info or not info.port:
                         return
                     addresses = info.parsed_addresses()
-                    host = addresses[0] if addresses else "127.0.0.1"
+                    host_list = addresses if addresses else ["127.0.0.1"]
                     with found_lock:
-                        pair = (host, int(info.port))
-                        if pair not in found:
-                            found.append(pair)
-                    done_event.set()
-                except Exception:
-                    pass
+                        for host in host_list:
+                            pair = (host, int(info.port))
+                            if pair not in found:
+                                found.append(pair)
+                    if found:
+                        done_event.set()
+                except Exception as error:
+                    logger.debug("[OSCQuery] Failed to resolve %s: %r", name, error)
 
             def remove_service(self, zc, type_, name):
                 pass
@@ -375,11 +437,11 @@ class OSCManager:
         browser = None
         try:
             zc = Zeroconf()
-            browser = ServiceBrowser(zc, "_oscjson._tcp.local.", _ProbeListener())
+            browser = ServiceBrowser(zc, VRCHAT_OSCQUERY_SERVICE_TYPE, _ProbeListener())
             done_event.wait(timeout=max(0.2, float(timeout)))
         except Exception as error:
             logger.debug("[OSCQuery] Failed to browse for VRChat: %r", error)
-            return result
+            return []
         finally:
             if browser is not None:
                 try:
@@ -393,17 +455,166 @@ class OSCManager:
                     pass
 
         with found_lock:
-            endpoints = list(found)
+            return list(found)
+
+    def _fetch_mute_state_from_endpoint(
+        self, host: str, port: int, timeout: float
+    ) -> Optional[bool]:
+        host_part = f"[{host}]" if ":" in host else host
+        base_url = f"http://{host_part}:{port}"
+        http_timeout = max(0.5, float(timeout))
+
+        try:
+            node = self._http_get_json(base_url + VRCHAT_MUTE_PATH, http_timeout)
+        except Exception as error:
+            logger.debug("[OSCQuery] Leaf query failed on %s: %r", base_url, error)
+            node = None
+
+        mute_value = self._extract_mute_from_node(node)
+        if mute_value is not None:
+            return mute_value
+
+        # Fallback: query the root OSCQuery tree when the leaf endpoint is unavailable.
+        try:
+            root = self._http_get_json(base_url + "/", http_timeout)
+        except Exception as error:
+            logger.debug("[OSCQuery] Root query failed on %s: %r", base_url, error)
+            return None
+        return self._extract_mute_from_node(
+            self._find_oscquery_node(root, VRCHAT_MUTE_PATH)
+        )
+
+    def _probe_mute_state_blocking(self, timeout: float) -> Optional[bool]:
+        endpoints = self._discover_vrchat_oscquery_endpoints(timeout)
+        if not endpoints:
+            self._emit(
+                "[OSCQuery] VRChat OSCQuery service not found; falling back to event-driven mute state",
+                level="debug",
+            )
+            return None
+
+        for host, port in endpoints:
+            mute_value = self._fetch_mute_state_from_endpoint(host, port, timeout)
+            if mute_value is not None:
+                self._emit(f"[OSCQuery] Probed MuteSelf={mute_value} from {host}:{port}")
+                return mute_value
+
+        self._emit(
+            "[OSCQuery] VRChat OSCQuery service found but MuteSelf value is unavailable",
+            level="debug",
+        )
+        return None
+
+    async def probe_initial_mute_state(
+        self,
+        timeout: Optional[float] = None,
+        *,
+        _generation: Optional[int] = None,
+    ) -> Optional[bool]:
+        """Query VRChat's own OSCQuery HTTP service once for the current MuteSelf value.
+
+        Avoids waiting for the player to toggle their mic when starting mid-session.
+        Only applies if no live MuteSelf event has arrived yet; silently gives up otherwise.
+        """
+        if not self._mute_probe_enabled:
+            return None
+
+        try:
+            probe_timeout = float(
+                timeout if timeout is not None else self._mute_probe_timeout_seconds
+            )
+        except (TypeError, ValueError):
+            probe_timeout = 3.0
+        probe_timeout = max(0.5, min(10.0, probe_timeout))
+
+        with self._oscquery_lock:
+            if _generation is not None and self._oscquery_start_generation != _generation:
+                return None
+            if self._last_mute_value is not None:
+                return None
+
+        try:
+            mute_value = await asyncio.to_thread(
+                self._probe_mute_state_blocking, probe_timeout
+            )
+        except Exception as error:
+            self._emit(
+                f"[OSCQuery] Failed to probe initial mute state: {error!r}",
+                level="warning",
+            )
+            return None
+
+        if mute_value is None:
+            return None
+
+        with self._oscquery_lock:
+            if _generation is not None and self._oscquery_start_generation != _generation:
+                self._emit(
+                    "[OSCQuery] Discarded probed mute state; OSCQuery server restarted or stopped",
+                    level="debug",
+                )
+                return None
+            if self._last_mute_value is not None:
+                self._emit(
+                    "[OSCQuery] Discarded probed mute state; a live MuteSelf event arrived first",
+                    level="debug",
+                )
+                return None
+            self._last_mute_value = mute_value
+            if not self._vrchat_linked_logged:
+                self._vrchat_linked_logged = True
+                self._oscquery_connected = True
+
+        self._emit(f"[OSCQuery] Applying probed initial MuteSelf={mute_value}")
+        self._notify_mute_callback(mute_value)
+        return mute_value
+
+    def _schedule_mute_probe(self, generation: int) -> None:
+        if not self._mute_probe_enabled:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        with self._oscquery_lock:
+            if self._oscquery_start_generation != generation:
+                return
+            if self._last_mute_value is not None:
+                return
+            existing = self._mute_probe_task
+            if existing is not None and not existing.done():
+                return
+            task = loop.create_task(
+                self.probe_initial_mute_state(_generation=generation)
+            )
+            self._mute_probe_task = task
+
+        def _cleanup(done_task: asyncio.Task) -> None:
+            with self._oscquery_lock:
+                if self._mute_probe_task is done_task:
+                    self._mute_probe_task = None
+            if done_task.cancelled():
+                return
+            exc = done_task.exception()
+            if exc is not None:
+                logger.debug("[OSCQuery] Initial mute probe task failed: %r", exc)
+
+        task.add_done_callback(_cleanup)
+
+    def inspect_vrchat_oscquery(self, timeout: float = 1.8) -> dict:
+        """Synchronously inspect VRChat's OSCQuery service for actual OSC IP/port."""
+        result = {"detected": False, "endpoints": [], "osc_ip": None, "osc_port": None}
+        endpoints = self._discover_vrchat_oscquery_endpoints(timeout)
         if not endpoints:
             return result
         result["detected"] = True
         result["endpoints"] = endpoints
+        http_timeout = max(0.5, float(timeout))
         for host, port in endpoints:
             host_part = f"[{host}]" if ":" in host else host
             url = f"http://{host_part}:{port}/?HOST_INFO"
             try:
-                with _urllib_request.urlopen(url, timeout=max(0.5, float(timeout))) as resp:
-                    host_info = _json.loads(resp.read().decode("utf-8", errors="replace"))
+                host_info = self._http_get_json(url, http_timeout)
             except Exception as error:
                 logger.debug("[OSCQuery] HOST_INFO query failed on %s:%s: %r", host, port, error)
                 continue
@@ -420,8 +631,18 @@ class OSCManager:
 
     def _handle_mute_self(self, address, *args):
         """处理来自OSC的MuteSelf消息"""
-        if args and len(args) > 0:
-            mute_value = bool(args[0])
+        if not args:
+            return
+        mute_value = self._parse_mute_value(args[0])
+        if mute_value is None:
+            self._emit(
+                f"[OSC] Unable to parse MuteSelf value: raw={args[0]!r}, type={type(args[0]).__name__}",
+                level="warning",
+            )
+            return
+        should_clear_chatbox = False
+        log_linked = False
+        with self._oscquery_lock:
             previous = self._last_mute_value
             self._last_mute_value = mute_value
             if previous == mute_value:
@@ -432,16 +653,19 @@ class OSCManager:
                 last = self._last_mute_engaged_time
                 if last is not None and (now - last) <= window:
                     self._last_mute_engaged_time = None
-                    self._emit("[OSC] Double mute detected; clearing chatbox")
-                    self.clear_chatbox()
+                    should_clear_chatbox = True
                 else:
                     self._last_mute_engaged_time = now
-            # self._emit(f"[OSC] Received MuteSelf: {mute_value}")
             if not self._vrchat_linked_logged:
                 self._vrchat_linked_logged = True
                 self._oscquery_connected = True
-                self._emit("[OSCQuery] Linked with VRChat (received first MuteSelf event)")
-            self._notify_mute_callback(mute_value)
+                log_linked = True
+        if should_clear_chatbox:
+            self._emit("[OSC] Double mute detected; clearing chatbox")
+            self.clear_chatbox()
+        if log_linked:
+            self._emit("[OSCQuery] Linked with VRChat (received first MuteSelf event)")
+        self._notify_mute_callback(mute_value)
     
     async def start_server(self, app_name: Optional[str] = None):
         """Start OSCQuery service and wait for VRChat callbacks."""
@@ -449,16 +673,28 @@ class OSCManager:
             self._emit("[OSC] OSCQuery is disabled by config; skipping startup", level="warning")
             return None
 
+        already_running_probe_gen: Optional[int] = None
         with self._oscquery_lock:
             if app_name is not None:
                 normalized_name = str(app_name).strip()
                 if normalized_name:
                     self._oscquery_app_name = normalized_name
             if self._oscquery_httpd is not None or self._oscquery_starting:
-                self._emit("[OSC] OSCQuery service is already running")
-                return None
-            self._oscquery_starting = True
-            start_generation = self._oscquery_start_generation
+                already_running = self._oscquery_httpd is not None
+                gen = self._oscquery_start_generation
+                need_probe = already_running and self._last_mute_value is None
+                if need_probe:
+                    already_running_probe_gen = gen
+            else:
+                self._oscquery_starting = True
+                start_generation = self._oscquery_start_generation
+                already_running_probe_gen = -1
+
+        if already_running_probe_gen != -1:
+            self._emit("[OSC] OSCQuery service is already running")
+            if already_running_probe_gen is not None:
+                self._schedule_mute_probe(already_running_probe_gen)
+            return None
 
         try:
             httpd = await asyncio.to_thread(self._start_oscquery_service_blocking)
@@ -499,6 +735,7 @@ class OSCManager:
             return None
 
         self._emit(f"[OSCQuery] Service published as '{self._oscquery_app_name}'. Waiting for VRChat to connect...")
+        self._schedule_mute_probe(start_generation)
         return None
 
     @staticmethod
@@ -538,6 +775,10 @@ class OSCManager:
             self._oscquery_starting = False
             httpd = self._oscquery_httpd
             self._oscquery_httpd = None
+            probe_task = self._mute_probe_task
+            self._mute_probe_task = None
+        if probe_task is not None and not probe_task.done():
+            probe_task.cancel()
         if httpd is not None:
             try:
                 await asyncio.to_thread(self._shutdown_oscquery_httpd, httpd)

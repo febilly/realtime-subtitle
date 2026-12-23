@@ -1326,6 +1326,14 @@ class SpeakSession:
                     self._osc_manager.add_double_mute_clear_listener(self._on_double_mute_clear)
                 self._mute_listener_registered = True
 
+            # Ensure OSCQuery is running (and probes VRChat's current MuteSelf)
+            # even when Speak starts before Listen.
+            if self.config.follow_vrchat_mute and self.loop is not None and not self.loop.is_closed():
+                start_osc = getattr(self._osc_manager, "start_server", None)
+                if callable(start_osc) and self._osc_manager.get_last_mute_value() is None:
+                    task = self.loop.create_task(start_osc(app_name="RealtimeSubtitle"))
+                    task.add_done_callback(self._log_future_exception)
+
             # Apply current VRChat mute or global pause state immediately.
             current_mute = self._osc_manager.get_last_mute_value()
             if self._paused or (self.config.follow_vrchat_mute and current_mute is True):
