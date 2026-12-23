@@ -258,8 +258,63 @@
             dialogLoading = false;
             if (dialog === opened) renderDialog();
         }
+        function renderInto(container, { loading = false, markRead = true, onRetry = null } = {}) {
+            if (!container) return;
+            const doc = container.ownerDocument || getDocument();
+            const l = strings();
+            container.replaceChildren();
+            if (loading || (!loaded && !failed)) {
+                const p = doc.createElement('p');
+                p.className = 'announcements-empty-state';
+                p.textContent = l.loading;
+                container.append(p);
+                return;
+            }
+            if (failed) {
+                const wrap = doc.createElement('div');
+                wrap.className = 'announcements-empty-state';
+                const message = doc.createElement('p');
+                message.setAttribute('role', 'alert');
+                message.textContent = l.error;
+                const retry = doc.createElement('button');
+                retry.type = 'button';
+                retry.className = 'btn btn-secondary btn-sm';
+                retry.textContent = l.retry;
+                retry.onclick = () => {
+                    if (typeof onRetry === 'function') onRetry();
+                    else void check({ force: true });
+                };
+                wrap.append(message, retry);
+                container.append(wrap);
+                return;
+            }
+            if (!rows.length) {
+                const p = doc.createElement('p');
+                p.className = 'announcements-empty-state';
+                p.textContent = l.empty;
+                container.append(p);
+                return;
+            }
+            for (const row of rows) {
+                const article = doc.createElement('article');
+                article.className = 'card announcement-card';
+                const title = doc.createElement('h3');
+                title.className = 'announcement-card-title';
+                title.textContent = root.ContentI18n ? root.ContentI18n.localizedField(row, 'title', getLanguage()) : row.title;
+                const time = doc.createElement('time');
+                time.className = 'announcement-card-time';
+                time.dateTime = row.published_at;
+                time.textContent = new Date(row.published_at).toLocaleString(getLanguage());
+                const content = doc.createElement('div');
+                content.className = 'announcement-card-body';
+                renderContent(content, root.ContentI18n ? root.ContentI18n.localizedField(row, 'content', getLanguage()) : row.content);
+                article.append(title, time, content);
+                container.append(article);
+            }
+            if (markRead) markShown();
+        }
         function destroy() { close(); docs.clear(); if (root.removeEventListener) root.removeEventListener('storage', onStorage); }
-        return { bind, check, open, close, destroy, getRows: () => rows.slice(), hasUnread: () => { loadRead(); return rows.some(unread); } };
+        return { bind, check, open, close, destroy, renderInto, markShown, getRows: () => rows.slice(), hasUnread: () => { loadRead(); return rows.some(unread); }, getLabels: strings };
     }
     const api = { create, renderContent };
     root.SubtitleAnnouncements = api;

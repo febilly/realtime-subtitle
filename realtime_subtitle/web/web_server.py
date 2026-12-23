@@ -41,6 +41,12 @@ import realtime_subtitle.core.local_store as local_store
 import realtime_subtitle.core.timed_notifications as timed_notifications
 import realtime_subtitle.core.desktop_shortcut as desktop_shortcut
 from realtime_subtitle.core.transcript_recorder import TranscriptRecorder
+from realtime_subtitle.sessions.lifecycle import (
+    resume_session_when_stopped,
+    session_thread_is_alive,
+    start_session_when_stopped,
+    stop_session,
+)
 from realtime_subtitle.hosted.feature_usage import (
     FeatureUsageReporter,
     READING_LANG_TO_FEATURE,
@@ -202,7 +208,11 @@ class WebServer:
         self.app_runner = None
         self.api_key_error_message = None # 新增属性
         self.window_on_top_callback = None
+        self.window_theme_callback = None
         self.shutdown_callback = None
+        self.open_settings_callback = None
+        self.window_on_top_state = True
+        self.window_theme_dark = True
         self.transcript_save_dialog_callback = None
         self.transcript_folder_dialog_callback = None
         self.transcript_open_folder_callback = None
@@ -211,9 +221,15 @@ class WebServer:
         # 原生（PySide6）字幕悬浮窗进程管理器；由 server.py 注入。
         self.overlay_manager = None
         self.overlay_ws = None
+        # 独立"我说的话"桌面悬浮窗进程管理器；由 server.py 注入。
+        self.speak_overlay_manager = None
+        self.speak_overlay_ws = None
         # SteamVR 字幕悬浮窗进程管理器；仅在 openvr 可用时由 server.py 注入。
         self.vr_overlay_manager = None
         self.vr_overlay_ws = None
+        # 独立"我说的话"SteamVR 悬浮窗进程管理器；由 server.py 注入。
+        self.speak_vr_overlay_manager = None
+        self.speak_vr_overlay_ws = None
         self.ipc_server = None
         # Provider-specific API key getter; injected by server.py.
         self.get_api_key = None
@@ -246,6 +262,7 @@ class WebServer:
         # startup account-validation GET /me request.
         self._client_version_reported = False
         self.use_bundled_cjk_fonts = False
+        self.ui_language = self._normalize_ui_language(stored_settings.get("uiLanguage"))
         self.obs_build_version = compute_obs_build_version()
         self.feature_packs = self._load_initial_feature_packs(stored_settings)
         self.obs_settings = self._load_initial_obs_settings(stored_settings)
@@ -269,6 +286,9 @@ class WebServer:
             session.set_transcript_recorder(self.transcript_recorder)
         if session is not None and hasattr(session, "set_feature_usage_reporter"):
             session.set_feature_usage_reporter(self.feature_usage)
+        if session is not None and hasattr(session, "set_usage_limit_callback"):
+            session.set_usage_limit_callback(self.handle_usage_limit_pause)
+        self._load_initial_soniox_usage_protection(stored_settings)
         self.learning_languages, self._learning_languages_initialized = (
             self._load_initial_learning_languages(stored_settings)
         )
@@ -287,9 +307,181 @@ class WebServer:
         # The web page bounces the login code back to /account/login-callback and
         # the frontend polls /account/login-poll to complete sign-in.
         self._login_states = {}
+        from realtime_subtitle.speak import SpeakSession
+
+        self.listen_enabled = bool(LOCK_MANUAL_CONTROLS) or str(
+            (stored_settings or {}).get("listenEnabled", "true")
+        ).strip().lower() != "false"
+        self._saved_vrchat_speak_enabled = str(
+            (stored_settings or {}).get("vrchatSpeakEnabled", "false")
+        ).strip().lower() == "true"
+        self._speak_startup_restore_pending = bool(
+            self._saved_vrchat_speak_enabled and not LOCK_MANUAL_CONTROLS
+        )
+        self._global_paused = False
+        self._usage_limit_pause_kind: str | None = None
+        # A cloud Listen provider never submits local_config at startup.
+        # Restore the shared deployment before Speak can open its microphone.
+        try:
+            saved = json.loads(stored_settings.get("providerSettings.v1") or "{}")
+            local = saved.get("localConfig")
+            if isinstance(local, dict) and not LOCK_MANUAL_CONTROLS:
+                self._apply_local_config(local)
+        except (ValueError, TypeError, AttributeError):
+            logger.warning("Ignoring invalid saved inference settings")
+        # Restore saved BYOK overrides (DashScope + LLM) before sessions start.
+        try:
+            raw_byok = stored_settings.get("byokConfig.v1") if isinstance(stored_settings, dict) else None
+            if isinstance(raw_byok, str) and raw_byok.strip() and not LOCK_MANUAL_CONTROLS:
+                parsed_byok = json.loads(raw_byok)
+                if isinstance(parsed_byok, dict):
+                    self._apply_byok_config(parsed_byok)
+        except Exception:
+            logger.warning("Ignoring invalid saved BYOK settings")
+        self.speak_session = SpeakSession(
+            self.broadcast_to_clients,
+            osc_mgr=osc_manager,
+            gemini_key_resolver=self._speak_gemini_key,
+            is_others_sending_osc=self._is_others_sending_osc,
+            transcript_recorder=self.transcript_recorder,
+            can_send_osc=lambda: self.is_pack_enabled("vrchat"),
+            feature_usage=self.feature_usage,
+        )
+        raw_speak = stored_settings.get("speakSettings.v1") if isinstance(stored_settings, dict) else None
+        if isinstance(raw_speak, str) and raw_speak.strip():
+            try:
+                parsed_speak = json.loads(raw_speak)
+                if isinstance(parsed_speak, dict):
+                    # Restore saved preferences without auto-opening the mic before startup sync.
+                    restored = dict(parsed_speak)
+                    restored["enabled"] = False
+                    if restored.get("asr_provider") in ("local", "remote"):
+                        restored["asr_provider"] = config.LOCAL_INFERENCE_BACKEND
+                    saved_local_mode = str(stored_settings.get("localTranslationUiMode") or "").strip().lower()
+                    if saved_local_mode in ("fast", "hybrid", "accurate", "off"):
+                        restored["local_translation_mode"] = saved_local_mode
+                    self.speak_session.config.apply_patch(restored)
+            except Exception:
+                pass
+
+    def _speak_gemini_key(self):
+        from realtime_subtitle.sessions.gemini_client import get_api_key
+
+        # Never pass a relay account token to the provider-key connection.
+        key = getattr(self.provider_manager, "runtime_keys", {}).get("gemini")
+        if key is None:
+            try:
+                settings = json.loads(local_store.load().get("providerSettings.v1") or "{}")
+                key = (settings.get("keys") or {}).get("gemini")
+            except (ValueError, TypeError, AttributeError):
+                pass
+        return key or get_api_key()
+
+    def _persist_vrchat_speak_enabled(self, enabled: bool) -> None:
+        self._saved_vrchat_speak_enabled = bool(enabled)
+        try:
+            local_store.merge(updates={
+                "vrchatSpeakEnabled": "true" if self._saved_vrchat_speak_enabled else "false"
+            })
+        except Exception:
+            logger.warning("Could not persist Speak switch", exc_info=True)
+
+    async def restore_saved_speak_if_needed(self) -> bool:
+        """Restore a previously enabled Speak session once after startup auth/config is ready."""
+        if not self._speak_startup_restore_pending:
+            return False
+        self._speak_startup_restore_pending = False
+        return await self._restore_speak()
+
+    async def _restore_speak(self) -> bool:
+        if LOCK_MANUAL_CONTROLS or self._global_paused:
+            return False
+        if not self.is_pack_enabled("vrchat"):
+            return False
+        speak = getattr(self, "speak_session", None)
+        if speak is None or speak.config.enabled:
+            return False
+        if getattr(self, "offline_mode", False) and speak.config.asr_provider != "local":
+            return False
+        try:
+            await self._ensure_listen_audio_source_system_for_vrchat()
+            async with self._session_lifecycle_lock():
+                if self._global_paused or not self.is_pack_enabled("vrchat") or speak.config.enabled:
+                    return False
+                if getattr(self, "offline_mode", False) and speak.config.asr_provider != "local":
+                    return False
+                if speak.get_status_payload()["paused"]:
+                    await speak.set_paused(False)
+                await speak.toggle(True)
+                return bool(speak.config.enabled)
+        except Exception as err:
+            logger.warning("Could not restore Speak state: %s", err)
+            return False
+
+    def effective_listen_enabled(self) -> bool:
+        """Whether the Listen/unified recognition stream should be active.
+
+        When the VRChat feature pack is off, there is only a single unified
+        audio stream which is always enabled without mutating the saved
+        VRChat-mode ``self.listen_enabled`` preference.
+        """
+        if not self.is_pack_enabled("vrchat"):
+            return True
+        return bool(self.listen_enabled)
+
+    def _recognition_paused(self):
+        return self._global_paused or (
+            self.effective_listen_enabled() and bool(getattr(self.session, "is_paused", False))
+            and not (self.speak_session and self.speak_session.config.enabled)
+        )
 
     def set_window_on_top_callback(self, callback):
         self.window_on_top_callback = callback
+
+    def set_window_theme_callback(self, callback):
+        self.window_theme_callback = callback
+
+    def _is_others_sending_osc(self) -> bool:
+        """True when Listen is actively sending others' subtitles to VRChat chatbox."""
+        if not self.is_pack_enabled("vrchat"):
+            return False
+        if not self.listen_enabled or self._global_paused:
+            return False
+        if self.session is None or bool(getattr(self.session, "is_paused", False)):
+            return False
+        getter = getattr(self.session, "get_osc_translation_enabled", None)
+        if callable(getter):
+            return bool(getter())
+        return bool(getattr(self.session, "osc_translation_enabled", False))
+
+    async def _sync_ipc_osc_state(self) -> None:
+        """Broadcast the effective Listen OSC state to connected IPC peers."""
+        if self.ipc_server is not None and hasattr(self.ipc_server, "broadcast_osc_state"):
+            try:
+                await self.ipc_server.broadcast_osc_state()
+            except Exception as exc:
+                logger.warning("[IPC] Failed to broadcast OSC state: %s", exc)
+
+    async def _ensure_listen_audio_source_system_for_vrchat(self) -> None:
+        """In VRChat split mode, Speak owns the microphone; keep Listen on system audio."""
+        if self.session is None or not hasattr(self.session, "get_audio_source"):
+            return
+        try:
+            current_source = self.session.get_audio_source()
+        except Exception:
+            return
+        if current_source in ("microphone", "mix") and hasattr(self.session, "set_audio_source"):
+            ok, _msg = self.session.set_audio_source("system")
+            if ok:
+                if self.provider_manager is not None:
+                    if hasattr(self.provider_manager, "_capture_audio_preferences"):
+                        self.provider_manager._capture_audio_preferences(self.session)
+                    else:
+                        self.provider_manager.audio_source = "system"
+                await self.broadcast_to_clients({"type": "audio_source_changed"})
+
+    def set_open_settings_callback(self, callback):
+        self.open_settings_callback = callback
 
     def set_shutdown_callback(self, callback):
         self.shutdown_callback = callback
@@ -524,9 +716,15 @@ class WebServer:
         if client_type == "overlay":
             self.overlay_ws = ws
             print("Overlay window client connected via WebSocket.")
+        elif client_type == "speak_overlay":
+            self.speak_overlay_ws = ws
+            print("Speak overlay window client connected via WebSocket.")
         elif client_type == "vr_overlay":
             self.vr_overlay_ws = ws
             print("VR overlay client connected via WebSocket.")
+        elif client_type == "speak_vr_overlay":
+            self.speak_vr_overlay_ws = ws
+            print("Speak VR overlay client connected via WebSocket.")
         elif client_type == "obs":
             obs_clients.add(ws)
             print("OBS browser source client connected via WebSocket.")
@@ -538,7 +736,7 @@ class WebServer:
         self.websocket_clients.add(ws)
         print(f"Client connected. Total clients: {len(self.websocket_clients)}")
 
-        if client_type not in ("overlay", "vr_overlay", "obs"):
+        if client_type not in ("overlay", "speak_overlay", "vr_overlay", "speak_vr_overlay", "obs"):
             await self._deliver_osc_sensitive_filter_notice()
         
         try:
@@ -552,17 +750,46 @@ class WebServer:
             if self.overlay_manager is not None:
                 is_visible = getattr(self.overlay_manager, "is_visible", False)
             await ws.send_str(json.dumps({"type": "overlay_visibility", "visible": is_visible}))
+            speak_overlay_visible = bool(
+                self.speak_overlay_manager is not None
+                and getattr(self.speak_overlay_manager, "is_visible", False)
+            )
+            await ws.send_str(json.dumps({"type": "speak_overlay_visibility", "visible": speak_overlay_visible}))
             if self.vr_overlay_manager is not None:
                 await ws.send_str(json.dumps(self._vr_overlay_state_frame()))
                 await ws.send_str(json.dumps(self._vr_overlay_config_frame()))
+            if self.speak_vr_overlay_manager is not None:
+                await ws.send_str(json.dumps(self._speak_vr_overlay_state_frame()))
+                await ws.send_str(json.dumps(self._speak_vr_overlay_config_frame()))
+            if getattr(self, "speak_session", None) is not None:
+                await ws.send_str(json.dumps({
+                    "type": "speak_config",
+                    "config": self.speak_session.config.to_dict(),
+                }))
+                await ws.send_str(json.dumps(self.speak_session.get_status_payload()))
+                for recent_frame in list(self.speak_session._recent_utterances)[-5:]:
+                    await ws.send_str(json.dumps(recent_frame))
 
             # 发送当前识别暂停状态给新连入的客户端
-            is_paused = getattr(self.session, "is_paused", False)
-            await ws.send_str(json.dumps({"type": "recognition_paused", "paused": is_paused}))
+            paused_now = self._recognition_paused()
+            pause_frame = {
+                "type": "recognition_paused",
+                "paused": paused_now,
+                "listen_enabled": self.listen_enabled,
+                "speak_enabled": self.speak_session.config.enabled,
+            }
+            if paused_now and self._usage_limit_pause_kind:
+                pause_frame["reason"] = "usage_limit"
+                pause_frame["limit_kind"] = self._usage_limit_pause_kind
+            await ws.send_str(json.dumps(pause_frame))
 
             await ws.send_str(json.dumps({
                 "type": "subtitle_font_preference",
                 "use_bundled_cjk_fonts": bool(self.use_bundled_cjk_fonts and self.check_custom_font_exists()),
+            }))
+            await ws.send_str(json.dumps({
+                "type": "ui_language",
+                "language": self.ui_language,
             }))
             await ws.send_str(json.dumps({
                 "type": "feature_packs",
@@ -625,10 +852,18 @@ class WebServer:
                 if getattr(self, "overlay_ws", None) == ws:
                     self.overlay_ws = None
                     print("Overlay window client disconnected.")
+            elif client_type == "speak_overlay":
+                if getattr(self, "speak_overlay_ws", None) == ws:
+                    self.speak_overlay_ws = None
+                    print("Speak overlay window client disconnected.")
             elif client_type == "vr_overlay":
                 if getattr(self, "vr_overlay_ws", None) == ws:
                     self.vr_overlay_ws = None
                     print("VR overlay client disconnected.")
+            elif client_type == "speak_vr_overlay":
+                if getattr(self, "speak_vr_overlay_ws", None) == ws:
+                    self.speak_vr_overlay_ws = None
+                    print("Speak VR overlay client disconnected.")
             elif client_type == "obs":
                 obs_clients.discard(ws)
                 print("OBS browser source client disconnected.")
@@ -725,6 +960,20 @@ class WebServer:
         return hasattr(self.session, "get_segment_mode")
 
     @staticmethod
+    def _selected_asr_status(models: dict) -> dict:
+        selected = models.get("asr_selected")
+        if isinstance(selected, dict):
+            return selected
+        asr = models.get("asr") or {}
+        if isinstance(asr, dict):
+            if "qwen3-asr" in asr and isinstance(asr["qwen3-asr"], dict):
+                return asr["qwen3-asr"]
+            for value in asr.values():
+                if isinstance(value, dict):
+                    return value
+        return {}
+
+    @staticmethod
     def _selected_translation_status(models: dict) -> dict:
         selected = models.get("translation_selected")
         if isinstance(selected, dict):
@@ -749,13 +998,21 @@ class WebServer:
         # delivered by the server; refresh it so the fields below reflect it.
         if config.RELAY_MODE:
             await self._refresh_hosted_llm_config()
+        speak_state = await self._speak_full_state_async()
         payload = {
             "offline_mode": bool(getattr(self, "offline_mode", False)),
-            "recognition_paused": bool(getattr(self.session, "is_paused", False)),
+            "recognition_paused": self._recognition_paused(),
+            "listen_enabled": bool(self.listen_enabled),
+            "speak_enabled": bool(getattr(self, "speak_session", None) and self.speak_session.config.enabled),
+            "global_paused": bool(self._global_paused),
             "provider": provider,
             "providers": ["soniox", "gemini", "local"],
             "capabilities": capabilities,
             "languages": get_language_codes_ordered(provider),
+            "provider_languages": {
+                name: get_language_codes_ordered(name) for name in config.PROVIDER_CAPABILITIES
+            },
+            "soniox_diarization_available": config._compute_enable_speaker_diarization("soniox"),
             "lock_manual_controls": bool(LOCK_MANUAL_CONTROLS),
             "enable_chroma_theme": bool(ENABLE_CHROMA_THEME),
             "translation_target_lang": self.session.get_translation_target_lang(),
@@ -780,6 +1037,9 @@ class WebServer:
             ),
             "interrupt_repair_enabled": bool(config.SONIOX_INTERRUPT_REPAIR_ENABLED),
             "sleep_on_silence_enabled": config.get_sleep_on_silence_enabled(provider),
+            "sleep_idle_seconds": int(round(config.get_sleep_idle_seconds())),
+            "soniox_max_session_seconds": int(config.SONIOX_MAX_SESSION_SECONDS),
+            "soniox_max_same_lang_seconds": int(config.SONIOX_MAX_SAME_LANG_SECONDS),
             "osc_sensitive_filter_enabled": osc_manager.get_sensitive_filter_enabled(),
             "osc_sensitive_filter_notice_disabled": (
                 not osc_manager.get_sensitive_filter_notice_enabled()
@@ -821,13 +1081,30 @@ class WebServer:
             ),
             "obs_settings": self.get_obs_settings(),
             "obs_url": self._obs_url_for_request(request),
+            "is_remote_client": not self._is_loopback_request(request),
+            "system_hour12": (
+                config.system_prefers_12_hour_clock()
+                if self._is_loopback_request(request)
+                else None
+            ),
+            "settings_window_available": bool(
+                self._is_loopback_request(request) and callable(getattr(self, "open_settings_callback", None))
+            ),
+            "settings_popup_mode": (
+                str(getattr(self, "settings_popup_mode", "subprocess"))
+                if self._is_loopback_request(request)
+                else "none"
+            ),
+            "window_on_top": bool(getattr(self, "window_on_top_state", True)),
+            "feature_packs": self.get_feature_packs_state(),
+            "speak": speak_state,
         }
 
         if getattr(self, "offline_mode", False):
             from realtime_subtitle.local_inference.model_manager import get_all_local_models_status
-            models = get_all_local_models_status()
+            models = await asyncio.to_thread(get_all_local_models_status)
             payload["offline_models"] = {
-                "asr": bool(models["asr"]["qwen3-asr"]["ready"]),
+                "asr": bool(self._selected_asr_status(models).get("ready")),
                 "translation": bool(self._selected_translation_status(models).get("ready")),
             }
             payload["llm_refine_available"] = False
@@ -837,9 +1114,9 @@ class WebServer:
             payload["hosted_reachable"] = status == 200
             if status != 200:
                 from realtime_subtitle.local_inference.model_manager import get_all_local_models_status
-                models = get_all_local_models_status()
+                models = await asyncio.to_thread(get_all_local_models_status)
                 payload["offline_models"] = {
-                    "asr": bool(models["asr"]["qwen3-asr"]["ready"]),
+                    "asr": bool(self._selected_asr_status(models).get("ready")),
                     "translation": bool(self._selected_translation_status(models).get("ready")),
                 }
             if status == 200 and isinstance(public_settings, dict):
@@ -961,8 +1238,8 @@ class WebServer:
                 return web.json_response({"status": "error", "message": "Offline mode requires local recognition"}, status=409)
             if not getattr(self, "offline_mode", False):
                 from realtime_subtitle.local_inference.model_manager import get_all_local_models_status
-                models = get_all_local_models_status()
-                if not models["asr"]["qwen3-asr"]["ready"]:
+                models = await asyncio.to_thread(get_all_local_models_status)
+                if not self._selected_asr_status(models).get("ready"):
                     return web.json_response({"status": "error", "message": "Local ASR model unavailable"}, status=400)
                 manager.ui_translation_mode = (
                     "fast" if self._selected_translation_status(models).get("ready") else "off"
@@ -988,17 +1265,7 @@ class WebServer:
                 )
             local_config = local_config or {}
             try:
-                config.set_local_inference_config(
-                    backend=local_config.get("backend"),
-                    server_url=local_config.get("server_url"),
-                    remote_timeout_seconds=local_config.get("remote_timeout_seconds"),
-                    asr_device=local_config.get("asr_device"),
-                    encoder_device=local_config.get("encoder_device"),
-                    translation_device=local_config.get("translation_device"),
-                    translation_model=local_config.get("translation_model"),
-                    vad_silence_duration=local_config.get("vad_silence_duration"),
-                    incremental_max_update_interval=local_config.get("incremental_max_update_interval"),
-                )
+                WebServer._apply_local_config(local_config)
             except (ValueError, TypeError) as error:
                 return web.json_response({"status": "error", "message": str(error)}, status=400)
 
@@ -1025,11 +1292,31 @@ class WebServer:
         # Recognition model of the chosen provider; omitted keeps the current one.
         model = str(payload.get("model") or "").strip() or None
 
+        apply_extra_kwargs = {}
+        if payload.get("target_lang") is not None:
+            requested_target_lang = config.canonicalize_language_code(payload.get("target_lang"))
+            if not config.is_supported_language_code(requested_target_lang):
+                return web.json_response(
+                    {"status": "error", "message": f"Unsupported translation target language: {payload.get('target_lang')}"},
+                    status=400,
+                )
+            apply_extra_kwargs["target_lang"] = requested_target_lang
+        if payload.get("ui_translation_mode") is not None:
+            requested_ui_mode = str(payload.get("ui_translation_mode") or "").strip().lower()
+            if requested_ui_mode not in ("off", "fast", "accurate", "hybrid"):
+                return web.json_response(
+                    {"status": "error", "message": "Invalid translation mode"},
+                    status=400,
+                )
+            apply_extra_kwargs["ui_translation_mode"] = requested_ui_mode
+
         if mode == "relay":
             if not config.RELAY_AVAILABLE:
                 return web.json_response(
                     {"status": "error", "message": "Subtitle server not configured"}, status=400
                 )
+            # Validation can finish after a logout or a different login.
+            epoch = getattr(manager, "relay_epoch", None)
             # The relay token (ss_ account key) may come from the request or from
             # a prior login already held in memory.
             token = str(payload.get("token") or payload.get("api_key") or "").strip()
@@ -1047,10 +1334,10 @@ class WebServer:
                     )
                 if not ok and payload.get("startup") is True:
                     from realtime_subtitle.local_inference.model_manager import get_all_local_models_status
-                    models = get_all_local_models_status()
+                    models = await asyncio.to_thread(get_all_local_models_status)
                     return web.json_response(
                         {"status": "error", "message": error or "Hosted server unavailable", "hosted_unreachable": True,
-                         "offline_models": {"asr": bool(models["asr"]["qwen3-asr"]["ready"]),
+                         "offline_models": {"asr": bool(self._selected_asr_status(models).get("ready")),
                                             "translation": bool(self._selected_translation_status(models).get("ready"))}},
                         status=503,
                     )
@@ -1058,10 +1345,21 @@ class WebServer:
                 # we keep the saved token and proceed, so a brief server outage
                 # at startup doesn't log the user out.
             result = await manager.apply_provider(
-                provider, mode="relay", relay_token=token, soniox_region=soniox_region,
+                provider, mode="relay", relay_token=token, expected_relay_epoch=epoch, soniox_region=soniox_region,
                 model=model,
                 start_paused=payload.get("start_paused") is True,
+                **apply_extra_kwargs,
             )
+            if result.get("busy"):
+                return web.json_response(
+                    {"status": "error", "message": result.get("error") or "Previous recognition session is still shutting down; please retry.",
+                     "boot_id": manager.boot_id},
+                    status=503,
+                )
+            if token and not result.get("setup_required"):
+                await self._refresh_hosted_llm_config()
+            if payload.get("startup") is True and not result.get("setup_required"):
+                await self.restore_saved_speak_if_needed()
             if not result.get("started") and result.get("error"):
                 if provider == "local":
                     return web.json_response(
@@ -1099,9 +1397,21 @@ class WebServer:
             soniox_region=soniox_region,
             model=model,
             start_paused=payload.get("start_paused") is True,
+            **apply_extra_kwargs,
         )
+        if result.get("busy"):
+            return web.json_response(
+                {"status": "error", "message": result.get("error") or "Previous recognition session is still shutting down; please retry.",
+                 "boot_id": manager.boot_id},
+                status=503,
+            )
         if offline and not result.get("error"):
             self.offline_mode = True
+            speak = getattr(self, "speak_session", None)
+            if speak and speak.config.enabled and speak.config.asr_provider != "local":
+                await speak.toggle(False)
+        if payload.get("startup") is True and not result.get("setup_required"):
+            await self.restore_saved_speak_if_needed()
         if not result.get("started") and result.get("error") and api_key is None:
             # No key provided and env had none either.
             return web.json_response(
@@ -1133,6 +1443,7 @@ class WebServer:
         return {
             provider: {
                 "current": config.get_provider_model(provider),
+                "default": config.default_provider_model(provider),
                 "options": config.provider_model_options(provider),
             }
             for provider in ("soniox", "gemini")
@@ -1197,12 +1508,38 @@ class WebServer:
             return False, str(error)
 
     def _is_local_session_running(self) -> bool:
+        if config.TRANSLATION_PROVIDER != "local":
+            return False
+        session = self.session
         return bool(
-            config.TRANSLATION_PROVIDER == "local"
-            and getattr(self.session, "thread", None)
-            and self.session.thread.is_alive()
-            and not getattr(self.session, "is_paused", False)
+            session_thread_is_alive(session)
+            and not getattr(session, "is_paused", False)
         )
+
+    @staticmethod
+    def _apply_local_config(settings):
+        return config.set_local_inference_config(**{
+            key: settings[key] for key in (
+                "backend", "server_url", "remote_timeout_seconds", "asr_device",
+                "asr_model", "encoder_device", "translation_device", "translation_model",
+                "vad_silence_duration", "incremental_max_update_interval",
+            ) if key in settings
+        })
+
+    async def local_inference_config_handler(self, request):
+        denied = self._check_local_management_access(request)
+        if denied is not None:
+            return denied
+        try:
+            settings = await request.json()
+            if not isinstance(settings, dict):
+                raise ValueError("Invalid local_config")
+            if getattr(self, "offline_mode", False) and settings.get("backend") == "remote":
+                raise ValueError("Offline mode requires local inference")
+            applied = self._apply_local_config(settings)
+        except (ValueError, TypeError) as error:
+            return web.json_response({"status": "error", "message": str(error)}, status=400)
+        return web.json_response({"status": "ok", "config": applied})
 
     def _local_inference_config_payload(self) -> dict:
         return {
@@ -1210,6 +1547,7 @@ class WebServer:
             "server_url": config.LOCAL_INFERENCE_SERVER_URL,
             "remote_timeout_seconds": config.LOCAL_INFERENCE_REMOTE_TIMEOUT_SECONDS,
             "asr_device": config.LOCAL_INFERENCE_DEVICE,
+            "asr_model": config.get_local_asr_model(),
             "encoder_device": config.LOCAL_QWEN_ENCODER_DEVICE,
             "translation_device": config.LOCAL_TRANSLATION_DEVICE,
             "translation_model": config.get_local_translation_model(),
@@ -1241,15 +1579,27 @@ class WebServer:
         selected_device = None
         if n_gpu_layers:
             selected_device = next((d for d in devices if int(d["index"]) == main_gpu), None)
+        # Model status walks the model directory and runtime status takes the
+        # engine registry lock; keep both off the event loop while a session
+        # is starting/stopping.
+        try:
+            models_status = await asyncio.to_thread(get_all_local_models_status)
+            runtime_status = await asyncio.to_thread(get_local_engine_runtime_status)
+        except Exception as error:
+            logger.warning("Local inference status unavailable: %s: %s", type(error).__name__, error)
+            return web.json_response(
+                {"status": "error", "message": "Local inference status unavailable"},
+                status=503,
+            )
         return web.json_response({
             "status": "ok",
-            "models": get_all_local_models_status(),
+            "models": models_status,
             "desktop_folder_picker_available": bool(
                 self._is_loopback_request(request)
                 and callable(getattr(self, "transcript_folder_dialog_callback", None))
             ),
             "runtime": {
-                "translation": get_local_engine_runtime_status(),
+                "translation": runtime_status,
                 "session_running": self._is_local_session_running(),
             },
             "devices": devices,
@@ -1270,10 +1620,26 @@ class WebServer:
             url = normalize_server_url(payload.get("server_url"))
             if not url:
                 raise ValueError("远程推理服务器地址为空")
+            raw_translation = payload.get("translation_enabled", True)
+            if raw_translation is None:
+                translation_enabled = True
+            elif isinstance(raw_translation, bool):
+                translation_enabled = raw_translation
+            else:
+                raise ValueError("translation_enabled must be a boolean")
+            raw_timeout = payload.get("timeout")
+            if raw_timeout is None:
+                timeout = 10
+            elif isinstance(raw_timeout, bool):
+                raise ValueError("探测超时须在 1–60 秒之间")
+            else:
+                timeout = float(raw_timeout)
+                if not math.isfinite(timeout) or not (1.0 <= timeout <= 60.0):
+                    raise ValueError("探测超时须在 1–60 秒之间")
         except (ValueError, TypeError) as error:
             return web.json_response({"status": "error", "message": str(error)}, status=400)
-        result = await asyncio.to_thread(probe_remote_server, url, timeout=10)
-        error = remote_readiness_error(result, translation_enabled=True)
+        result = await asyncio.to_thread(probe_remote_server, url, timeout=timeout)
+        error = remote_readiness_error(result, translation_enabled=translation_enabled)
         result = {**result, "ready": not bool(error)}
         if error:
             result["error"] = error
@@ -1295,11 +1661,14 @@ class WebServer:
             ModelNotDownloadable,
             TRANSLATION_MODEL_SPECS,
             get_all_local_models_status,
+            normalize_asr_model,
             normalize_translation_model,
             run_download,
         )
-        canonical = "qwen3-asr" if component == "qwen3-asr" else normalize_translation_model(component)
-        if canonical != "qwen3-asr" and canonical not in TRANSLATION_MODEL_SPECS:
+        canonical = normalize_asr_model(component) or normalize_translation_model(component)
+        if canonical is None or (
+            normalize_asr_model(canonical) is None and canonical not in TRANSLATION_MODEL_SPECS
+        ):
             return web.json_response(
                 {"status": "error", "message": f"Unknown component: {component}"}, status=400,
             )
@@ -1364,23 +1733,31 @@ class WebServer:
             TRANSLATION_MODEL_SPECS,
             delete_local_model,
             get_all_local_models_status,
+            get_selected_asr_model,
             get_selected_translation_model,
+            normalize_asr_model,
             normalize_translation_model,
         )
         if component == "legacy":
             canonical = "legacy"
-        elif component == "qwen3-asr":
-            canonical = "qwen3-asr"
+            is_asr_component = False
         else:
-            canonical = normalize_translation_model(component) or ""
-            if canonical not in TRANSLATION_MODEL_SPECS:
-                return web.json_response(
-                    {"status": "error", "message": f"Unknown component: {component}"}, status=400,
-                )
+            asr_canonical = normalize_asr_model(component)
+            if asr_canonical is not None:
+                canonical = asr_canonical
+                is_asr_component = True
+            else:
+                canonical = normalize_translation_model(component) or ""
+                is_asr_component = False
+                if canonical not in TRANSLATION_MODEL_SPECS:
+                    return web.json_response(
+                        {"status": "error", "message": f"Unknown component: {component}"}, status=400,
+                    )
 
         if canonical != "legacy" and self._is_local_session_running():
+            active_asr = get_selected_asr_model()
             active_mt = get_selected_translation_model()
-            if canonical == "qwen3-asr" or canonical == active_mt:
+            if canonical == active_asr or canonical == active_mt:
                 return web.json_response(
                     {
                         "status": "error",
@@ -1400,6 +1777,8 @@ class WebServer:
         except Exception as error:
             return web.json_response({"status": "error", "message": str(error)}, status=500)
 
+        if is_asr_component and config.LOCAL_ASR_MODEL == canonical:
+            config.set_local_inference_config(asr_model="")
         if canonical in TRANSLATION_MODEL_SPECS and config.LOCAL_TRANSLATION_MODEL == canonical:
             config.set_local_inference_config(translation_model="")
 
@@ -1411,7 +1790,7 @@ class WebServer:
         })
 
     async def local_inference_select_model_handler(self, request):
-        """Select which local translation model to use."""
+        """Select which local ASR and/or translation model to use."""
         denied = self._check_local_management_access(request)
         if denied is not None:
             return denied
@@ -1419,15 +1798,36 @@ class WebServer:
             payload = await request.json()
             if not isinstance(payload, dict):
                 raise ValueError("Invalid payload")
-            model_id = str(payload.get("translation_model") or "").strip()
-            if not model_id:
-                raise ValueError("Missing translation_model")
-            updated = config.set_local_inference_config(translation_model=model_id)
+            asr_model_id = str(payload.get("asr_model") or "").strip()
+            translation_model_id = str(payload.get("translation_model") or "").strip()
+            if not asr_model_id and not translation_model_id:
+                raise ValueError("Missing asr_model or translation_model")
+            updated = config.set_local_inference_config(
+                asr_model=asr_model_id or None,
+                translation_model=translation_model_id or None,
+            )
         except (ValueError, TypeError) as error:
             return web.json_response({"status": "error", "message": str(error)}, status=400)
 
         if (
-            config.TRANSLATION_PROVIDER == "local"
+            asr_model_id
+            and config.TRANSLATION_PROVIDER == "local"
+            and self._is_local_session_running()
+            and hasattr(self.session, "reload_asr")
+        ):
+            try:
+                self.session.reload_asr()
+            except Exception as error:
+                logger.warning("Failed to reload local ASR model in place: %s", error)
+        if asr_model_id and getattr(self, "speak_session", None) is not None and hasattr(self.speak_session, "reload_asr"):
+            try:
+                self.speak_session.reload_asr()
+            except Exception as error:
+                logger.warning("Failed to reload Speak local ASR model in place: %s", error)
+
+        if (
+            translation_model_id
+            and config.TRANSLATION_PROVIDER == "local"
             and self._is_local_session_running()
             and hasattr(self.session, "reload_machine_translation")
         ):
@@ -1435,6 +1835,15 @@ class WebServer:
                 self.session.reload_machine_translation()
             except Exception as error:
                 logger.warning("Failed to reload local translation model in place: %s", error)
+        if (
+            translation_model_id
+            and getattr(self, "speak_session", None) is not None
+            and hasattr(self.speak_session, "reload_machine_translation")
+        ):
+            try:
+                self.speak_session.reload_machine_translation()
+            except Exception as error:
+                logger.warning("Failed to reload Speak local translation model in place: %s", error)
 
         from realtime_subtitle.local_inference.model_manager import get_all_local_models_status
         return web.json_response({
@@ -1786,14 +2195,15 @@ class WebServer:
         code = str((payload or {}).get("code") or "").strip()
         if not code:
             return web.json_response({"status": "error", "message": "Missing code"}, status=400)
+        epoch = getattr(self.provider_manager, "relay_epoch", None)
         status, data = await self._server_request("POST", "/auth/login-code", json_body={"code": code})
         if (
             status == 200 and isinstance(data, dict)
             and data.get("success") and data.get("api_key")
             and self.provider_manager is not None
         ):
-            self.provider_manager.relay_token = str(data["api_key"]).strip()
-            config.set_relay_token(self.provider_manager.relay_token)
+            if not await self.provider_manager.replace_relay_token(data["api_key"], expected_epoch=epoch):
+                return web.json_response({"status": "error", "message": "Previous session is still stopping"}, status=503)
         return web.json_response(data, status=status)
 
     def _prune_login_states(self):
@@ -1834,14 +2244,19 @@ class WebServer:
             entry["result"] = {"message": "Missing code"}
             entry["ts"] = time.monotonic()
             return web.Response(text=self._login_callback_page(lang, False), content_type="text/html")
+        epoch = getattr(self.provider_manager, "relay_epoch", None)
         status, data = await self._server_request("POST", "/auth/login-code", json_body={"code": code})
         if (
             status == 200 and isinstance(data, dict)
             and data.get("success") and data.get("api_key")
         ):
-            if self.provider_manager is not None:
-                self.provider_manager.relay_token = str(data["api_key"]).strip()
-                config.set_relay_token(self.provider_manager.relay_token)
+            if self._login_states.get(state) is not entry:
+                return web.Response(text=self._login_callback_page(lang, False), content_type="text/html", status=409)
+            if self.provider_manager is not None and not await self.provider_manager.replace_relay_token(
+                data["api_key"], expected_epoch=epoch,
+            ):
+                entry.update(status="error", result={"message": "Previous session is still stopping"}, ts=time.monotonic())
+                return web.Response(text=self._login_callback_page(lang, False), content_type="text/html", status=503)
             entry["status"] = "done"
             entry["result"] = {
                 "api_key": data.get("api_key"),
@@ -1914,6 +2329,9 @@ class WebServer:
     async def account_announcements_handler(self, request):
         if not self._is_loopback_request(request):
             return web.json_response({"detail": "localhost only"}, status=403)
+        cfg = globals().get("config")
+        if cfg is not None and not getattr(cfg, "RELAY_AVAILABLE", True):
+            return web.json_response({"announcements": []}, status=200, headers={"Cache-Control": "no-store"})
         # Announcement format version 2 (size, color); the server rewrites anything newer.
         status, data = await self._server_request("GET", "/public/announcements?format=2")
         return web.json_response(data, status=status, headers={"Cache-Control": "no-store"})
@@ -2001,46 +2419,66 @@ class WebServer:
             return web.json_response({"status": "error", "message": "Not signed in"}, status=401)
 
         provider = request.query.get("provider", config.TRANSLATION_PROVIDER)
-        if provider not in ("soniox", "gemini", "local"):
+        if provider not in ("soniox", "gemini", "qwen", "local"):
             provider = config.TRANSLATION_PROVIDER
         model = self._active_relay_model(provider)
 
         # /billing/summary gives prepaid balance + subscription used/remaining +
         # free used-today/remaining in one call.
-        s_sum, summary = await self._server_request("GET", "/billing/summary", token=token)
+        s_sum, summary = await self._server_request("GET", "/billing/summary?view=desktop", token=token)
         if s_sum != 200:
             return web.json_response(summary, status=s_sum)
 
+        def _extract_provider_slice(target_provider: str, target_model: str | None):
+            slice_prepaid = None
+            slice_subs = []
+            slice_pps = 0.0 if target_provider == "local" else 1.0
+            slice_free = None
+            found = False
+            for api in summary.get("apis", []):
+                if api.get("name") == target_provider or api.get("provider") == target_provider:
+                    found = True
+                    if api.get("prepaid_balance") is not None:
+                        slice_prepaid = api.get("prepaid_balance")
+                    listed = {
+                        m.get("model_name") for m in (api.get("models") or [])
+                        if isinstance(m, dict) and m.get("model_name")
+                    }
+                    shared = listed if target_model in listed else {target_model}
+                    slice_subs = [
+                        pool for pool in (api.get("subscriptions") or [])
+                        if not pool.get("model_name") or pool.get("model_name") in shared
+                    ]
+                    entry = self._billing_model_entry(api.get("models"), target_model)
+                    if entry is not None:
+                        slice_pps = entry.get("price_per_second", 1.0)
+                        slice_free = entry.get("free")
+                    break
+            return found, slice_prepaid, slice_subs, float(slice_pps), slice_free
+
         prepaid = summary.get("prepaid_balance")
-        subscriptions = []
-        # Local recognition never bills per second, even against a server that
-        # does not list the local provider.
-        price_per_second = 0.0 if provider == "local" else 1.0
-        free = None
+        _found, api_prepaid, subscriptions, price_per_second, free = _extract_provider_slice(provider, model)
+        if api_prepaid is not None:
+            prepaid = api_prepaid
+
+        gemini_model = self._active_relay_model("gemini")
+        gemini_found, _gp, gemini_subs, gemini_pps, gemini_free = _extract_provider_slice("gemini", gemini_model)
+
+        provider_summaries = {}
         for api in summary.get("apis", []):
-            if api.get("name") == provider or api.get("provider") == provider:
-                if api.get("prepaid_balance") is not None:
-                    prepaid = api.get("prepaid_balance")
-                # One subscription can fund several models; quota attached to a
-                # model this session will not use must neither be displayed nor
-                # counted towards whether the session can afford to start.
-                # Models the server lists under one API share its billing, so
-                # a pool labelled with any of them also funds the active model
-                # (e.g. a plan bought for stt-rt-v5 pays for stt-rt-v6).
-                listed = {
-                    m.get("model_name") for m in (api.get("models") or [])
-                    if isinstance(m, dict) and m.get("model_name")
+            p_name = str(api.get("provider") or api.get("name") or "").strip().lower()
+            if not p_name or p_name in provider_summaries:
+                continue
+            p_model = self._active_relay_model(p_name)
+            p_found, _pp, p_subs, p_pps, p_free = _extract_provider_slice(p_name, p_model)
+            if p_found:
+                provider_summaries[p_name] = {
+                    "provider": p_name,
+                    "model": p_model,
+                    "subscriptions": p_subs,
+                    "free": p_free,
+                    "price_per_second": float(p_pps),
                 }
-                shared = listed if model in listed else {model}
-                subscriptions = [
-                    pool for pool in (api.get("subscriptions") or [])
-                    if not pool.get("model_name") or pool.get("model_name") in shared
-                ]
-                entry = self._billing_model_entry(api.get("models"), model)
-                if entry is not None:
-                    price_per_second = entry.get("price_per_second", 1.0)
-                    free = entry.get("free")  # None unless the model offers free quota
-                break
 
         payload = {
             "provider": provider,
@@ -2053,6 +2491,16 @@ class WebServer:
             "first_redeem_bonus_credits": summary.get("first_redeem_bonus_credits") or 0,
             "first_redeem_bonus_eligible": bool(summary.get("first_redeem_bonus_eligible")),
         }
+        if provider_summaries:
+            payload["provider_summaries"] = provider_summaries
+        if gemini_found:
+            payload["gemini_summary"] = {
+                "provider": "gemini",
+                "model": gemini_model,
+                "subscriptions": gemini_subs,
+                "free": gemini_free,
+                "price_per_second": float(gemini_pps),
+            }
         if isinstance(summary.get("unsettled_session_ids"), list):
             payload["unsettled_session_ids"] = summary["unsettled_session_ids"]
         if summary.get("active_sessions") is not None:
@@ -2181,6 +2629,26 @@ class WebServer:
         )
         return web.json_response(data, status=status)
 
+    async def account_redeem_preview_handler(self, request):
+        if not self._is_loopback_request(request):
+            return web.json_response({"status": "error", "message": "localhost only"}, status=403)
+        if not config.RELAY_AVAILABLE:
+            return web.json_response({"status": "error", "message": "Subtitle server not configured"}, status=503)
+        token = self._relay_token()
+        if not token:
+            return web.json_response({"status": "error", "message": "Not signed in"}, status=401)
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = {}
+        code = str((payload or {}).get("code") or "").strip()
+        if not code:
+            return web.json_response({"status": "error", "message": "Missing code"}, status=400)
+        status, data = await self._server_request(
+            "POST", "/redeem/preview", json_body={"code": code}, token=token
+        )
+        return web.json_response(data, status=status)
+
     async def account_redeem_handler(self, request):
         if not self._is_loopback_request(request):
             return web.json_response({"status": "error", "message": "localhost only"}, status=403)
@@ -2208,7 +2676,10 @@ class WebServer:
         if manager is None:
             return web.json_response({"status": "error", "message": "Setup unavailable"}, status=503)
         # Clear the token and stop any running relay session.
-        await manager.apply_provider(manager.provider, mode="relay", relay_token="")
+        result = await manager.apply_provider(manager.provider, mode="relay", relay_token="", start_paused=True)
+        if result.get("busy") or manager.relay_token:
+            return web.json_response({"status": "error", "message": result.get("error") or "Logout failed"}, status=503)
+        self._login_states.clear()
         return web.json_response({"status": "ok", "boot_id": manager.boot_id})
 
     async def segment_mode_get_handler(self, request):
@@ -2300,7 +2771,7 @@ class WebServer:
         return web.json_response(response)
 
     async def sleep_on_silence_get_handler(self, request):
-        """Return the user-facing auto-sleep preference and current effect."""
+        """Return the user-facing auto-sleep preference, idle timeout, and current effect."""
         provider = config.TRANSLATION_PROVIDER
         effective = (
             config.GEMINI_SLEEP_ON_SILENCE
@@ -2310,11 +2781,12 @@ class WebServer:
         return web.json_response({
             "status": "ok",
             "enabled": config.get_sleep_on_silence_enabled(provider),
+            "idle_seconds": int(round(config.get_sleep_idle_seconds())),
             "effective": bool(effective),
         })
 
     async def sleep_on_silence_set_handler(self, request):
-        """Hot-apply auto sleep without rebuilding the provider session."""
+        """Hot-apply auto sleep enabled state and/or idle timeout without rebuilding the session."""
         if not self._is_loopback_request(request):
             return web.json_response({"status": "error", "message": "localhost only"}, status=403)
         if LOCK_MANUAL_CONTROLS:
@@ -2326,13 +2798,45 @@ class WebServer:
             payload = await request.json()
         except Exception:
             return web.json_response({"status": "error", "message": "Invalid JSON"}, status=400)
-        if not isinstance(payload, dict) or not isinstance(payload.get("enabled"), bool):
+        if not isinstance(payload, dict):
+            return web.json_response({"status": "error", "message": "Invalid payload"}, status=400)
+        has_enabled = "enabled" in payload
+        has_idle = "idle_seconds" in payload
+        if not has_enabled and not has_idle:
             return web.json_response(
                 {"status": "error", "message": "Missing or invalid 'enabled' field"},
                 status=400,
             )
-
-        enabled = config.set_sleep_on_silence_enabled(payload["enabled"])
+        if has_enabled and not isinstance(payload.get("enabled"), bool):
+            return web.json_response(
+                {"status": "error", "message": "Missing or invalid 'enabled' field"},
+                status=400,
+            )
+        if has_idle:
+            raw_idle = payload.get("idle_seconds")
+            if isinstance(raw_idle, bool):
+                return web.json_response(
+                    {"status": "error", "message": "Invalid 'idle_seconds' field"},
+                    status=400,
+                )
+            try:
+                idle_val = float(raw_idle)
+                if idle_val != idle_val or idle_val < 0:
+                    raise ValueError("negative")
+            except (TypeError, ValueError):
+                return web.json_response(
+                    {"status": "error", "message": "Invalid 'idle_seconds' field"},
+                    status=400,
+                )
+            if idle_val == 0:
+                enabled = config.set_sleep_on_silence_enabled(False)
+            else:
+                config.set_sleep_idle_seconds(idle_val)
+                enabled = config.set_sleep_on_silence_enabled(
+                    payload["enabled"] if has_enabled else True
+                )
+        else:
+            enabled = config.set_sleep_on_silence_enabled(payload["enabled"])
         provider = config.TRANSLATION_PROVIDER
         effective = (
             config.GEMINI_SLEEP_ON_SILENCE
@@ -2342,6 +2846,7 @@ class WebServer:
         return web.json_response({
             "status": "ok",
             "enabled": enabled,
+            "idle_seconds": int(round(config.get_sleep_idle_seconds())),
             "effective": bool(effective),
         })
 
@@ -2388,6 +2893,129 @@ class WebServer:
             "status": "ok",
             "supported": True,
             "enabled": bool(config.SONIOX_INTERRUPT_REPAIR_ENABLED),
+        })
+
+    def _load_initial_soniox_usage_protection(self, stored_settings: dict | None) -> None:
+        if LOCK_MANUAL_CONTROLS or not isinstance(stored_settings, dict):
+            return
+        raw = stored_settings.get("sonioxUsageProtection.v1")
+        if not isinstance(raw, str) or not raw.strip():
+            return
+        try:
+            parsed = json.loads(raw)
+        except Exception:
+            logger.warning("Ignoring invalid saved Soniox usage-protection settings")
+            return
+        if not isinstance(parsed, dict):
+            return
+        raw_session = parsed.get("max_session_seconds")
+        if raw_session is None and "max_session_minutes" in parsed:
+            mins = parsed.get("max_session_minutes")
+            raw_session = mins * 60 if isinstance(mins, (int, float)) and not isinstance(mins, bool) else mins
+        raw_same_lang = parsed.get("max_same_lang_seconds")
+        if raw_same_lang is None and "max_same_lang_minutes" in parsed:
+            mins = parsed.get("max_same_lang_minutes")
+            raw_same_lang = mins * 60 if isinstance(mins, (int, float)) and not isinstance(mins, bool) else mins
+        max_session = config.normalize_soniox_usage_limit_seconds(
+            raw_session,
+            config.SONIOX_MAX_SESSION_SECONDS,
+            min_minutes=config.SONIOX_MAX_SESSION_MIN_MINUTES,
+        )
+        max_same_lang = config.normalize_soniox_usage_limit_seconds(
+            raw_same_lang,
+            config.SONIOX_MAX_SAME_LANG_SECONDS,
+            min_minutes=config.SONIOX_MAX_SAME_LANG_MIN_MINUTES,
+        )
+        config.set_soniox_usage_protection_config(
+            max_session_seconds=max_session,
+            max_same_lang_seconds=max_same_lang,
+        )
+
+    async def soniox_usage_protection_get_handler(self, request):
+        """Return Soniox usage-protection limits in seconds (0 = unlimited)."""
+        return web.json_response({
+            "status": "ok",
+            **config.get_soniox_usage_protection_config(),
+        })
+
+    async def soniox_usage_protection_set_handler(self, request):
+        """Hot-apply and persist Soniox usage-protection limits."""
+        if not self._is_loopback_request(request):
+            return web.json_response({"status": "error", "message": "localhost only"}, status=403)
+        if LOCK_MANUAL_CONTROLS:
+            return web.json_response(
+                {"status": "error", "message": "Usage protection settings are disabled by server config"},
+                status=403,
+            )
+        try:
+            payload = await request.json()
+        except Exception:
+            return web.json_response({"status": "error", "message": "Invalid JSON"}, status=400)
+        if not isinstance(payload, dict):
+            return web.json_response({"status": "error", "message": "Invalid payload"}, status=400)
+
+        has_session = "max_session_seconds" in payload or "max_session_minutes" in payload
+        has_same_lang = "max_same_lang_seconds" in payload or "max_same_lang_minutes" in payload
+        if not has_session and not has_same_lang:
+            return web.json_response(
+                {"status": "error", "message": "Missing usage protection fields"},
+                status=400,
+            )
+        session_val = None
+        if "max_session_seconds" in payload:
+            session_val = payload.get("max_session_seconds")
+        elif "max_session_minutes" in payload:
+            raw_m = payload.get("max_session_minutes")
+            session_val = raw_m * 60 if isinstance(raw_m, (int, float)) and not isinstance(raw_m, bool) else raw_m
+
+        same_lang_val = None
+        if "max_same_lang_seconds" in payload:
+            same_lang_val = payload.get("max_same_lang_seconds")
+        elif "max_same_lang_minutes" in payload:
+            raw_m = payload.get("max_same_lang_minutes")
+            same_lang_val = raw_m * 60 if isinstance(raw_m, (int, float)) and not isinstance(raw_m, bool) else raw_m
+
+        try:
+            updated = config.set_soniox_usage_protection_config(
+                max_session_seconds=session_val if has_session else None,
+                max_same_lang_seconds=same_lang_val if has_same_lang else None,
+            )
+        except ValueError as error:
+            return web.json_response({"status": "error", "message": str(error)}, status=400)
+
+        try:
+            local_store.merge(updates={"sonioxUsageProtection.v1": json.dumps(updated)})
+        except Exception as error:
+            logger.warning("Failed to persist Soniox usage-protection settings: %s", error)
+
+        return web.json_response({"status": "ok", **updated})
+
+    async def handle_usage_limit_pause(self, limit_kind: str) -> None:
+        """Globally pause recognition when a Soniox usage-protection limit is hit."""
+        kind = str(limit_kind or "max_session").strip().lower()
+        if kind not in ("max_session", "max_same_lang"):
+            kind = "max_session"
+        async with self._session_lifecycle_lock():
+            self._global_paused = True
+            self._usage_limit_pause_kind = kind
+            if self.session is not None:
+                self.session.is_paused = True
+                await stop_session(self.session)
+                if hasattr(self.session, "reset_usage_protection"):
+                    self.session.reset_usage_protection()
+            if self.provider_manager is not None:
+                await self.provider_manager._sync_ipc(False)
+            if getattr(self, "speak_session", None) is not None and self.speak_session.config.enabled:
+                await self.speak_session.set_paused(True)
+        await self._sync_ipc_osc_state()
+
+        await self.broadcast_to_clients({
+            "type": "recognition_paused",
+            "paused": True,
+            "reason": "usage_limit",
+            "limit_kind": kind,
+            "listen_enabled": bool(self.listen_enabled),
+            "speak_enabled": bool(getattr(self, "speak_session", None) and self.speak_session.config.enabled),
         })
 
     async def llm_refine_get_handler(self, request):
@@ -2486,6 +3114,8 @@ class WebServer:
                 mode = "hybrid"
             if self.provider_manager is not None:
                 self.provider_manager.ui_translation_mode = mode
+            if requested_provider == "local" and getattr(self, "speak_session", None) is not None:
+                await self.speak_session.apply_config({"local_translation_mode": mode})
             return web.json_response({"status": "ok", "mode": mode, "needs_restart": False})
         if not hasattr(self.session, "set_translation_mode"):
             return web.json_response({"status": "error", "message": "unsupported"}, status=400)
@@ -2497,6 +3127,11 @@ class WebServer:
         # lost and soniox reopens with translation ON at the full billing rate.
         if self.provider_manager is not None:
             self.provider_manager.ui_translation_mode = message
+        if (
+            config.TRANSLATION_PROVIDER == "local"
+            and getattr(self, "speak_session", None) is not None
+        ):
+            await self.speak_session.apply_config({"local_translation_mode": message})
         return web.json_response({
             "status": "ok",
             "mode": self.session.get_translation_mode(),
@@ -2588,6 +3223,24 @@ class WebServer:
                     self.provider_manager.target_lang_1 = l1
                     self.provider_manager.target_lang_2 = l2
 
+            # Save the new targets even while stopped. Reconnects and manual
+            # restarts must never turn an explicitly disabled input back on.
+            if not self.effective_listen_enabled() or self._global_paused:
+                self.session.translation = translation_mode
+                if not is_auto:
+                    speak = getattr(self, "speak_session", None)
+                    if speak is not None:
+                        clear_recent = getattr(speak, "clear_recent_utterances", None)
+                        if callable(clear_recent):
+                            clear_recent()
+                        elif hasattr(speak, "_recent_utterances"):
+                            speak._recent_utterances.clear()
+                    await self.broadcast_to_clients({
+                        "type": "clear",
+                        "message": "Recognition restarting...",
+                    })
+                return web.json_response({"status": "ok", "paused": self._recognition_paused()})
+
             if (is_auto and config.TRANSLATION_PROVIDER == "local"
                     and getattr(self.session, "is_paused", False)):
                 self.session.translation = translation_mode
@@ -2598,7 +3251,15 @@ class WebServer:
             # 停滞），因此放到线程池里等待。
             if is_auto and hasattr(self.session, "mark_preserve_transcript_run_once"):
                 self.session.mark_preserve_transcript_run_once()
-            await asyncio.to_thread(self.session.stop)
+            try:
+                stopped = await stop_session(self.session)
+            except Exception as error:
+                print(f"[Server] Failed to stop recognition session: {error}")
+                return web.json_response({"status": "error", "message": str(error)}, status=500)
+            if not stopped:
+                message = "Recognition session is still shutting down; please retry."
+                print(f"[Server] Failed to restart: {message}")
+                return web.json_response({"status": "error", "message": message}, status=503)
 
             # 关闭当前日志文件（同步文件 IO，同样移出事件循环）
             await asyncio.to_thread(self.logger.close_log_file)
@@ -2610,6 +3271,13 @@ class WebServer:
                     "preserve_existing": True,
                 })
             else:
+                speak = getattr(self, "speak_session", None)
+                if speak is not None:
+                    clear_recent = getattr(speak, "clear_recent_utterances", None)
+                    if callable(clear_recent):
+                        clear_recent()
+                    elif hasattr(speak, "_recent_utterances"):
+                        speak._recent_utterances.clear()
                 # 向所有客户端发送清空指令
                 await self.broadcast_to_clients({
                     "type": "clear",
@@ -2636,19 +3304,23 @@ class WebServer:
                 audio_format = "pcm_s16le"
 
                 loop = asyncio.get_event_loop()
-                started = self.session.start(
+                # start() may run local model readiness checks or race with the
+                # previous run thread finishing its drain; keep both off the
+                # event loop and retry while that thread exits.
+                started = await start_session_when_stopped(
+                    self.session,
                     api_key,
                     audio_format,
                     translation_mode,
                     loop,
                     translation_target_lang=self.session.get_translation_target_lang(),
                 )
-                if started is False:
-                    message = "Recognition session is still stopping; start request was ignored"
+                if not started:
+                    message = "Recognition session could not start; please retry."
                     print(f"[Server] Failed to restart: {message}")
-                    return web.json_response({"status": "error", "message": message}, status=409)
+                    return web.json_response({"status": "error", "message": message}, status=503)
 
-                # Translation may have been toggled on/off; keep IPC in sync.
+                # Keep IPC in sync with the restarted session state.
                 if self.provider_manager is not None:
                     try:
                         await self.provider_manager._sync_ipc(True)
@@ -2761,12 +3433,21 @@ class WebServer:
         # pause() -> stop() 会同步 join 会话/音频线程（最长约 4.5s），
         # 移出事件循环避免阻塞其他请求。
         async with self._session_lifecycle_lock():
+            self._global_paused = True
+            self._usage_limit_pause_kind = None
             paused = await asyncio.to_thread(self.session.pause)
+            if self.provider_manager is not None:
+                await self.provider_manager._sync_ipc(False)
+            if getattr(self, "speak_session", None) is not None and self.speak_session.config.enabled:
+                await self.speak_session.set_paused(True)
+        await self._sync_ipc_osc_state()
 
         # 广播暂停状态给所有 WebSocket 客户端
         await self.broadcast_to_clients({
             "type": "recognition_paused",
-            "paused": True
+            "paused": True,
+            "listen_enabled": bool(self.listen_enabled),
+            "speak_enabled": bool(getattr(self, "speak_session", None) and self.speak_session.config.enabled),
         })
 
         if paused:
@@ -2790,15 +3471,41 @@ class WebServer:
                 status=403
             )
 
+        speak_on = bool(getattr(self, "speak_session", None) and self.speak_session.config.enabled)
+        listen_active = self.effective_listen_enabled()
+        if not listen_active and not speak_on:
+            return web.json_response(
+                {"status": "error", "code": "both_disabled", "message": "Both Listen and Speak switches are off"},
+                status=409,
+            )
+
         print("\n[Server] Received resume request...")
         async with self._session_lifecycle_lock():
+            self._global_paused = False
+            self._usage_limit_pause_kind = None
+            if speak_on:
+                await self.speak_session.set_paused(False)
+
+            # When the Listen switch is off, keep Listen stopped
+            # and only resume Speak.
+            if not listen_active:
+                await self.broadcast_to_clients({
+                    "type": "recognition_paused",
+                    "paused": False,
+                    "listen_enabled": False,
+                    "speak_enabled": speak_on,
+                })
+                return web.json_response({"status": "ok", "message": "Speak resumed"})
+
             get_api_key = self.get_api_key
 
             if not self.session.is_paused:
                 # 即使已经运行，也确保状态同步
                 await self.broadcast_to_clients({
                     "type": "recognition_paused",
-                    "paused": False
+                    "paused": False,
+                    "listen_enabled": bool(self.listen_enabled),
+                    "speak_enabled": speak_on,
                 })
                 return web.json_response({"status": "ok", "message": "Recognition already running"})
 
@@ -2815,19 +3522,27 @@ class WebServer:
                 resume_translation = self.provider_manager.translation_mode
             else:
                 resume_translation = getattr(self.session, "translation", None) or TRANSLATION_MODE
-            resumed = self.session.resume(
-                api_key=api_key,
-                audio_format="pcm_s16le",
-                translation=resume_translation,
-                loop=loop
-            )
+            try:
+                resumed = await resume_session_when_stopped(
+                    self.session,
+                    api_key=api_key,
+                    audio_format="pcm_s16le",
+                    translation=resume_translation,
+                    loop=loop,
+                )
+            except Exception as error:
+                print(f"[Server] Resume failed: {error}")
+                return web.json_response({"status": "error", "message": str(error)}, status=500)
             if resumed and self.provider_manager is not None:
                 await self.provider_manager._sync_ipc(True)
+            await self._sync_ipc_osc_state()
 
             # 广播恢复状态给所有 WebSocket 客户端
             await self.broadcast_to_clients({
                 "type": "recognition_paused",
-                "paused": False
+                "paused": False,
+                "listen_enabled": bool(self.listen_enabled),
+                "speak_enabled": speak_on,
             })
 
             if resumed:
@@ -2835,6 +3550,56 @@ class WebServer:
 
             # resume 请求失败但仍处于暂停状态，返回错误
             return web.json_response({"status": "error", "message": "Failed to resume recognition"}, status=500)
+
+    async def listen_enabled_get_handler(self, request):
+        return web.json_response({"status": "ok", "enabled": bool(self.listen_enabled)})
+
+    async def listen_enabled_post_handler(self, request):
+        if not self._is_loopback_request(request):
+            return web.json_response({"status": "error", "message": "localhost only"}, status=403)
+        if LOCK_MANUAL_CONTROLS:
+            return web.json_response({"status": "error", "message": "Manual controls are locked"}, status=403)
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = {}
+        enabled = bool(payload.get("enabled")) if isinstance(payload, dict) and "enabled" in payload else (not self.listen_enabled)
+        if not enabled and not self.is_pack_enabled("vrchat"):
+            return self._vrchat_disabled_response()
+        async with self._session_lifecycle_lock():
+            if not enabled:
+                await asyncio.to_thread(self.session.pause)
+                if self.provider_manager is not None:
+                    await self.provider_manager._sync_ipc(False)
+            elif not self._global_paused and self.session.is_paused:
+                try:
+                    resumed = await resume_session_when_stopped(
+                        self.session,
+                        api_key=self.get_api_key(),
+                        audio_format="pcm_s16le",
+                        translation=(self.provider_manager.translation_mode if self.provider_manager is not None
+                                     else getattr(self.session, "translation", None) or TRANSLATION_MODE),
+                        loop=asyncio.get_running_loop(),
+                    )
+                    if not resumed:
+                        raise RuntimeError("Failed to resume recognition")
+                except Exception as err:
+                    logger.warning("Failed to resume listen on toggle: %s", err)
+                    return web.json_response({"status": "error", "message": str(err)}, status=500)
+                if self.provider_manager is not None:
+                    await self.provider_manager._sync_ipc(True)
+            self.listen_enabled = enabled
+            try:
+                local_store.merge(updates={"listenEnabled": "true" if enabled else "false"})
+            except Exception:
+                logger.warning("Could not persist Listen switch", exc_info=True)
+        await self._sync_ipc_osc_state()
+        await self.broadcast_to_clients({
+            "type": "listen_enabled",
+            "paused": self._recognition_paused(),
+            "enabled": bool(self.listen_enabled),
+        })
+        return web.json_response({"status": "ok", "enabled": bool(self.listen_enabled)})
 
     async def get_audio_source_handler(self, request):
         """获取当前音频源"""
@@ -2849,7 +3614,11 @@ class WebServer:
                     and settings.get("desktop_mode") == "window" and settings.get("window")):
                 # Report a missing saved target even before recognition starts.
                 import realtime_subtitle.audio.window_audio as window_audio
-                target = await asyncio.to_thread(window_audio.resolve_window, settings["window"], restore=True)
+                try:
+                    target = await asyncio.to_thread(window_audio.resolve_window, settings["window"], restore=True)
+                except Exception as error:
+                    logger.warning("Failed to resolve saved audio window: %s: %s", type(error).__name__, error)
+                    target = None
                 if not target:
                     payload["capture_error"] = "Selected audio window is unavailable"
         return web.json_response(payload)
@@ -2858,8 +3627,12 @@ class WebServer:
         if not self._is_loopback_request(request):
             return web.json_response({"status": "error", "message": "localhost only"}, status=403)
         import realtime_subtitle.audio.window_audio as window_audio
-        return web.json_response({"available": window_audio.supported(),
-                                  "windows": await asyncio.to_thread(window_audio.list_windows)})
+        try:
+            windows = await asyncio.to_thread(window_audio.list_windows)
+        except Exception as error:
+            logger.warning("Failed to enumerate audio windows: %s: %s", type(error).__name__, error)
+            windows = []
+        return web.json_response({"available": window_audio.supported(), "windows": windows})
 
     async def set_audio_source_handler(self, request):
         """切换音频源"""
@@ -2884,6 +3657,9 @@ class WebServer:
             success, message = self.session.set_audio_capture_settings(payload["settings"], persist=True)
             if success and self.provider_manager is not None:
                 self.provider_manager._capture_audio_preferences(self.session)
+            if success:
+                # Device IDs and window titles are only available via the loopback GET.
+                await self.broadcast_to_clients({"type": "audio_source_changed"})
             return web.json_response({"status": "ok" if success else "error", "message": message,
                                       "source": self.session.get_audio_source(),
                                       "settings": self.session.get_audio_capture_settings()},
@@ -2906,6 +3682,8 @@ class WebServer:
                 self.provider_manager.audio_source = self.session.get_audio_source()
             except Exception:
                 self.provider_manager.audio_source = source
+        if success:
+            await self.broadcast_to_clients({"type": "audio_source_changed"})
         status_code = 200 if success else 400
         response = {
             "status": "ok" if success else "error",
@@ -2931,7 +3709,7 @@ class WebServer:
 
     async def microphones_handler(self, request):
         """List available microphone devices for the settings UI."""
-        payload = self._microphone_payload()
+        payload = await asyncio.to_thread(self._microphone_payload)
         payload["status"] = "ok"
         return web.json_response(payload)
 
@@ -2951,7 +3729,7 @@ class WebServer:
         return data
 
     async def output_devices_handler(self, request):
-        payload = self._output_device_payload()
+        payload = await asyncio.to_thread(self._output_device_payload)
         payload["status"] = "ok"
         return web.json_response(payload)
 
@@ -3043,6 +3821,13 @@ class WebServer:
             "id": self.session.get_microphone_device_id(),
         }, status=status_code)
 
+    async def window_on_top_get_handler(self, request):
+        return web.json_response({
+            "status": "ok",
+            "on_top": bool(getattr(self, "window_on_top_state", True)),
+            "available": callable(getattr(self, "window_on_top_callback", None)),
+        })
+
     async def window_on_top_handler(self, request):
         """切换窗口始终置顶状态（仅 WebView 模式有效）"""
         if not self._is_loopback_request(request):
@@ -3060,15 +3845,219 @@ class WebServer:
             return web.json_response({"status": "error", "message": "Missing 'on_top' field"}, status=400)
 
         on_top = bool(payload.get("on_top"))
+        self.window_on_top_state = on_top
 
         if not callable(self.window_on_top_callback):
-            return web.json_response({"status": "ignored", "message": "Window on-top control unavailable"})
+            return web.json_response({"status": "ignored", "on_top": on_top, "message": "Window on-top control unavailable"})
 
         try:
             applied = bool(self.window_on_top_callback(on_top))
+            await self.broadcast_to_clients({"type": "window_on_top", "on_top": on_top})
             return web.json_response({"status": "ok", "on_top": on_top, "applied": applied})
         except Exception as error:
             return web.json_response({"status": "error", "message": str(error)}, status=500)
+
+    async def window_theme_get_handler(self, request):
+        return web.json_response({
+            "status": "ok",
+            "dark": bool(getattr(self, "window_theme_dark", True)),
+        })
+
+    async def window_theme_handler(self, request):
+        """Toggle the native main-window title bar between dark and light."""
+        if not self._is_loopback_request(request):
+            remote = getattr(request, "remote", None)
+            path = getattr(request, "path", "<unknown>")
+            logger.warning(f"Rejected non-loopback request to {path} from remote: {remote}")
+            return web.json_response({"status": "error", "message": "localhost only"}, status=403)
+
+        try:
+            payload = await request.json()
+        except Exception:
+            return web.json_response({"status": "error", "message": "Invalid JSON payload"}, status=400)
+
+        if not isinstance(payload, dict):
+            return web.json_response({"status": "error", "message": "Invalid JSON payload"}, status=400)
+        if "dark" in payload:
+            dark = bool(payload.get("dark"))
+        elif isinstance(payload.get("theme"), str):
+            dark = payload.get("theme").strip().lower() != "light"
+        else:
+            return web.json_response({"status": "error", "message": "Missing 'dark' field"}, status=400)
+
+        self.window_theme_dark = dark
+        if not callable(getattr(self, "window_theme_callback", None)):
+            return web.json_response({"status": "ignored", "dark": dark})
+        try:
+            applied = bool(self.window_theme_callback(dark))
+            return web.json_response({"status": "ok", "dark": dark, "applied": applied})
+        except Exception as error:
+            return web.json_response({"status": "error", "message": str(error)}, status=500)
+
+    async def open_settings_handler(self, request):
+        """Open or focus the dedicated desktop Settings window (loopback only)."""
+        if not self._is_loopback_request(request):
+            return web.json_response({"status": "error", "message": "localhost only"}, status=403)
+        if LOCK_MANUAL_CONTROLS:
+            return web.json_response({"status": "error", "message": "Settings disabled by server config"}, status=403)
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = {}
+        section = str((payload.get("section") if isinstance(payload, dict) else "") or "listen").strip().lower()
+        if section not in ("listen", "speak", "output", "obs", "transcript", "models", "packs", "account", "announcements", "about"):
+            section = "listen"
+        focus = str((payload.get("focus") if isinstance(payload, dict) else "") or "").strip().lower()
+        if focus not in ("max_session", "max_same_lang"):
+            focus = ""
+        target_hash = f"{section}?focus={focus}" if focus else section
+        cb = getattr(self, "open_settings_callback", None)
+        if callable(cb):
+            try:
+                if focus:
+                    try:
+                        opened = bool(cb(section, focus=focus))
+                    except TypeError:
+                        opened = bool(cb(section))
+                else:
+                    opened = bool(cb(section))
+                if opened:
+                    nav_frame = {"type": "settings_navigate", "section": section}
+                    if focus:
+                        nav_frame["focus"] = focus
+                    await self.broadcast_to_clients(nav_frame)
+                return web.json_response({
+                    "status": "ok",
+                    "opened": opened,
+                    "section": section,
+                    "focus": focus,
+                    "url": f"/settings#{target_hash}",
+                })
+            except Exception as error:
+                logger.warning("Failed to open native settings window: %s", error)
+        return web.json_response({
+            "status": "ok",
+            "opened": False,
+            "section": section,
+            "focus": focus,
+            "url": f"/settings#{target_hash}",
+        })
+
+    async def settings_open_login_handler(self, request):
+        if LOCK_MANUAL_CONTROLS or not self._is_loopback_request(request):
+            return web.json_response({"status": "error", "message": "forbidden"}, status=403)
+        if not config.RELAY_AVAILABLE or getattr(self, "offline_mode", False):
+            return web.json_response({"status": "error", "message": "Hosted mode unavailable"}, status=409)
+        await self.broadcast_to_clients({"type": "settings_open_login"})
+        return web.json_response({"status": "ok"})
+
+    async def settings_unsaved_discarded_handler(self, request):
+        if LOCK_MANUAL_CONTROLS or not self._is_loopback_request(request):
+            return web.json_response({"status": "error", "message": "forbidden"}, status=403)
+        await self.broadcast_to_clients({"type": "settings_unsaved_discarded"})
+        return web.json_response({"status": "ok"})
+
+    async def speak_config_get_handler(self, request):
+        if getattr(self, "speak_session", None) is None:
+            return web.json_response({"status": "error", "message": "Speak session unavailable"}, status=503)
+        state = await self._speak_full_state_async()
+        return web.json_response({"status": "ok", **state})
+
+    @staticmethod
+    def _vrchat_disabled_response():
+        return web.json_response({
+            "status": "error", "code": "vrchat_pack_disabled",
+            "message": "VRChat feature pack is disabled",
+        }, status=409)
+
+    async def speak_config_post_handler(self, request):
+        if not self._is_loopback_request(request):
+            return web.json_response({"status": "error", "message": "localhost only"}, status=403)
+        if LOCK_MANUAL_CONTROLS:
+            return web.json_response({"status": "error", "message": "Manual controls are locked"}, status=403)
+        if getattr(self, "speak_session", None) is None:
+            return web.json_response({"status": "error", "message": "Speak session unavailable"}, status=503)
+        try:
+            payload = await request.json()
+        except Exception:
+            return web.json_response({"status": "error", "message": "Invalid JSON payload"}, status=400)
+        if not isinstance(payload, dict):
+            return web.json_response({"status": "error", "message": "Invalid JSON payload"}, status=400)
+        patch = payload.get("config") if isinstance(payload.get("config"), dict) else payload
+        if getattr(self, "offline_mode", False):
+            if patch.get("asr_provider", "local") != "local" or "gemini_api_key" in patch:
+                return web.json_response({
+                    "status": "error", "message": "Offline mode requires local recognition",
+                }, status=409)
+            patch["asr_provider"] = "local"
+        if "gemini_api_key" in patch and self.provider_manager is not None:
+            key = str(patch.pop("gemini_api_key") or "").strip()
+            if key:
+                ok, error = await asyncio.to_thread(self._validate_provider_key, "gemini", key)
+                if not ok:
+                    return web.json_response({"status": "error", "message": error}, status=400)
+            # Empty means explicitly cleared. The saved settings still contain
+            # the old key until the browser receives this response.
+            self.provider_manager.runtime_keys["gemini"] = key
+        if self.speak_session.get_status_payload()["paused"] != self._global_paused:
+            await self.speak_session.set_paused(self._global_paused)
+        # Key validation and pause synchronization may have yielded to a pack change.
+        if patch.get("enabled") and not self.is_pack_enabled("vrchat"):
+            return self._vrchat_disabled_response()
+        if patch.get("enabled"):
+            await self._ensure_listen_audio_source_system_for_vrchat()
+        state = await self.speak_session.apply_config(patch)
+        if "enabled" in patch:
+            self._persist_vrchat_speak_enabled(self.speak_session.config.enabled)
+        return web.json_response({"status": "ok", **state})
+
+    async def speak_toggle_handler(self, request):
+        if not self._is_loopback_request(request):
+            return web.json_response({"status": "error", "message": "localhost only"}, status=403)
+        if LOCK_MANUAL_CONTROLS:
+            return web.json_response({"status": "error", "message": "Manual controls are locked"}, status=403)
+        if getattr(self, "speak_session", None) is None:
+            return web.json_response({"status": "error", "message": "Speak session unavailable"}, status=503)
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = {}
+        enabled = bool(payload.get("enabled")) if isinstance(payload, dict) and "enabled" in payload else (not self.speak_session.config.enabled)
+        if self.speak_session.get_status_payload()["paused"] != self._global_paused:
+            await self.speak_session.set_paused(self._global_paused)
+        if enabled and not self.is_pack_enabled("vrchat"):
+            return self._vrchat_disabled_response()
+        if enabled:
+            await self._ensure_listen_audio_source_system_for_vrchat()
+        if enabled and getattr(self, "offline_mode", False):
+            state = await self.speak_session.apply_config({"enabled": True, "asr_provider": "local"})
+        else:
+            state = await self.speak_session.toggle(enabled)
+        self._persist_vrchat_speak_enabled(self.speak_session.config.enabled)
+        return web.json_response({"status": "ok", **state})
+
+    async def speak_target_language_handler(self, request):
+        if not self._is_loopback_request(request):
+            return web.json_response({"status": "error", "message": "localhost only"}, status=403)
+        if LOCK_MANUAL_CONTROLS:
+            return web.json_response({"status": "error", "message": "Manual controls are locked"}, status=403)
+        if getattr(self, "speak_session", None) is None:
+            return web.json_response({"status": "error", "message": "Speak session unavailable"}, status=503)
+        try:
+            payload = await request.json()
+        except Exception:
+            return web.json_response({"status": "error", "message": "Invalid JSON payload"}, status=400)
+        lang = str((payload.get("target_language") if isinstance(payload, dict) else "") or "").strip()
+        if not lang:
+            return web.json_response({"status": "error", "message": "Missing target_language"}, status=400)
+        state = await self.speak_session.set_target_language(lang)
+        return web.json_response({"status": "ok", **state})
+
+    async def speak_status_handler(self, request):
+        if getattr(self, "speak_session", None) is None:
+            return web.json_response({"status": "error", "message": "Speak session unavailable"}, status=503)
+        state = await self._speak_full_state_async()
+        return web.json_response({"status": "ok", **state})
 
     async def desktop_shortcut_get_handler(self, request):
         if not self._is_loopback_request(request):
@@ -3119,6 +4108,44 @@ class WebServer:
         
         return web.HTTPNotFound()
 
+    @staticmethod
+    def _normalize_ui_language(value) -> str:
+        raw = str(value or "").strip().lower()
+        return raw if raw in ("en", "zh", "ja", "ko", "ru", "es", "pt") else "auto"
+
+    async def ui_language_get_handler(self, request):
+        """Return the saved UI language preference ('auto' or language code)."""
+        return web.json_response({"language": self.ui_language})
+
+    async def ui_language_post_handler(self, request):
+        """Update UI language preference, persist it, and broadcast to connected clients."""
+        if not self._is_loopback_request(request):
+            remote = getattr(request, "remote", None)
+            path = getattr(request, "path", "<unknown>")
+            logger.warning(f"Rejected non-loopback request to {path} from remote: {remote}")
+            return web.json_response({"status": "error", "message": "localhost only"}, status=403)
+
+        try:
+            payload = await request.json()
+        except Exception:
+            return web.json_response({"status": "error", "message": "Invalid JSON payload"}, status=400)
+
+        if not isinstance(payload, dict):
+            return web.json_response({"status": "error", "message": "Invalid JSON payload"}, status=400)
+
+        language = self._normalize_ui_language(payload.get("language"))
+        self.ui_language = language
+        try:
+            local_store.merge(updates={"uiLanguage": language})
+        except Exception as e:
+            logger.warning(f"Failed to persist uiLanguage: {e}")
+
+        await self.broadcast_to_clients({
+            "type": "ui_language",
+            "language": language,
+        })
+        return web.json_response({"status": "ok", "language": language})
+
     async def subtitle_font_get_handler(self, request):
         """Return the current subtitle font preference for native overlay clients."""
         return web.json_response({
@@ -3152,6 +4179,52 @@ class WebServer:
         })
         return web.json_response({"status": "ok", "use_bundled_cjk_fonts": enabled})
 
+    async def subtitle_font_download_handler(self, request):
+        """Start downloading Noto Sans CJK when the local font file is missing."""
+        if not self._is_loopback_request(request):
+            remote = getattr(request, "remote", None)
+            path = getattr(request, "path", "<unknown>")
+            logger.warning(f"Rejected non-loopback request to {path} from remote: {remote}")
+            return web.json_response({"status": "error", "message": "localhost only"}, status=403)
+        from realtime_subtitle.core import font_download as font_downloader
+
+        try:
+            outcome = font_downloader.start_download(self.get_custom_font_path())
+        except font_downloader.FontDownloadBusy as error:
+            return web.json_response(
+                {"status": "error", "code": "download_busy", "message": str(error)},
+                status=409,
+            )
+        except Exception as error:
+            return web.json_response({"status": "error", "message": str(error)}, status=500)
+        progress = font_downloader.get_progress()
+        progress["available"] = self.check_custom_font_exists()
+        return web.json_response({
+            "status": "ok",
+            "already": outcome == "already",
+            "download": progress,
+        })
+
+    async def subtitle_font_download_progress_handler(self, request):
+        from realtime_subtitle.core import font_download as font_downloader
+
+        progress = font_downloader.get_progress()
+        progress["available"] = self.check_custom_font_exists()
+        return web.json_response({"status": "ok", "download": progress})
+
+    async def subtitle_font_download_cancel_handler(self, request):
+        if not self._is_loopback_request(request):
+            remote = getattr(request, "remote", None)
+            path = getattr(request, "path", "<unknown>")
+            logger.warning(f"Rejected non-loopback request to {path} from remote: {remote}")
+            return web.json_response({"status": "error", "message": "localhost only"}, status=403)
+        from realtime_subtitle.core import font_download as font_downloader
+
+        return web.json_response({
+            "status": "ok",
+            "cancelled": font_downloader.cancel_download(),
+        })
+
     def _load_initial_feature_packs(self, stored_settings):
         default_upgrade = {
             "vrchat": True,
@@ -3180,10 +4253,14 @@ class WebServer:
         return dict(default_new)
 
     def get_feature_packs_state(self):
-        return dict(self.feature_packs)
+        packs = getattr(self, "feature_packs", None)
+        if isinstance(packs, dict):
+            return dict(packs)
+        return {pack_id: False for pack_id in FEATURE_PACK_IDS}
 
     def is_pack_enabled(self, pack_id):
-        return bool(self.feature_packs.get(pack_id, False))
+        packs = getattr(self, "feature_packs", None)
+        return bool(packs.get(pack_id, False)) if isinstance(packs, dict) else False
 
     async def feature_packs_get_handler(self, request):
         """Return the current enabled state of feature packs."""
@@ -3205,18 +4282,102 @@ class WebServer:
         if not isinstance(payload, dict):
             return web.json_response({"status": "error", "message": "Invalid JSON payload"}, status=400)
 
-        raw_packs = payload.get("packs") if "packs" in payload else payload
-        if not isinstance(raw_packs, dict):
+        if "packs" in payload:
+            raw_packs = payload.get("packs")
+        else:
+            raw_packs = {k: v for k, v in payload.items() if k != "learning_languages"}
+        if not isinstance(raw_packs, dict) or not raw_packs:
             return web.json_response({"status": "error", "message": "Invalid packs payload"}, status=400)
 
-        for pack_id in FEATURE_PACK_IDS:
-            if pack_id in raw_packs and isinstance(raw_packs[pack_id], bool):
-                self.feature_packs[pack_id] = raw_packs[pack_id]
+        unknown_keys = [k for k in raw_packs if k not in FEATURE_PACK_IDS]
+        if unknown_keys:
+            return web.json_response(
+                {"status": "error", "message": f"Unknown feature pack(s): {', '.join(map(str, unknown_keys))}"},
+                status=400,
+            )
+        invalid_values = [k for k, v in raw_packs.items() if not isinstance(v, bool)]
+        if invalid_values:
+            return web.json_response(
+                {"status": "error", "message": f"Invalid feature pack value(s): {', '.join(invalid_values)}"},
+                status=400,
+            )
+
+        was_vrchat = self.is_pack_enabled("vrchat")
+        for pack_id, enabled in raw_packs.items():
+            self.feature_packs[pack_id] = enabled
 
         packs_state = self.get_feature_packs_state()
+        try:
+            existing_raw = local_store.load().get("featurePacks.v1")
+            stored_record = json.loads(existing_raw) if isinstance(existing_raw, str) else {}
+            if not isinstance(stored_record, dict):
+                stored_record = {}
+        except Exception:
+            stored_record = {}
+        stored_record["version"] = 1
+        stored_record["confirmed"] = True
+        stored_record["enabled"] = dict(packs_state)
+        try:
+            local_store.merge(updates={"featurePacks.v1": json.dumps(stored_record)})
+        except Exception:
+            pass
+        now_vrchat = bool(packs_state.get("vrchat"))
+        # The dedicated Speak stream is only available with the VRChat pack.
+        # Turning VRChat pack off/on must preserve the saved Listen and Speak
+        # toggle states for when VRChat pack is re-enabled.
+        speak = getattr(self, "speak_session", None)
+        if was_vrchat and not now_vrchat:
+            if speak is not None:
+                self._persist_vrchat_speak_enabled(speak.config.enabled)
+                if speak.config.enabled:
+                    await speak.toggle(False)
+            # In unified mode (VRChat pack off), recognition is always enabled
+            # unless globally paused — resume without touching saved listen_enabled.
+            if (
+                not self.listen_enabled
+                and not self._global_paused
+                and self.session is not None
+                and getattr(self.session, "is_paused", False)
+            ):
+                async with self._session_lifecycle_lock():
+                    try:
+                        resumed = await resume_session_when_stopped(
+                            self.session,
+                            api_key=self.get_api_key(),
+                            audio_format="pcm_s16le",
+                            translation=(
+                                self.provider_manager.translation_mode
+                                if self.provider_manager is not None
+                                else getattr(self.session, "translation", None) or TRANSLATION_MODE
+                            ),
+                            loop=asyncio.get_running_loop(),
+                        )
+                        if resumed and self.provider_manager is not None:
+                            await self.provider_manager._sync_ipc(True)
+                    except Exception as err:
+                        logger.warning("Could not auto-resume unified stream on VRChat pack off: %s", err)
+        elif not was_vrchat and now_vrchat:
+            # Re-entering VRChat split mode: keep Listen off microphone so Speak owns mic,
+            # and restore saved Listen & Speak states.
+            await self._ensure_listen_audio_source_system_for_vrchat()
+            if (
+                not self.listen_enabled
+                and self.session is not None
+                and not getattr(self.session, "is_paused", True)
+            ):
+                async with self._session_lifecycle_lock():
+                    await asyncio.to_thread(self.session.pause)
+                    if self.provider_manager is not None:
+                        await self.provider_manager._sync_ipc(False)
+            if self._saved_vrchat_speak_enabled:
+                await self._restore_speak()
+        elif not now_vrchat and speak is not None and speak.config.enabled:
+            await speak.toggle(False)
         self.transcript_recorder.set_pack_enabled(packs_state.get("transcript", False))
         if self.session is not None and hasattr(self.session, "set_vrchat_pack_enabled"):
             self.session.set_vrchat_pack_enabled(packs_state.get("vrchat", False))
+        if was_vrchat != now_vrchat:
+            await self._sync_ipc_osc_state()
         self.feature_usage.report_packs_changed()
         await self.broadcast_to_clients({
             "type": "feature_packs",
@@ -3290,6 +4451,10 @@ class WebServer:
 
         self._update_learning_languages(raw_langs)
         langs_state = self.get_learning_languages_state()
+        try:
+            local_store.merge(updates={"learningLanguages.v1": json.dumps(langs_state)})
+        except Exception:
+            pass
         await self.broadcast_to_clients({
             "type": "learning_languages",
             "languages": langs_state,
@@ -3950,6 +5115,131 @@ class WebServer:
             self.logger.error(f"Failed to handle overlay request: {error}")
             return web.json_response({"status": "error", "message": str(error)}, status=500)
 
+    async def speak_overlay_get_handler(self, request):
+        """查询独立"我说的话"桌面悬浮窗状态。"""
+        manager = getattr(self, "speak_overlay_manager", None)
+        if manager is None:
+            return web.json_response({"status": "ok", "available": False, "open": False})
+        return web.json_response({
+            "status": "ok",
+            "available": True,
+            "open": bool(manager.is_open() and manager.is_visible),
+        })
+
+    async def speak_overlay_post_handler(self, request):
+        """打开/关闭/切换独立"我说的话"桌面悬浮窗。"""
+        if not self._is_loopback_request(request):
+            return web.json_response({"status": "error", "message": "localhost only"}, status=403)
+        if LOCK_MANUAL_CONTROLS:
+            return web.json_response({"status": "error", "message": "Overlay control is disabled"}, status=403)
+        manager = getattr(self, "speak_overlay_manager", None)
+        if manager is None:
+            return web.json_response({"status": "ignored", "available": False, "message": "Speak overlay unavailable"})
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = {}
+        action = (payload.get("action") if isinstance(payload, dict) else None) or "toggle"
+        try:
+            if action == "open":
+                is_visible = True
+            elif action == "close":
+                is_visible = False
+            else:
+                is_visible = not getattr(manager, "is_visible", False)
+            manager.is_visible = is_visible
+            if is_visible and not manager.is_open():
+                manager.open(hidden=True)
+            await self.broadcast_to_clients({"type": "speak_overlay_visibility", "visible": is_visible})
+            return web.json_response({"status": "ok", "available": True, "open": bool(is_visible)})
+        except Exception as error:
+            self.logger.error(f"Failed to handle speak overlay request: {error}")
+            return web.json_response({"status": "error", "message": str(error)}, status=500)
+
+    def _speak_vr_overlay_state_frame(self) -> dict:
+        manager = getattr(self, "speak_vr_overlay_manager", None)
+        visible = bool(manager is not None and manager.is_visible)
+        alive = bool(manager is not None and manager.is_open())
+        return {
+            "type": "speak_vr_overlay_visibility",
+            "visible": visible,
+            "connected": bool(visible and alive and manager.connected),
+        }
+
+    def _speak_vr_overlay_config_frame(self) -> dict:
+        manager = getattr(self, "speak_vr_overlay_manager", None)
+        return {
+            "type": "speak_vr_overlay_config",
+            "attach_mode": getattr(manager, "attach_mode", "body"),
+        }
+
+    async def speak_vr_overlay_get_handler(self, request):
+        manager = getattr(self, "speak_vr_overlay_manager", None)
+        if manager is None:
+            return web.json_response({"status": "ok", "available": False, "open": False})
+        frame = self._speak_vr_overlay_state_frame()
+        return web.json_response({
+            "status": "ok",
+            "available": True,
+            "open": frame["visible"],
+            "connected": frame["connected"],
+            "attach_mode": manager.attach_mode,
+        })
+
+    async def speak_vr_overlay_post_handler(self, request):
+        if not self._is_loopback_request(request):
+            return web.json_response({"status": "error", "message": "localhost only"}, status=403)
+        manager = getattr(self, "speak_vr_overlay_manager", None)
+        if manager is None:
+            return web.json_response({"status": "ignored", "available": False, "message": "Speak VR overlay unavailable"})
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = {}
+        if not isinstance(payload, dict):
+            payload = {}
+        action = payload.get("action") or "toggle"
+        if action == "report":
+            manager.connected = bool(payload.get("connected"))
+            await self.broadcast_to_clients(self._speak_vr_overlay_state_frame())
+            return web.json_response({"status": "ok"})
+        if LOCK_MANUAL_CONTROLS:
+            return web.json_response({"status": "error", "message": "Overlay control is disabled"}, status=403)
+        try:
+            if action == "config":
+                mode = str(payload.get("attach_mode") or "").strip().lower()
+                if mode not in self.VR_ATTACH_MODES:
+                    return web.json_response({"status": "error", "message": "Invalid attach_mode"}, status=400)
+                manager.attach_mode = mode
+                await self.broadcast_to_clients(self._speak_vr_overlay_config_frame())
+                return web.json_response({"status": "ok", "attach_mode": mode})
+            if action == "reset_position":
+                await self.broadcast_to_clients({"type": "speak_vr_overlay_reset_position"})
+                return web.json_response({"status": "ok"})
+            if action == "open":
+                is_visible = True
+            elif action == "close":
+                is_visible = False
+            else:
+                is_visible = not (manager.is_visible and manager.is_open())
+            manager.is_visible = is_visible
+            if not is_visible:
+                manager.connected = False
+            elif not manager.is_open():
+                manager.connected = False
+                manager.open(hidden=True)
+            frame = self._speak_vr_overlay_state_frame()
+            await self.broadcast_to_clients(frame)
+            return web.json_response({
+                "status": "ok",
+                "available": True,
+                "open": frame["visible"],
+                "connected": frame["connected"],
+            })
+        except Exception as error:
+            self.logger.error(f"Failed to handle speak VR overlay request: {error}")
+            return web.json_response({"status": "error", "message": str(error)}, status=500)
+
     VR_ATTACH_MODES = ("world", "head", "body")
 
     def _vr_overlay_state_frame(self) -> dict:
@@ -4086,16 +5376,569 @@ class WebServer:
         asyncio.get_event_loop().call_later(0.3, self.shutdown_callback)
         return web.json_response({"status": "ok"})
 
+    def _apply_byok_config(self, payload: dict) -> dict:
+        """Apply runtime UI overrides for BYOK credentials and endpoints."""
+        if not isinstance(payload, dict):
+            return self._build_byok_config_payload()
+        from realtime_subtitle.speak.config import set_dashscope_runtime_config
+
+        manager = self.provider_manager
+        if manager is not None:
+            if "soniox_api_key" in payload:
+                val = str(payload.get("soniox_api_key") or "").strip()
+                manager.runtime_keys["soniox"] = val or None
+            if "gemini_api_key" in payload:
+                val = str(payload.get("gemini_api_key") or "").strip()
+                manager.runtime_keys["gemini"] = val or None
+        if "soniox_region" in payload and not config.SONIOX_CUSTOM_URL:
+            region = str(payload.get("soniox_region") or "").strip().lower()
+            if region in config.SONIOX_REGION_URLS:
+                config.set_soniox_region(region)
+
+        ds_kwargs = {}
+        if "dashscope_api_key" in payload:
+            ds_kwargs["api_key"] = str(payload.get("dashscope_api_key") or "").strip()
+        if "dashscope_ws_url" in payload:
+            ds_kwargs["ws_url"] = str(payload.get("dashscope_ws_url") or "").strip()
+        if "dashscope_model" in payload:
+            ds_kwargs["model"] = str(payload.get("dashscope_model") or "").strip()
+        if ds_kwargs:
+            set_dashscope_runtime_config(**ds_kwargs)
+
+        llm_kwargs = {}
+        if "llm_api_key" in payload:
+            llm_kwargs["api_key"] = str(payload.get("llm_api_key") or "").strip()
+        if "llm_base_url" in payload:
+            llm_kwargs["base_url"] = str(payload.get("llm_base_url") or "").strip()
+        if "llm_model" in payload:
+            llm_kwargs["model"] = str(payload.get("llm_model") or "").strip()
+        if "llm_prompt_suffix" in payload:
+            llm_kwargs["prompt_suffix"] = str(payload.get("llm_prompt_suffix") or "").strip()
+        if "llm_temperature" in payload:
+            llm_kwargs["temperature"] = payload.get("llm_temperature")
+        if "llm_extra_headers" in payload:
+            llm_kwargs["extra_headers"] = payload.get("llm_extra_headers")
+        if "llm_extra_json" in payload:
+            llm_kwargs["extra_json"] = payload.get("llm_extra_json")
+        if llm_kwargs:
+            config.set_llm_runtime_config(**llm_kwargs)
+
+        return self._build_byok_config_payload()
+
+    def _build_byok_config_payload(self) -> dict:
+        """Return BYOK overrides, non-secret env fallbacks, and service readiness."""
+        from realtime_subtitle.core.provider_setup import provider_has_env_key
+        from realtime_subtitle.speak.config import (
+            get_dashscope_env_status,
+            get_dashscope_runtime_overrides,
+            resolve_dashscope_api_key,
+            resolve_speak_cloud_llm_config,
+        )
+
+        manager = self.provider_manager
+        soniox_override = (manager.runtime_keys.get("soniox") or "") if manager is not None else ""
+        gemini_override = (manager.runtime_keys.get("gemini") or "") if manager is not None else ""
+        ds_overrides = get_dashscope_runtime_overrides()
+        ds_env = get_dashscope_env_status()
+        llm_overrides = config.get_llm_runtime_overrides()
+        llm_env = config.get_llm_env_status()
+        soniox_env_present = provider_has_env_key("soniox")
+        gemini_env_present = provider_has_env_key("gemini")
+        llm_effective = resolve_speak_cloud_llm_config()
+        llm_ready = bool(
+            (llm_overrides["api_key"] or llm_env["api_key_present"])
+            and (llm_overrides["base_url"] or llm_env["base_url"])
+            and (llm_overrides["model"] or llm_env["model"] or (config.LLM_MODEL or "").strip())
+        )
+        return {
+            "overrides": {
+                "soniox_api_key": soniox_override,
+                "soniox_region": config.SONIOX_REGION,
+                "gemini_api_key": gemini_override,
+                "dashscope_api_key": ds_overrides["api_key"],
+                "dashscope_ws_url": ds_overrides["ws_url"],
+                "dashscope_model": ds_overrides["model"],
+                "llm_api_key": llm_overrides["api_key"],
+                "llm_base_url": llm_overrides["base_url"],
+                "llm_model": llm_overrides["model"],
+                "llm_prompt_suffix": llm_overrides["prompt_suffix"],
+                "llm_temperature": (
+                    "" if llm_overrides["temperature"] is None else str(llm_overrides["temperature"])
+                ),
+                "llm_extra_headers": (
+                    json.dumps(llm_overrides["extra_headers"], ensure_ascii=False)
+                    if llm_overrides["extra_headers"]
+                    else ""
+                ),
+                "llm_extra_json": (
+                    json.dumps(llm_overrides["extra_json"], ensure_ascii=False)
+                    if llm_overrides["extra_json"]
+                    else ""
+                ),
+            },
+            "env": {
+                "soniox_api_key_present": soniox_env_present,
+                "soniox_custom_url": bool(config.SONIOX_CUSTOM_URL),
+                "soniox_websocket_url": config.SONIOX_WEBSOCKET_URL if config.SONIOX_CUSTOM_URL else "",
+                "gemini_api_key_present": gemini_env_present,
+                "dashscope_api_key_present": bool(ds_env["api_key_present"]),
+                "dashscope_ws_url": ds_env["ws_url"],
+                "dashscope_model": ds_env["model"],
+                "llm_api_key_present": bool(llm_env["api_key_present"]),
+                "llm_base_url": llm_env["base_url"],
+                "llm_model": llm_env["model"],
+                "llm_prompt_suffix": llm_env["prompt_suffix"],
+                "llm_temperature": "" if llm_env["temperature"] is None else str(llm_env["temperature"]),
+                "llm_extra_headers": (
+                    json.dumps(llm_env["extra_headers"], ensure_ascii=False)
+                    if llm_env["extra_headers"]
+                    else ""
+                ),
+                "llm_extra_json": (
+                    json.dumps(llm_env["extra_json"], ensure_ascii=False)
+                    if llm_env["extra_json"]
+                    else ""
+                ),
+            },
+            "ready": {
+                "soniox": bool(soniox_override or soniox_env_present),
+                "gemini": bool(gemini_override or gemini_env_present),
+                "dashscope": bool(resolve_dashscope_api_key()),
+                "llm": bool(llm_ready or llm_effective["ready"]),
+            },
+        }
+
+    async def byok_config_get_handler(self, request):
+        if not self._is_loopback_request(request):
+            return web.json_response({"status": "error", "message": "localhost only"}, status=403)
+        return web.json_response({"status": "ok", **self._build_byok_config_payload()})
+
+    async def byok_config_post_handler(self, request):
+        if not self._is_loopback_request(request):
+            return web.json_response({"status": "error", "message": "localhost only"}, status=403)
+        if LOCK_MANUAL_CONTROLS:
+            return web.json_response({"status": "error", "message": "Manual controls are locked"}, status=403)
+        try:
+            payload = await request.json()
+        except Exception:
+            return web.json_response({"status": "error", "message": "Invalid JSON payload"}, status=400)
+        if not isinstance(payload, dict):
+            return web.json_response({"status": "error", "message": "Invalid JSON payload"}, status=400)
+        prev_overrides = config.get_llm_runtime_overrides()
+        prev_llm_available = bool(config.is_llm_refine_available())
+        try:
+            result = self._apply_byok_config(payload)
+        except (ValueError, TypeError) as err:
+            return web.json_response({"status": "error", "message": str(err)}, status=400)
+        new_llm_available = bool(config.is_llm_refine_available())
+        needs_restart = False
+        if (
+            new_llm_available != prev_llm_available
+            and hasattr(self.session, "get_translation_mode")
+            and self.session.get_translation_mode() == "accurate"
+        ):
+            if hasattr(self.session, "_apply_machine_translation"):
+                self.session._apply_machine_translation()
+            elif hasattr(self.session, "_translation_suppressed_effectively"):
+                needs_restart = True
+        speak = getattr(self, "speak_session", None)
+        if (speak is not None and speak.config.enabled and not config.RELAY_MODE
+                and prev_overrides != config.get_llm_runtime_overrides()):
+            await speak.refresh_byok_translators()
+        return web.json_response({
+            "status": "ok",
+            **result,
+            "llm_refine_available": new_llm_available,
+            "needs_restart": needs_restart,
+        })
+
+    async def _test_dashscope_key(
+        self,
+        api_key: str,
+        *,
+        use_international: bool = False,
+        ws_url: str = "",
+        model: str = "",
+    ) -> tuple[bool, str | None]:
+        import uuid as _uuid
+        import websockets
+        from realtime_subtitle.speak.config import (
+            resolve_dashscope_model,
+            resolve_dashscope_ws_url,
+        )
+
+        url = ws_url.strip() or resolve_dashscope_ws_url(use_international=use_international)
+        selected_model = model.strip() or resolve_dashscope_model()
+        task_id = _uuid.uuid4().hex
+        run_task = {
+            "header": {
+                "action": "run-task",
+                "task_id": task_id,
+                "streaming": "duplex",
+            },
+            "payload": {
+                "task_group": "audio",
+                "task": "asr",
+                "function": "recognition",
+                "model": selected_model,
+                "parameters": {
+                    "format": "pcm",
+                    "sample_rate": 16000,
+                },
+                "input": {},
+            },
+        }
+        finish_task = {
+            "header": {
+                "action": "finish-task",
+                "task_id": task_id,
+                "streaming": "duplex",
+            },
+            "payload": {"input": {}},
+        }
+        try:
+            async with websockets.connect(
+                url,
+                additional_headers={"Authorization": f"Bearer {api_key}"},
+                open_timeout=10,
+                close_timeout=3,
+            ) as ws:
+                await ws.send(json.dumps(run_task))
+                raw = await asyncio.wait_for(ws.recv(), timeout=10.0)
+                data = json.loads(raw) if isinstance(raw, str) else {}
+                header = data.get("header") if isinstance(data, dict) else {}
+                event = str((header or {}).get("event") or "").strip().lower()
+                if event == "task-failed":
+                    msg = (header or {}).get("error_message") or (header or {}).get("error_code") or "DashScope authentication failed"
+                    return False, str(msg)
+                try:
+                    await ws.send(json.dumps(finish_task))
+                except Exception:
+                    pass
+                return True, None
+        except Exception as exc:
+            return False, str(exc)
+
+    async def test_api_key_handler(self, request):
+        if not self._is_loopback_request(request):
+            return web.json_response({"status": "error", "message": "localhost only"}, status=403)
+        try:
+            payload = await request.json()
+        except Exception:
+            return web.json_response({"status": "error", "message": "Invalid JSON payload"}, status=400)
+        if not isinstance(payload, dict):
+            return web.json_response({"status": "error", "message": "Invalid JSON payload"}, status=400)
+
+        service = str(payload.get("service") or "").strip().lower()
+        use_env = bool(payload.get("use_env"))
+        t0 = time.perf_counter()
+
+        if service == "soniox":
+            env_key = os.environ.get("SONIOX_API_KEY", "").strip()
+            if use_env:
+                key = env_key
+            else:
+                key = str(payload.get("api_key") or "").strip()
+                if not key:
+                    key = env_key
+                if not key and self.provider_manager is not None:
+                    key = str(self.provider_manager.runtime_keys.get("soniox") or "").strip()
+            if not key:
+                return web.json_response({"status": "error", "service": service, "message": "Soniox API key is not configured"}, status=400)
+            region = str(payload.get("soniox_region") or "").strip().lower() or config.SONIOX_REGION
+            ok, err = await asyncio.to_thread(self._validate_provider_key, "soniox", key, soniox_region=region)
+            latency_ms = int((time.perf_counter() - t0) * 1000)
+            if not ok:
+                return web.json_response({"status": "error", "service": service, "message": err or "Validation failed"}, status=400)
+            return web.json_response({"status": "ok", "service": service, "latency_ms": latency_ms})
+
+        if service == "gemini":
+            env_key = os.environ.get("GEMINI_API_KEY", "").strip()
+            if use_env:
+                key = env_key
+            else:
+                key = str(payload.get("api_key") or "").strip()
+                if not key:
+                    key = env_key
+                if not key and self.provider_manager is not None:
+                    key = str(self.provider_manager.runtime_keys.get("gemini") or "").strip()
+            if not key:
+                return web.json_response({"status": "error", "service": service, "message": "Gemini API key is not configured"}, status=400)
+            ok, err = await asyncio.to_thread(self._validate_provider_key, "gemini", key)
+            latency_ms = int((time.perf_counter() - t0) * 1000)
+            if not ok:
+                return web.json_response({"status": "error", "service": service, "message": err or "Validation failed"}, status=400)
+            return web.json_response({"status": "ok", "service": service, "latency_ms": latency_ms})
+
+        if service == "dashscope":
+            from realtime_subtitle.speak.config import resolve_dashscope_api_key
+
+            env_key = (
+                os.environ.get("DASHSCOPE_API_KEY", "").strip()
+                or os.environ.get("QWEN_API_KEY", "").strip()
+            )
+            if use_env:
+                key = env_key
+            else:
+                key = str(payload.get("api_key") or "").strip() or env_key or resolve_dashscope_api_key()
+            if not key:
+                return web.json_response({"status": "error", "service": service, "message": "DashScope API key is not configured"}, status=400)
+            use_intl = bool(
+                payload.get("use_international")
+                if "use_international" in payload
+                else (self.speak_session.config.use_international_endpoint if getattr(self, "speak_session", None) else False)
+            )
+            ws_url = str(payload.get("ws_url") or "").strip()
+            model = str(payload.get("model") or "").strip()
+            ok, err = await self._test_dashscope_key(
+                key, use_international=use_intl, ws_url=ws_url, model=model
+            )
+            latency_ms = int((time.perf_counter() - t0) * 1000)
+            if not ok:
+                return web.json_response({"status": "error", "service": service, "message": err or "Validation failed"}, status=400)
+            return web.json_response({"status": "ok", "service": service, "latency_ms": latency_ms})
+
+        if service == "llm":
+            from realtime_subtitle.llm.llm_client import LlmConfig, chat_completion
+
+            env_raw = (
+                os.environ.get("LLM_API_KEYS", "").strip()
+                or os.environ.get("LLM_API_KEY", "").strip()
+            )
+            env_keys = config._parse_llm_api_keys(env_raw) if env_raw else []
+            if use_env:
+                keys = env_keys
+            else:
+                raw_key = str(payload.get("api_key") or "").strip()
+                keys = config._parse_llm_api_keys(raw_key) if raw_key else (env_keys or config.get_llm_api_keys())
+            api_key = keys[0] if keys else ""
+            base_url = str(payload.get("base_url") or "").strip() or (config.LLM_BASE_URL or "").strip()
+            model = str(payload.get("model") or "").strip() or (config.LLM_MODEL or "").strip()
+            if not api_key or not base_url or not model:
+                return web.json_response(
+                    {"status": "error", "service": service, "message": "LLM API key, Base URL, and Model are required"},
+                    status=400,
+                )
+            try:
+                extra_headers = (
+                    config._coerce_optional_json_dict(payload.get("extra_headers"), "LLM_REQUEST_HEADERS")
+                    if "extra_headers" in payload and str(payload.get("extra_headers") or "").strip()
+                    else (config.LLM_REQUEST_HEADERS or None)
+                )
+                extra_json = (
+                    config._coerce_optional_json_dict(payload.get("extra_json"), "LLM_REQUEST_JSON")
+                    if "extra_json" in payload and str(payload.get("extra_json") or "").strip()
+                    else (config.LLM_REQUEST_JSON or None)
+                )
+            except ValueError as err:
+                return web.json_response({"status": "error", "service": service, "message": str(err)}, status=400)
+            try:
+                await chat_completion(
+                    LlmConfig(
+                        base_url=base_url,
+                        api_key=api_key,
+                        model=model,
+                        extra_headers=extra_headers,
+                        extra_json=extra_json,
+                    ),
+                    [{"role": "user", "content": "Reply OK"}],
+                    temperature=0.0,
+                    max_tokens=8,
+                    timeout_seconds=15.0,
+                )
+            except Exception as err:
+                return web.json_response({"status": "error", "service": service, "message": str(err)}, status=400)
+            latency_ms = int((time.perf_counter() - t0) * 1000)
+            return web.json_response({"status": "ok", "service": service, "latency_ms": latency_ms})
+
+        return web.json_response({"status": "error", "message": "Unknown service"}, status=400)
+
+    async def _speak_full_state_async(self):
+        speak = getattr(self, "speak_session", None)
+        if speak is None:
+            return None
+        # get_full_state() computes local-model readiness by walking the model
+        # directory; keep that off the event loop so the app stays responsive.
+        return await asyncio.to_thread(speak.get_full_state)
+
+    async def _build_fast_settings_initial_data(self, request) -> dict:
+        """Build an in-memory snapshot for settings.html so the first paint
+        already renders the final tabs and controls. Blocking readiness probes
+        run in a worker thread."""
+        speak_state = await self._speak_full_state_async()
+        provider = config.TRANSLATION_PROVIDER
+        manager = self.provider_manager
+        ui_cfg = {
+            "offline_mode": bool(getattr(self, "offline_mode", False)),
+            "recognition_paused": self._recognition_paused(),
+            "listen_enabled": bool(self.listen_enabled),
+            "speak_enabled": bool(getattr(self, "speak_session", None) and self.speak_session.config.enabled),
+            "global_paused": bool(self._global_paused),
+            "provider": provider,
+            "providers": ["soniox", "gemini", "local"],
+            "capabilities": get_capabilities(provider),
+            "languages": get_language_codes_ordered(provider),
+            "provider_languages": {
+                name: get_language_codes_ordered(name) for name in config.PROVIDER_CAPABILITIES
+            },
+            "soniox_diarization_available": config._compute_enable_speaker_diarization("soniox"),
+            "lock_manual_controls": bool(LOCK_MANUAL_CONTROLS),
+            "enable_chroma_theme": bool(ENABLE_CHROMA_THEME),
+            "translation_target_lang": self.session.get_translation_target_lang(),
+            "llm_refine_available": bool(is_llm_refine_available()),
+            "translation_ui_mode": (
+                self.session.get_translation_mode() if hasattr(self.session, "get_translation_mode") else "fast"
+            ),
+            "speaker_diarization_enabled": bool(config.ENABLE_SPEAKER_DIARIZATION),
+            "hide_speaker_labels": bool(config.HIDE_SPEAKER_LABELS),
+            "interrupt_repair_supported": bool(provider == "soniox" and config.ENABLE_SPEAKER_DIARIZATION),
+            "interrupt_repair_enabled": bool(config.SONIOX_INTERRUPT_REPAIR_ENABLED),
+            "sleep_on_silence_enabled": config.get_sleep_on_silence_enabled(provider),
+            "sleep_idle_seconds": int(round(config.get_sleep_idle_seconds())),
+            "soniox_max_session_seconds": int(config.SONIOX_MAX_SESSION_SECONDS),
+            "soniox_max_same_lang_seconds": int(config.SONIOX_MAX_SAME_LANG_SECONDS),
+            "osc_sensitive_filter_enabled": osc_manager.get_sensitive_filter_enabled(),
+            "osc_sensitive_filter_notice_disabled": not osc_manager.get_sensitive_filter_notice_enabled(),
+            "soniox_region": config.SONIOX_REGION,
+            "soniox_custom_url": bool(config.SONIOX_CUSTOM_URL),
+            "provider_models": self._provider_models_payload(),
+            "relay_available": bool(config.RELAY_AVAILABLE),
+            "server_url": config.SUBTITLE_SERVER_URL,
+            "server_official_url": config.SUBTITLE_SERVER_URL,
+            "client_version": config.CLIENT_VERSION,
+            "custom_font_available": self.check_custom_font_exists(),
+            "transcript_desktop_available": bool(self.transcript_dialogs_available()),
+            "transcript_settings": (
+                self.transcript_recorder.get_settings()
+                if getattr(self, "transcript_recorder", None) is not None
+                else {"auto_save": False, "format": "srt", "directory": ""}
+            ),
+            "obs_desktop_available": bool(self.desktop_window_available()),
+            "obs_settings": self.get_obs_settings(),
+            "obs_url": self._obs_url_for_request(request),
+            "window_on_top": bool(getattr(self, "window_on_top_state", True)),
+            "boot_id": manager.boot_id if manager is not None else "",
+            "setup_required": bool(manager.setup_required) if manager is not None else False,
+            "key_source": manager.key_source() if manager is not None else "env",
+            "env_key_present": {
+                "soniox": manager.env_key_present("soniox") if manager is not None else False,
+                "gemini": manager.env_key_present("gemini") if manager is not None else False,
+                "local": True,
+            },
+            "mode": manager.mode if manager is not None else "direct",
+            "logged_in": bool(manager.relay_token) if manager is not None else False,
+        }
+        if self._supports_segment_mode():
+            ui_cfg["segment_mode"] = self.session.get_segment_mode()
+
+        audio_source = {"status": "ok", "source": self.session.get_audio_source()}
+        if hasattr(self.session, "get_audio_capture_settings"):
+            audio_source["settings"] = self.session.get_audio_capture_settings()
+
+        ov_mgr = self.overlay_manager
+        vr_mgr = self.vr_overlay_manager
+        vr_frame = self._vr_overlay_state_frame() if vr_mgr is not None else {"visible": False, "connected": False}
+
+        return {
+            "uiConfig": ui_cfg,
+            "audioSource": audio_source,
+            "speak": speak_state,
+            "byok": self._build_byok_config_payload(),
+            "packs": self.get_feature_packs_state(),
+            "oscEnabled": bool(
+                self.session.get_osc_translation_enabled()
+                if hasattr(self.session, "get_osc_translation_enabled")
+                else False
+            ),
+            "overlay": {
+                "available": ov_mgr is not None,
+                "open": bool(ov_mgr is not None and ov_mgr.is_open() and ov_mgr.is_visible),
+            },
+            "vrOverlay": {
+                "available": vr_mgr is not None,
+                "open": bool(vr_frame.get("visible")),
+                "attach_mode": getattr(vr_mgr, "attach_mode", "body") if vr_mgr is not None else "body",
+            },
+            "learning": {
+                "initialized": bool(getattr(self, "_learning_languages_initialized", False)),
+                "languages": self.get_learning_languages_state(),
+            },
+            "byok": self._build_byok_config_payload(),
+        }
+
+    async def settings_page_handler(self, request):
+        """Serve the dedicated desktop Settings window HTML (loopback only)."""
+        if LOCK_MANUAL_CONTROLS or not self._is_loopback_request(request):
+            raise web.HTTPFound("/")
+        settings_path = get_resource_path(os.path.join('static', 'settings.html'))
+        with open(settings_path, 'r', encoding='utf-8') as f:
+            html = f.read()
+        initial_config = {
+            "relay_available": bool(config.RELAY_AVAILABLE),
+            "server_url": config.current_server_url(),
+            "server_official_url": config.SUBTITLE_SERVER_URL,
+            "lock_manual_controls": bool(LOCK_MANUAL_CONTROLS),
+            "is_remote_client": False,
+        }
+        try:
+            initial_settings = await self._build_fast_settings_initial_data(request)
+            initial_settings_json = json.dumps(initial_settings, ensure_ascii=False)
+        except Exception as error:
+            # Never fail the Settings page itself with HTTP 500 while a session
+            # lifecycle or config update is in flight: serve the shell and let
+            # the page hydrate from the regular JSON endpoints instead.
+            logger.warning(
+                "Settings initial data unavailable (%s: %s); serving shell without it",
+                type(error).__name__, error,
+            )
+            initial_settings_json = "null"
+        boot_script = (
+            "<script>window.__INITIAL_UI_CONFIG__="
+            + json.dumps(initial_config, ensure_ascii=False)
+            + ";window.__INITIAL_SETTINGS_DATA__="
+            + initial_settings_json
+            + ";</script>"
+        )
+        if "</head>" in html:
+            html = html.replace("</head>", f"    {boot_script}\n</head>", 1)
+        return web.Response(
+            text=html,
+            content_type='text/html',
+            headers={
+                "Cache-Control": "no-store, no-cache, must-revalidate",
+                "Pragma": "no-cache",
+                "Expires": "0",
+            },
+        )
+
     async def index_handler(self, request):
         """静态文件处理"""
         index_path = get_resource_path(os.path.join('static', 'index.html'))
         with open(index_path, 'r', encoding='utf-8') as f:
             html = f.read()
+            is_loopback = self._is_loopback_request(request)
+            ov_mgr = self.overlay_manager
+            vr_mgr = self.vr_overlay_manager
+            vr_frame = self._vr_overlay_state_frame() if vr_mgr is not None else {"visible": False, "connected": False}
             initial_config = {
                 "relay_available": bool(config.RELAY_AVAILABLE),
                 "server_url": config.SUBTITLE_SERVER_URL,
                 "server_official_url": config.SUBTITLE_SERVER_URL,
                 "lock_manual_controls": bool(LOCK_MANUAL_CONTROLS),
+                "is_remote_client": not is_loopback,
+                "settings_window_available": bool(
+                    is_loopback and callable(getattr(self, "open_settings_callback", None))
+                ),
+                "overlay_available": bool(is_loopback and ov_mgr is not None),
+                "overlay_open": bool(ov_mgr is not None and ov_mgr.is_open() and ov_mgr.is_visible),
+                "vr_overlay_available": bool(is_loopback and vr_mgr is not None),
+                "vr_overlay_open": bool(vr_frame.get("visible")),
+                "vr_overlay_connected": bool(vr_frame.get("connected")),
+                "obs_desktop_available": bool(is_loopback and self.desktop_window_available()),
+                "transcript_desktop_available": bool(is_loopback and self.transcript_dialogs_available()),
+                "feature_packs": self.get_feature_packs_state(),
+                "listen_enabled": bool(self.listen_enabled),
+                "speak_enabled": bool(getattr(self, "speak_session", None) and self.speak_session.config.enabled),
             }
             boot_script = (
                 "<script>"
@@ -4162,6 +6005,10 @@ class WebServer:
 
         # 路由设置
         app.router.add_get('/', self.index_handler)
+        app.router.add_get('/settings', self.settings_page_handler)
+        app.router.add_post('/open-settings', self.open_settings_handler)
+        app.router.add_post('/settings/open-login', self.settings_open_login_handler)
+        app.router.add_post('/settings/unsaved-discarded', self.settings_unsaved_discarded_handler)
         app.router.add_get('/ws', self.websocket_handler)
         app.router.add_get('/health', self.health_handler)
         app.router.add_get('/local-store', self.local_store_get_handler)
@@ -4169,6 +6016,9 @@ class WebServer:
         app.router.add_post('/timed-notifications', self.timed_notifications_handler)
         app.router.add_post('/local-store', self.local_store_post_handler)
         app.router.add_get('/ui-config', self.ui_config_handler)
+        app.router.add_get('/byok-config', self.byok_config_get_handler)
+        app.router.add_post('/byok-config', self.byok_config_post_handler)
+        app.router.add_post('/api/test-key', self.test_api_key_handler)
         app.router.add_get('/api/ipc_status', self.ipc_status_handler)
         app.router.add_get('/segment-mode', self.segment_mode_get_handler)
         app.router.add_post('/segment-mode', self.segment_mode_set_handler)
@@ -4178,12 +6028,15 @@ class WebServer:
         app.router.add_post('/sleep-on-silence', self.sleep_on_silence_set_handler)
         app.router.add_get('/interrupt-repair', self.interrupt_repair_get_handler)
         app.router.add_post('/interrupt-repair', self.interrupt_repair_set_handler)
+        app.router.add_get('/soniox-usage-protection', self.soniox_usage_protection_get_handler)
+        app.router.add_post('/soniox-usage-protection', self.soniox_usage_protection_set_handler)
         app.router.add_get('/llm-refine', self.llm_refine_get_handler)
         app.router.add_post('/llm-refine', self.llm_refine_set_handler)
         app.router.add_post('/translation-mode', self.translation_mode_set_handler)
         app.router.add_get('/api-key-status', self.api_key_status_handler) # 新增路由
         app.router.add_post('/setup', self.setup_handler)
         app.router.add_post('/use-env', self.use_env_handler)
+        app.router.add_post('/local-inference/config', self.local_inference_config_handler)
         app.router.add_get('/local-inference/status', self.local_inference_status_handler)
         app.router.add_post('/local-inference/probe', self.local_inference_probe_handler)
         app.router.add_post('/local-inference/download', self.local_inference_download_handler)
@@ -4212,11 +6065,14 @@ class WebServer:
         app.router.add_get('/account/tickets', self.account_tickets_handler)
         app.router.add_get('/account/tickets/unread-summary', self.account_ticket_unread_summary_handler)
         app.router.add_get('/account/tickets/{ticket_id}', self.account_ticket_detail_handler)
+        app.router.add_post('/account/redeem/preview', self.account_redeem_preview_handler)
         app.router.add_post('/account/redeem', self.account_redeem_handler)
         app.router.add_post('/account/logout', self.account_logout_handler)
         app.router.add_post('/restart', self.restart_handler)
         app.router.add_post('/pause', self.pause_handler)
         app.router.add_post('/resume', self.resume_handler)
+        app.router.add_get('/listen/enabled', self.listen_enabled_get_handler)
+        app.router.add_post('/listen/enabled', self.listen_enabled_post_handler)
         app.router.add_get('/osc-translation', self.osc_translation_get_handler)
         app.router.add_post('/osc-translation', self.osc_translation_set_handler)
         app.router.add_get('/osc-sensitive-filter', self.osc_sensitive_filter_get_handler)
@@ -4233,6 +6089,11 @@ class WebServer:
         app.router.add_post('/microphone-device', self.microphone_device_set_handler)
         app.router.add_get('/subtitle-font', self.subtitle_font_get_handler)
         app.router.add_post('/subtitle-font', self.subtitle_font_post_handler)
+        app.router.add_get('/ui-language', self.ui_language_get_handler)
+        app.router.add_post('/ui-language', self.ui_language_post_handler)
+        app.router.add_post('/subtitle-font/download', self.subtitle_font_download_handler)
+        app.router.add_get('/subtitle-font/download/progress', self.subtitle_font_download_progress_handler)
+        app.router.add_post('/subtitle-font/download/cancel', self.subtitle_font_download_cancel_handler)
         app.router.add_get('/feature-packs', self.feature_packs_get_handler)
         app.router.add_post('/feature-packs', self.feature_packs_post_handler)
         app.router.add_get('/learning-languages', self.learning_languages_get_handler)
@@ -4247,13 +6108,25 @@ class WebServer:
         app.router.add_post('/transcript/export', self.transcript_export_handler)
         app.router.add_post('/transcript/folder', self.transcript_folder_handler)
         app.router.add_post('/transcript/open-folder', self.transcript_open_folder_handler)
+        app.router.add_get('/window-on-top', self.window_on_top_get_handler)
         app.router.add_post('/window-on-top', self.window_on_top_handler)
+        app.router.add_get('/window-theme', self.window_theme_get_handler)
+        app.router.add_post('/window-theme', self.window_theme_handler)
+        app.router.add_get('/speak/config', self.speak_config_get_handler)
+        app.router.add_post('/speak/config', self.speak_config_post_handler)
+        app.router.add_post('/speak/toggle', self.speak_toggle_handler)
+        app.router.add_post('/speak/target-language', self.speak_target_language_handler)
+        app.router.add_get('/speak/status', self.speak_status_handler)
         app.router.add_get('/desktop-shortcut', self.desktop_shortcut_get_handler)
         app.router.add_post('/desktop-shortcut', self.desktop_shortcut_post_handler)
         app.router.add_get('/overlay', self.overlay_get_handler)
         app.router.add_post('/overlay', self.overlay_post_handler)
+        app.router.add_get('/speak-overlay', self.speak_overlay_get_handler)
+        app.router.add_post('/speak-overlay', self.speak_overlay_post_handler)
         app.router.add_get('/vr-overlay', self.vr_overlay_get_handler)
         app.router.add_post('/vr-overlay', self.vr_overlay_post_handler)
+        app.router.add_get('/speak-vr-overlay', self.speak_vr_overlay_get_handler)
+        app.router.add_post('/speak-vr-overlay', self.speak_vr_overlay_post_handler)
         app.router.add_post('/furigana', self.furigana_handler)
         app.router.add_post('/shutdown', self.shutdown_handler)
         app.router.add_get('/fonts/NotoSansCJK-Regular.ttc', self.custom_font_file_handler)

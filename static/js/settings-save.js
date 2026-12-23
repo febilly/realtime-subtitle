@@ -106,7 +106,6 @@
             const server = loadServerSettings();
             server.mode = mode;
             server.modeChosen = true;
-            saveServerSettings(server);
 
             const runtimeResult = await runtime.applyRuntimeControlSettings();
             if (!runtimeResult.ok) {
@@ -124,6 +123,7 @@
                 region,
                 model,
                 settings,
+                server,
                 previousProviderKey,
                 apiKey: String(draft.apiKey || '').trim(),
                 localConfig: effectiveLocalConfig,
@@ -132,6 +132,7 @@
 
         async function saveRelay({ provider, region, model = null, settings, server, localConfig = null }) {
             if (!server.token) {
+                saveServerSettings(server);
                 saveProviderSettings(settings);
                 call('hideSettingsPanel');
                 call('openLogin', { forced: false });
@@ -147,9 +148,10 @@
                 return { status: 'microphone_error', mode: 'relay', provider };
             }
 
-            saveProviderSettings(settings);
             // Local settings (backend, devices) apply only through a setup push.
             if (provider !== 'local' && !setup.relayNeedsSetup({ provider, token: server.token, model })) {
+                saveServerSettings(server);
+                saveProviderSettings(settings);
                 setSaving(false);
                 call('finishHotSettingsSave');
                 return { status: 'hot_saved', mode: 'relay', provider };
@@ -175,6 +177,8 @@
                 call('openLogin', { forced: true });
                 return { status: 'login_required', mode: 'relay', provider, forced: true };
             }
+            saveServerSettings(server);
+            saveProviderSettings(settings);
             call('hideSettingsPanel');
             call('clearSubtitleState');
             return { status: 'saved', mode: 'relay', provider };
@@ -185,23 +189,29 @@
             region,
             model = null,
             settings,
+            server = null,
             previousProviderKey,
             apiKey,
             localConfig,
         }) {
-            if (apiKey) {
-                settings.keys[provider] = apiKey;
-            } else {
-                delete settings.keys[provider];
-            }
-            const hasOverride = !!settings.keys[provider];
+            const apiKeyToPush = apiKey || null;
+            const hasOverride = !!apiKeyToPush;
             const envKeyPresent = state().envKeyPresent || {};
             if (provider !== 'local' && !hasOverride && !envKeyPresent[provider]) {
                 setError(t('api_key_required'));
                 return { status: 'api_key_required', mode: 'direct', provider };
             }
 
-            saveProviderSettings(settings);
+            const commitDirectSettings = () => {
+                if (apiKey) {
+                    settings.keys[provider] = apiKey;
+                } else {
+                    delete settings.keys[provider];
+                }
+                if (server) saveServerSettings(server);
+                saveProviderSettings(settings);
+            };
+
             setSaving(true);
             setError('');
             const microphoneResult = await runtime.saveMicrophoneDeviceSelection();
@@ -211,7 +221,6 @@
                 return { status: 'microphone_error', mode: 'direct', provider };
             }
 
-            const apiKeyToPush = settings.keys[provider] || null;
             if (provider === 'local') {
                 const result = await setup.push('local', null, {
                     silent: false,
@@ -224,6 +233,7 @@
                     setError(localizeBackendMessage(message || t('local_model_missing')));
                     return { status: 'setup_error', mode: 'direct', provider };
                 }
+                commitDirectSettings();
                 call('hideSettingsPanel');
                 call('clearSubtitleState');
                 return { status: 'saved', mode: 'direct', provider };
@@ -235,6 +245,7 @@
                 apiKeyToPush,
                 previousKey: previousProviderKey,
             })) {
+                commitDirectSettings();
                 setSaving(false);
                 call('finishHotSettingsSave');
                 return { status: 'hot_saved', mode: 'direct', provider };
@@ -257,6 +268,7 @@
                 call('populateSettingsForm');
                 return { status: 'setup_required', mode: 'direct', provider };
             }
+            commitDirectSettings();
             call('hideSettingsPanel');
             call('clearSubtitleState');
             return { status: 'saved', mode: 'direct', provider };

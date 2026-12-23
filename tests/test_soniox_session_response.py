@@ -31,9 +31,10 @@ def _install_soniox_session_import_mocks(monkeypatch):
     config.ROLLOVER_VAD_THRESHOLD = 0.6
     config.SONIOX_USES_TEMP_API_KEY = False
     config.SONIOX_TEMP_KEY_URL = None
+    config.SONIOX_SAME_LANG_RESET_SECONDS = 60.0
     config.RELAY_MODE = False
     config.RELAY_TOKEN = ""
-    config.relay_connect_info = lambda provider=None, model=None, translation=None: {
+    config.relay_connect_info = lambda provider=None, model=None, translation=None, stream_purpose=None: {
         "url": f"wss://relay.invalid/relay/{provider or 'soniox'}?ticket=test",
         "headers": {},
     }
@@ -89,6 +90,14 @@ def _install_soniox_session_import_mocks(monkeypatch):
     timed_notifications = ModuleType("realtime_subtitle.core.timed_notifications")
     timed_notifications.record_usage = MagicMock()
     monkeypatch_module(monkeypatch, "realtime_subtitle.core.timed_notifications", timed_notifications)
+
+    local_store = ModuleType("realtime_subtitle.core.local_store")
+    local_store.load = lambda *args, **kwargs: {}
+    local_store.merge = lambda updates=None, removals=None: {}
+    local_store.clear = lambda: {}
+    local_store.transaction = lambda callback: callback({})
+    monkeypatch_module(monkeypatch, "realtime_subtitle.core.local_store", local_store)
+    monkeypatch_module(monkeypatch, "realtime_subtitle.audio.audio_preferences", None)
 
     llm_client = ModuleType("realtime_subtitle.llm.llm_client")
     llm_client.LlmConfig = MagicMock()
@@ -166,6 +175,7 @@ def test_soniox_response_capture_includes_raw_batch_and_active_modes(monkeypatch
     import realtime_subtitle.sessions.soniox_session as module
 
     capture = MagicMock()
+    monkeypatch.setattr(module, "is_llm_refine_available", lambda: True)
     monkeypatch.setattr(module.soniox_response_log, "log_response", capture)
     session = module.SonioxSession(MagicMock(), MagicMock())
     session._segment_mode = "punctuation"
@@ -1369,6 +1379,7 @@ def test_accurate_mode_cross_language_source_segments_in_punctuation_mode(monkey
     async def broadcast(data):
         updates.append(data)
 
+    monkeypatch.setattr(module, "is_llm_refine_available", lambda: True)
     monkeypatch.setattr(module.asyncio, "run_coroutine_threadsafe", _run_immediately)
 
     session = module.SonioxSession(MagicMock(), broadcast)
@@ -1395,6 +1406,7 @@ def test_accurate_mode_segments_period_on_fragmented_word_suffix(monkeypatch):
     async def broadcast(data):
         updates.append(data)
 
+    monkeypatch.setattr(module, "is_llm_refine_available", lambda: True)
     monkeypatch.setattr(module.asyncio, "run_coroutine_threadsafe", _run_immediately)
 
     session = module.SonioxSession(MagicMock(), broadcast)
@@ -1457,6 +1469,7 @@ def test_accurate_mode_cross_language_source_segments_in_translation_mode(monkey
     async def broadcast(data):
         updates.append(data)
 
+    monkeypatch.setattr(module, "is_llm_refine_available", lambda: True)
     monkeypatch.setattr(module.asyncio, "run_coroutine_threadsafe", _run_immediately)
 
     session = module.SonioxSession(MagicMock(), broadcast)
@@ -1481,6 +1494,7 @@ def test_accurate_translation_mode_forces_punctuation_segmentation(monkeypatch):
     _install_soniox_session_import_mocks(monkeypatch)
     import realtime_subtitle.sessions.soniox_session as module
 
+    monkeypatch.setattr(module, "is_llm_refine_available", lambda: True)
     session = module.SonioxSession(MagicMock(), MagicMock())
     session._segment_mode = "translation"
 
@@ -1500,6 +1514,7 @@ def test_accurate_quota_exhaustion_turns_translation_off_without_restart(monkeyp
     _install_soniox_session_import_mocks(monkeypatch)
     import realtime_subtitle.sessions.soniox_session as module
 
+    monkeypatch.setattr(module, "is_llm_refine_available", lambda: True)
     session = module.SonioxSession(MagicMock(), MagicMock())
     assert session.set_translation_mode("accurate") == (True, "accurate", True)
     session.loop = MagicMock()
@@ -2287,7 +2302,7 @@ def test_relay_stream_marks_translation_none_when_translation_disabled(monkeypat
         def close(self, code=None, reason=None):
             close_calls.append((code, reason))
 
-    def relay_connect_info(provider=None, model=None, translation=None, run_id=None):
+    def relay_connect_info(provider=None, model=None, translation=None, run_id=None, stream_purpose=None):
         relay_calls.append({
             "provider": provider,
             "model": model,

@@ -154,10 +154,6 @@ describe('full-page learning languages wiring', () => {
         });
         try {
             const doc = page.document;
-            expect(doc.getElementById('learningSettingsSection').hidden).toBe(false);
-            const rows = [...doc.querySelectorAll('#learningLanguagesList .settings-row')];
-            expect(rows.map((r) => r.dataset.learningLang)).toEqual(['ja', 'zh', 'ko']);
-
             // __overlayFurigana supports zh, ko, ja, cmn, defaults empty/null to ja, and returns [] for unsupported
             expect(page.window.__overlayFurigana('你好', 'zh')).toEqual({
                 ready: true,
@@ -198,44 +194,37 @@ describe('full-page learning languages wiring', () => {
             expect(orig.innerHTML).toContain('<ruby>你<rp>(</rp><rt>nǐ</rt><rp>)</rp></ruby>');
             expect(trans.innerHTML).not.toContain('<ruby>');
 
-            // Toggle Chinese pinyin switch OFF in settings -> keeps the same DOM node for CSS
-            // toggle transitions, does not apply before Save, and Cancel discards the change.
-            doc.getElementById('settingsButton').click();
-            const zhSwitch = doc.querySelector('#learningLanguagesList [data-learning-lang="zh"] .settings-switch');
-            zhSwitch.click();
-            await page.flush(10);
-            expect(doc.querySelector('#learningLanguagesList [data-learning-lang="zh"] .settings-switch')).toBe(zhSwitch);
-            expect(zhSwitch.getAttribute('aria-checked')).toBe('false');
-            expect(doc.querySelector('.original-line').innerHTML).toContain('<ruby>');
-            expect(page.window.localStorage.getItem('learningLanguages.v1')).toBeNull();
+            const settings = await createPageHarness({
+                page: 'settings',
+                url: 'http://localhost/settings#output',
+                featurePacks: { learning: true },
+            });
+            const closeSettings = vi.spyOn(settings.window, 'close').mockImplementation(() => {});
+            try {
+                const toggles = () => settings.document.querySelectorAll('#outputLearningLanguages input');
+                expect([...toggles()].map((input) => input.dataset.learningLang)).toEqual(['ja', 'zh', 'ko']);
+                toggles()[1].click();
+                expect(doc.querySelector('.original-line').innerHTML).toContain('<ruby>');
+                expect(settings.window.localStorage.getItem('learningLanguages.v1')).toBeNull();
 
-            // Cancel reverts the toggle without modifying subtitles or storage
-            doc.getElementById('settingsCancelButton').click();
-            await page.flush(10);
-            expect(zhSwitch.getAttribute('aria-checked')).toBe('true');
-            expect(doc.querySelector('.original-line').innerHTML).toContain('<ruby>');
-            expect(page.window.localStorage.getItem('learningLanguages.v1')).toBeNull();
+                settings.document.getElementById('unsavedDiscardBtn').click();
+                expect(toggles()[1].checked).toBe(true);
 
-            // Toggle OFF and Save -> removes ruby from Chinese line and persists
-            doc.getElementById('settingsButton').click();
-            zhSwitch.click();
-            doc.getElementById('settingsSaveButton').click();
-            await page.flush(12);
-            expect(doc.querySelector('#learningLanguagesList [data-learning-lang="zh"] .settings-switch')).toBe(zhSwitch);
-            expect(zhSwitch.getAttribute('aria-checked')).toBe('false');
-            orig = doc.querySelector('.original-line');
-            expect(orig.innerHTML).not.toContain('<ruby>');
-            expect(JSON.parse(page.window.localStorage.getItem('learningLanguages.v1')).zh).toBe(false);
-
-            // Toggle Chinese back ON and Save -> restores ruby; then master 「あ」 button OFF -> hides all ruby
-            doc.getElementById('settingsButton').click();
-            const zhSwitchOn = doc.querySelector('#learningLanguagesList [data-learning-lang="zh"] .settings-switch');
-            zhSwitchOn.click();
-            doc.getElementById('settingsSaveButton').click();
-            await page.flush(12);
-            expect(zhSwitchOn).toBe(zhSwitch);
-            expect(zhSwitch.getAttribute('aria-checked')).toBe('true');
-            expect(doc.querySelector('.original-line').innerHTML).toContain('<ruby>');
+                const flipChinese = async () => {
+                    toggles()[1].click();
+                    settings.document.getElementById('unsavedConfirmBtn').click();
+                    await settings.flush();
+                    const stored = JSON.parse(settings.window.localStorage.getItem('learningLanguages.v1'));
+                    await page.emitFrame({ type: 'learning_languages', languages: stored });
+                };
+                await flipChinese();
+                expect(doc.querySelector('.original-line').innerHTML).not.toContain('<ruby>');
+                await flipChinese();
+                expect(doc.querySelector('.original-line').innerHTML).toContain('<ruby>');
+            } finally {
+                closeSettings.mockRestore();
+                settings.close();
+            }
 
             doc.getElementById('furiganaButton').click();
             await page.flush(10);

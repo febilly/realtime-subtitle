@@ -105,7 +105,7 @@ describe('full-page hosted mode wiring', () => {
             expect(page.document.getElementById('ownKeyDialog').hidden).toBe(false);
             expect(page.document.getElementById('ownKeyDesktopShortcutField').hidden).toBe(false);
             expect(page.document.getElementById('ownKeyDesktopShortcutCheckbox').checked).toBe(true);
-            expect(page.document.getElementById('settingsPanel').hidden).toBe(true);
+            expect(page.openedSettings()).toEqual([]);
             expect(page.document.querySelector('#ownKeyDialog .panel-close-button')).toBeNull();
             expect(page.document.querySelectorAll('input[name="ownKeyProvider"]')).toHaveLength(2);
             expect(JSON.parse(page.window.localStorage.getItem('subtitleServer.v1')).mode).toBe('relay');
@@ -148,7 +148,7 @@ describe('full-page hosted mode wiring', () => {
 
             expect(page.document.getElementById('ownKeyDialog').hidden).toBe(true);
             expect(page.document.getElementById('loginPanel').hidden).toBe(true);
-            expect(page.document.getElementById('settingsPanel').hidden).toBe(false);
+            expect(page.openedSettings()).toContain('listen');
             expect(JSON.parse(page.window.localStorage.getItem('subtitleServer.v1')))
                 .toMatchObject({ mode: 'direct', modeChosen: true });
             expect(JSON.parse(page.window.localStorage.getItem('providerSettings.v1')))
@@ -157,9 +157,6 @@ describe('full-page hosted mode wiring', () => {
                     sonioxRegion: 'jp',
                     keys: { soniox: 'sk-good-jp' },
                 });
-            expect(page.document.querySelector('input[name="connmode"][value="direct"]').checked).toBe(true);
-            expect(page.document.querySelector('input[name="provider"][value="soniox"]').checked).toBe(true);
-            expect(page.document.getElementById('apiKeyInput').value).toBe('sk-good-jp');
         } finally {
             page.close();
         }

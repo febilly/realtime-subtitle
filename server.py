@@ -243,6 +243,7 @@ class ProviderManager:
         # priority over the optional env fallback.
         self.mode = "direct"
         self.relay_token = config.SUBTITLE_SERVER_TOKEN or ""
+        self.relay_epoch = 0
 
         self.provider = config.TRANSLATION_PROVIDER
         self.translation_mode = config.TRANSLATION_MODE
@@ -359,7 +360,7 @@ class ProviderManager:
     # ----- IPC lifecycle -----
     async def _sync_ipc(self, session_running: bool):
         from realtime_subtitle.core.config import IPC_ENABLED
-        want = bool(IPC_ENABLED) and self.translation_mode != "none" and session_running
+        want = bool(IPC_ENABLED) and session_running
         if want and not self._ipc_started:
             try:
                 await self.ipc_server.start()
@@ -403,6 +404,18 @@ class ProviderManager:
             except Exception:
                 pass
 
+    def _apply_ui_translation_mode(self, session) -> None:
+        if self.ui_translation_mode and hasattr(session, "set_translation_mode"):
+            try:
+                res = session.set_translation_mode(self.ui_translation_mode)
+                if isinstance(res, tuple) and res and res[0] is False:
+                    if hasattr(session, "get_translation_mode"):
+                        self.ui_translation_mode = session.get_translation_mode()
+            except Exception as e:
+                print(f"⚠️  Failed to re-apply translation mode: {e}")
+                if hasattr(session, "get_translation_mode"):
+                    self.ui_translation_mode = session.get_translation_mode()
+
     def _apply_audio_preferences(self, session) -> None:
         """Apply remembered audio choices to a freshly-created session."""
         if session is None:
@@ -437,6 +450,23 @@ class ProviderManager:
                 print(f"⚠️  Failed to restore audio source selection: {error}")
 
     # ----- hot switch -----
+    async def replace_relay_token(self, token: str, *, expected_epoch=None) -> bool:
+        """Login callbacks can precede the UI provider switch. Drain the old identity first."""
+        token = str(token).strip()
+        async with self.lifecycle_lock:
+            if expected_epoch is not None and expected_epoch != self.relay_epoch:
+                return False
+            if self.mode == "relay" and token != self.relay_token:
+                result = await self._apply_provider_locked(
+                    self.provider, mode="relay", relay_token=token, start_paused=True,
+                )
+                return not result.get("busy") and self.relay_token == token
+            if token != self.relay_token:
+                self.relay_epoch += 1
+            self.relay_token = token
+            self.config.set_relay_token(token)
+            return True
+
     async def apply_provider(self, provider, **kwargs) -> dict:
         """Switch provider/key/mode (and optionally translation) in-process."""
         async with self.lifecycle_lock:
@@ -452,12 +482,47 @@ class ProviderManager:
         model=None,
         mode=None,
         relay_token=None,
+        expected_relay_epoch=None,
         translation_mode=None,
+        ui_translation_mode=None,
         target_lang=None,
         target_lang_1=None,
         target_lang_2=None,
         start_paused=False,
     ) -> dict:
+        if expected_relay_epoch is not None and expected_relay_epoch != self.relay_epoch:
+            return {"started": False, "busy": True, "error": "Account changed. Please retry."}
+        # Stop old session before mutating provider/mode/key config so a
+        # timed-out drain never leaves global state pointing at a provider
+        # that failed to replace the live session.
+        old_session = self.web_server.session if self.web_server else None
+        self._capture_audio_preferences(old_session)
+        if old_session is not None:
+            try:
+                from realtime_subtitle.sessions.lifecycle import stop_session
+                stopped = await stop_session(old_session)
+            except Exception as e:
+                print(f"⚠️  Error stopping previous session: {e}")
+                stopped = False
+            if not stopped:
+                message = "Previous recognition session is still shutting down; please retry."
+                print(f"⚠️  Failed to switch provider: {message}")
+                return {
+                    "started": False,
+                    "setup_required": self.setup_required,
+                    "downgraded_two_way": False,
+                    "busy": True,
+                    "error": message,
+                }
+
+        speak = getattr(self.web_server, "speak_session", None)
+        if (self.mode == "relay" and relay_token is not None
+                and (not relay_token or self.relay_token != str(relay_token).strip())
+                and speak is not None):
+            # This includes local ASR with an authenticated LLM-only connection.
+            if await speak.stop() is False:
+                return {"started": False, "busy": True, "error": "Previous Speak session is still stopping."}
+
         provider = self.config.set_active_provider(provider)
         self.provider = provider
 
@@ -471,10 +536,17 @@ class ProviderManager:
             if m in ("direct", "relay"):
                 self.mode = m
         if relay_token is not None:
+            if not relay_token or self.relay_token != str(relay_token).strip():
+                self.relay_epoch += 1
             self.relay_token = str(relay_token).strip()
         # Push relay state into config so the sessions connect appropriately.
         self.config.set_relay_mode(self.mode == "relay")
         self.config.set_relay_token(self.relay_token)
+        if speak is not None and hasattr(speak, "sync_relay_mode"):
+            try:
+                await speak.sync_relay_mode()
+            except Exception as e:
+                print(f"⚠️  Error syncing Speak relay mode: {e}")
 
         # Soniox regional endpoint (us | eu | jp); only meaningful for Soniox.
         if provider == "soniox" and soniox_region is not None:
@@ -497,6 +569,14 @@ class ProviderManager:
 
         if translation_mode is not None:
             self.translation_mode = translation_mode
+        if ui_translation_mode is not None:
+            normalized_ui_mode = str(ui_translation_mode).strip().lower()
+            if normalized_ui_mode in ("off", "fast", "accurate", "hybrid"):
+                self.ui_translation_mode = (
+                    "hybrid"
+                    if provider != "local" and normalized_ui_mode == "off"
+                    else normalized_ui_mode
+                )
         if target_lang is not None:
             self.target_lang = target_lang
         if target_lang_1 is not None:
@@ -513,16 +593,6 @@ class ProviderManager:
                 self.target_lang = self.target_lang_1
             downgraded_two_way = True
 
-        # Stop old session. stop() joins the session/audio threads (up to
-        # ~4.5s); run it in a worker thread so the event loop keeps serving
-        # other requests (same reasoning as the restart/pause handlers).
-        old_session = self.web_server.session if self.web_server else None
-        self._capture_audio_preferences(old_session)
-        if old_session is not None:
-            try:
-                await asyncio.to_thread(old_session.stop)
-            except Exception as e:
-                print(f"⚠️  Error stopping previous session: {e}")
         try:
             await asyncio.to_thread(self.logger.close_log_file)
         except Exception:
@@ -543,11 +613,7 @@ class ProviderManager:
         # Re-apply the unified 翻译模式 BEFORE start so 准确 opens the stream with
         # soniox translation already disabled (correct billing factor, no
         # translation tokens) instead of needing another restart.
-        if self.ui_translation_mode and hasattr(new_session, "set_translation_mode"):
-            try:
-                new_session.set_translation_mode(self.ui_translation_mode)
-            except Exception as e:
-                print(f"⚠️  Failed to re-apply translation mode: {e}")
+        self._apply_ui_translation_mode(new_session)
         self._apply_audio_preferences(new_session)
 
         if (
@@ -574,6 +640,12 @@ class ProviderManager:
         )
         if feature_usage is not None and hasattr(new_session, "set_feature_usage_reporter"):
             new_session.set_feature_usage_reporter(feature_usage)
+        if (
+            self.web_server is not None
+            and hasattr(self.web_server, "handle_usage_limit_pause")
+            and hasattr(new_session, "set_usage_limit_callback")
+        ):
+            new_session.set_usage_limit_callback(self.web_server.handle_usage_limit_pause)
         self.ipc_server.set_session(new_session)
         import realtime_subtitle.sessions.realtime_session_base as realtime_session_base
         realtime_session_base.ipc_server = self.ipc_server
@@ -583,22 +655,33 @@ class ProviderManager:
 
         # A paused restore must not start any provider. For local mode this also
         # avoids loading weights until the user starts it.
-        start_paused = bool(start_paused and not self.lock_manual_controls)
+        listen_active = (
+            self.web_server.effective_listen_enabled()
+            if self.web_server is not None and hasattr(self.web_server, "effective_listen_enabled")
+            else getattr(self.web_server, "listen_enabled", True)
+        )
+        start_paused = not self.lock_manual_controls and (
+            start_paused or not listen_active
+            or getattr(self.web_server, "_global_paused", False) is True
+        )
         new_session.is_paused = start_paused
         self.setup_required = False
 
         # Resolve key and start (or mark setup_required).
-        key, error = self._resolve_current_key()
+        key, error = (None, None) if start_paused else self._resolve_current_key()
         started = False
         if key and not start_paused:
             try:
-                new_session.start(
+                started_ok = await asyncio.to_thread(
+                    new_session.start,
                     key,
                     "pcm_s16le",
                     self.translation_mode,
                     self.loop,
                     translation_target_lang=self.target_lang,
                 )
+                if started_ok is False:
+                    raise RuntimeError("Recognition session failed to start")
                 started = True
                 self.setup_required = False
             except Exception as e:
@@ -616,6 +699,25 @@ class ProviderManager:
             "error": error,
         }
 
+    @staticmethod
+    def _saved_hosted_mode_pending() -> bool:
+        """True when persisted UI settings already selected hosted mode with a token."""
+        try:
+            import json
+            from realtime_subtitle.core import local_store
+
+            raw = (local_store.load() or {}).get("subtitleServer.v1")
+            if not isinstance(raw, str) or not raw.strip():
+                return False
+            saved = json.loads(raw)
+            return (
+                isinstance(saved, dict)
+                and str(saved.get("mode") or "").strip().lower() == "relay"
+                and bool(str(saved.get("token") or "").strip())
+            )
+        except Exception:
+            return False
+
     async def seed_start(self):
         """Start cloud providers; leave restored local recognition paused."""
         if self.config.RELAY_AVAILABLE and self.provider != "local":
@@ -631,10 +733,10 @@ class ProviderManager:
                     relay_token=relay_token,
                     start_paused=False,
                 )
-            elif not env_key:
+            elif self._saved_hosted_mode_pending() or not env_key:
                 # The hosted UI will restore the saved account or open login.
-                # Starting the temp-key direct fallback here would fetch a key,
-                # open an audio stream, and then be torn down moments later.
+                # Do not start direct mode from local env keys or fetch a temp
+                # key only to tear it down moments later.
                 self.setup_required = True
                 print("ℹ️  Hosted account not loaded yet; waiting for the saved sign-in.")
                 return {
@@ -679,9 +781,10 @@ class OverlayManager:
     RUN_FLAG = "--run-overlay"
     MODULE = "realtime_subtitle.outputs.overlay_window"
 
-    def __init__(self, server_url: str, web_server=None):
+    def __init__(self, server_url: str, web_server=None, channel: str = "listen"):
         self.server_url = server_url
         self.web_server = web_server
+        self.channel = "speak" if channel == "speak" else "listen"
         self._proc = None
         self.is_visible = False
 
@@ -691,6 +794,8 @@ class OverlayManager:
     def _build_command(self, hidden: bool = True) -> list[str]:
         # 悬浮窗进程据此监视主程序，主程序没了就自己退出（见 install_parent_watchdog）。
         args = [self.RUN_FLAG, "--url", self.server_url, "--parent-pid", str(os.getpid())]
+        if self.channel != "listen":
+            args.extend(["--channel", self.channel])
         if hidden:
             args.append("--hidden")
         if getattr(sys, "frozen", False):
@@ -750,8 +855,8 @@ class VrOverlayManager(OverlayManager):
     RUN_FLAG = "--run-vr-overlay"
     MODULE = "realtime_subtitle.outputs.vr_overlay"
 
-    def __init__(self, server_url: str, web_server=None):
-        super().__init__(server_url, web_server=web_server)
+    def __init__(self, server_url: str, web_server=None, channel: str = "listen"):
+        super().__init__(server_url, web_server=web_server, channel=channel)
         self.connected = False
         self.attach_mode = "body"
 
@@ -837,6 +942,79 @@ def _linux_webview_window_size(base_width: int, base_height: int) -> tuple[int, 
         return base_width, base_height
 
 
+def _get_win32_zorder_api():
+    """Return a private ctypes WinDLL('user32') configured with 64-bit-safe HWND signatures."""
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.GetForegroundWindow.argtypes = []
+    user32.GetForegroundWindow.restype = wintypes.HWND
+    user32.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
+    user32.GetWindow.restype = wintypes.HWND
+    user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.GetWindowLongW.restype = wintypes.LONG
+    user32.SetWindowPos.argtypes = [
+        wintypes.HWND,
+        wintypes.HWND,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        wintypes.UINT,
+    ]
+    user32.SetWindowPos.restype = wintypes.BOOL
+    return user32
+
+
+def _sync_settings_form_topmost(cf, active: bool, main_on_top: bool, user32=None) -> None:
+    """Keep Settings above a topmost main window only while active; drop behind other apps on blur."""
+    if cf is None or getattr(cf, "IsDisposed", False):
+        return
+    try:
+        if user32 is None:
+            if os.name != "nt":
+                return
+            user32 = _get_win32_zorder_api()
+
+        handle_obj = getattr(cf, "Handle", None)
+        cf_hwnd = int(handle_obj.ToInt64()) if hasattr(handle_obj, "ToInt64") else int(handle_obj or 0)
+        HWND_TOPMOST = -1
+        SWP_NOSIZE = 0x0001
+        SWP_NOMOVE = 0x0002
+        SWP_NOACTIVATE = 0x0010
+        GWL_EXSTYLE = -20
+        WS_EX_TOPMOST = 0x00000008
+        GW_OWNER = 4
+
+        if active:
+            want_top = bool(main_on_top)
+            if bool(cf.TopMost) != want_top:
+                cf.TopMost = want_top
+            if want_top and cf_hwnd:
+                user32.SetWindowPos(
+                    cf_hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                )
+        else:
+            fg = int(user32.GetForegroundWindow() or 0)
+            if fg and cf_hwnd and int(user32.GetWindow(fg, GW_OWNER) or 0) == cf_hwnd:
+                # Keep Settings topmost while its own modal dialog (e.g. confirm / picker) is active.
+                return
+            if bool(cf.TopMost):
+                cf.TopMost = False
+            if fg and cf_hwnd and fg != cf_hwnd:
+                fg_ex = int(user32.GetWindowLongW(fg, GWL_EXSTYLE) or 0)
+                if (fg_ex & WS_EX_TOPMOST) == 0:
+                    # Place Settings directly behind the newly active normal window.
+                    user32.SetWindowPos(
+                        cf_hwnd, fg, 0, 0, 0, 0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    )
+    except Exception:
+        pass
+
+
 def main():
     # PyInstaller's executable cannot be launched with ``python -m``.  Local
     # GPU probing uses this private child-process entry so Vulkan enumeration
@@ -856,6 +1034,12 @@ def main():
     if "--run-vr-overlay" in sys.argv:
         from realtime_subtitle.outputs.vr_overlay import main as vr_overlay_main
         sys.exit(vr_overlay_main())
+    if "--run-settings-window" in sys.argv:
+        from realtime_subtitle.web.settings_window import main as settings_window_main
+        sys.exit(settings_window_main())
+    if "--run-cohere-asr-worker" in sys.argv:
+        from realtime_subtitle.local_inference.cohere_asr_worker import main as cohere_worker_main
+        sys.exit(cohere_worker_main())
 
     # Existing desktop shortcuts follow the currently running downloaded version.
     # This never creates a shortcut; creation remains an explicit post-login choice.
@@ -910,7 +1094,7 @@ def main():
     web_server = None
     window = None
     window_title = "Realtime Subtitle"
-    window_on_top_requests: queue.SimpleQueue[bool | None] = queue.SimpleQueue()
+    window_commands: queue.SimpleQueue[tuple[str, object] | None] = queue.SimpleQueue()
 
     # broadcast 回调引用 web_server（在 ProviderManager 重建 session 后仍然有效，
     # 因为广播是 WebServer 的方法而非 session 的）。
@@ -952,6 +1136,9 @@ def main():
         session.set_transcript_recorder(web_server.transcript_recorder)
 
     ipc_server.set_session(session)
+    ipc_server.is_others_sending_osc = web_server._is_others_sending_osc
+    if getattr(web_server, "speak_session", None) is not None:
+        ipc_server.add_foreign_speech_listener(web_server.speak_session.record_foreign_speech)
     import realtime_subtitle.sessions.realtime_session_base as realtime_session_base
     realtime_session_base.ipc_server = ipc_server
     if hasattr(_seed_mod, "bind_ipc_server"):
@@ -989,9 +1176,10 @@ def main():
             SWP_NOSIZE = 0x0001
             SWP_NOMOVE = 0x0002
             SWP_NOACTIVATE = 0x0010
+            SWP_ASYNCWINDOWPOS = 0x4000
 
             insert_after = HWND_TOPMOST if bool(on_top) else HWND_NOTOPMOST
-            flags = SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE
+            flags = SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS
 
             return bool(user32.SetWindowPos(hwnd, insert_after, 0, 0, 0, 0, flags))
         except Exception:
@@ -1003,16 +1191,58 @@ def main():
             return False
 
         try:
-            window_on_top_requests.put_nowait(bool(on_top))
+            window_commands.put_nowait(("on_top", bool(on_top)))
             return True
         except Exception:
             return False
 
+    def set_window_theme(dark: bool) -> bool:
+        """请求切换主窗口原生标题栏的深/浅色外观。"""
+        if not AUTO_OPEN_WEBVIEW or window is None:
+            return False
+
+        try:
+            window_commands.put_nowait(("theme", bool(dark)))
+            return True
+        except Exception:
+            return False
+
+    def open_settings_window(section: str = "listen", focus: str = "") -> bool:
+        """请求打开或聚焦独立设置大窗口。"""
+        if not AUTO_OPEN_WEBVIEW:
+            return False
+        sec = str(section or "listen")
+        foc = str(focus or "")
+        if os.name == "nt" and getattr(web_server, "settings_popup_mode", "") == "webview_direct":
+            try:
+                window_commands.put_nowait(("open_settings_direct", (sec, foc)))
+                return True
+            except Exception:
+                pass
+        mgr = getattr(web_server, "settings_window_manager", None)
+        if mgr is None:
+            return False
+        return mgr.open(
+            section=sec,
+            focus=foc,
+            on_top=False,
+            debug=bool(args.debug),
+        )
+
     web_server.set_window_on_top_callback(set_window_on_top)
+    web_server.set_window_theme_callback(set_window_theme)
+    if AUTO_OPEN_WEBVIEW:
+        web_server.set_open_settings_callback(open_settings_window)
 
     def close_overlay() -> None:
-        """退出前关闭原生字幕悬浮窗子进程，避免遗留孤儿进程。"""
-        for name in ("overlay_manager", "vr_overlay_manager"):
+        """退出前关闭原生字幕悬浮窗与设置子进程，避免遗留孤儿进程。"""
+        for name in (
+            "overlay_manager",
+            "speak_overlay_manager",
+            "vr_overlay_manager",
+            "speak_vr_overlay_manager",
+            "settings_window_manager",
+        ):
             manager = getattr(web_server, name, None)
             if manager is not None:
                 try:
@@ -1042,6 +1272,11 @@ def main():
         loop = getattr(provider_manager, "loop", None)
         if loop and loop.is_running():
             async def async_cleanup():
+                if web_server and getattr(web_server, "speak_session", None) is not None:
+                    try:
+                        await web_server.speak_session.stop()
+                    except Exception:
+                        pass
                 # 优雅关闭所有前端 WebSocket 连接
                 if web_server and hasattr(web_server, "websocket_clients"):
                     clients = list(web_server.websocket_clients)
@@ -1068,7 +1303,7 @@ def main():
 
         # 4. 退出置顶控制队列
         try:
-            window_on_top_requests.put_nowait(None)
+            window_commands.put_nowait(None)
         except Exception:
             pass
 
@@ -1102,8 +1337,16 @@ def main():
     async def start_background_tasks(app_instance):
         loop = asyncio.get_event_loop()
         provider_manager.loop = loop
+        if getattr(web_server, "speak_session", None) is not None:
+            web_server.speak_session.loop = loop
         # 启动 seeding：用环境变量里的 key 起 session；没有就保持等待（前端弹设置面板）。
-        await provider_manager.seed_start()
+        seed_result = await provider_manager.seed_start()
+        if (
+            seed_result
+            and seed_result.get("started")
+            and hasattr(web_server, "restore_saved_speak_if_needed")
+        ):
+            await web_server.restore_saved_speak_if_needed()
 
     async def cleanup_background_tasks(app_instance):
         try:
@@ -1151,10 +1394,18 @@ def main():
     print(f"🚀 Server starting on {bind_host}:{actual_port}")
 
     # 原生字幕悬浮窗始终走本地回环地址连接，避免依赖 LAN host 解析。
-    web_server.overlay_manager = OverlayManager(f"http://127.0.0.1:{actual_port}", web_server=web_server)
+    from realtime_subtitle.web.settings_window import SettingsWindowManager
+
+    web_server.settings_window_manager = SettingsWindowManager(
+        f"http://127.0.0.1:{actual_port}",
+        web_server=web_server,
+        repo_root=os.path.dirname(os.path.abspath(__file__)),
+    )
+    web_server.settings_popup_mode = "webview_direct" if (os.name == "nt" and AUTO_OPEN_WEBVIEW) else "subprocess"
+    web_server.overlay_manager = OverlayManager(f"http://127.0.0.1:{actual_port}", web_server=web_server, channel="listen")
     if VrOverlayManager.available():
         web_server.vr_overlay_manager = VrOverlayManager(
-            f"http://127.0.0.1:{actual_port}", web_server=web_server)
+            f"http://127.0.0.1:{actual_port}", web_server=web_server, channel="listen")
 
     debug = bool(args.debug)
 
@@ -1183,8 +1434,27 @@ def main():
             finally:
                 logger.close_log_file()
                 os._exit(0)
+        from realtime_subtitle.core import local_store as _local_store
+        _stored_ui = _local_store.load()
+        web_server.window_theme_dark = str(_stored_ui.get("theme", "")).strip().lower() != "light"
+        if "windowAlwaysOnTop" in _stored_ui:
+            initial_on_top = str(_stored_ui.get("windowAlwaysOnTop", "false")).strip().lower() == "true"
+        else:
+            # New users default to always-on-top OFF; returning installs keep ON.
+            initial_on_top = bool(_stored_ui)
+        web_server.window_on_top_state = initial_on_top
+
         win_width, win_height = _linux_webview_window_size(350, 600)
-        window = webview.create_window(window_title, server_url, width=win_width, height=win_height, resizable=True, on_top=True, text_select=True, zoomable=True)
+        window = webview.create_window(
+            window_title,
+            server_url,
+            width=win_width,
+            height=win_height,
+            resizable=True,
+            on_top=initial_on_top,
+            text_select=True,
+            zoomable=True,
+        )
 
         # 让原生悬浮窗复用本窗口已加载的 kuromoji / pinyin-pro / koroman，不必在 exe 里
         # 另打包一份词典。悬浮窗 -> /furigana -> 这里 evaluate_js -> 网页版注音逻辑。
@@ -1273,29 +1543,400 @@ def main():
         window.events.closed += on_closed
 
         def process_window_commands(window_instance):
-            last_applied = True
+            last_applied = initial_on_top
+            direct_settings = {
+                "form": None,
+                "wv": None,
+                "dirty": False,
+                "force_close": False,
+                "host_form": None,
+                "env": None,
+                "section": "listen",
+                "main_on_top": bool(initial_on_top),
+                "theme_dark": bool(getattr(web_server, "window_theme_dark", True)),
+            }
 
-            while True:
-                requested = window_on_top_requests.get()
-                if requested is None:
+            _win32_zorder = _get_win32_zorder_api() if os.name == "nt" else None
+
+            def _sync_settings_topmost_on_sta(cf, active: bool) -> None:
+                _sync_settings_form_topmost(
+                    cf, active=active, main_on_top=bool(direct_settings["main_on_top"]), user32=_win32_zorder
+                )
+
+            def _apply_dwm_dark_titlebar(hwnd: int, is_dark: bool) -> None:
+                if os.name != "nt" or not hwnd:
+                    return
+                try:
+                    import ctypes
+
+                    val = ctypes.c_int(1 if is_dark else 0)
+                    dwm = ctypes.windll.dwmapi
+                    # DWMWA_USE_IMMERSIVE_DARK_MODE = 20 (Win10 2004+/Win11), fallback 19
+                    if dwm.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(val), ctypes.sizeof(val)) != 0:
+                        dwm.DwmSetWindowAttribute(hwnd, 19, ctypes.byref(val), ctypes.sizeof(val))
+                    # Repaint the non-client frame so a live light/dark switch takes effect immediately.
+                    user32 = ctypes.windll.user32
+                    flags = 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020
+                    user32.SetWindowPos(hwnd, 0, 0, 0, 0, 0, flags)
+                except Exception:
+                    pass
+
+            def _main_window_hwnd() -> int:
+                if os.name != "nt":
+                    return 0
+                host_form = direct_settings.get("host_form")
+                if host_form is not None:
+                    try:
+                        if not host_form.IsDisposed:
+                            return int(host_form.Handle.ToInt64())
+                    except Exception:
+                        pass
+                try:
+                    import ctypes
+
+                    return int(ctypes.windll.user32.FindWindowW(None, window_title) or 0)
+                except Exception:
+                    return 0
+
+            def _apply_main_window_theme(dark: bool) -> None:
+                direct_settings["theme_dark"] = bool(dark)
+                _apply_dwm_dark_titlebar(_main_window_hwnd(), bool(dark))
+
+            def _open_direct_settings_on_sta(section: str, focus: str = "") -> None:
+                """Open or focus a lightweight WinForms + shared-Env WebView2 Settings window (~4ms show, <1ms close)."""
+                import json as _json
+
+                sec = str(section or "listen").strip().lower() or "listen"
+                foc = str(focus or "").strip().lower()
+                host_form = direct_settings["host_form"]
+                env = direct_settings["env"]
+                if host_form is None or env is None:
                     return
 
-                requested = bool(requested)
-                if requested == last_applied:
-                    continue
+                direct_settings["section"] = sec
+                direct_settings["focus"] = foc
+                existing = direct_settings["form"]
+                existing_wv = direct_settings["wv"]
+                if existing is not None and not existing.IsDisposed:
+                    try:
+                        if existing.WindowState.ToString() == "Minimized":
+                            import System.Windows.Forms as WinForms
 
-                applied = False
+                            existing.WindowState = WinForms.FormWindowState.Normal
+                        _sync_settings_topmost_on_sta(existing, True)
+                        existing.Show()
+                        existing.Activate()
+                        if existing_wv is not None and existing_wv.CoreWebView2 is not None:
+                            nav_opts = _json.dumps({"focus": foc}) if foc else "{}"
+                            existing_wv.CoreWebView2.ExecuteScriptAsync(
+                                f"window.SettingsApp && window.SettingsApp.selectSection({_json.dumps(sec)}, {nav_opts});"
+                            )
+                        return
+                    except Exception:
+                        direct_settings["form"] = None
+                        direct_settings["wv"] = None
+
+                import json as _json
+                import webbrowser
+                import System.Windows.Forms as WinForms
+                from System.Drawing import Color, Size
+                from Microsoft.Web.WebView2.WinForms import WebView2
+
+                scale = float(getattr(host_form, "_scale", 1.0) or 1.0)
+                is_dark = bool(direct_settings.get("theme_dark", True))
+
+                cf = WinForms.Form()
+                cf.Text = "Realtime Subtitle - Settings"
+                cf.StartPosition = WinForms.FormStartPosition.CenterScreen
+                cf.Size = Size(int(860 * scale), int(620 * scale))
+                cf.MinimumSize = Size(int(680 * scale), int(480 * scale))
+                bg_color = Color.FromArgb(22, 24, 36) if is_dark else Color.FromArgb(244, 246, 251)
+                cf.BackColor = bg_color
+                cf.TopMost = bool(direct_settings["main_on_top"])
                 try:
-                    window_instance.on_top = requested
-                    applied = True
+                    if getattr(host_form, "Icon", None) is not None:
+                        cf.Icon = host_form.Icon
                 except Exception:
+                    pass
+
+                try:
+                    _apply_dwm_dark_titlebar(int(cf.Handle.ToInt64()), is_dark)
+                except Exception:
+                    pass
+
+                cwv = WebView2()
+                cwv.Dock = WinForms.DockStyle.Fill
+                cwv.DefaultBackgroundColor = bg_color
+                cwv.Visible = False
+                cf.Controls.Add(cwv)
+
+                direct_settings["form"] = cf
+                direct_settings["wv"] = cwv
+                direct_settings["dirty"] = False
+                direct_settings["force_close"] = False
+                initialized = [False]
+
+                def _on_ready(_sender, ev_args):
+                    if initialized[0]:
+                        return
+                    initialized[0] = True
+                    if not ev_args.IsSuccess or cwv.CoreWebView2 is None:
+                        cf.Close()
+                        web_server.settings_popup_mode = "subprocess"
+                        web_server.settings_window_manager.open(
+                            section=direct_settings["section"],
+                            focus=direct_settings.get("focus", ""),
+                            on_top=False,
+                            debug=debug,
+                        )
+                        return
+                    core2 = cwv.CoreWebView2
+                    try:
+                        st = core2.Settings
+                        st.AreBrowserAcceleratorKeysEnabled = bool(debug)
+                        st.AreDefaultContextMenusEnabled = bool(debug)
+                        st.AreDevToolsEnabled = bool(debug)
+                        st.IsStatusBarEnabled = False
+                        st.IsSwipeNavigationEnabled = False
+                        st.IsWebMessageEnabled = True
+                    except Exception:
+                        pass
+
+                    def _on_child_msg(_ms, ma):
+                        try:
+                            msg = str(ma.TryGetWebMessageAsString() or "")
+                        except Exception:
+                            return
+                        if msg == "dirty:1":
+                            direct_settings["dirty"] = True
+                        elif msg == "dirty:0":
+                            direct_settings["dirty"] = False
+                        elif msg.startswith("theme:"):
+                            dark_now = msg == "theme:dark"
+                            try:
+                                next_bg = Color.FromArgb(22, 24, 36) if dark_now else Color.FromArgb(244, 246, 251)
+                                cf.BackColor = next_bg
+                                cwv.DefaultBackgroundColor = next_bg
+                                _apply_dwm_dark_titlebar(int(cf.Handle.ToInt64()), dark_now)
+                            except Exception:
+                                pass
+                        elif msg == "ready":
+                            try:
+                                if not cwv.Visible:
+                                    cwv.Visible = True
+                            except Exception:
+                                pass
+                        elif msg == "close_now":
+                            direct_settings["dirty"] = False
+                            direct_settings["force_close"] = True
+                            try:
+                                cf.Hide()
+                                cf.Close()
+                            except Exception:
+                                pass
+
+                    def _on_child_new_win(_ns, na):
+                        na.Handled = True
+                        uri = str(na.Uri or "")
+                        if uri.startswith(("http://", "https://")):
+                            threading.Thread(target=webbrowser.open, args=(uri,), daemon=True).start()
+
+                    core2.WebMessageReceived += _on_child_msg
+                    core2.NewWindowRequested += _on_child_new_win
+                    cf._on_child_msg = _on_child_msg
+                    cf._on_child_new_win = _on_child_new_win
+
+                    def _show_loaded_page(_sender, _args):
+                        core2.NavigationCompleted -= _show_loaded_page
+                        latest_section = direct_settings["section"]
+                        latest_focus = direct_settings.get("focus", "")
+                        nav_opts = _json.dumps({"focus": latest_focus}) if latest_focus else "{}"
+                        core2.ExecuteScriptAsync(
+                            f"window.SettingsApp?.selectSection({_json.dumps(latest_section)}, {nav_opts});"
+                        )
+                        cwv.Visible = True
+
+                    core2.NavigationCompleted += _show_loaded_page
+                    cf._show_loaded_page = _show_loaded_page
+                    initial_focus = direct_settings.get("focus", "")
+                    hash_frag = f"{direct_settings['section']}?focus={initial_focus}" if initial_focus else direct_settings["section"]
+                    core2.Navigate(f"{server_url.rstrip('/')}/settings#{hash_frag}")
+
+                def _on_closing(_sender, ev_args):
+                    if direct_settings["dirty"] and not direct_settings["force_close"]:
+                        ev_args.Cancel = True
+                        if cwv.CoreWebView2 is not None:
+                            cwv.CoreWebView2.ExecuteScriptAsync(
+                                "window.SettingsApp && window.SettingsApp.requestClose && window.SettingsApp.requestClose();"
+                            )
+                        return
+                    try:
+                        cf.Hide()
+                    except Exception:
+                        pass
+
+                def _on_closed(_sender, _ev_args):
+                    if direct_settings["form"] is cf:
+                        direct_settings["form"] = None
+                        direct_settings["wv"] = None
+                        direct_settings["dirty"] = False
+                        direct_settings["force_close"] = False
+
+                def _on_activated(_sender, _ev_args):
+                    _sync_settings_topmost_on_sta(cf, True)
+
+                def _on_deactivate(_sender, _ev_args):
+                    _sync_settings_topmost_on_sta(cf, False)
+
+                cwv.CoreWebView2InitializationCompleted += _on_ready
+                cf.FormClosing += _on_closing
+                cf.FormClosed += _on_closed
+                cf.Activated += _on_activated
+                cf.Deactivate += _on_deactivate
+                cf._on_ready = _on_ready
+                cf._on_closing = _on_closing
+                cf._on_closed = _on_closed
+                cf._on_activated = _on_activated
+                cf._on_deactivate = _on_deactivate
+
+                cf.Show()
+                cf.Activate()
+                _sync_settings_topmost_on_sta(cf, True)
+                cwv.EnsureCoreWebView2Async(env)
+
+            def _install_direct_settings_bridge() -> None:
+                if os.name != "nt":
+                    return
+                try:
+                    from webview.platforms import winforms
+                    from System import Action
+
+                    host_form = winforms.BrowserView.instances.get(window_instance.uid)
+                    ec = getattr(host_form, "browser", None) if host_form is not None else None
+                    wv = getattr(ec, "webview", None) if ec is not None else None
+                    if host_form is None or wv is None:
+                        web_server.settings_popup_mode = "subprocess"
+                        return
+
+                    def _bind():
+                        core = getattr(wv, "CoreWebView2", None)
+                        if core is None:
+                            web_server.settings_popup_mode = "subprocess"
+                            return
+                        direct_settings["host_form"] = host_form
+                        direct_settings["env"] = core.Environment
+
+                        def _on_main_msg(_ms, ma):
+                            try:
+                                msg = str(ma.TryGetWebMessageAsString() or "")
+                            except Exception:
+                                return
+                            if msg.startswith("open_settings:"):
+                                sec = msg.split(":", 1)[1].strip() or "listen"
+                                _open_direct_settings_on_sta(sec)
+                            elif msg == "close_settings_force":
+                                cf = direct_settings["form"]
+                                if cf is not None and not cf.IsDisposed:
+                                    direct_settings["dirty"] = False
+                                    direct_settings["force_close"] = True
+                                    cf.Hide()
+                                    cf.Close()
+
+                        core.WebMessageReceived += _on_main_msg
+                        ec._realtime_subtitle_settings_msg = _on_main_msg
+                        web_server.settings_popup_mode = "webview_direct"
+
+                    host_form.Invoke(Action(_bind))
+                except Exception:
+                    web_server.settings_popup_mode = "subprocess"
+
+            if os.name == "nt":
+                if window_instance.events.before_load.wait(timeout=10):
+                    _install_direct_settings_bridge()
+                else:
+                    web_server.settings_popup_mode = "subprocess"
+                _apply_main_window_theme(bool(direct_settings.get("theme_dark", True)))
+
+            while True:
+                cmd = window_commands.get()
+                if cmd is None:
+                    return
+                kind, payload = cmd
+                if kind == "open_settings_direct":
+                    host_form = direct_settings["host_form"]
+                    if host_form is not None and not host_form.IsDisposed:
+                        try:
+                            from System import Action
+
+                            if isinstance(payload, tuple):
+                                sec = str(payload[0] or "listen")
+                                foc = str(payload[1] or "")
+                            else:
+                                sec = str(payload or "listen")
+                                foc = ""
+                            host_form.BeginInvoke(Action(lambda s=sec, f=foc: _open_direct_settings_on_sta(s, f)))
+                        except Exception:
+                            pass
+                    continue
+                if kind == "theme":
+                    dark_now = bool(payload)
+                    direct_settings["theme_dark"] = dark_now
+                    host_form = direct_settings.get("host_form")
                     applied = False
+                    if os.name == "nt" and host_form is not None and not host_form.IsDisposed:
+                        try:
+                            from System import Action
 
-                if not applied:
-                    applied = apply_window_on_top_fallback(requested)
+                            host_form.BeginInvoke(Action(lambda v=dark_now: _apply_main_window_theme(v)))
+                            applied = True
+                        except Exception:
+                            applied = False
+                    if not applied:
+                        _apply_main_window_theme(dark_now)
+                    continue
+                if kind == "on_top":
+                    requested = bool(payload)
 
-                if applied:
-                    last_applied = requested
+                    # On Windows, schedule Form.TopMost asynchronously on the WinForms
+                    # STA thread (BeginInvoke never deadlocks like cross-thread Invoke
+                    # and properly updates both WinForms state and WS_EX_TOPMOST).
+                    # Settings only temporarily floats above the main window while focused.
+                    if os.name == "nt":
+                        direct_settings["main_on_top"] = requested
+                        host_form = direct_settings["host_form"]
+                        applied = False
+                        if host_form is not None and not host_form.IsDisposed:
+                            try:
+                                from System import Action
+
+                                def _apply_main_on_top_on_sta(v=requested, f=host_form):
+                                    f.TopMost = v
+                                    cf_open = direct_settings["form"]
+                                    if cf_open is not None and not cf_open.IsDisposed:
+                                        try:
+                                            fg = int(_win32_zorder.GetForegroundWindow() or 0) if _win32_zorder else 0
+                                            cf_hwnd = int(cf_open.Handle.ToInt64())
+                                            _sync_settings_topmost_on_sta(cf_open, fg == cf_hwnd)
+                                        except Exception:
+                                            pass
+
+                                host_form.BeginInvoke(Action(_apply_main_on_top_on_sta))
+                                applied = True
+                            except Exception:
+                                applied = False
+                        if not applied:
+                            applied = apply_window_on_top_fallback(requested)
+                    else:
+                        if requested == last_applied:
+                            continue
+                        try:
+                            window_instance.on_top = requested
+                            applied = True
+                        except Exception:
+                            applied = False
+
+                    if applied:
+                        last_applied = requested
 
         try:
             start_kwargs = {"debug": debug, "private_mode": False}
@@ -1312,7 +1953,7 @@ def main():
             print("\n👋 Server closed by user")
         finally:
             try:
-                window_on_top_requests.put_nowait(None)
+                window_commands.put_nowait(None)
             except Exception:
                 pass
             close_overlay()

@@ -11,7 +11,7 @@ function jsonResponse(data, options = {}) {
 
 function setup(overrides = {}) {
     const dom = new JSDOM(`<!doctype html><body>
-        <button id="display"></button>
+        <button id="display"><svg id="displayIcon"></svg></button>
         <button id="pause"><svg id="pauseIcon"></svg></button>
         <button id="audio"><svg id="audioIcon"></svg></button>
         <button id="overlay"></button>
@@ -34,6 +34,7 @@ function setup(overrides = {}) {
     const controller = RuntimeControls.create({
         elements: {
             displayModeButton: document.getElementById('display'),
+            displayModeIcon: document.getElementById('displayIcon'),
             pauseButton: document.getElementById('pause'),
             pauseIcon: document.getElementById('pauseIcon'),
             audioSourceButton: document.getElementById('audio'),
@@ -75,13 +76,20 @@ describe('RuntimeControls', () => {
         const page = setup();
         page.controller.init({ refreshOverlay: false });
         const button = page.document.getElementById('display');
+        const icon = page.document.getElementById('displayIcon');
+        page.controller.updateDisplayModeButton();
+        expect(page.setControlIcon).toHaveBeenLastCalledWith(icon, 'eye');
         button.click();
         expect(page.state.displayMode).toBe('original');
         expect(page.dom.window.localStorage.getItem('displayMode')).toBe('original');
         expect(button.title).toBe('display_mode_format:display_mode_original>display_mode_translation');
+        expect(page.setControlIcon).toHaveBeenLastCalledWith(icon, 'eye-original');
         button.click();
+        expect(page.state.displayMode).toBe('translation');
+        expect(page.setControlIcon).toHaveBeenLastCalledWith(icon, 'eye-translation');
         button.click();
         expect(page.state.displayMode).toBe('both');
+        expect(page.setControlIcon).toHaveBeenLastCalledWith(icon, 'eye');
         expect(page.renderSubtitles).toHaveBeenCalledTimes(3);
         page.dom.window.close();
     });
@@ -232,6 +240,38 @@ describe('RuntimeControls', () => {
         expect(page.document.getElementById('pause').classList.contains('is-paused')).toBe(true);
         expect(page.document.getElementById('pause').title).toBe('resume');
         expect(page.fetch).not.toHaveBeenCalled();
+        page.dom.window.close();
+    });
+
+    it('switches audio source button tooltip between translate, recognize, and audio sources', () => {
+        const page = setup({ state: { vrchatPackEnabled: true, listenTranslationEnabled: true, listenEnabled: true, isPaused: false } });
+        const button = page.document.getElementById('audio');
+        page.controller.updateAudioSourceButton();
+        expect(button.title).toBe('listen_button_tooltip_translate:audio_source_system>undefined');
+
+        page.state.isPaused = true;
+        page.controller.updateAudioSourceButton();
+        expect(button.title).toBe('listen_button_paused_translate');
+
+        page.state.listenEnabled = false;
+        page.controller.updateAudioSourceButton();
+        expect(button.title).toBe('listen_button_off_translate');
+
+        page.state.listenTranslationEnabled = false;
+        page.controller.updateAudioSourceButton();
+        expect(button.title).toBe('listen_button_off');
+
+        page.state.listenEnabled = true;
+        page.controller.updateAudioSourceButton();
+        expect(button.title).toBe('listen_button_paused');
+
+        page.state.isPaused = false;
+        page.controller.updateAudioSourceButton();
+        expect(button.title).toBe('listen_button_tooltip:audio_source_system>undefined');
+
+        page.state.vrchatPackEnabled = false;
+        page.controller.updateAudioSourceButton();
+        expect(button.title).toBe('audio_capture_tooltip:audio_source_system>undefined');
         page.dom.window.close();
     });
 });

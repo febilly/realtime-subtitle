@@ -14,6 +14,7 @@ from typing import Awaitable, Callable, Optional
 import realtime_subtitle.core.config as config
 from realtime_subtitle.llm.llm_client import LlmError
 from realtime_subtitle.llm.llm_log import log_event
+from realtime_subtitle.llm.terminology import get_terminology_manager
 from realtime_subtitle.hosted.hosted_llm import HostedLlmError, HostedLlmDisabled
 
 # ``chat(system_prompt, user_prompt, *, temperature, max_tokens) -> str``
@@ -84,6 +85,13 @@ def _suffix_block() -> str:
     return f"\n{prompt_suffix}" if prompt_suffix else ""
 
 
+def _terminology_block(source: str, target_lang_value: str, enabled: bool) -> str:
+    if not enabled or not source:
+        return ""
+    hints = get_terminology_manager().get_terminology_hints(source, target_lang_value)
+    return f"{hints}\n\n" if hints else ""
+
+
 def _strip_code_fence(text: str) -> str:
     value = str(text or "").strip()
     if value.startswith("```"):
@@ -147,10 +155,17 @@ def parse_refine_response(raw_content: str, draft: str, source: str = "") -> dic
     return {"has_answer": True, "no_change": False, "refined": answer, "category": ""}
 
 
-def _build_refine_prompt(source: str, translation: str, target_lang_value: str, context_block: str) -> str:
+def _build_refine_prompt(
+    source: str,
+    translation: str,
+    target_lang_value: str,
+    context_block: str,
+    terminology_block: str = "",
+) -> str:
     target_desc = config.describe_target_language(target_lang_value)
     return (
         f"{context_block}"
+        f"{terminology_block}"
         f"Source:\n{source}\n\n"
         f"Draft:\n{translation}\n\n"
         f"Target language: {target_desc}"
@@ -158,10 +173,16 @@ def _build_refine_prompt(source: str, translation: str, target_lang_value: str, 
     )
 
 
-def _build_translate_prompt(source: str, target_lang_value: str, context_block: str) -> str:
+def _build_translate_prompt(
+    source: str,
+    target_lang_value: str,
+    context_block: str,
+    terminology_block: str = "",
+) -> str:
     target_desc = config.describe_target_language(target_lang_value)
     return (
         f"{context_block}"
+        f"{terminology_block}"
         f"Translate the following into {target_desc}:\n"
         f"{source}"
         f"{_suffix_block()}"
@@ -174,6 +195,7 @@ def build_refine_messages(
     context_items: list,
     *,
     target_lang,
+    terminology_enabled: bool = False,
 ) -> list[dict[str, str]]:
     """Build the exact chat messages used by ``perform_refine``.
 
@@ -182,15 +204,18 @@ def build_refine_messages(
     """
     target_lang_value = _clean_target_lang(target_lang)
     context_block = _render_context_block(_normalize_context(context_items))
+    clean_source = (source or "").strip()
+    terminology_block = _terminology_block(clean_source, target_lang_value, terminology_enabled)
     return [
         {"role": "system", "content": _REFINE_SYSTEM_PROMPT},
         {
             "role": "user",
             "content": _build_refine_prompt(
-                (source or "").strip(),
+                clean_source,
                 (translation or "").strip(),
                 target_lang_value,
                 context_block,
+                terminology_block,
             ),
         },
     ]
@@ -201,18 +226,22 @@ def build_translate_messages(
     context_items: list,
     *,
     target_lang: Optional[str] = None,
+    terminology_enabled: bool = False,
 ) -> list[dict[str, str]]:
     """Build the exact chat messages used by ``perform_translate``."""
     target_lang_value = _clean_target_lang(target_lang)
     context_block = _render_context_block(_normalize_context(context_items))
+    clean_source = (source or "").strip()
+    terminology_block = _terminology_block(clean_source, target_lang_value, terminology_enabled)
     return [
         {"role": "system", "content": _TRANSLATE_SYSTEM_PROMPT},
         {
             "role": "user",
             "content": _build_translate_prompt(
-                (source or "").strip(),
+                clean_source,
                 target_lang_value,
                 context_block,
+                terminology_block,
             ),
         },
     ]
@@ -225,6 +254,7 @@ async def perform_refine(
     context_items: list,
     *,
     target_lang,
+    terminology_enabled: bool = False,
 ) -> dict:
     """Refine an existing draft translation. Returns a dict with ``status`` and
     ``no_change`` (and ``refined_translation`` when a cited meaning-level fix applies)."""
@@ -238,6 +268,7 @@ async def perform_refine(
         translation,
         context_items,
         target_lang=target_lang,
+        terminology_enabled=terminology_enabled,
     )
 
     t0 = time.perf_counter()
@@ -311,6 +342,7 @@ async def perform_translate(
     context_items: list,
     *,
     target_lang: Optional[str] = None,
+    terminology_enabled: bool = False,
 ) -> dict:
     """Translate the source directly. ``target_lang`` overrides the session
     target (used for two-way, where each utterance targets its partner language)."""
@@ -322,6 +354,7 @@ async def perform_translate(
         source,
         context_items,
         target_lang=target_lang,
+        terminology_enabled=terminology_enabled,
     )
 
     t0 = time.perf_counter()

@@ -16,6 +16,7 @@
         let activeTarget = null;
         let hideTimer = null;
         const clickTimers = new Set();
+        let keyboardFocusMode = false;
         let initialized = false;
 
         function clearHideTimer() {
@@ -102,10 +103,12 @@
             tooltipElement.textContent = text;
             tooltipElement.classList.add('visible');
             positionTooltip(target);
-            hideTimer = setTimeoutRef(() => {
-                hideTimer = null;
-                tooltipElement.classList.remove('visible');
-            }, 5000);
+            if (!target.hasAttribute('data-tooltip-persist')) {
+                hideTimer = setTimeoutRef(() => {
+                    hideTimer = null;
+                    tooltipElement.classList.remove('visible');
+                }, 5000);
+            }
         }
 
         function handleMouseOver(event) {
@@ -120,6 +123,47 @@
         }
 
         function handleMouseOut(event) {
+            if (activeTarget && !activeTarget.contains(event.relatedTarget)) hideTooltip();
+        }
+
+        function handlePointerDown() {
+            keyboardFocusMode = false;
+        }
+
+        function handleKeyDown(event) {
+            if (!event) return;
+            if (event.key === 'Escape') {
+                if (activeTarget) hideTooltip();
+                return;
+            }
+            if (!event.ctrlKey && !event.altKey && !event.metaKey) {
+                keyboardFocusMode = true;
+            }
+        }
+
+        function handleFocusIn(event) {
+            const rawTarget = event && event.target;
+            if (!rawTarget || typeof rawTarget.closest !== 'function') return;
+            let isFocusVisible = keyboardFocusMode;
+            if (!isFocusVisible && typeof rawTarget.matches === 'function') {
+                try {
+                    isFocusVisible = rawTarget.matches(':focus-visible');
+                } catch (_) {
+                    isFocusVisible = false;
+                }
+            }
+            if (!isFocusVisible) return;
+            const target = rawTarget.closest('[data-custom-title]');
+            if (target) {
+                if (activeTarget === target) return;
+                activeTarget = target;
+                showTooltip(target);
+            } else if (activeTarget) {
+                hideTooltip();
+            }
+        }
+
+        function handleFocusOut(event) {
             if (activeTarget && !activeTarget.contains(event.relatedTarget)) hideTooltip();
         }
 
@@ -212,6 +256,11 @@
             documentRef.addEventListener('mouseover', handleMouseOver, { passive: true });
             documentRef.addEventListener('mouseout', handleMouseOut, { passive: true });
             documentRef.addEventListener('click', handleClick, { passive: true });
+            documentRef.addEventListener('pointerdown', handlePointerDown, { passive: true });
+            documentRef.addEventListener('mousedown', handlePointerDown, { passive: true });
+            documentRef.addEventListener('keydown', handleKeyDown, true);
+            documentRef.addEventListener('focusin', handleFocusIn, true);
+            documentRef.addEventListener('focusout', handleFocusOut, true);
             return true;
         }
 
@@ -221,6 +270,12 @@
             documentRef.removeEventListener('mouseover', handleMouseOver);
             documentRef.removeEventListener('mouseout', handleMouseOut);
             documentRef.removeEventListener('click', handleClick);
+            documentRef.removeEventListener('pointerdown', handlePointerDown);
+            documentRef.removeEventListener('mousedown', handlePointerDown);
+            documentRef.removeEventListener('keydown', handleKeyDown, true);
+            documentRef.removeEventListener('focusin', handleFocusIn, true);
+            documentRef.removeEventListener('focusout', handleFocusOut, true);
+            keyboardFocusMode = false;
             for (const timer of clickTimers) clearTimeoutRef(timer);
             clickTimers.clear();
             ElementCtor.prototype.setAttribute = originalSetAttribute;

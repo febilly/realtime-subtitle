@@ -263,14 +263,18 @@
                     balanceHint.hidden = true;
                 }
             }
+            const activeSubs = signedIn && view && Array.isArray(view.subscriptions)
+                ? view.subscriptions
+                : null;
             if (poolsBox) {
-                const pools = signedIn && view && view.free ? view.free.pools : null;
+                // Paid subscription replaces free tier (no stacking).
+                const hasActiveSub = Array.isArray(activeSubs) && activeSubs.length > 0;
+                const pools = (!hasActiveSub && signedIn && view && view.free) ? view.free.pools : null;
                 balanceCall('renderFreePools', poolsBox, pools);
             }
             if (subscriptionPoolsBox) {
-                const pools = signedIn && view ? view.subscriptions : null;
                 // The panel has room for the plan name and expiry the bar omits.
-                balanceCall('renderSubscriptionPools', subscriptionPoolsBox, pools, { detailed: true });
+                balanceCall('renderSubscriptionPools', subscriptionPoolsBox, activeSubs, { detailed: true });
             }
             if (llmSubscriptionPoolsBox) {
                 const pools = signedIn && view && view.llm_subscription ? view.llm_subscription.pools : null;
@@ -327,6 +331,47 @@
             const code = String((redeemInput && redeemInput.value) || '').trim();
             if (!code) return;
             try {
+                const previewResp = await fetchRef('/account/redeem/preview', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ code }),
+                });
+                // 404 also covers legacy servers and channel order numbers.
+                if (previewResp.status !== 404) {
+                    const preview = await previewResp.json();
+                    if (!previewResp.ok) {
+                        if (preview && preview.remaining_days != null && preview.max_accumulated_days != null) {
+                            call('showToast', t('account_redeem_subscription_capped', {
+                                remaining: formatCredits(preview.remaining_days),
+                                max: formatCredits(preview.max_accumulated_days),
+                            }), true);
+                            return;
+                        }
+                        throw new Error(localizeBackendMessage(preview?.detail || preview?.message || t('connection_error_try_again')));
+                    }
+                    if (!preview || !('conversion' in preview)) throw new Error(t('connection_error_try_again'));
+                    const conv = preview.conversion;
+                    if (conv !== null) {
+                        const upgrade = conv.direction === 'upgrade';
+                        if (!upgrade && conv.direction !== 'downgrade_convert') throw new Error(t('connection_error_try_again'));
+                        const plan = prefix => {
+                            const plan_name = conv[prefix + '_plan_name'];
+                            const i18n = conv[prefix + '_plan_i18n'];
+                            return root.ContentI18n
+                                ? root.ContentI18n.localizedField({ plan_name, i18n }, 'plan_name', root.I18N?.lang || 'en')
+                                : plan_name;
+                        };
+                        const msg = t(upgrade ? 'account_redeem_upgrade_confirm' : 'account_redeem_downgrade_confirm', {
+                            from_plan: plan(upgrade ? 'from' : 'incoming'),
+                            to_plan: plan('to'),
+                            from_days: formatCredits(conv.from_remaining_days),
+                            incoming_days: formatCredits(conv.incoming_days ?? conv.added_days),
+                            converted_days: formatCredits(conv.converted_days),
+                            total_days: formatCredits(conv.total_days),
+                        });
+                        if (!await showConfirm(msg, { okLabel: t('account_redeem'), cancelLabel: t('cancel') })) return;
+                    }
+                }
                 const response = await fetchRef('/account/redeem', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
@@ -410,9 +455,11 @@
             });
             if (!confirmed) return false;
             try {
-                await fetchRef('/account/logout', { method: 'POST' });
+                const response = await fetchRef('/account/logout', { method: 'POST' });
+                if (!response.ok) throw new Error(t('connection_error_try_again'));
             } catch (error) {
-                // Local credentials must still be cleared when the relay is unreachable.
+                call('showToast', t('connection_error_try_again'), true);
+                return false;
             }
             const server = loadServerSettings();
             server.token = '';

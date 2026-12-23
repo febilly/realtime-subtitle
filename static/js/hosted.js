@@ -70,6 +70,46 @@
         return (Math.round(number * 100) / 100).toString();
     }
 
+    function systemPrefers12Hour() {
+        try {
+            const resolved = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit' }).resolvedOptions();
+            if (typeof resolved.hour12 === 'boolean') return resolved.hour12;
+            if (resolved.hourCycle === 'h11' || resolved.hourCycle === 'h12') return true;
+            if (resolved.hourCycle === 'h23' || resolved.hourCycle === 'h24') return false;
+        } catch (_) {
+            // Fall through to 24-hour fallback below.
+        }
+        return false;
+    }
+
+    /**
+     * Formats the next UTC midnight (daily quota reset) in the local system
+     * timezone, choosing 12-hour vs 24-hour format from the system locale
+     * (or an explicit OS override) and localized AM/PM labels from ``lang``.
+     */
+    function formatDailyResetTime({ nowMs = Date.now(), lang = undefined, hour12 = null, timeZone = undefined } = {}) {
+        const ref = new Date(Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now());
+        const reset = new Date(Date.UTC(ref.getUTCFullYear(), ref.getUTCMonth(), ref.getUTCDate() + 1));
+        const use12Hour = typeof hour12 === 'boolean' ? hour12 : systemPrefers12Hour();
+        const formatOptions = {
+            hour: use12Hour ? 'numeric' : '2-digit',
+            minute: '2-digit',
+            hourCycle: use12Hour ? 'h12' : 'h23',
+        };
+        if (timeZone) formatOptions.timeZone = timeZone;
+        try {
+            return new Intl.DateTimeFormat(lang || undefined, formatOptions).format(reset);
+        } catch (_) {
+            try {
+                return new Intl.DateTimeFormat(undefined, formatOptions).format(reset);
+            } catch (_2) {
+                const hh = String(reset.getHours()).padStart(2, '0');
+                const mm = String(reset.getMinutes()).padStart(2, '0');
+                return `${hh}:${mm}`;
+            }
+        }
+    }
+
     function hasPositiveCredits(value) {
         return Number(value || 0) > 0;
     }
@@ -140,27 +180,36 @@
             && subscriptions.some((pool) => subscriptionRemaining(pool) > 0);
     }
 
-    function isAccountExhausted(data) {
+    function hasActiveSubscriptionRecord(subscriptions, nowMs = Date.now()) {
+        return Array.isArray(subscriptions)
+            && subscriptions.some((pool) => pool && !isPoolExpired(pool, nowMs));
+    }
+
+    function isAccountExhausted(data, { nowMs = Date.now() } = {}) {
         if (!data) return false;
+        const hasSub = hasActiveSubscriptionRecord(data.subscriptions, nowMs);
         return !hasPositiveCredits(data.prepaid_balance)
-            && !hasUsableFreePool(data.free)
+            && (hasSub || !hasUsableFreePool(data.free))
             && !hasUsableSubscription(data.subscriptions);
     }
 
     /**
-     * Everything the account can still spend, across all three tiers. Unlimited
-     * pools return Infinity rather than a large number so callers comparing two
-     * totals cannot conclude that an unlimited account is running low.
+     * Everything the account can still spend. An active paid subscription
+     * replaces the free tier (never stacks). Unlimited pools return Infinity.
      */
-    function balanceTotalRemaining(data) {
+    function balanceTotalRemaining(data, { nowMs = Date.now() } = {}) {
         if (!data) return 0;
         let total = Math.max(0, Number(data.prepaid_balance || 0));
-        const pools = data.free && Array.isArray(data.free.pools) ? data.free.pools : [];
-        for (const pool of pools) {
-            if (pool.unlimited) return Infinity;
-            total += Math.max(0, Number(pool.remaining || 0));
+        const hasSub = hasActiveSubscriptionRecord(data.subscriptions, nowMs);
+        if (!hasSub) {
+            const pools = data.free && Array.isArray(data.free.pools) ? data.free.pools : [];
+            for (const pool of pools) {
+                if (pool.unlimited) return Infinity;
+                total += Math.max(0, Number(pool.remaining || 0));
+            }
         }
         for (const pool of subscriptionPools(data)) {
+            if (isPoolExpired(pool, nowMs)) continue;
             const remaining = subscriptionRemaining(pool);
             if (!Number.isFinite(remaining)) return Infinity;
             total += remaining;
@@ -223,20 +272,20 @@
      * `billing.state` frames), each tier is deducted directly instead of
      * guessing the split.
      */
-    function applyEstimatedDeduction(data, estimatedCost, options = {}) {
-        if (!data) return data;
-        const nowMs = Number.isFinite(Number(options && options.nowMs)) ? Number(options.nowMs) : Date.now();
-        const breakdown = options && options.breakdown && typeof options.breakdown === 'object'
-            ? options.breakdown
-            : null;
-        const output = Object.assign({}, data);
+    function deductQuotaSlice(slice, estimatedCost, { nowMs, breakdown = null } = {}) {
+        const result = {
+            free: slice ? slice.free : undefined,
+            subscriptions: slice ? slice.subscriptions : undefined,
+            remaining: Math.max(0, Number(estimatedCost) || 0),
+        };
+        if (!slice || typeof slice !== 'object') return result;
 
         if (breakdown) {
             const freeByPeriod = breakdown.freeCredits && typeof breakdown.freeCredits === 'object'
                 ? breakdown.freeCredits
                 : {};
-            if (data.free && Array.isArray(data.free.pools)) {
-                const pools = data.free.pools.map((pool) => {
+            if (slice.free && Array.isArray(slice.free.pools)) {
+                const pools = slice.free.pools.map((pool) => {
                     const next = Object.assign({}, pool);
                     if (next.unlimited) return next;
                     const spent = Math.max(0, Number(freeByPeriod[next.period] || 0));
@@ -245,11 +294,11 @@
                     }
                     return next;
                 });
-                output.free = Object.assign({}, data.free, { pools });
+                result.free = Object.assign({}, slice.free, { pools });
             }
             let subRemaining = Math.max(0, Number(breakdown.subscriptionCredits || 0));
-            if (Array.isArray(data.subscriptions)) {
-                const pools = data.subscriptions.map((pool) => Object.assign({}, pool));
+            if (Array.isArray(slice.subscriptions)) {
+                const pools = slice.subscriptions.map((pool) => Object.assign({}, pool));
                 for (const pool of pools) {
                     if (subRemaining <= 0) break;
                     if (isPoolExpired(pool, nowMs)) continue;
@@ -264,19 +313,16 @@
                         subRemaining -= taken;
                     }
                 }
-                output.subscriptions = pools;
+                result.subscriptions = pools;
             }
-            const prepaidSpent = Math.max(0, Number(breakdown.prepaidCredits || 0));
-            if (prepaidSpent > 0) {
-                const prepaid = Math.max(0, Number(data.prepaid_balance || 0));
-                output.prepaid_balance = Math.max(0, prepaid - prepaidSpent);
-            }
-            return output;
+            result.remaining = Math.max(0, Number(breakdown.prepaidCredits || 0));
+            return result;
         }
 
         let remaining = Math.max(0, Number(estimatedCost) || 0);
-        if (data.free && Array.isArray(data.free.pools)) {
-            const pools = data.free.pools.map((pool) => Object.assign({}, pool));
+        const hasSub = hasActiveSubscriptionRecord(slice.subscriptions, nowMs);
+        if (!hasSub && slice.free && Array.isArray(slice.free.pools)) {
+            const pools = slice.free.pools.map((pool) => Object.assign({}, pool));
             for (const pool of pools) {
                 if (remaining <= 0) break;
                 if (pool.unlimited) {
@@ -290,10 +336,10 @@
                     remaining -= taken;
                 }
             }
-            output.free = Object.assign({}, data.free, { pools });
+            result.free = Object.assign({}, slice.free, { pools });
         }
-        if (Array.isArray(data.subscriptions)) {
-            const pools = data.subscriptions.map((pool) => Object.assign({}, pool));
+        if (Array.isArray(slice.subscriptions)) {
+            const pools = slice.subscriptions.map((pool) => Object.assign({}, pool));
             for (const pool of pools) {
                 if (remaining <= 0) break;
                 if (isPoolExpired(pool, nowMs)) continue;
@@ -308,11 +354,77 @@
                     remaining -= taken;
                 }
             }
-            output.subscriptions = pools;
+            result.subscriptions = pools;
         }
-        if (remaining > 0) {
+        result.remaining = remaining;
+        return result;
+    }
+
+    function applyEstimatedDeduction(data, estimatedCost, options = {}) {
+        if (!data) return data;
+        const nowMs = Number.isFinite(Number(options && options.nowMs)) ? Number(options.nowMs) : Date.now();
+        const breakdown = options && options.breakdown && typeof options.breakdown === 'object'
+            ? options.breakdown
+            : null;
+        const output = Object.assign({}, data);
+        const baseProvider = String(data.provider || '').trim().toLowerCase();
+        const targetProvider = String((options && options.provider) || baseProvider).trim().toLowerCase();
+        const sameAsBase = !targetProvider || !baseProvider || targetProvider === baseProvider;
+
+        const summaries = (data.provider_summaries && typeof data.provider_summaries === 'object')
+            ? data.provider_summaries
+            : null;
+        const summaryEntry = (targetProvider && summaries && summaries[targetProvider] && typeof summaries[targetProvider] === 'object')
+            ? summaries[targetProvider]
+            : null;
+        const geminiEntry = (targetProvider === 'gemini' && data.gemini_summary && typeof data.gemini_summary === 'object')
+            ? data.gemini_summary
+            : null;
+
+        let prepaidDelta = 0;
+        let hasAuthoritativeSlice = false;
+
+        if (summaryEntry) {
+            const nextSummary = deductQuotaSlice(summaryEntry, estimatedCost, { nowMs, breakdown });
+            output.provider_summaries = Object.assign({}, summaries, {
+                [targetProvider]: Object.assign({}, summaryEntry, {
+                    free: nextSummary.free,
+                    subscriptions: nextSummary.subscriptions,
+                }),
+            });
+            prepaidDelta = nextSummary.remaining;
+            hasAuthoritativeSlice = true;
+        }
+
+        if (geminiEntry) {
+            const nextGemini = deductQuotaSlice(geminiEntry, estimatedCost, { nowMs, breakdown });
+            output.gemini_summary = Object.assign({}, geminiEntry, {
+                free: nextGemini.free,
+                subscriptions: nextGemini.subscriptions,
+            });
+            if (!hasAuthoritativeSlice) {
+                prepaidDelta = nextGemini.remaining;
+                hasAuthoritativeSlice = true;
+            }
+        }
+
+        if (sameAsBase) {
+            const nextTop = deductQuotaSlice(data, estimatedCost, { nowMs, breakdown });
+            if (data.free !== undefined) output.free = nextTop.free;
+            if (data.subscriptions !== undefined) output.subscriptions = nextTop.subscriptions;
+            if (!hasAuthoritativeSlice) {
+                prepaidDelta = nextTop.remaining;
+                hasAuthoritativeSlice = true;
+            }
+        } else if (!hasAuthoritativeSlice) {
+            prepaidDelta = breakdown
+                ? Math.max(0, Number(breakdown.prepaidCredits || 0))
+                : Math.max(0, Number(estimatedCost) || 0);
+        }
+
+        if (prepaidDelta > 0) {
             const prepaid = Math.max(0, Number(data.prepaid_balance || 0));
-            output.prepaid_balance = Math.max(0, prepaid - remaining);
+            output.prepaid_balance = Math.max(0, prepaid - prepaidDelta);
         }
         return output;
     }
@@ -468,6 +580,7 @@
         parseVersion,
         compareVersions,
         formatCredits,
+        formatDailyResetTime,
         hasPositiveCredits,
         hasUsableFreePool,
         hasUsableSubscription,

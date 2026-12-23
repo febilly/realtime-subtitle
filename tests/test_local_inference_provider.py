@@ -232,6 +232,7 @@ def test_local_device_config_is_normalized(monkeypatch):
         "server_url": config.LOCAL_INFERENCE_SERVER_URL,
         "remote_timeout_seconds": config.LOCAL_INFERENCE_REMOTE_TIMEOUT_SECONDS,
         "asr_device": "vulkan:2",
+        "asr_model": config.get_local_asr_model(),
         "encoder_device": "gpu",
         "translation_device": "auto",
         "translation_model": config.get_local_translation_model(),
@@ -819,7 +820,9 @@ def _running_local_session(translation_mode="hybrid"):
     return session
 
 
-def test_switching_to_accurate_unloads_hymt2_immediately():
+def test_switching_to_accurate_unloads_hymt2_immediately(monkeypatch):
+    from realtime_subtitle.sessions import soniox_session
+    monkeypatch.setattr(soniox_session, "is_llm_refine_available", lambda: True)
     session = _running_local_session("hybrid")
     translator = Mock()
     session._translator = translator
@@ -861,6 +864,8 @@ def test_switching_back_to_fast_loads_hymt2_in_the_background(monkeypatch):
 
 
 def test_load_finishing_after_a_newer_switch_is_discarded(monkeypatch):
+    from realtime_subtitle.sessions import soniox_session
+    monkeypatch.setattr(soniox_session, "is_llm_refine_available", lambda: True)
     session = _running_local_session("accurate")
     release = threading.Event()
     loaded = Mock()
@@ -896,7 +901,9 @@ def test_missing_hymt2_reports_an_error_instead_of_loading(monkeypatch):
     session._make_row_translator.assert_not_called()
 
 
-def test_mode_switch_while_stopped_only_records_the_mode():
+def test_mode_switch_while_stopped_only_records_the_mode(monkeypatch):
+    from realtime_subtitle.sessions import soniox_session
+    monkeypatch.setattr(soniox_session, "is_llm_refine_available", lambda: True)
     session = _session()
     session._make_row_translator = Mock()
 
@@ -947,8 +954,9 @@ def test_hosted_mode_opens_the_relay_link_and_routes_llm_frames_through_it(monke
     links = []
 
     class FakeLink:
-        def __init__(self, on_frame, on_state, run_id):
+        def __init__(self, on_frame, on_state, run_id, stream_purpose=None):
             self.on_frame, self.on_state, self.run_id = on_frame, on_state, run_id
+            self.stream_purpose = stream_purpose
             self.sent, self.stopped = [], False
             links.append(self)
 

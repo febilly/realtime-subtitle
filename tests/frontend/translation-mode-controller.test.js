@@ -207,9 +207,28 @@ describe('TranslationModeController backend synchronization', () => {
             llmRefineMode: 'off',
             translationUiMode: 'accurate',
         });
+        expect(page.controller.getEffectiveTranslationUiMode()).toBe('fast');
         expect(page.session.disableLlmBoundary).toHaveBeenCalledOnce();
         expect(page.storage.setItem).not.toHaveBeenCalled();
         expect(page.actions.renderTranslationModePicker).toHaveBeenCalledOnce();
+    });
+
+    it('keeps local hybrid/accurate selection while behaving like fast when LLM is unavailable', async () => {
+        const page = createHarness({ storedUiMode: 'accurate' });
+
+        await page.controller.applyBackendConfig({
+            provider: 'local',
+            llm_refine_available: false,
+            boot_id: 'boot-a',
+        });
+        expect(page.controller.getDebugState()).toMatchObject({
+            llmRefineAvailable: false,
+            llmRefineMode: 'off',
+            translationUiMode: 'accurate',
+        });
+        expect(page.controller.getEffectiveTranslationUiMode()).toBe('fast');
+        expect(page.session.applyLlmMode).toHaveBeenLastCalledWith('off', 'off');
+        expect(page.session.noteHybridBoundary).toHaveBeenLastCalledWith('fast', 'fast');
     });
 
     it('syncs once per backend boot and syncs again after login reset', async () => {

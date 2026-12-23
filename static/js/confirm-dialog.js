@@ -17,6 +17,7 @@
         let pendingMode = 'confirm';
         let initialized = false;
         let dismissible = true;
+        let previousFocus = null;
 
         function ensureAltButton() {
             if (altButton || !dialog || !documentRef) return altButton;
@@ -45,6 +46,11 @@
             if (dialog) dialog.hidden = true;
             if (altButton) altButton.hidden = true;
             if (documentRef) documentRef.removeEventListener('keydown', handleKeydown);
+            const toRestore = previousFocus;
+            previousFocus = null;
+            if (toRestore && toRestore.isConnected && !toRestore.disabled && typeof toRestore.focus === 'function') {
+                toRestore.focus();
+            }
             if (resolvePending) {
                 const resolve = resolvePending;
                 const mode = pendingMode;
@@ -71,7 +77,28 @@
         }
 
         function handleKeydown(event) {
+            if (event.key === 'Tab' && dialog) {
+                const focusables = Array.from(dialog.querySelectorAll('button:not(:disabled), a[href], input:not(:disabled), [tabindex]:not([tabindex="-1"])'))
+                    .filter((el) => !el.hidden && !(el.closest && el.closest('[hidden]')));
+                if (focusables.length) {
+                    const first = focusables[0];
+                    const last = focusables[focusables.length - 1];
+                    const active = documentRef ? documentRef.activeElement : null;
+                    if (event.shiftKey) {
+                        if (!dialog.contains(active) || active === first) {
+                            event.preventDefault();
+                            last.focus();
+                        }
+                    } else if (!dialog.contains(active) || active === last) {
+                        event.preventDefault();
+                        first.focus();
+                    }
+                }
+                return;
+            }
             if (event.key === 'Escape' && dismissible) {
+                event.preventDefault();
+                if (typeof event.stopPropagation === 'function') event.stopPropagation();
                 finish(pendingMode === 'choice' ? 'cancel' : false);
             } else if (event.key === 'Enter') {
                 event.preventDefault();
@@ -90,6 +117,7 @@
                 return Promise.resolve(windowRef.confirm(message));
             }
             if (resolvePending) close(false);
+            previousFocus = documentRef ? documentRef.activeElement : null;
             pendingMode = 'confirm';
             dismissible = canDismiss;
             if (messageElement) messageElement.textContent = message;
@@ -125,6 +153,7 @@
                 return Promise.resolve(windowRef.confirm(message) ? 'ok' : 'alt');
             }
             if (resolvePending) close(false);
+            previousFocus = documentRef ? documentRef.activeElement : null;
             pendingMode = 'choice';
             dismissible = canDismiss;
             if (messageElement) messageElement.textContent = message;

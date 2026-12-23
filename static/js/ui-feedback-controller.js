@@ -146,7 +146,10 @@
                 }
                 close.appendChild(closeIcon);
             }
-            close.addEventListener('click', () => dismissToast(messageText));
+            close.addEventListener('click', () => {
+                dismissToast(messageText);
+                if (typeof toastOptions.onDismiss === 'function') toastOptions.onDismiss();
+            });
             toast.appendChild(close);
             toast.classList.toggle('error', !!isError);
             toastContainer.appendChild(toast);
@@ -225,6 +228,7 @@
         }
 
         return {
+            dismissToast,
             displayErrorMessage,
             fetchApiKeyStatus,
             hideToast,

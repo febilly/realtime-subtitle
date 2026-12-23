@@ -20,12 +20,25 @@ const SHARED_COPY = {
     obs_font_simsun: 'SimSun',
     obs_font_kaiti: 'KaiTi',
     obs_font_noto_sans_cjk: 'Noto Sans CJK',
+    speak_engine_qwen_deepseek: 'Qwen + DeepSeek',
 };
 const SAME_AS_ENGLISH = {
     zh: { api_key: 'API Key' },
-    es: { error_title: 'Error', provider_local: 'Local' },
+    es: {
+        error_title: 'Error',
+        provider_local: 'Local',
+        speak_asr_qwen: 'Qwen Audio',
+        speak_formality_high: 'Formal',
+        speak_status_error_fmt: 'Error: {error}',
+        usage_protection_minutes_value: '{value} min',
+        auto_sleep_seconds_value: '{value} s',
+        auto_sleep_minutes_value: '{value} min',
+    },
     pt: {
-        provider_local: 'Local', login_method_status: 'Status',
+        provider_local: 'Local', login_method_status: 'Status', speak_formality_high: 'Formal',
+        usage_protection_minutes_value: '{value} min',
+        auto_sleep_seconds_value: '{value} s',
+        auto_sleep_minutes_value: '{value} min',
     },
 };
 

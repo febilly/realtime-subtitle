@@ -4,6 +4,10 @@ const ThemeController = require('../../static/js/theme-controller');
 
 const pages = [];
 
+function callsTo(fetch, path) {
+    return fetch.mock.calls.filter(([url]) => String(url) === path);
+}
+
 function createHarness(options = {}) {
     const dom = new JSDOM('<!doctype html><body><button id="toggle"><svg id="icon"><use></use></svg></button></body>');
     pages.push(dom);
@@ -47,15 +51,18 @@ afterEach(() => {
 });
 
 describe('ThemeController lifecycle and theme cycling', () => {
-    it('validates its orchestration dependencies', () => {
+    it('validates its orchestration dependencies and allows an optional toggle', () => {
         expect(() => ThemeController.create()).toThrow(
             'ThemeController.create requires settingsUi',
         );
-        expect(() => ThemeController.create({
-            settingsUi: { getAvailableThemes() {}, applyTheme() {} },
+        const headless = ThemeController.create({
+            settingsUi: { getAvailableThemes: () => ['dark', 'light'], applyTheme: () => 'dark' },
             fetch: vi.fn(),
-            storage: { getItem() {} },
-        })).toThrow('ThemeController.create requires a theme toggle');
+            storage: { getItem: () => null, setItem() {} },
+        });
+        expect(headless.init()).toBe(true);
+        expect(headless.getCurrentTheme()).toBe('dark');
+        expect(headless.destroy()).toBe(true);
     });
 
     it('initializes once, cycles dark/light, and removes its listener on destroy', () => {
@@ -86,7 +93,8 @@ describe('ThemeController lifecycle and theme cycling', () => {
         page.controller.init();
         expect(page.controller.getCurrentTheme()).toBe('dark');
         expect(page.values.get('theme')).toBe('dark');
-        expect(page.fetch).not.toHaveBeenCalled();
+        expect(callsTo(page.fetch, '/window-on-top')).toHaveLength(0);
+        expect(JSON.parse(callsTo(page.fetch, '/window-theme')[0][1].body)).toEqual({ dark: true });
     });
 });
 
@@ -98,21 +106,23 @@ describe('ThemeController chroma and window-on-top synchronization', () => {
 
         expect(page.controller.setChromaEnabled(true)).toBe('dark');
         expect(page.controller.getAvailableThemes()).toEqual(['dark', 'light', 'chroma']);
-        expect(page.fetch).toHaveBeenCalledTimes(1);
-        expect(JSON.parse(page.fetch.mock.calls[0][1].body)).toEqual({ on_top: true });
+        expect(callsTo(page.fetch, '/window-on-top')).toHaveLength(1);
+        expect(JSON.parse(callsTo(page.fetch, '/window-on-top')[0][1].body)).toEqual({ on_top: true });
 
         page.toggle.click();
         expect(page.controller.getCurrentTheme()).toBe('light');
-        expect(page.fetch).toHaveBeenCalledTimes(1);
+        expect(callsTo(page.fetch, '/window-on-top')).toHaveLength(1);
+        expect(JSON.parse(callsTo(page.fetch, '/window-theme').at(-1)[1].body)).toEqual({ dark: false });
 
         page.toggle.click();
         expect(page.controller.getCurrentTheme()).toBe('chroma');
         expect(page.document.body.classList.contains('chroma-theme')).toBe(true);
-        expect(page.fetch).toHaveBeenCalledTimes(2);
-        expect(JSON.parse(page.fetch.mock.calls[1][1].body)).toEqual({ on_top: false });
+        expect(callsTo(page.fetch, '/window-on-top')).toHaveLength(2);
+        expect(JSON.parse(callsTo(page.fetch, '/window-on-top')[1][1].body)).toEqual({ on_top: false });
+        expect(JSON.parse(callsTo(page.fetch, '/window-theme').at(-1)[1].body)).toEqual({ dark: true });
 
         page.controller.setChromaEnabled(true);
-        expect(page.fetch).toHaveBeenCalledTimes(2);
+        expect(callsTo(page.fetch, '/window-on-top')).toHaveLength(2);
     });
 
     it('restores a saved chroma choice when the capability first becomes available', () => {
@@ -123,8 +133,8 @@ describe('ThemeController chroma and window-on-top synchronization', () => {
 
         expect(page.controller.setChromaEnabled(true)).toBe('chroma');
         expect(page.document.body.classList.contains('chroma-theme')).toBe(true);
-        expect(page.fetch).toHaveBeenCalledOnce();
-        expect(JSON.parse(page.fetch.mock.calls[0][1].body)).toEqual({ on_top: false });
+        expect(callsTo(page.fetch, '/window-on-top')).toHaveLength(1);
+        expect(JSON.parse(callsTo(page.fetch, '/window-on-top')[0][1].body)).toEqual({ on_top: false });
     });
 
     it('falls back to dark when chroma is disabled with the existing sync semantics', () => {
@@ -137,7 +147,8 @@ describe('ThemeController chroma and window-on-top synchronization', () => {
         expect(page.controller.setChromaEnabled(false)).toBe('dark');
         expect(page.document.body.classList.contains('dark-theme')).toBe(true);
         expect(page.controller.getAvailableThemes()).toEqual(['dark', 'light']);
-        expect(page.fetch).not.toHaveBeenCalled();
+        expect(callsTo(page.fetch, '/window-on-top')).toHaveLength(0);
+        expect(callsTo(page.fetch, '/window-theme')).toHaveLength(0);
     });
 
     it('swallows endpoint failures after recording the requested state', async () => {
@@ -149,7 +160,7 @@ describe('ThemeController chroma and window-on-top synchronization', () => {
 
         await expect(page.controller.syncWindowOnTop('chroma')).resolves.toBe(true);
         await expect(page.controller.syncWindowOnTop('chroma')).resolves.toBe(false);
-        expect(page.fetch).toHaveBeenCalledOnce();
+        expect(callsTo(page.fetch, '/window-on-top')).toHaveLength(1);
         expect(page.controller.getDebugState().lastWindowOnTopState).toBe(false);
     });
 });

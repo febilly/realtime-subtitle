@@ -49,6 +49,7 @@
         let pollState = null;
         let pollDeadline = 0;
         let initialized = false;
+        let panelFocusCleanup = null;
         const listeners = [];
 
         function runtimeState() {
@@ -150,6 +151,22 @@
                     visitor: 'Visitor', new_user: 'New User', user: 'User',
                     known_user: 'Known User', trusted_user: 'Trusted User',
                 },
+                ru: {
+                    visitor: 'Гость (Visitor)', new_user: 'Новичок (New User)', user: 'Пользователь (User)',
+                    known_user: 'Известный пользователь (Known User)', trusted_user: 'Доверенный пользователь (Trusted User)',
+                },
+                es: {
+                    visitor: 'Visitante (Visitor)', new_user: 'Nuevo usuario (New User)', user: 'Usuario (User)',
+                    known_user: 'Usuario conocido (Known User)', trusted_user: 'Usuario de confianza (Trusted User)',
+                },
+                pt: {
+                    visitor: 'Visitante (Visitor)', new_user: 'Novo usuário (New User)', user: 'Usuário (User)',
+                    known_user: 'Usuário conhecido (Known User)', trusted_user: 'Usuário confiável (Trusted User)',
+                },
+                ko: {
+                    visitor: '방문자 (Visitor)', new_user: '신규 유저 (New User)', user: '유저 (User)',
+                    known_user: '알려진 유저 (Known User)', trusted_user: '신뢰받는 유저 (Trusted User)',
+                },
             };
             const lang = (windowRef.I18N && windowRef.I18N.lang) || 'en';
             return (labels[lang] && labels[lang][key])
@@ -194,6 +211,10 @@
             manualShown = !!show;
             const field = documentRef && documentRef.getElementById('loginManualField');
             if (field) field.hidden = !manualShown;
+            if (manualShown) {
+                stopPolling();
+                setWaiting(false);
+            }
             if (manualShown && userInput) userInput.focus();
             updateSubmitState();
         }
@@ -231,12 +252,59 @@
             if (closeButton) closeButton.style.display = forcedOpen ? 'none' : '';
             if (modeBackButton) modeBackButton.hidden = !current.relayAvailable;
             void call('syncDesktopShortcutOption', { resetChecked: true, target: 'login' });
+            if (panelFocusCleanup) panelFocusCleanup();
+            const previous = documentRef ? documentRef.activeElement : null;
+            const preferred = (codeLink && !codeLink.disabled && !codeLink.closest('[hidden]'))
+                ? codeLink
+                : (manualToggle && !manualToggle.hidden ? manualToggle : modeBackButton);
+            if (preferred && typeof preferred.focus === 'function') preferred.focus();
+            const onKeyDown = (event) => {
+                if (!panel || panel.hidden) return;
+                const ownKey = documentRef && documentRef.getElementById('ownKeyDialog');
+                if (ownKey && !ownKey.hidden) return;
+                if (event.key === 'Tab') {
+                    const focusables = Array.from(panel.querySelectorAll('button:not(:disabled), a[href], input:not(:disabled), [tabindex]:not([tabindex="-1"])'))
+                        .filter((el) => !el.hidden && !(el.closest && el.closest('[hidden]')) && el.style.display !== 'none');
+                    if (focusables.length) {
+                        const first = focusables[0];
+                        const last = focusables[focusables.length - 1];
+                        const active = documentRef.activeElement;
+                        if (event.shiftKey) {
+                            if (!panel.contains(active) || active === first) {
+                                event.preventDefault();
+                                last.focus();
+                            }
+                        } else if (!panel.contains(active) || active === last) {
+                            event.preventDefault();
+                            first.focus();
+                        }
+                    }
+                    return;
+                }
+                if (event.key === 'Escape' && !forcedOpen) {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    close();
+                }
+            };
+            if (documentRef) documentRef.addEventListener('keydown', onKeyDown);
+            panelFocusCleanup = () => {
+                if (documentRef) documentRef.removeEventListener('keydown', onKeyDown);
+                if (previous && previous.isConnected && !previous.disabled && typeof previous.focus === 'function') {
+                    previous.focus();
+                }
+            };
         }
 
         function hide() {
             call('hideOwnKeyDialog');
             if (overlay) overlay.hidden = true;
             if (panel) panel.hidden = true;
+            if (panelFocusCleanup) {
+                const cleanup = panelFocusCleanup;
+                panelFocusCleanup = null;
+                cleanup();
+            }
             forcedOpen = false;
             stopPolling();
             setWaiting(false);
@@ -318,11 +386,13 @@
                     silent: true,
                     mode: 'relay',
                     token: data.api_key,
+                    region: settings.sonioxRegion,
                 });
             } catch (error) {
                 call('showToast', String(error), true);
             }
             await call('maybeShowFeaturePacksPicker');
+            await call('maybeShowV6MigrationCard');
         }
 
         async function pollLoginCallback() {

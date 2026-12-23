@@ -201,6 +201,7 @@ _I18N_DATA = {
         "restart_failed": "重启失败，点击重试",
         "pause": "暂停识别",
         "resume": "继续识别",
+        "usage_limit_paused_badge": "为节省额度，识别已自动暂停，可手动恢复",
         "close": "关闭悬浮窗"
     },
     "en": {
@@ -231,6 +232,7 @@ _I18N_DATA = {
         "restart_failed": "Restart failed, click to retry",
         "pause": "Pause recognition",
         "resume": "Resume recognition",
+        "usage_limit_paused_badge": "Paused to save quota · Click to resume",
         "close": "Close subtitle overlay window"
     },
     "ja": {
@@ -261,6 +263,7 @@ _I18N_DATA = {
         "restart_failed": "再起動に失敗、クリックして再試行",
         "pause": "認識を一時停止",
         "resume": "認識を再開",
+        "usage_limit_paused_badge": "クォータ節約のため自動一時停止・クリックで再開",
         "close": "字幕オーバーレイウィンドウを閉じる"
     },
     "ko": {
@@ -291,6 +294,7 @@ _I18N_DATA = {
         "restart_failed": "재시작 실패, 클릭하여 재시도",
         "pause": "인식 일시정지",
         "resume": "인식 재개",
+        "usage_limit_paused_badge": "할당량 절약을 위해 자동 일시정지됨 · 클릭하여 재개",
         "close": "자막 오버레이 창 닫기"
     },
     "ru": {
@@ -321,6 +325,7 @@ _I18N_DATA = {
         "restart_failed": "Сбой перезапуска, нажмите для повтора",
         "pause": "Приостановить распознавание",
         "resume": "Продолжить распознавание",
+        "usage_limit_paused_badge": "Пауза для экономии квоты · Нажмите для продолжения",
         "close": "Закрыть окно оверлея субтитров"
     },
     "es": {
@@ -351,6 +356,7 @@ _I18N_DATA = {
         "restart_failed": "Error al reiniciar, clic para reintentar",
         "pause": "Pausar reconocimiento",
         "resume": "Reanudar reconocimiento",
+        "usage_limit_paused_badge": "Pausado para ahorrar cuota · Clic para reanudar",
         "close": "Cerrar ventana superpuesta de subtítulos"
     },
     "pt": {
@@ -381,6 +387,7 @@ _I18N_DATA = {
         "restart_failed": "Falha ao reiniciar, clique para tentar novamente",
         "pause": "Pausar reconhecimento",
         "resume": "Retomar reconhecimento",
+        "usage_limit_paused_badge": "Pausado para economizar cota · Clique para retomar",
         "close": "Fechar janela de sobreposição de legendas"
     }
 }
@@ -393,7 +400,19 @@ _LEARNING_LANGUAGE_KEYS = (
 )
 
 
+_UI_LANGUAGE_OVERRIDE = "auto"
+
+
+def set_ui_language(value) -> str:
+    global _UI_LANGUAGE_OVERRIDE
+    raw = str(value or "").strip().lower()
+    _UI_LANGUAGE_OVERRIDE = raw if raw in _I18N_DATA else "auto"
+    return _UI_LANGUAGE_OVERRIDE
+
+
 def _overlay_lang() -> str:
+    if _UI_LANGUAGE_OVERRIDE in _I18N_DATA:
+        return _UI_LANGUAGE_OVERRIDE
     lang = QLocale.system().name().split('_')[0]
     return lang if lang in _I18N_DATA else "en"
 
@@ -1149,6 +1168,7 @@ class SubtitleModel:
         self._local_insert_counter = 0
         self._arrival_counter = 0
         self._ordinary_position = 0
+        self._open_ordinary_position = None
         self._last_arrival_kind = None
 
     def clear(self, preserve_existing=False):
@@ -1161,6 +1181,7 @@ class SubtitleModel:
         else:
             self.final_tokens = []
         self.non_final_tokens = []
+        self._open_ordinary_position = None
 
         if not preserve_existing:
             self.local_segments.clear()
@@ -1173,17 +1194,46 @@ class SubtitleModel:
 
     def apply_update(self, data: dict):
         # Match the browser: IPC/ordinary content in this frame precedes new
-        # local rows. Translation-only row revisions never interrupt it.
+        # local rows. Translation-only row revisions and concurrent own speech
+        # never split an open ordinary sentence.
         incoming_final = [tk for tk in (data.get("final_tokens") or []) if tk.get("text") != "<end>"]
         incoming_live = [tk for tk in (data.get("non_final_tokens") or []) if tk.get("text") != "<end>"]
-        if incoming_final or incoming_live:
-            if self._last_arrival_kind != "ordinary":
-                self._arrival_counter += 1
-                self._ordinary_position = self._arrival_counter
+        if incoming_final:
+            if self._last_arrival_kind == "local":
+                self._open_ordinary_position = None
+            for tk in incoming_final:
+                if tk.get("is_separator"):
+                    pos = (
+                        self._open_ordinary_position
+                        if self._open_ordinary_position is not None
+                        else self._ordinary_position
+                    )
+                    self.final_tokens.append(dict(tk, _overlay_position=pos))
+                    self._open_ordinary_position = None
+                else:
+                    if self._open_ordinary_position is None:
+                        self._arrival_counter += 1
+                        self._open_ordinary_position = self._arrival_counter
+                    self._ordinary_position = self._open_ordinary_position
+                    self.final_tokens.append(dict(tk, _overlay_position=self._open_ordinary_position))
             self._last_arrival_kind = "ordinary"
-        self.final_tokens.extend(dict(tk, _overlay_position=self._ordinary_position) for tk in incoming_final)
         if "non_final_tokens" in data:
-            self.non_final_tokens = [dict(tk, _overlay_position=self._ordinary_position) for tk in incoming_live]
+            if incoming_live:
+                if self._last_arrival_kind == "local":
+                    self._open_ordinary_position = None
+                if self._open_ordinary_position is None:
+                    self._arrival_counter += 1
+                    self._open_ordinary_position = self._arrival_counter
+                self._ordinary_position = self._open_ordinary_position
+                self.non_final_tokens = [
+                    dict(tk, _overlay_position=self._open_ordinary_position)
+                    for tk in incoming_live
+                ]
+                self._last_arrival_kind = "ordinary"
+            else:
+                self.non_final_tokens = []
+                if not self.final_tokens or self.final_tokens[-1].get("is_separator"):
+                    self._open_ordinary_position = None
         self._apply_local_segments(data)
 
     def retract(self, sentence_id) -> bool:
@@ -1372,11 +1422,16 @@ class SubtitleModel:
                 else:
                     self._arrival_counter += 1
                     row["_display_position"] = self._arrival_counter
-                    self._last_arrival_kind = "local"
+                    if not str(identifier).startswith("speak:"):
+                        self._last_arrival_kind = "local"
+                        self._open_ordinary_position = None
 
     def _local_render_tokens(self):
         tokens = []
+        show_self = getattr(self, "show_self_segments", True)
         for identifier in self._local_segment_order:
+            if not show_self and str(identifier).startswith("speak:"):
+                continue
             row = self.local_segments.get(identifier)
             if not row:
                 continue
@@ -2008,6 +2063,18 @@ class OverlayWindow(QWidget):
         self.button_bar.adjustSize()
         self.button_bar.setVisible(False)
 
+        self._usage_limit_paused = False
+        self.btn_usage_limit_resume = QPushButton(tr("usage_limit_paused_badge"), self)
+        self.btn_usage_limit_resume.setObjectName("usageLimitResumeBadge")
+        self.btn_usage_limit_resume.setCursor(Qt.PointingHandCursor)
+        self.btn_usage_limit_resume.setFocusPolicy(Qt.NoFocus)
+        self.btn_usage_limit_resume.setStyleSheet(self._USAGE_LIMIT_BADGE_QSS)
+        self.btn_usage_limit_resume.setToolTip(tr("resume"))
+        self.btn_usage_limit_resume.installEventFilter(self.tooltip_filter)
+        self.btn_usage_limit_resume.clicked.connect(self._resume_from_usage_limit)
+        self.btn_usage_limit_resume.setVisible(False)
+        self._reposition_usage_limit_badge()
+
         self._render()
 
     def _create_text_edit(self) -> SubtitleTextEdit:
@@ -2061,6 +2128,24 @@ class OverlayWindow(QWidget):
         "}"
         "QPushButton:hover { background: rgba(96,96,96,0.70); }"
         "QPushButton:pressed { background: rgba(96,96,96,0.80); }"
+    )
+    _USAGE_LIMIT_BADGE_QSS = (
+        "QPushButton {"
+        "  color: #fef3c7;"
+        "  background: rgba(30, 41, 59, 0.88);"
+        "  border: 1px solid rgba(251, 191, 36, 0.72);"
+        "  border-radius: 12px;"
+        "  padding: 4px 11px;"
+        "  font-size: 12px;"
+        "  font-weight: 600;"
+        "}"
+        "QPushButton:hover {"
+        "  background: rgba(51, 65, 85, 0.94);"
+        "  border-color: rgba(252, 211, 77, 0.95);"
+        "}"
+        "QPushButton:pressed {"
+        "  background: rgba(71, 85, 105, 0.98);"
+        "}"
     )
 
     def _button_style(self, active: bool = False) -> str:
@@ -2118,12 +2203,29 @@ class OverlayWindow(QWidget):
         if timer is not None and not timer.isActive():
             timer.start()
 
+    def _reposition_usage_limit_badge(self):
+        badge = getattr(self, "btn_usage_limit_resume", None)
+        if badge is None:
+            return
+        pad = 8
+        max_w = max(80, self.width() - 2 * pad)
+        badge.setMaximumWidth(max_w)
+        badge.adjustSize()
+        bw = min(badge.width(), max_w)
+        bh = badge.height()
+        if bw != badge.width():
+            badge.resize(bw, bh)
+        badge.move(max(pad, self.width() - bw - pad), pad)
+        if badge.isVisible():
+            badge.raise_()
+
     def _reposition_buttons(self):
         self.button_bar.adjustSize()
         bw = self.button_bar.width()
         bh = self.button_bar.height()
         pad = 8
         self.button_bar.move(self.width() - bw - pad, self.height() - bh - pad)
+        self._reposition_usage_limit_badge()
         if self._passthrough and self._is_linux_xcb() and self._click_through_on:
             linux_overlay_native.set_click_through(
                 int(self.winId()),
@@ -2230,8 +2332,13 @@ class OverlayWindow(QWidget):
             if self._is_linux_xcb():
                 self._set_click_through_state(True)
             else:
-                over_buttons = (self.button_bar.isVisible()
-                                and self._button_global_rect(self.btn_passthrough).contains(pos))
+                badge = getattr(self, "btn_usage_limit_resume", None)
+                over_buttons = (
+                    (self.button_bar.isVisible()
+                     and self._button_global_rect(self.btn_passthrough).contains(pos))
+                    or (badge is not None and badge.isVisible()
+                        and self._button_global_rect(badge).contains(pos))
+                )
                 self._set_click_through_state(not over_buttons)
 
     # ----------------------------------------------------------- 按钮动作 --
@@ -2385,14 +2492,21 @@ class OverlayWindow(QWidget):
         return linux_overlay_native.IS_LINUX and QApplication.platformName() == "xcb"
 
     def _linux_passthrough_interactive_rects(self) -> list[tuple[int, int, int, int]]:
-        """Return device-pixel rects for btn_passthrough so it stays clickable on XCB/XWayland."""
-        tl = self.btn_passthrough.mapTo(self, QPoint(0, 0))
+        """Return device-pixel rects for controls that stay clickable on XCB/XWayland."""
         dpr = max(1.0, float(self.devicePixelRatioF()))
-        x = int(math.floor(tl.x() * dpr))
-        y = int(math.floor(tl.y() * dpr))
-        w = max(1, int(math.ceil(self.btn_passthrough.width() * dpr)))
-        h = max(1, int(math.ceil(self.btn_passthrough.height() * dpr)))
-        return [(x, y, w, h)]
+        rects: list[tuple[int, int, int, int]] = []
+        widgets = [self.btn_passthrough]
+        badge = getattr(self, "btn_usage_limit_resume", None)
+        if badge is not None and badge.isVisible():
+            widgets.append(badge)
+        for widget in widgets:
+            tl = widget.mapTo(self, QPoint(0, 0))
+            x = int(math.floor(tl.x() * dpr))
+            y = int(math.floor(tl.y() * dpr))
+            w = max(1, int(math.ceil(widget.width() * dpr)))
+            h = max(1, int(math.ceil(widget.height() * dpr)))
+            rects.append((x, y, w, h))
+        return rects
 
     def _set_click_through_state(self, enabled: bool):
         """按需切换鼠标穿透，仅在状态变化时调用系统 API。"""
@@ -2432,10 +2546,38 @@ class OverlayWindow(QWidget):
                     btn.setEnabled(True)
                     btn.setAttribute(Qt.WA_TransparentForMouseEvents, False)
 
+    def _set_usage_limit_paused(self, paused: bool):
+        flag = bool(paused)
+        self._usage_limit_paused = flag
+        badge = getattr(self, "btn_usage_limit_resume", None)
+        if badge is None:
+            return
+        badge.setVisible(flag)
+        if flag:
+            self._reposition_usage_limit_badge()
+            badge.raise_()
+        if self._passthrough and self._is_linux_xcb() and self._click_through_on:
+            linux_overlay_native.set_click_through(
+                int(self.winId()),
+                True,
+                interactive_rects=self._linux_passthrough_interactive_rects(),
+            )
+        self.update()
+
+    def _resume_from_usage_limit(self):
+        self._set_usage_limit_paused(False)
+        self.is_paused = False
+        self.btn_pause.setIconName("pause")
+        self.btn_pause.setToolTip(tr("pause"))
+        threading.Thread(
+            target=self._post, args=("/resume",), daemon=True
+        ).start()
+
     def _toggle_pause(self):
         target = "/resume" if self.is_paused else "/pause"
         # 乐观更新；网络请求放后台线程避免卡 UI
         self.is_paused = not self.is_paused
+        self._set_usage_limit_paused(False)
         self.btn_pause.setIconName("play" if self.is_paused else "pause")
         self.btn_pause.setToolTip(tr("resume") if self.is_paused else tr("pause"))
         threading.Thread(
@@ -2455,6 +2597,23 @@ class OverlayWindow(QWidget):
     def _restart_worker(self):
         ok = self._post("/restart")
         self._restart_finished.emit(ok)
+
+    def _retranslate_ui(self):
+        self.btn_font_dec.setToolTip(tr("font_dec"))
+        self.btn_font_inc.setToolTip(tr("font_inc"))
+        self.btn_alpha_dec.setToolTip(tr("alpha_dec"))
+        self.btn_alpha_inc.setToolTip(tr("alpha_inc"))
+        self._update_background_button()
+        self._update_display_button()
+        self._update_furigana_button()
+        self._update_flow_button()
+        self._update_passthrough_button()
+        self.btn_restart.setToolTip(tr("restarting") if self._restart_in_flight else tr("restart"))
+        self.btn_pause.setToolTip(tr("resume") if self.is_paused else tr("pause"))
+        self.btn_close.setToolTip(tr("close"))
+        self.btn_usage_limit_resume.setText(tr("usage_limit_paused_badge"))
+        self.btn_usage_limit_resume.setToolTip(tr("resume"))
+        self._reposition_usage_limit_badge()
 
     def _on_restart_finished(self, ok: bool):
         self._restart_in_flight = False
@@ -2529,6 +2688,36 @@ class OverlayWindow(QWidget):
         if ws_client is not None and ws_client.send_json({"type": "feature_used", "feature": feature}):
             reported.add(feature)
 
+    def _apply_speak_update_to_model(self, data: dict):
+        orders = getattr(self, "_speak_orders", None)
+        if orders is None:
+            orders = {}
+            self._speak_orders = orders
+            self._speak_order_seq = 0
+        uid = str(data.get("utterance_id") or "").strip() or f"spk-{self._speak_order_seq}"
+        if uid not in orders:
+            self._speak_order_seq += 1
+            orders[uid] = self._speak_order_seq
+            if len(orders) > 80:
+                oldest = next(iter(orders))
+                orders.pop(oldest, None)
+        translation = str(data.get("translation") or "").strip()
+        secondary = str(data.get("secondary_translation") or "").strip()
+        combined_tr = f"{translation}\n{secondary}" if (translation and secondary) else (translation or secondary)
+        segment = {
+            "id": f"speak:{uid}",
+            "order": orders[uid],
+            "revision": int(time.time() * 1000),
+            "source": str(data.get("source") or ""),
+            "source_language": str(data.get("source_language") or ""),
+            "translation": combined_tr,
+            "target_language": str(data.get("target_language") or ""),
+            "is_final": bool(data.get("is_final")),
+            "requires_translation": bool(combined_tr),
+        }
+        self.model.apply_update({"local_segments": [segment]})
+        self._render()
+
     def _on_message(self, raw: str):
         try:
             data = json.loads(raw)
@@ -2542,6 +2731,16 @@ class OverlayWindow(QWidget):
         elif mtype == "update":
             self.model.apply_update(data)
             self._render()
+        elif mtype == "speak_update":
+            self._apply_speak_update_to_model(data)
+        elif mtype == "speak_config":
+            cfg = data.get("config") if isinstance(data.get("config"), dict) else {}
+            if "show_self_in_overlay" in cfg:
+                enabled = bool(cfg.get("show_self_in_overlay"))
+                if getattr(self.model, "show_self_segments", True) != enabled:
+                    self.model.show_self_segments = enabled
+                    self._last_html = None
+                    self._render()
         elif mtype == "spec_translation_pending":
             source = (data.get("source") or "").strip()
             if source:
@@ -2584,6 +2783,13 @@ class OverlayWindow(QWidget):
                 self._refined_lang_by_sid.clear()
                 self._spec_by_source.clear()
                 self._spec_pending_by_source.clear()
+                speak_orders = getattr(self, "_speak_orders", None)
+                if isinstance(speak_orders, dict):
+                    speak_orders.clear()
+                if hasattr(self, "_speak_order_seq"):
+                    self._speak_order_seq = 0
+                if hasattr(self, "_speak_order"):
+                    self._speak_order = 0
             self._last_html = None
             self._render()
         elif mtype == "overlay_visibility":
@@ -2596,12 +2802,18 @@ class OverlayWindow(QWidget):
             self.is_paused = bool(data.get("paused"))
             self.btn_pause.setIconName("play" if self.is_paused else "pause")
             self.btn_pause.setToolTip(tr("resume") if self.is_paused else tr("pause"))
+            self._set_usage_limit_paused(
+                self.is_paused and data.get("reason") == "usage_limit"
+            )
         elif mtype == "subtitle_font_preference":
             enabled = bool(data.get("use_bundled_cjk_fonts"))
             if self.use_bundled_cjk_fonts != enabled:
                 self.use_bundled_cjk_fonts = enabled
                 self._last_html = None
                 self._render()
+        elif mtype == "ui_language":
+            set_ui_language(data.get("language"))
+            self._retranslate_ui()
         elif mtype == "feature_packs":
             packs = data.get("packs") if isinstance(data.get("packs"), dict) else {}
             if "learning" in packs:
@@ -2963,6 +3175,74 @@ class OverlayWindow(QWidget):
         threading.Thread(target=self._notify_closed_to_server, daemon=True).start()
 
 
+class SpeakOverlayWindow(OverlayWindow):
+    """独立显示自己说话字幕的桌面悬浮窗（与听别人说话的悬浮窗分离）。"""
+
+    SETTINGS_NAME = "SpeakOverlay"
+    WS_CLIENT = "speak_overlay"
+    DEFAULT_FONT_SIZE = 18
+
+    def __init__(self, server_url: str):
+        self._speak_order = 0
+        self._speak_orders: dict[str, int] = {}
+        super().__init__(server_url)
+        # 首次打开时使用更紧凑的默认尺寸，适合放在角落做发言确认
+        if not self.settings.value("geometry"):
+            self.resize(440, 150)
+
+    def _on_message(self, raw: str):
+        try:
+            data = json.loads(raw)
+        except Exception:
+            return
+        mtype = data.get("type")
+        if mtype in (
+            "update",
+            "spec_translation_pending",
+            "spec_translation",
+            "refine_result",
+            "subtitle_retract",
+            "overlay_visibility",
+        ):
+            return
+        if mtype == "speak_overlay_visibility":
+            if bool(data.get("visible")):
+                self.show()
+            else:
+                self.hide()
+            return
+        if mtype == "speak_update":
+            self._apply_speak_update(data)
+            return
+        super()._on_message(raw)
+
+    def _apply_speak_update(self, data: dict):
+        uid = str(data.get("utterance_id") or "").strip() or f"spk-{self._speak_order}"
+        if uid not in self._speak_orders:
+            self._speak_order += 1
+            self._speak_orders[uid] = self._speak_order
+            if len(self._speak_orders) > 80:
+                oldest = next(iter(self._speak_orders))
+                self._speak_orders.pop(oldest, None)
+        translation = str(data.get("translation") or "").strip()
+        secondary = str(data.get("secondary_translation") or "").strip()
+        combined_tr = f"{translation}\n{secondary}" if (translation and secondary) else (translation or secondary)
+        segment = {
+            "id": uid,
+            "order": self._speak_orders[uid],
+            "source": str(data.get("source") or "").strip(),
+            "source_language": str(data.get("source_language") or "").strip(),
+            "translation": combined_tr,
+            "target_language": str(data.get("target_language") or "").strip(),
+            "is_final": bool(data.get("is_final")),
+        }
+        self.model.apply_update({"type": "update", "local_segments": [segment]})
+        self._render()
+
+    def _notify_closed_to_server(self):
+        self._post("/speak-overlay", {"action": "close"})
+
+
 def _configure_qt_platform():
     """Prefer XCB on Linux when DISPLAY is available.
 
@@ -2981,6 +3261,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="Realtime subtitle native overlay")
     parser.add_argument("--url", required=True, help="服务器地址，如 http://127.0.0.1:8000")
     parser.add_argument("--hidden", action="store_true", help="Start the window hidden")
+    parser.add_argument("--channel", choices=("listen", "speak"), default="listen",
+                        help="Subtitle channel: listen (others) or speak (self)")
     parser.add_argument("--parent-pid", type=int, default=None,
                         help="PID of the main app; the overlay quits when it exits")
     args, _ = parser.parse_known_args(argv if argv is not None else sys.argv[1:])
@@ -2991,7 +3273,7 @@ def main(argv=None):
     load_bundled_fonts()
     app.setStyle(InstantToolTipStyle(app.style()))
     app.setQuitOnLastWindowClosed(False)
-    win = OverlayWindow(args.url)
+    win = SpeakOverlayWindow(args.url) if args.channel == "speak" else OverlayWindow(args.url)
     if not args.hidden:
         win.show()
     return app.exec()

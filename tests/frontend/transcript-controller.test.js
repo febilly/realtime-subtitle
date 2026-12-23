@@ -307,13 +307,9 @@ describe('full-page transcript wiring', () => {
             await flushTasks(20);
             const doc = page.document;
             const exportBtn = doc.getElementById('exportTranscriptButton');
-            const section = doc.getElementById('transcriptSettingsSection');
-            const folderPath = doc.getElementById('transcriptFolderPath');
 
-            expect(section.hidden).toBe(false);
             expect(exportBtn.hidden).toBe(false);
             expect(exportBtn.disabled).toBe(true);
-            expect(folderPath.textContent).toBe('C:\\Users\\Test\\Documents\\Realtime Subtitle\\Transcripts');
 
             // Deliver transcript_status frame via live WebSocket
             await page.emitFrame({
@@ -332,7 +328,6 @@ describe('full-page transcript wiring', () => {
                 packs: { vrchat: false, learning: false, obs: false, transcript: false },
             });
             await flushTasks(8);
-            expect(section.hidden).toBe(true);
             expect(exportBtn.hidden).toBe(true);
         } finally {
             page.close();
@@ -341,6 +336,9 @@ describe('full-page transcript wiring', () => {
 
     it('only applies transcript auto-save and format after clicking Save, and discards on Cancel', async () => {
         const page = await createPageHarness({
+            page: 'settings',
+            url: 'http://localhost/settings#output',
+            featurePacks: { transcript: true },
             localStorage: {
                 'I18N.lang': 'en',
                 'featurePacks.v1': JSON.stringify({
@@ -360,52 +358,37 @@ describe('full-page transcript wiring', () => {
                 },
             },
         });
+        const close = vi.spyOn(page.window, 'close').mockImplementation(() => {});
         try {
             const doc = page.document;
-            const pathOf = (url) => new URL(String(url), 'http://localhost/').pathname;
-            doc.getElementById('settingsButton').click();
-            await flushTasks(4);
-
-            const beforeEdit = page.fetchCalls.length;
-            const autoSaveSwitch = doc.querySelector('#transcriptAutoSavePicker .settings-switch');
-            autoSaveSwitch.click();
-            const formatTrigger = doc.querySelector('#transcriptFormatPicker .custom-select-button');
-            formatTrigger.click();
-            const formatOptions = [...doc.querySelectorAll('body > .custom-select-menu .custom-select-option')];
-            formatOptions[1].click();
-            await flushTasks(4);
-
-            // Neither storage nor backend is updated before Save
+            expect(doc.getElementById('navTranscript').hidden).toBe(false);
+            doc.getElementById('navTranscript').click();
+            expect(doc.getElementById('pageTranscript').classList.contains('active')).toBe(true);
+            expect(doc.getElementById('outputTranscriptFolder').textContent).toContain('Transcripts');
+            const editTranscript = () => {
+                doc.getElementById('outputTranscriptAutoSaveToggle').click();
+                const format = doc.getElementById('outputTranscriptFormatSelect');
+                format.value = 'txt';
+                format.dispatchEvent(new page.window.Event('change'));
+            };
+            editTranscript();
+            expect(page.fetchCalls.some(([url]) => url === '/transcript/settings')).toBe(false);
             expect(page.window.localStorage.getItem('transcriptSettings.v1')).toBeNull();
-            expect(page.fetchCalls.slice(beforeEdit).some(([u]) => pathOf(u) === '/transcript/settings')).toBe(false);
 
-            // Cancel discards both edits
-            doc.getElementById('settingsCancelButton').click();
-            await flushTasks(4);
-            expect(page.window.localStorage.getItem('transcriptSettings.v1')).toBeNull();
-            expect(doc.querySelector('#transcriptAutoSavePicker .settings-switch').getAttribute('aria-checked')).toBe('false');
+            doc.getElementById('unsavedDiscardBtn').click();
+            expect(doc.getElementById('outputTranscriptAutoSaveToggle').checked).toBe(false);
+            expect(doc.getElementById('outputTranscriptFormatSelect').value).toBe('srt');
 
-            // Reopen, edit again, and click Save -> persists & POSTs /transcript/settings
-            doc.getElementById('settingsButton').click();
-            await flushTasks(4);
-            doc.querySelector('#transcriptAutoSavePicker .settings-switch').click();
-            doc.querySelector('#transcriptFormatPicker .custom-select-button').click();
-            [...doc.querySelectorAll('body > .custom-select-menu .custom-select-option')][1].click();
-
-            const beforeSave = page.fetchCalls.length;
-            doc.getElementById('settingsSaveButton').click();
-            await flushTasks(12);
-
-            expect(JSON.parse(page.window.localStorage.getItem('transcriptSettings.v1'))).toEqual({
-                autoSave: true,
-                format: 'txt',
-                directory: '',
-            });
-            const postCall = page.fetchCalls.slice(beforeSave)
-                .find(([u, init]) => pathOf(u) === '/transcript/settings' && init && init.method === 'POST');
-            expect(postCall).toBeDefined();
-            expect(JSON.parse(postCall[1].body)).toEqual({ auto_save: true, format: 'txt' });
+            editTranscript();
+            doc.getElementById('unsavedConfirmBtn').click();
+            await page.flush();
+            expect(JSON.parse(page.window.localStorage.getItem('transcriptSettings.v1')))
+                .toEqual({ autoSave: true, format: 'txt', directory: '' });
+            const post = page.fetchCalls.find(([url, init]) => url === '/transcript/settings' && init?.method === 'POST');
+            expect(JSON.parse(post[1].body)).toEqual({ auto_save: true, format: 'txt' });
+            expect(close).toHaveBeenCalledOnce();
         } finally {
+            close.mockRestore();
             page.close();
         }
     });

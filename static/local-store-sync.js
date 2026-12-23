@@ -43,6 +43,7 @@
         'subtitleServer.v1': true,
         'translationUiMode': true,
         'sleepOnSilenceEnabled': true,
+        'sonioxUsageProtection.v1': true,
         'oscSensitiveFilterEnabled': true,
         'oscSensitiveFilterNoticeDisabled': true,
         'hymt3UpgradePromptShown': true,
@@ -57,6 +58,14 @@
         'obsSettings.v1': true,
         'obsLastPort': true,
         'transcriptSettings.v1': true,
+        'speakSettings.v1': true,
+        'byokConfig.v1': true,
+        'vrchatSpeakEnabled': true,
+        'theme': true,
+        'listenEnabled': true,
+        'windowAlwaysOnTop': true,
+        'uiLanguage': true,
+        'favoriteLanguages': true,
     };
 
     function isShared(key) {

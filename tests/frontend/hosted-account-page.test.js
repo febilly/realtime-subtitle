@@ -19,6 +19,9 @@ describe('full-page hosted account wiring', () => {
         };
         const fetch = vi.fn(async (url) => {
             const pathname = new URL(String(url), 'http://localhost/').pathname;
+            if (pathname === '/account/redeem/preview') {
+                return { ok: true, status: 200, json: async () => ({ kind: 'credits', conversion: null }) };
+            }
             if (pathname === '/account/redeem') {
                 return {
                     ok: true,
@@ -35,6 +38,8 @@ describe('full-page hosted account wiring', () => {
         });
         const page = await createPageHarness({
             fetch,
+            page: 'settings',
+            url: 'http://localhost/settings#account',
             initialUiConfig: hostedConfig,
             uiConfig: hostedConfig,
             localStorage: {
@@ -48,9 +53,8 @@ describe('full-page hosted account wiring', () => {
             },
         });
         try {
-            page.document.getElementById('settingsButton').click();
-            expect(page.document.getElementById('settingsPanel').hidden).toBe(false);
-            expect(page.document.getElementById('accountSection').hidden).toBe(false);
+            expect(page.document.getElementById('pageAccount').classList.contains('active')).toBe(true);
+            expect(page.document.getElementById('accountHostedCard').hidden).toBe(false);
             expect(page.document.getElementById('purchaseCreditsHint').hidden).toBe(false);
 
             const input = page.document.getElementById('redeemInput');
@@ -63,7 +67,7 @@ describe('full-page hosted account wiring', () => {
             ));
             expect(JSON.parse(redeemCall[1].body)).toEqual({ code: 'gift-code' });
             expect(input.value).toBe('');
-            expect(page.document.getElementById('toast').hidden).toBe(false);
+            expect(page.document.getElementById('settingsPageToast').hidden).toBe(false);
         } finally {
             page.close();
         }

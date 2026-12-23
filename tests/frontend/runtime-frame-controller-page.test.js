@@ -51,7 +51,18 @@ describe('full-page runtime frame controller wiring', () => {
 
             action.click();
             await page.flush(2);
-            expect(page.document.getElementById('settingsPanel').hidden).toBe(false);
+            expect(page.openedSettings()).toContain('listen');
+        } finally {
+            page.close();
+        }
+    });
+
+    it('shows a toast when settings closes by discarding unsaved changes', async () => {
+        const page = await createPageHarness();
+        try {
+            await page.emitFrame({ type: 'settings_unsaved_discarded' });
+            const toast = page.document.getElementById('toast');
+            expect(toast.textContent).toContain('Discarded unsaved changes');
         } finally {
             page.close();
         }

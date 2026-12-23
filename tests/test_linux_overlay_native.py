@@ -169,21 +169,37 @@ def test_overlay_window_uses_x11_bypass_flag_only_on_linux_xcb(monkeypatch):
     app = QApplication.instance() or QApplication([])
     assert app is not None
 
+    class _NoopWsClient:
+        def __init__(self, _ws_url, _bridge):
+            pass
+
+        def start(self):
+            pass
+
+        def stop(self):
+            pass
+
+        def send_json(self, _payload):
+            return False
+
+    monkeypatch.setattr(overlay_window, "WsClient", _NoopWsClient)
     monkeypatch.setattr(overlay_window.OverlayWindow, "_is_linux_xcb", staticmethod(lambda: True))
     win_xcb = overlay_window.OverlayWindow("http://127.0.0.1:18999")
     try:
         assert bool(win_xcb.windowFlags() & Qt.X11BypassWindowManagerHint) is True
     finally:
-        win_xcb.close()
+        win_xcb.hide()
         win_xcb.deleteLater()
+        app.processEvents()
 
     monkeypatch.setattr(overlay_window.OverlayWindow, "_is_linux_xcb", staticmethod(lambda: False))
     win_other = overlay_window.OverlayWindow("http://127.0.0.1:18999")
     try:
         assert bool(win_other.windowFlags() & Qt.X11BypassWindowManagerHint) is False
     finally:
-        win_other.close()
+        win_other.hide()
         win_other.deleteLater()
+        app.processEvents()
 
 
 def test_appimage_uses_writable_xdg_dirs_for_models_and_logs(tmp_path, monkeypatch):

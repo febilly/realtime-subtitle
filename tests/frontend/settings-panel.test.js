@@ -603,8 +603,8 @@ describe('SettingsPanel pricing and lifecycle', () => {
             .toBe('provider_relay_desc_free (日 100)');
         expect(page.controller.getProviderDescription('gemini'))
             .toBe('provider_relay_desc|price=R0.25|minutePrice=R15');
-        // Local recognition runs on this computer, not through the relay.
-        expect(page.controller.getProviderDescription('local')).toBe('provider_local_desc');
+        // The self-hosted option shares its description with the microphone engine.
+        expect(page.controller.getProviderDescription('local')).toBe('speak_engine_self_hosted_desc');
         page.dom.window.close();
     });
 

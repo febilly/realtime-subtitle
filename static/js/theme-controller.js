@@ -5,7 +5,7 @@
         const settingsUi = options.settingsUi;
         const fetchImpl = options.fetch || root.fetch;
         const storage = options.storage || root.localStorage;
-        const toggle = options.toggle;
+        const toggle = options.toggle || null;
         const themeIcon = options.themeIcon || null;
         const setControlIcon = typeof options.setControlIcon === 'function'
             ? options.setControlIcon
@@ -24,12 +24,13 @@
         if (!storage || typeof storage.getItem !== 'function') {
             throw new TypeError('ThemeController.create requires storage');
         }
-        if (!toggle || typeof toggle.addEventListener !== 'function') {
-            throw new TypeError('ThemeController.create requires a theme toggle');
+        if (toggle && typeof toggle.addEventListener !== 'function') {
+            throw new TypeError('ThemeController.create requires a valid theme toggle');
         }
 
         let currentTheme = 'dark';
         let lastWindowOnTopState = null;
+        let lastWindowThemeDark = null;
         let chromaEnabled = false;
         let initialized = false;
 
@@ -38,7 +39,9 @@
         }
 
         async function syncWindowOnTop(theme) {
-            const shouldOnTop = theme !== 'chroma';
+            const prefRaw = storage.getItem('windowAlwaysOnTop');
+            const prefOnTop = prefRaw === null ? true : prefRaw === 'true';
+            const shouldOnTop = theme !== 'chroma' && prefOnTop;
             if (lastWindowOnTopState === shouldOnTop) return false;
             lastWindowOnTopState = shouldOnTop;
             try {
@@ -53,12 +56,29 @@
             return true;
         }
 
+        async function syncWindowTheme(theme) {
+            const dark = theme !== 'light';
+            if (lastWindowThemeDark === dark) return false;
+            lastWindowThemeDark = dark;
+            try {
+                await fetchImpl('/window-theme', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ dark }),
+                });
+            } catch (error) {
+                // Browser mode and older backends may not expose this endpoint.
+            }
+            return true;
+        }
+
         function apply(theme) {
             currentTheme = settingsUi.applyTheme(theme, {
                 enableChromaTheme: chromaEnabled,
                 themeIcon,
                 setControlIcon,
             });
+            void syncWindowTheme(currentTheme);
             if (chromaEnabled) void syncWindowOnTop(currentTheme);
             return currentTheme;
         }
@@ -95,19 +115,19 @@
             if (initialized) return false;
             initialized = true;
             apply(storage.getItem('theme'));
-            toggle.addEventListener('click', onToggle);
+            if (toggle) toggle.addEventListener('click', onToggle);
             return true;
         }
 
         function destroy() {
             if (!initialized) return false;
-            toggle.removeEventListener('click', onToggle);
+            if (toggle) toggle.removeEventListener('click', onToggle);
             initialized = false;
             return true;
         }
 
         function getDebugState() {
-            return { currentTheme, lastWindowOnTopState, chromaEnabled, initialized };
+            return { currentTheme, lastWindowOnTopState, lastWindowThemeDark, chromaEnabled, initialized };
         }
 
         return {
@@ -120,6 +140,7 @@
             init,
             setChromaEnabled,
             syncWindowOnTop,
+            syncWindowTheme,
         };
     }
 

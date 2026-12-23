@@ -58,6 +58,8 @@ class FeatureUsageReporter:
         self._lock = threading.RLock()
         self._active_ws = None
         self._sent_features_on_stream: set[str] = set()
+        self._speak_ws = None
+        self._sent_features_on_speak_stream: set[str] = set()
         self._get_enabled_packs = get_enabled_packs
         self._get_active_stream_features = get_active_stream_features
 
@@ -163,12 +165,49 @@ class FeatureUsageReporter:
                 self._active_ws = None
                 self._sent_features_on_stream.clear()
 
+    def attach_speak_stream(self, ws) -> None:
+        """Bind a Speak relay stream used as fallback when Listen has no active relay WS."""
+        if ws is None or not self.is_relay_active():
+            self.detach_speak_stream()
+            return
+        with self._lock:
+            if self._speak_ws is ws:
+                return
+            self._speak_ws = ws
+            self._sent_features_on_speak_stream.clear()
+            if self._active_ws is None:
+                self._send_initial_frames(ws, self._sent_features_on_speak_stream)
+
+    def detach_speak_stream(self, ws=None) -> None:
+        """Clear the Speak relay stream reference when it stops, rolls over, or sleeps."""
+        with self._lock:
+            if ws is None or self._speak_ws is ws:
+                self._speak_ws = None
+                self._sent_features_on_speak_stream.clear()
+
+    def _send_initial_frames(self, ws, sent_set: set[str]) -> None:
+        self._send_frame(ws, {"type": "feature_packs", "enabled": self.enabled_packs()})
+        for feature in self._active_stream_features():
+            if self._send_frame(ws, {"type": "feature_used", "feature": feature}):
+                sent_set.add(feature)
+        if self._has_pending_export():
+            if self._send_frame(ws, {"type": "feature_used", "feature": "export"}):
+                sent_set.add("export")
+                self._set_pending_export(False)
+
+    def _effective_ws_and_sent(self):
+        if self._active_ws is not None:
+            return self._active_ws, self._sent_features_on_stream
+        if self._speak_ws is not None:
+            return self._speak_ws, self._sent_features_on_speak_stream
+        return None, None
+
     def report_packs_changed(self) -> bool:
         """Send updated `feature_packs` state if a relay stream is currently live."""
         if not self.is_relay_active():
             return False
         with self._lock:
-            ws = self._active_ws
+            ws, _sent = self._effective_ws_and_sent()
             if ws is None:
                 return False
             return self._send_frame(ws, {"type": "feature_packs", "enabled": self.enabled_packs()})
@@ -181,15 +220,15 @@ class FeatureUsageReporter:
         if not self.is_relay_active():
             return False
         with self._lock:
-            ws = self._active_ws
-            if ws is None:
+            ws, sent_set = self._effective_ws_and_sent()
+            if ws is None or sent_set is None:
                 if normalized == "export":
                     self._set_pending_export(True)
                 return False
-            if normalized in self._sent_features_on_stream:
+            if normalized in sent_set:
                 return False
             if self._send_frame(ws, {"type": "feature_used", "feature": normalized}):
-                self._sent_features_on_stream.add(normalized)
+                sent_set.add(normalized)
                 if normalized == "export" and self._has_pending_export():
                     self._set_pending_export(False)
                 return True

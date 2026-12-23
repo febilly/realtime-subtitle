@@ -43,6 +43,61 @@
         return latest ? latest.id : null;
     }
 
+    function defaultProviderModel(providerModels, provider) {
+        const info = providerModelInfo(providerModels, provider);
+        const options = providerModelOptions(providerModels, provider);
+        if (info && typeof info.default === 'string' && info.default) {
+            if (!options.length || options.some((option) => option.id === info.default)) {
+                return info.default;
+            }
+        }
+        const flagged = options.find((option) => option.default);
+        if (flagged) return flagged.id;
+        return latestProviderModel(providerModels, provider);
+    }
+
+    function formatModelSunsetDate(isoDate, lang = 'en') {
+        const text = String(isoDate || '').trim();
+        const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(text);
+        if (!match) return text;
+        const year = Number(match[1]);
+        const month = Number(match[2]);
+        const day = Number(match[3]);
+        const normalizedLang = String(lang || 'en').toLowerCase();
+        if (normalizedLang.startsWith('zh') || normalizedLang.startsWith('ja')) {
+            return `${year}年${month}月${day}日`;
+        }
+        try {
+            const dt = new Date(Date.UTC(year, month - 1, day));
+            return new Intl.DateTimeFormat(lang || 'en', {
+                year: 'numeric',
+                month: 'long',
+                day: 'numeric',
+                timeZone: 'UTC',
+            }).format(dt);
+        } catch (_) {
+            return text;
+        }
+    }
+
+    function formatProviderModelLabel(option, { t = null, lang = 'en' } = {}) {
+        if (!option || typeof option !== 'object') return '';
+        const base = option.label || option.id || '';
+        const translate = typeof t === 'function' ? t : null;
+        if (option.sunset_date) {
+            const formattedDate = formatModelSunsetDate(option.sunset_date, lang);
+            return translate
+                ? translate('provider_model_sunset', { model: base, date: formattedDate })
+                : `${base} (${formattedDate})`;
+        }
+        if (option.latest) {
+            return translate
+                ? translate('provider_model_latest', { model: base })
+                : `${base} (latest)`;
+        }
+        return base;
+    }
+
     function hasExplicitConnectionMode(settings) {
         if (!settings || typeof settings !== 'object') {
             return false;
@@ -305,6 +360,9 @@
         backendProviderModel,
         savedProviderModel,
         latestProviderModel,
+        defaultProviderModel,
+        formatModelSunsetDate,
+        formatProviderModelLabel,
         hasExplicitConnectionMode,
         resolveConnectionMode,
         normalizeSonioxRegion,

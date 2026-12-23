@@ -60,7 +60,9 @@ else:
 
 
 @pytest.fixture(autouse=True)
-def _stub_config(monkeypatch):
+def _stub_config(monkeypatch, unused_tcp_port):
+    # Windows may reserve the entire fixed 24000-24009 range.
+    monkeypatch.setattr(mock_config, "IPC_PORT_RANGE", range(unused_tcp_port, unused_tcp_port + 1))
     monkeypatch_module(monkeypatch, "realtime_subtitle.core.config", mock_config)
 
 
@@ -105,18 +107,20 @@ class TestIPCServerStartup:
 
 class TestIPCServerDispatch:
     @pytest.mark.asyncio
-    async def test_yakutan_message_dispatch(self):
+    @pytest.mark.parametrize("mixed", [False, True])
+    async def test_yakutan_message_dispatch(self, mixed):
         received = []
-        original_add = rt_osc.add_message_and_send
-        rt_osc.add_message_and_send = lambda text, ongoing, own: received.append((text, ongoing, own))
+        original_add = rt_osc.add_speak_lines_and_send
+        rt_osc.add_speak_lines_and_send = lambda lines, **kw: received.append((lines, kw))
 
         server = IPCServer()
+        server.is_others_sending_osc = lambda: mixed
         try:
             await server.start()
             host = mock_config.IPC_HOST
             port = server._port
             reader, writer = await asyncio.open_connection(host, port)
-            msg = YakutanMessage(text="hello", ongoing=False)
+            msg = YakutanMessage(text="hello\n你好", ongoing=False)
             writer.write(serialize_message(msg).encode("utf-8"))
             await writer.drain()
             await asyncio.sleep(0.1)
@@ -124,9 +128,9 @@ class TestIPCServerDispatch:
             await writer.wait_closed()
 
             assert len(received) == 1
-            assert received[0] == ("hello", False, True)
+            assert received[0] == (["hello", "你好"], {"ongoing": False, "combined_with_others": mixed, "record_history": True})
         finally:
-            rt_osc.add_message_and_send = original_add
+            rt_osc.add_speak_lines_and_send = original_add
             await server.stop()
 
     @pytest.mark.asyncio
@@ -278,3 +282,47 @@ class TestIPCServerStop:
         assert server._running is False
         writer.close()
         await writer.wait_closed()
+
+
+class TestIPCServerFixes:
+    @pytest.mark.asyncio
+    async def test_atexit_registered_once_per_discovery_file(self, monkeypatch):
+        from realtime_subtitle.web import ipc_server as ipc_mod
+
+        registered = []
+        monkeypatch.setattr(ipc_mod.atexit, "register", lambda fn, *args: registered.append((fn, args)))
+        monkeypatch.setattr(ipc_mod, "_REGISTERED_DISCOVERY_CLEANUPS", set())
+
+        server = IPCServer()
+        await server.start()
+        await server.stop()
+        await server.start()
+        await server.stop()
+
+        assert len(registered) == 1
+
+    @pytest.mark.asyncio
+    async def test_osc_state_uses_is_others_sending_osc(self):
+        server = IPCServer()
+        session = MagicMock()
+        session.get_osc_translation_enabled.return_value = True
+        server.set_session(session)
+        effective = {"active": False}
+        server.is_others_sending_osc = lambda: effective["active"]
+
+        try:
+            await server.start()
+            reader, writer = await asyncio.open_connection(mock_config.IPC_HOST, server._port)
+
+            initial = deserialize_message((await asyncio.wait_for(reader.readline(), timeout=1.0)).decode("utf-8"))
+            assert initial == {"type": "OSC_STATE", "enabled": False}
+
+            effective["active"] = True
+            await server.broadcast_osc_state()
+            updated = deserialize_message((await asyncio.wait_for(reader.readline(), timeout=1.0)).decode("utf-8"))
+            assert updated == {"type": "OSC_STATE", "enabled": True}
+
+            writer.close()
+            await writer.wait_closed()
+        finally:
+            await server.stop()

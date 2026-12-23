@@ -33,6 +33,10 @@
     function create(options = {}) {
         const elements = options.elements || {};
         const displayModeButton = elements.displayModeButton || options.displayModeButton || null;
+        const displayModeIcon = elements.displayModeIcon || options.displayModeIcon
+            || (displayModeButton && typeof displayModeButton.querySelector === 'function'
+                ? displayModeButton.querySelector('svg')
+                : null);
         const pauseButton = elements.pauseButton || options.pauseButton || null;
         const pauseIcon = elements.pauseIcon || options.pauseIcon || null;
         const audioSourceButton = elements.audioSourceButton || options.audioSourceButton || null;
@@ -52,9 +56,10 @@
         const consoleRef = options.console || root.console || { log() {}, warn() {}, error() {} };
         let initialized = false;
         let handlers = null;
-        let vrOverlayAvailable = false;
-        let vrOverlayOpen = false;
-        let vrOverlayConnected = false;
+        let overlayAvailable = options.overlayAvailable !== undefined ? !!options.overlayAvailable : true;
+        let vrOverlayAvailable = !!options.vrOverlayAvailable;
+        let vrOverlayOpen = !!options.vrOverlayOpen;
+        let vrOverlayConnected = !!options.vrOverlayConnected;
 
         function state() {
             const current = getState();
@@ -74,15 +79,23 @@
             const displayMode = state().displayMode;
             let nextKey;
             let currentKey;
+            let iconName;
             if (displayMode === 'both') {
                 nextKey = 'display_mode_original';
                 currentKey = 'display_mode_both';
+                iconName = 'eye';
             } else if (displayMode === 'original') {
                 nextKey = 'display_mode_translation';
                 currentKey = 'display_mode_original';
+                iconName = 'eye-original';
             } else {
                 nextKey = 'display_mode_both';
                 currentKey = 'display_mode_translation';
+                iconName = 'eye-translation';
+            }
+            if (displayModeIcon) setControlIcon(displayModeIcon, iconName);
+            if (displayModeButton.dataset) {
+                displayModeButton.dataset.displayMode = displayMode || 'both';
             }
             const currentName = t(currentKey);
             const nextName = t(nextKey);
@@ -105,11 +118,29 @@
                 currentKey = 'audio_source_system';
             }
             const currentName = t(currentKey);
-            audioSourceButton.title = t('audio_capture_tooltip', { current: currentName });
+            const current = state();
+            if (current.vrchatPackEnabled) {
+                const translating = current.listenTranslationEnabled !== false;
+                if (current.listenEnabled === false) {
+                    audioSourceButton.title = t(translating ? 'listen_button_off_translate' : 'listen_button_off');
+                } else if (current.isPaused) {
+                    audioSourceButton.title = t(translating ? 'listen_button_paused_translate' : 'listen_button_paused');
+                } else {
+                    audioSourceButton.title = t(
+                        translating ? 'listen_button_tooltip_translate' : 'listen_button_tooltip',
+                        { current: currentName },
+                    );
+                }
+            } else {
+                audioSourceButton.title = t('audio_capture_tooltip', { current: currentName });
+            }
         }
 
         function updateOverlayButton() {
             if (!overlayButton) return;
+            if (!overlayAvailable) {
+                overlayButton.style.display = 'none';
+            }
             const overlayOpen = !!state().overlayOpen;
             overlayButton.title = overlayOpen ? t('overlay_close') : t('overlay_open');
             overlayButton.classList.toggle('active', overlayOpen);
@@ -325,9 +356,11 @@
                 const response = await fetchRef('/overlay');
                 const result = await response.json();
                 if (!result || result.available === false) {
+                    overlayAvailable = false;
                     overlayButton.style.display = 'none';
                     return false;
                 }
+                overlayAvailable = true;
                 updateState({ overlayOpen: !!result.open });
                 updateOverlayButton();
                 return true;

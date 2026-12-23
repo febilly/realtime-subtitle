@@ -7,7 +7,7 @@ import logging
 import time
 import threading
 import os
-from typing import Optional
+from typing import Callable, Optional
 from dataclasses import dataclass
 try:
     from vrchat_oscquery.common import dict_to_dispatcher, vrc_client
@@ -56,6 +56,8 @@ class QueuedMessage:
     ongoing: bool
     priority: int
     timestamp: float
+    can_send: Optional[Callable[[], bool]] = None
+    listen_only: str = ""
 
 
 @dataclass
@@ -63,7 +65,8 @@ class HistoryMessage:
     """历史消息实体，用于拼接发送
 
     - speaker: 说话人标签（Soniox 分离说话人时使用，渲染为 S{speaker}：前缀）
-    - own: True 表示自己说的话（从 yakutan 接收），用 >...< 标记，优先级高于 speaker
+    - own: True 表示自己说的话（外部 yakutan IPC），用 >...< 标记，优先级高于 speaker
+    - prefix: 可选显式行前缀（内置"翻译自己声音"与别人混排时使用 ">>> "）
     - msg_id: 已记录消息的稳定句柄，供 update_message_and_send 事后替换文本使用
     """
     text: str
@@ -71,6 +74,7 @@ class HistoryMessage:
     speaker: str = "?"
     own: bool = False
     msg_id: Optional[int] = None
+    prefix: Optional[str] = None
 
 
 class OSCManager:
@@ -88,7 +92,9 @@ class OSCManager:
         if not hasattr(self, '_initialized'):
             self._initialized = True
             self._client = None
-            self._mute_callback = None  # 静音状态变化的回调函数
+            self._mute_callback = None  # 静音状态变化的回调函数（向后兼容单回调）
+            self._mute_listeners = []   # 多订阅者列表（听/说两条流水线同时监听 MuteSelf）
+            self._mute_listeners_lock = threading.Lock()
             self._on_message_sent_callback = None
             self._oscquery_enabled = str(os.environ.get("OSC_QUERY_ENABLED", "1")).strip().lower() in ("1", "true", "yes", "on")
             self._oscquery_app_name = str(os.environ.get("OSCQUERY_APP_NAME", "DeafaultAppName")).strip() or "DeafaultAppName"
@@ -108,6 +114,7 @@ class OSCManager:
             self._cooldown_seconds = 1.5  # 发送冷却时间（秒）
             self._last_send_time = 0.0  # 上次发送时间
             self._pending_message: Optional[QueuedMessage] = None
+            self._speak_epoch = 0
             self._pending_timer: Optional[threading.Timer] = None
             self._state_lock = threading.Lock()
             self._truncate_enabled = True
@@ -156,6 +163,22 @@ class OSCManager:
         """清除静音状态回调函数"""
         self._mute_callback = None
         self._emit("[OSC] Mute callback cleared")
+
+    def add_mute_listener(self, callback) -> None:
+        """Register an additional MuteSelf listener (e.g. Speak pipeline)."""
+        if callback is None:
+            return
+        with self._mute_listeners_lock:
+            if callback not in self._mute_listeners:
+                self._mute_listeners.append(callback)
+
+    def remove_mute_listener(self, callback) -> None:
+        """Unregister a previously added MuteSelf listener."""
+        with self._mute_listeners_lock:
+            try:
+                self._mute_listeners.remove(callback)
+            except ValueError:
+                pass
 
     def set_message_sent_callback(self, callback):
         """Register callback invoked after an OSC chatbox message is sent."""
@@ -238,22 +261,29 @@ class OSCManager:
             except Exception:
                 pass
 
-    def _notify_mute_callback(self, mute_value: bool):
-        if self._mute_callback is None:
-            logger.debug("[OSC] Mute callback is not set; ignoring MuteSelf update")
-            return
-
+    def _invoke_mute_listener(self, listener, mute_value: bool):
         try:
-            if asyncio.iscoroutinefunction(self._mute_callback):
+            if asyncio.iscoroutinefunction(listener):
                 try:
                     running_loop = asyncio.get_running_loop()
-                    running_loop.create_task(self._mute_callback(mute_value))
+                    running_loop.create_task(listener(mute_value))
                 except RuntimeError:
-                    asyncio.run(self._mute_callback(mute_value))
+                    asyncio.run(listener(mute_value))
             else:
-                self._mute_callback(mute_value)
+                listener(mute_value)
         except Exception as e:
             self._emit(f"[OSC] Error while invoking mute callback: {e}", level="error")
+
+    def _notify_mute_callback(self, mute_value: bool):
+        with self._mute_listeners_lock:
+            extra = list(self._mute_listeners)
+        if self._mute_callback is None and not extra:
+            logger.debug("[OSC] Mute callback is not set; ignoring MuteSelf update")
+            return
+        if self._mute_callback is not None:
+            self._invoke_mute_listener(self._mute_callback, mute_value)
+        for listener in extra:
+            self._invoke_mute_listener(listener, mute_value)
     
     def _handle_mute_self(self, address, *args):
         """处理来自OSC的MuteSelf消息"""
@@ -528,13 +558,27 @@ class OSCManager:
         except Exception as error:
             logger.warning("[OSC Filter] Failed to notify the frontend: %s", error)
 
-    def _format_line(self, msg: HistoryMessage) -> str:
+    def _format_speak_group(self, text: str, prefix: str) -> str:
+        # Format from raw language lines so switching modes also updates
+        # previous sentences and reclaims the space used by arrows.
+        lines = text.split("\n")
+        budget = MAX_LENGTH - len(lines) * (len(prefix) + 1) + 1
+        order = sorted(range(len(lines)), key=lambda i: len(lines[i]))
+        for remaining, index in zip(range(len(lines), 0, -1), order):
+            lines[index] = self._truncate_text(lines[index], max_length=budget // remaining)
+            budget -= len(lines[index])
+        return "\n".join(prefix + line for line in lines)
+
+    def _format_line(self, msg: HistoryMessage, *, combined_with_others: bool = True) -> str:
         """根据消息来源格式化单行文本。
 
-        优先级：自己说的话（own）用 >...< 包裹；否则在启用说话人标签且存在有效
-        说话人时加 S{speaker}：前缀；其余直接输出。
+        优先级：显式 prefix（如内置自己说话混排时的 ">>> "）> 外部 yakutan own（>...<）
+        > 说话人标签 S{speaker}： > 原文直出。
         """
         text = getattr(msg, "text", "") or ""
+        prefix = getattr(msg, "prefix", None)
+        if prefix is not None:
+            return self._format_speak_group(text, prefix if combined_with_others else "")
         if getattr(msg, "own", False):
             return f">{text}<"
         speaker = (getattr(msg, "speaker", "") or "").strip()
@@ -544,6 +588,9 @@ class OSCManager:
 
     def _line_decoration_len(self, msg: HistoryMessage) -> int:
         """计算 _format_line 在原始文本外额外占用的字符数（用于截断预算）。"""
+        prefix = getattr(msg, "prefix", None)
+        if prefix:
+            return len(prefix)
         if getattr(msg, "own", False):
             return 2  # >...<
         speaker = (getattr(msg, "speaker", "") or "").strip()
@@ -551,7 +598,9 @@ class OSCManager:
             return len(f"S{speaker}：")
         return 0
 
-    def _build_combined_history_from_messages(self, history: list[HistoryMessage]) -> str:
+    def _build_combined_history_from_messages(
+        self, history: list[HistoryMessage], *, combined_with_others: bool = True,
+    ) -> str:
         """基于给定消息列表组合文本（会就地调整传入列表）"""
         header = getattr(self, "_header_line", "") or ""
         header_enabled = bool(header)
@@ -563,10 +612,10 @@ class OSCManager:
             lines.append(header)
 
         for msg in history:
-            lines.append(self._format_line(msg))
+            lines.append(self._format_line(msg, combined_with_others=combined_with_others))
 
         # 限制行数（保留最新），头部算一行
-        while len(lines) > max_lines:
+        while sum(1 + line.count("\n") for line in lines) > max_lines:
             # 如果有头部，先尝试移除最早的消息行（不能移除头部）
             if header_enabled and len(lines) == 1:
                 break
@@ -588,7 +637,7 @@ class OSCManager:
             return ""
 
         # 超长时优先删除旧的整条消息（不删除头部）
-        while len(combined) > MAX_LENGTH and len(lines) > 1:
+        while len(combined) > MAX_LENGTH and len(history) > 1:
             # 删除 header 后的第一条消息，如果没有 header 就删第一条
             drop_index = 1 if header_enabled and len(lines) > 1 else 0
             if drop_index < len(lines):
@@ -618,6 +667,7 @@ class OSCManager:
                     speaker=getattr(msg, "speaker", "?"),
                     own=getattr(msg, "own", False),
                     msg_id=getattr(msg, "msg_id", None),
+                    prefix=getattr(msg, "prefix", None),
                 )
                 lines[latest_idx] = self._format_line(history[-1])
                 combined = assemble(lines)
@@ -628,10 +678,72 @@ class OSCManager:
         """组合历史消息，最多9行且超长时优先丢弃旧消息，始终保留头部（需要在锁内调用）"""
         return self._build_combined_history_from_messages(self._message_history)
 
-    def clear_history(self):
-        """清空历史消息（线程安全）"""
+    def _cancel_pending_locked(self) -> None:
+        """在锁内取消挂起的节流定时器并清空待发消息。"""
+        if self._pending_timer is not None:
+            try:
+                self._pending_timer.cancel()
+            except Exception:
+                pass
+            self._pending_timer = None
+        self._pending_message = None
+
+    def cancel_pending(self) -> None:
+        """取消挂起的节流定时器并清空待发消息（线程安全）。"""
         with self._state_lock:
-            self._message_history.clear()
+            self._cancel_pending_locked()
+
+    def cancel_pending_speak(self) -> None:
+        with self._state_lock:
+            self._speak_epoch += 1
+            queued = self._pending_message
+            if queued is not None and queued.can_send is not None:
+                if queued.listen_only:
+                    queued.text = queued.listen_only
+                    queued.can_send = None
+                else:
+                    self._cancel_pending_locked()
+            self._message_history = [m for m in self._message_history if m.prefix is None]
+
+    def _mixed_send_options(self, history: list[HistoryMessage]) -> dict:
+        """Snapshot the Listen-only version before releasing the history lock."""
+        others = [msg for msg in history if msg.prefix is None]
+        if len(others) == len(history):
+            return {}
+        epoch = self._speak_epoch
+        return {
+            "can_send": lambda: epoch == self._speak_epoch,
+            "listen_only": self._build_combined_history_from_messages(others) if others else "",
+        }
+
+    def clear_history(self, source: Optional[str] = None):
+        """清空历史消息（线程安全）。
+
+        - source=None: 清空全部历史并取消挂起定时器（兼容旧调用）。
+        - source="others": 仅清理 Listen（他人字幕）历史，保留 Speak 上下文。
+        - source="speak": 仅清理 Speak 历史，保留他人字幕上下文。
+        """
+        with self._state_lock:
+            if source is None:
+                self._message_history.clear()
+                self._cancel_pending_locked()
+            elif source == "others":
+                self._message_history = [
+                    m for m in self._message_history
+                    if getattr(m, "prefix", None) is not None or getattr(m, "own", False)
+                ]
+            elif source == "speak":
+                self._message_history = [
+                    m for m in self._message_history
+                    if getattr(m, "prefix", None) is None and not getattr(m, "own", False)
+                ]
+            else:
+                self._message_history.clear()
+                self._cancel_pending_locked()
+
+    def clear_others_history(self):
+        """仅清理他人（Listen）字幕历史，保留 Speak 自己说话历史（线程安全）。"""
+        self.clear_history(source="others")
 
     def add_message_and_send(self, text: str, ongoing: bool = False, speaker: Optional[str] = None, own: bool = False) -> Optional[int]:
         """记录消息并按历史拼接发送，自动清理过期消息。
@@ -668,9 +780,10 @@ class OSCManager:
                 return False
             target.text = safe_text
             combined = self._build_combined_history_locked()
+            options = self._mixed_send_options(self._message_history)
 
         if combined:
-            self.send_text_sync(combined, ongoing)
+            self.send_text_sync(combined, ongoing, **options)
         return True
 
     def add_external_message(self, text: str, ongoing: bool = False):
@@ -704,14 +817,50 @@ class OSCManager:
                 preview_history = list(self._message_history)
                 preview_history.append(HistoryMessage(text=safe_text, timestamp=now, speaker=speaker_label, own=own))
                 combined = self._build_combined_history_from_messages(preview_history)
+            options = self._mixed_send_options(self._message_history if record_history else preview_history)
 
         if combined:
-            self.send_text_sync(combined, ongoing)
+            self.send_text_sync(combined, ongoing, **options)
         return msg_id
 
     def send_preview_message_with_history(self, text: str, ongoing: bool = True, speaker: Optional[str] = None, own: bool = False):
         """按与最终消息相同格式发送中间结果，但不写入历史记录"""
         self._add_message_with_history(text, ongoing, speaker, own, record_history=False)
+
+    def add_speak_lines_and_send(
+        self,
+        lines,
+        *,
+        ongoing: bool = False,
+        combined_with_others: bool = False,
+        record_history: bool = True,
+        own_prefix: str = ">>> ",
+        can_send: Optional[Callable[[], bool]] = None,
+    ) -> str:
+        """Keep a sentence and all its language lines in one history entry."""
+        safe_lines = [" ".join(str(line or "").splitlines()).strip() for line in lines]
+        safe_lines = [line for line in safe_lines if line][:9]
+        if not safe_lines:
+            return ""
+
+        text = "\n".join(safe_lines)
+        now = time.time()
+        with self._state_lock:
+            self._prune_history_locked(now)
+            history = self._message_history if record_history else list(self._message_history)
+            if not combined_with_others:
+                # Never replay Listen messages after Listen stops sending.
+                history[:] = [m for m in history if m.prefix is not None]
+            epoch = self._speak_epoch
+            history.append(HistoryMessage(text=text, timestamp=now, prefix=own_prefix))
+            combined = self._build_combined_history_from_messages(history, combined_with_others=combined_with_others)
+
+        if combined:
+            def allowed() -> bool:
+                return epoch == self._speak_epoch and (can_send is None or can_send())
+
+            self.send_text_sync(combined, ongoing, can_send=allowed)
+        return combined
 
     def send_preview_messages_with_history(self, texts, ongoing: bool = True, speaker: Optional[str] = None, own: bool = False):
         """发送多行中间结果（每行一句），不写入历史记录。
@@ -737,9 +886,10 @@ class OSCManager:
             for text in safe_texts:
                 preview_history.append(HistoryMessage(text=text, timestamp=now, speaker=speaker_label, own=own))
             combined = self._build_combined_history_from_messages(preview_history)
+            options = self._mixed_send_options(preview_history)
 
         if combined:
-            self.send_text_sync(combined, ongoing)
+            self.send_text_sync(combined, ongoing, **options)
     
     def _schedule_pending_send_locked(self):
         """在锁内调用，安排发送待处理消息"""
@@ -778,10 +928,13 @@ class OSCManager:
             self._pending_message = None
             self._pending_timer = None
             self._last_send_time = time.time()
-            text = message.text
-            ongoing = message.ongoing
 
-        self._send_message_immediately(text, ongoing)
+        self._deliver_queued(message)
+
+    def _deliver_queued(self, message: QueuedMessage) -> None:
+        text = message.text if message.can_send is None or message.can_send() else message.listen_only
+        if text:
+            self._send_message_immediately(text, message.ongoing)
     
     def _send_message_immediately(self, text: str, ongoing: bool):
         """
@@ -819,7 +972,7 @@ class OSCManager:
         except Exception as e:
             logger.error(f"[OSC] Failed to set typing state: {e}")
     
-    def send_text_sync(self, text: str, ongoing: bool):
+    def send_text_sync(self, text: str, ongoing: bool, *, can_send: Optional[Callable[[], bool]] = None, listen_only: str = ""):
         """发送文本到 VRChat（带冷却，最多保留一个待发消息）"""
         text = self._prepare_outgoing_text_for_osc(text)
         
@@ -830,6 +983,8 @@ class OSCManager:
             text=text,
             ongoing=ongoing,
             priority=priority,
+            can_send=can_send,
+            listen_only=self._prepare_outgoing_text_for_osc(listen_only) if listen_only else "",
             timestamp=time.time(),
         )
 
@@ -860,7 +1015,7 @@ class OSCManager:
                 self._schedule_pending_send_locked()
 
         if send_now is not None:
-            self._send_message_immediately(send_now.text, send_now.ongoing)
+            self._deliver_queued(send_now)
 
 
 # 创建全局单例实例

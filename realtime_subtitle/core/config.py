@@ -6,6 +6,7 @@ import os
 import sys
 import locale
 import threading
+from typing import Optional
 from urllib.parse import urlencode
 import requests
 from dotenv import load_dotenv
@@ -217,6 +218,29 @@ def _system_default_locale() -> str:
     except Exception:
         pass
     return ""
+
+
+def system_prefers_12_hour_clock() -> Optional[bool]:
+    """Return True for 12-hour, False for 24-hour, or None if unknown.
+
+    On Windows, queries ``LOCALE_ITIME`` for the user's default locale (without
+    ``LOCALE_NOUSEROVERRIDE`` so custom short-time overrides in Settings are
+    respected). Other platforms return ``None`` so the frontend falls back to
+    ``Intl.DateTimeFormat``'s resolved locale preference.
+    """
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            buffer = ctypes.create_unicode_buffer(16)
+            if ctypes.windll.kernel32.GetLocaleInfoEx(None, 0x00000023, buffer, len(buffer)):
+                if buffer.value == "0":
+                    return True
+                if buffer.value == "1":
+                    return False
+        except Exception:
+            pass
+    return None
 
 
 def is_system_traditional_chinese() -> bool:
@@ -431,6 +455,12 @@ LOCAL_VAD_SILENCE_DURATION = max(0.05, _env_float("LOCAL_VAD_SILENCE_DURATION", 
 VAD_PRE_SPEECH_DURATION = max(0.0, _env_float("LOCAL_VAD_PRE_SPEECH_DURATION", 0.5))
 
 LOCAL_INFERENCE_DEVICE = _env_str("LOCAL_INFERENCE_DEVICE", "auto").strip().lower() or "auto"
+LOCAL_ASR_MODEL = _env_str("LOCAL_ASR_MODEL", "").strip().lower()
+LOCAL_COHERE_TRANSCRIPT_STYLE = (
+    "clean"
+    if _env_str("LOCAL_COHERE_TRANSCRIPT_STYLE", "verbatim").strip().lower() == "clean"
+    else "verbatim"
+)
 LOCAL_QWEN_ENCODER_DEVICE = (
     _env_str("LOCAL_QWEN_ENCODER_DEVICE", "auto").strip().lower() or "auto"
 )
@@ -538,6 +568,12 @@ LOCAL_QWEN_ASR_DRAFT_BIAS = max(0.0, _env_float("LOCAL_QWEN_ASR_DRAFT_BIAS", 1.0
 LOCAL_QWEN_ASR_DRAFT_BIAS_TAIL_TOKENS = max(
     0, _env_int("LOCAL_QWEN_ASR_DRAFT_BIAS_TAIL_TOKENS", 6)
 )
+LOCAL_COHERE_ASR_DRAFT_BIAS = max(
+    0.0, _env_float("LOCAL_COHERE_ASR_DRAFT_BIAS", LOCAL_QWEN_ASR_DRAFT_BIAS)
+)
+LOCAL_COHERE_ASR_DRAFT_BIAS_TAIL_TOKENS = max(
+    0, _env_int("LOCAL_COHERE_ASR_DRAFT_BIAS_TAIL_TOKENS", LOCAL_QWEN_ASR_DRAFT_BIAS_TAIL_TOKENS)
+)
 LOCAL_MT_PROMPT_CACHE = _env_bool("LOCAL_MT_PROMPT_CACHE", True)
 # Q8_0 KV cache for Hy-MT2. Saves 60 MB but changed 16 of 180 translations, some for the worse.
 LOCAL_MT_KV_Q8 = _env_bool("LOCAL_MT_KV_Q8", False)
@@ -566,6 +602,24 @@ def sanitize_local_device(value: str) -> str:
     """Normalize a llama.cpp local-device selector."""
     from realtime_subtitle.local_inference.gpu_devices import sanitize_device
     return sanitize_device(value)
+
+
+def sanitize_local_asr_model(value: str | None) -> str:
+    """Normalize a local ASR model id; empty/'auto' clears explicit selection."""
+    raw = str(value or "").strip().lower()
+    if not raw or raw == "auto":
+        return ""
+    from realtime_subtitle.local_inference.model_manager import normalize_asr_model
+    normalized = normalize_asr_model(raw)
+    if normalized is None:
+        raise ValueError(f"Unsupported local ASR model: {value}")
+    return normalized
+
+
+def get_local_asr_model() -> str:
+    """Return the active local ASR model id (env override > config > auto)."""
+    from realtime_subtitle.local_inference.model_manager import get_selected_asr_model
+    return get_selected_asr_model()
 
 
 def sanitize_local_translation_model(value: str | None) -> str:
@@ -613,6 +667,7 @@ def set_local_inference_config(
     server_url: str | None = None,
     remote_timeout_seconds: float | None = None,
     asr_device: str | None = None,
+    asr_model: str | None = None,
     encoder_device: str | None = None,
     translation_device: str | None = None,
     translation_model: str | None = None,
@@ -620,7 +675,7 @@ def set_local_inference_config(
     incremental_max_update_interval: float | None = None,
 ) -> dict:
     """Apply inference location, device and timing choices for the next session."""
-    global LOCAL_INFERENCE_DEVICE, LOCAL_QWEN_ENCODER_DEVICE, LOCAL_TRANSLATION_DEVICE
+    global LOCAL_INFERENCE_DEVICE, LOCAL_ASR_MODEL, LOCAL_QWEN_ENCODER_DEVICE, LOCAL_TRANSLATION_DEVICE
     global LOCAL_TRANSLATION_MODEL
     global LOCAL_INFERENCE_BACKEND, LOCAL_INFERENCE_SERVER_URL, LOCAL_INFERENCE_REMOTE_TIMEOUT_SECONDS
     global LOCAL_VAD_SILENCE_DURATION, LOCAL_INCREMENTAL_MAX_UPDATE_INTERVAL
@@ -640,6 +695,11 @@ def set_local_inference_config(
                         else float(remote_timeout_seconds))
     if not 1 <= selected_timeout <= 600:
         raise ValueError("远程推理超时须在 1–600 秒之间")
+    selected_asr_model = (
+        LOCAL_ASR_MODEL
+        if asr_model is None
+        else sanitize_local_asr_model(asr_model)
+    )
     selected_translation_model = (
         LOCAL_TRANSLATION_MODEL
         if translation_model is None
@@ -650,6 +710,8 @@ def set_local_inference_config(
     LOCAL_INFERENCE_REMOTE_TIMEOUT_SECONDS = selected_timeout
     if asr_device is not None:
         LOCAL_INFERENCE_DEVICE = sanitize_local_device(asr_device)
+    if asr_model is not None:
+        LOCAL_ASR_MODEL = selected_asr_model
     if encoder_device is not None:
         LOCAL_QWEN_ENCODER_DEVICE = sanitize_qwen_encoder_device(encoder_device)
     if translation_device is not None:
@@ -665,6 +727,7 @@ def set_local_inference_config(
         "server_url": LOCAL_INFERENCE_SERVER_URL,
         "remote_timeout_seconds": LOCAL_INFERENCE_REMOTE_TIMEOUT_SECONDS,
         "asr_device": LOCAL_INFERENCE_DEVICE,
+        "asr_model": get_local_asr_model(),
         "encoder_device": LOCAL_QWEN_ENCODER_DEVICE,
         "translation_device": LOCAL_TRANSLATION_DEVICE,
         "translation_model": get_local_translation_model(),
@@ -744,22 +807,28 @@ SONIOX_REGION = _infer_soniox_region(SONIOX_WEBSOCKET_URL)
 # selection and show a "custom" label, regardless of which URL was provided.
 SONIOX_CUSTOM_URL = bool(os.environ.get("SONIOX_WEBSOCKET_URL", "").strip())
 
-# Selectable recognition models, newest first. The first entry is the default,
-# so users who never picked a model follow the newest one across upgrades.
-# Labels are product names and are not translated.
+# Selectable recognition models, newest first. Labels are product names and are
+# not translated.
 SONIOX_MODEL_OPTIONS = (
     ("stt-rt-v6", "Soniox STT v6"),
     ("stt-rt-v5", "Soniox STT v5"),
 )
+MODEL_SUNSET_DATES = {
+    "stt-rt-v5": "2027-01-31",
+}
 GEMINI_MODEL_OPTIONS = (
     ("gemini-4-live-translate", "Gemini 4 Live Translate"),
     ("gemini-3.5-live-translate-preview", "Gemini 3.5 Live Translate"),
 )
 PROVIDER_MODEL_OPTIONS = {"soniox": SONIOX_MODEL_OPTIONS, "gemini": GEMINI_MODEL_OPTIONS}
+DEFAULT_PROVIDER_MODELS = {
+    "soniox": "stt-rt-v5",
+    "gemini": GEMINI_MODEL_OPTIONS[0][0],
+}
 
 # Active Soniox model. SONIOX_MODEL in .env may name any model (also one not
 # listed above); the UI can switch it at runtime via set_provider_model().
-SONIOX_MODEL = _env_str("SONIOX_MODEL", SONIOX_MODEL_OPTIONS[0][0])
+SONIOX_MODEL = _env_str("SONIOX_MODEL", DEFAULT_PROVIDER_MODELS["soniox"])
 _ENV_SONIOX_MODEL = SONIOX_MODEL
 
 SONIOX_TEMP_KEY_URL = os.environ.get("SONIOX_TEMP_KEY_URL")
@@ -790,13 +859,13 @@ GEMINI_WEBSOCKET_URL = _env_str(
     "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent",
 )
 # Active Gemini model, without the "models/" prefix. Same rules as SONIOX_MODEL.
-GEMINI_MODEL = _env_str("GEMINI_MODEL", GEMINI_MODEL_OPTIONS[0][0]).removeprefix("models/")
+GEMINI_MODEL = _env_str("GEMINI_MODEL", DEFAULT_PROVIDER_MODELS["gemini"]).removeprefix("models/")
 _ENV_GEMINI_MODEL = GEMINI_MODEL
 GEMINI_TEMP_KEY_URL = os.environ.get("GEMINI_TEMP_KEY_URL")
 GEMINI_USES_TEMP_API_KEY = not bool(os.environ.get("GEMINI_API_KEY", "").strip())
 
-# GEMINI_ECHO_TARGET_LANGUAGE is derived from OSC_SEND_TEXT_MODE further below
-# (it depends on that value), see the definition after the OSC mode block.
+# GEMINI_ECHO_TARGET_LANGUAGE is fixed off; see its definition after the OSC
+# mode block below.
 
 # Optional stream rollover: proactively start a fresh Live API stream before the
 # configured lifetime is reached (Gemini Live sessions also have hard limits).
@@ -826,6 +895,25 @@ def get_sleep_on_silence_enabled(provider: str | None = None) -> bool:
         else _SONIOX_SLEEP_ON_SILENCE_OVERRIDE
     )
     return override if override is not None else True
+
+
+def get_sleep_idle_seconds() -> float:
+    """Return the active Listen auto-sleep idle timeout in seconds."""
+    try:
+        value = float(SLEEP_IDLE_SECONDS)
+    except Exception:
+        return 30.0
+    return max(5.0, min(600.0, value)) if value > 0 else 30.0
+
+
+def set_sleep_idle_seconds(seconds: float) -> float:
+    """Hot-apply the Listen auto-sleep idle timeout (clamped 5..600 s)."""
+    global SLEEP_IDLE_SECONDS
+    value = float(seconds)
+    if value != value:
+        raise ValueError("Invalid idle_seconds")
+    SLEEP_IDLE_SECONDS = max(5.0, min(600.0, value))
+    return SLEEP_IDLE_SECONDS
 
 
 def set_sleep_on_silence_enabled(enabled: bool) -> bool:
@@ -921,15 +1009,11 @@ if OSC_SEND_TEXT_MODE not in ("smart", "translation_only", "source_only"):
     OSC_SEND_TEXT_MODE = "smart"
 
 # Whether Gemini should echo (parrot) audio that is already in the target
-# language. Derived strictly from OSC_SEND_TEXT_MODE: true iff "smart" or
-# "source_only".
-# - smart / source_only need a transcript even for same-language speech so the
-#   sentence-finalization gates (which require a translation token or a
-#   source-as-translation fallback) always fire and the chosen text can be sent
-#   as the final OSC message; without echo, same-language sentences would be
-#   dropped before reaching OSC output.
-# - translation_only wants genuine translations only, so echoes are suppressed.
-GEMINI_ECHO_TARGET_LANGUAGE = OSC_SEND_TEXT_MODE in ("smart", "source_only")
+# language. Disabled: Gemini stays silent for speech already in the target
+# language and only emits the input transcription. OSC "smart" mode still
+# sends the source transcript for that speech via the source-as-translation
+# fallback (see RealtimeSessionBase._can_use_source_as_translation).
+GEMINI_ECHO_TARGET_LANGUAGE = False
 
 # Auto-open built-in WebView (enabled by default)
 # True: create embedded webview window on startup
@@ -1005,6 +1089,148 @@ DEFAULT_SEGMENT_MODE = _env_str("DEFAULT_SEGMENT_MODE", "punctuation")
 # timestamps prove B was brief and A resumes quickly, the UI retracts A1 and the
 # LLM receives A1+A2 as one source sentence.
 SONIOX_INTERRUPT_REPAIR_ENABLED = _env_bool("SONIOX_INTERRUPT_REPAIR_ENABLED", True)
+
+# Soniox usage protection limits (seconds). 0 means unlimited; 15s is the
+# leftmost testing stop. Both hosted and own-key modes share these limits.
+SONIOX_USAGE_LIMIT_TEST_SECONDS = 15
+SONIOX_MAX_SESSION_MIN_MINUTES = 5
+SONIOX_MAX_SAME_LANG_MIN_MINUTES = 5
+SONIOX_USAGE_LIMIT_MIN_MINUTES = 5
+SONIOX_USAGE_LIMIT_MAX_MINUTES = 600
+SONIOX_USAGE_LIMIT_STEP_MINUTES = 5
+SONIOX_MAX_SESSION_DEFAULT_MINUTES = 180
+SONIOX_MAX_SAME_LANG_DEFAULT_MINUTES = 30
+SONIOX_MAX_SESSION_DEFAULT_SECONDS = SONIOX_MAX_SESSION_DEFAULT_MINUTES * 60
+SONIOX_MAX_SAME_LANG_DEFAULT_SECONDS = SONIOX_MAX_SAME_LANG_DEFAULT_MINUTES * 60
+SONIOX_SAME_LANG_RESET_SECONDS = 60.0
+
+
+def validate_soniox_usage_limit_seconds(
+    value,
+    *,
+    min_minutes: int = SONIOX_USAGE_LIMIT_MIN_MINUTES,
+) -> int:
+    """Validate and normalize a Soniox usage-protection limit in seconds.
+
+    Allowed values:
+    - 0 (unlimited)
+    - 15 (testing stop)
+    - integer minutes in [min_minutes, 600] (in seconds; supports 1-min Ctrl fine adjustment)
+    """
+    if isinstance(value, bool):
+        raise ValueError("Usage limit must be a number of seconds")
+    if isinstance(value, str):
+        stripped = value.strip().lower()
+        if stripped in ("0", "unlimited", "off", "none"):
+            return 0
+        try:
+            number = float(stripped)
+        except ValueError as exc:
+            raise ValueError("Usage limit must be a number of seconds") from exc
+    elif isinstance(value, (int, float)):
+        number = float(value)
+    else:
+        raise ValueError("Usage limit must be a number of seconds")
+    if number != number or number in (float("inf"), float("-inf")):
+        raise ValueError("Usage limit must be a finite number")
+    if number < 0:
+        raise ValueError("Usage limit cannot be negative")
+    if number == 0:
+        return 0
+    if round(number) == SONIOX_USAGE_LIMIT_TEST_SECONDS:
+        return SONIOX_USAGE_LIMIT_TEST_SECONDS
+    minutes = int(round(number / 60.0))
+    clamped_minutes = max(int(min_minutes), min(SONIOX_USAGE_LIMIT_MAX_MINUTES, minutes))
+    return clamped_minutes * 60
+
+
+def normalize_soniox_usage_limit_seconds(
+    value,
+    default: int,
+    *,
+    min_minutes: int = SONIOX_MAX_SESSION_MIN_MINUTES,
+) -> int:
+    """Parse a usage-protection limit (seconds) from env/storage, falling back to default."""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return int(default)
+    try:
+        return validate_soniox_usage_limit_seconds(value, min_minutes=min_minutes)
+    except ValueError:
+        return int(default)
+
+
+def _env_usage_limit_seconds(
+    seconds_env: str,
+    legacy_minutes_env: str,
+    default_seconds: int,
+    *,
+    min_minutes: int,
+) -> int:
+    raw_seconds = os.environ.get(seconds_env)
+    if raw_seconds is not None and str(raw_seconds).strip():
+        return normalize_soniox_usage_limit_seconds(
+            raw_seconds, default_seconds, min_minutes=min_minutes
+        )
+    raw_minutes = os.environ.get(legacy_minutes_env)
+    if raw_minutes is not None and str(raw_minutes).strip():
+        try:
+            mins = float(str(raw_minutes).strip())
+            if mins <= 0:
+                return 0 if mins == 0 else int(default_seconds)
+            return normalize_soniox_usage_limit_seconds(
+                mins * 60.0, default_seconds, min_minutes=min_minutes
+            )
+        except ValueError:
+            return int(default_seconds)
+    return int(default_seconds)
+
+
+SONIOX_MAX_SESSION_SECONDS = _env_usage_limit_seconds(
+    "SONIOX_MAX_SESSION_SECONDS",
+    "SONIOX_MAX_SESSION_MINUTES",
+    SONIOX_MAX_SESSION_DEFAULT_SECONDS,
+    min_minutes=SONIOX_MAX_SESSION_MIN_MINUTES,
+)
+SONIOX_MAX_SAME_LANG_SECONDS = _env_usage_limit_seconds(
+    "SONIOX_MAX_SAME_LANG_SECONDS",
+    "SONIOX_MAX_SAME_LANG_MINUTES",
+    SONIOX_MAX_SAME_LANG_DEFAULT_SECONDS,
+    min_minutes=SONIOX_MAX_SAME_LANG_MIN_MINUTES,
+)
+
+
+def get_soniox_usage_protection_config() -> dict[str, int]:
+    """Return current Soniox usage-protection limits in seconds (0 = unlimited)."""
+    return {
+        "max_session_seconds": int(SONIOX_MAX_SESSION_SECONDS),
+        "max_same_lang_seconds": int(SONIOX_MAX_SAME_LANG_SECONDS),
+    }
+
+
+def set_soniox_usage_protection_config(
+    *,
+    max_session_seconds=None,
+    max_same_lang_seconds=None,
+) -> dict[str, int]:
+    """Validate and hot-apply Soniox usage-protection limits (in seconds)."""
+    global SONIOX_MAX_SESSION_SECONDS, SONIOX_MAX_SAME_LANG_SECONDS
+    next_session = (
+        SONIOX_MAX_SESSION_SECONDS
+        if max_session_seconds is None
+        else validate_soniox_usage_limit_seconds(
+            max_session_seconds, min_minutes=SONIOX_MAX_SESSION_MIN_MINUTES
+        )
+    )
+    next_same_lang = (
+        SONIOX_MAX_SAME_LANG_SECONDS
+        if max_same_lang_seconds is None
+        else validate_soniox_usage_limit_seconds(
+            max_same_lang_seconds, min_minutes=SONIOX_MAX_SAME_LANG_MIN_MINUTES
+        )
+    )
+    SONIOX_MAX_SESSION_SECONDS = next_session
+    SONIOX_MAX_SAME_LANG_SECONDS = next_same_lang
+    return get_soniox_usage_protection_config()
 # Keep the timing gates bounded: this repair retracts a sentence that may
 # already be visible, so duration, adjacency, overlap, and whitelist evidence
 # are evaluated together. Deployments can still override either time window.
@@ -1122,6 +1348,155 @@ def _parse_llm_api_keys(raw: str) -> list[str]:
 _LLM_API_KEYS: list[str] = _parse_llm_api_keys(LLM_API_KEY)
 _LLM_API_KEY_LOCK = threading.Lock()
 _LLM_API_KEY_INDEX = 0
+
+_ENV_LLM_BASE_URL = LLM_BASE_URL
+_ENV_LLM_API_KEY = LLM_API_KEY
+_ENV_LLM_MODEL = LLM_MODEL
+_ENV_LLM_PROMPT_SUFFIX = LLM_PROMPT_SUFFIX
+_ENV_LLM_TEMPERATURE = LLM_TEMPERATURE
+_ENV_LLM_REQUEST_HEADERS = dict(LLM_REQUEST_HEADERS)
+_ENV_LLM_REQUEST_JSON = dict(LLM_REQUEST_JSON)
+
+_LLM_RUNTIME_OVERRIDES: dict = {
+    "api_key": "",
+    "base_url": "",
+    "model": "",
+    "prompt_suffix": "",
+    "temperature": None,
+    "extra_headers": None,
+    "extra_json": None,
+}
+
+
+def _coerce_optional_json_dict(value, field_name: str) -> dict | None:
+    if value is None:
+        return None
+    if isinstance(value, dict):
+        return dict(value) if value else None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"{field_name} must be a valid JSON object") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError(f"{field_name} must be a JSON object")
+    return dict(parsed) if parsed else None
+
+
+def set_llm_runtime_config(
+    *,
+    api_key=None,
+    base_url=None,
+    model=None,
+    prompt_suffix=None,
+    temperature=None,
+    extra_headers=None,
+    extra_json=None,
+) -> dict:
+    """Apply runtime UI overrides for OpenAI-compatible LLM settings.
+
+    Empty/None values fall back to environment variables (.env).
+    """
+    global LLM_API_KEY, _LLM_API_KEYS, _LLM_API_KEY_INDEX
+    global LLM_BASE_URL, LLM_MODEL, LLM_PROMPT_SUFFIX, LLM_TEMPERATURE
+    global LLM_REQUEST_HEADERS, LLM_REQUEST_JSON
+
+    if api_key is not None:
+        _LLM_RUNTIME_OVERRIDES["api_key"] = str(api_key).strip()
+    if base_url is not None:
+        _LLM_RUNTIME_OVERRIDES["base_url"] = str(base_url).strip()
+    if model is not None:
+        _LLM_RUNTIME_OVERRIDES["model"] = str(model).strip()
+    if prompt_suffix is not None:
+        _LLM_RUNTIME_OVERRIDES["prompt_suffix"] = str(prompt_suffix).strip()
+    if temperature is not None:
+        raw_temp = str(temperature).strip()
+        if not raw_temp:
+            _LLM_RUNTIME_OVERRIDES["temperature"] = None
+        else:
+            val = float(raw_temp)
+            if val != val or not (0.0 <= val <= 2.0):
+                raise ValueError("LLM temperature must be between 0.0 and 2.0")
+            _LLM_RUNTIME_OVERRIDES["temperature"] = round(val, 3)
+    if extra_headers is not None:
+        _LLM_RUNTIME_OVERRIDES["extra_headers"] = _coerce_optional_json_dict(
+            extra_headers, "LLM_REQUEST_HEADERS"
+        )
+    if extra_json is not None:
+        _LLM_RUNTIME_OVERRIDES["extra_json"] = _coerce_optional_json_dict(
+            extra_json, "LLM_REQUEST_JSON"
+        )
+
+    effective_key = _LLM_RUNTIME_OVERRIDES["api_key"] or os.environ.get("LLM_API_KEY", _ENV_LLM_API_KEY)
+    LLM_API_KEY = str(effective_key or "")
+    with _LLM_API_KEY_LOCK:
+        _LLM_API_KEYS = _parse_llm_api_keys(LLM_API_KEY)
+        _LLM_API_KEY_INDEX = 0
+
+    LLM_BASE_URL = _LLM_RUNTIME_OVERRIDES["base_url"] or os.environ.get("LLM_BASE_URL", _ENV_LLM_BASE_URL).strip()
+    LLM_MODEL = _LLM_RUNTIME_OVERRIDES["model"] or os.environ.get("LLM_MODEL", _ENV_LLM_MODEL).strip()
+    LLM_PROMPT_SUFFIX = (
+        _LLM_RUNTIME_OVERRIDES["prompt_suffix"]
+        if _LLM_RUNTIME_OVERRIDES["prompt_suffix"]
+        else os.environ.get("LLM_PROMPT_SUFFIX", _ENV_LLM_PROMPT_SUFFIX)
+    )
+    if _LLM_RUNTIME_OVERRIDES["temperature"] is not None:
+        LLM_TEMPERATURE = float(_LLM_RUNTIME_OVERRIDES["temperature"])
+    else:
+        LLM_TEMPERATURE = min(2.0, max(0.0, _env_float("LLM_TEMPERATURE", _ENV_LLM_TEMPERATURE)))
+    LLM_REQUEST_HEADERS = (
+        dict(_LLM_RUNTIME_OVERRIDES["extra_headers"])
+        if _LLM_RUNTIME_OVERRIDES["extra_headers"] is not None
+        else _env_json("LLM_REQUEST_HEADERS", dict(_ENV_LLM_REQUEST_HEADERS))
+    )
+    LLM_REQUEST_JSON = (
+        dict(_LLM_RUNTIME_OVERRIDES["extra_json"])
+        if _LLM_RUNTIME_OVERRIDES["extra_json"] is not None
+        else _env_json("LLM_REQUEST_JSON", dict(_ENV_LLM_REQUEST_JSON))
+    )
+    return get_llm_runtime_overrides()
+
+
+def get_llm_runtime_overrides() -> dict:
+    return {
+        "api_key": _LLM_RUNTIME_OVERRIDES["api_key"],
+        "base_url": _LLM_RUNTIME_OVERRIDES["base_url"],
+        "model": _LLM_RUNTIME_OVERRIDES["model"],
+        "prompt_suffix": _LLM_RUNTIME_OVERRIDES["prompt_suffix"],
+        "temperature": _LLM_RUNTIME_OVERRIDES["temperature"],
+        "extra_headers": (
+            dict(_LLM_RUNTIME_OVERRIDES["extra_headers"])
+            if _LLM_RUNTIME_OVERRIDES["extra_headers"] is not None
+            else None
+        ),
+        "extra_json": (
+            dict(_LLM_RUNTIME_OVERRIDES["extra_json"])
+            if _LLM_RUNTIME_OVERRIDES["extra_json"] is not None
+            else None
+        ),
+    }
+
+
+def get_llm_env_status() -> dict:
+    """Return non-secret environment fallback info for LLM settings."""
+    env_keys = _parse_llm_api_keys(os.environ.get("LLM_API_KEY", ""))
+    env_base_url = os.environ.get("LLM_BASE_URL", "").strip()
+    env_model = os.environ.get("LLM_MODEL", "").strip()
+    env_prompt_suffix = os.environ.get("LLM_PROMPT_SUFFIX", "").strip()
+    env_temp = _env_optional_float("LLM_TEMPERATURE")
+    env_headers = _env_json("LLM_REQUEST_HEADERS")
+    env_json = _env_json("LLM_REQUEST_JSON")
+    return {
+        "api_key_present": bool(env_keys),
+        "base_url": env_base_url,
+        "model": env_model,
+        "prompt_suffix": env_prompt_suffix,
+        "temperature": env_temp,
+        "extra_headers": env_headers or None,
+        "extra_json": env_json or None,
+    }
 
 
 def get_llm_api_key() -> str:
@@ -1424,14 +1799,22 @@ def _normalize_provider_model(provider: str, model) -> str:
 def provider_model_options(provider: str) -> list[dict]:
     """Models the UI offers for ``provider``: the built-in list, newest first,
     plus a model pinned in .env that the list does not know."""
-    options = [
-        {"id": model_id, "label": label, "latest": index == 0}
-        for index, (model_id, label) in enumerate(PROVIDER_MODEL_OPTIONS.get(provider, ()))
-    ]
+    options = []
+    for index, (model_id, label) in enumerate(PROVIDER_MODEL_OPTIONS.get(provider, ())):
+        entry = {"id": model_id, "label": label, "latest": index == 0}
+        sunset_date = MODEL_SUNSET_DATES.get(model_id)
+        if sunset_date:
+            entry["sunset_date"] = sunset_date
+        options.append(entry)
     env_model = {"soniox": _ENV_SONIOX_MODEL, "gemini": _ENV_GEMINI_MODEL}.get(provider)
     if env_model and all(option["id"] != env_model for option in options):
         options.append({"id": env_model, "label": env_model, "latest": False})
     return options
+
+
+def default_provider_model(provider: str) -> str | None:
+    """Default recognition model for ``provider`` when the user made no explicit choice."""
+    return DEFAULT_PROVIDER_MODELS.get(provider)
 
 
 def get_provider_model(provider: str) -> str | None:
@@ -1465,6 +1848,8 @@ def relay_model_name(provider: str) -> str | None:
         return f"models/{GEMINI_MODEL}"
     if provider == "soniox":
         return SONIOX_MODEL
+    if provider == "qwen":
+        return str(globals().get("SPEAK_QWEN_ASR_MODEL") or "qwen-audio-3.1-asr-flash-streaming")
     if provider == "local":
         return "local"
     return None
@@ -1487,7 +1872,7 @@ def set_relay_token(token) -> str:
 def _relay_provider(provider: str | None = None) -> str:
     p = (provider or globals().get("TRANSLATION_PROVIDER") or "soniox")
     p = str(p).strip().lower()
-    if p not in ("soniox", "gemini", "local"):
+    if p not in ("soniox", "gemini", "qwen", "local"):
         p = "soniox"
     return p
 
@@ -1524,6 +1909,7 @@ def _relay_connect_url(
     translation: str | None = None,
     run_id: str | None = None,
     audio_codec: str | None = None,
+    stream_purpose: str | None = None,
 ) -> str:
     """REST endpoint used to mint a short-lived provider relay connection."""
     p = _relay_provider(provider)
@@ -1537,6 +1923,9 @@ def _relay_connect_url(
         params["run_id"] = str(run_id)
     if audio_codec:
         params["audio_codec"] = str(audio_codec)
+    normalized_purpose = str(stream_purpose or "").strip().lower()
+    if normalized_purpose in ("listen", "speak", "general"):
+        params["stream_purpose"] = normalized_purpose
     params["billing_sync"] = "1"
     if p != "soniox":
         # Starting on another engine lets the server suggest trying Soniox.
@@ -1552,6 +1941,7 @@ def relay_connect_info(
     translation: str | None = None,
     run_id: str | None = None,
     audio_codec: str | None = None,
+    stream_purpose: str | None = None,
 ) -> dict:
     """Request the actual relay WebSocket URL from subtitle-server.
 
@@ -1572,7 +1962,14 @@ def relay_connect_info(
     if not token:
         raise RuntimeError("Relay account token is missing; please sign in again")
 
-    url = _relay_connect_url(provider, model=model, translation=translation, run_id=run_id, audio_codec=audio_codec)
+    url = _relay_connect_url(
+        provider,
+        model=model,
+        translation=translation,
+        run_id=run_id,
+        audio_codec=audio_codec,
+        stream_purpose=stream_purpose,
+    )
     try:
         response = requests.get(
             url,

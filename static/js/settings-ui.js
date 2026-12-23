@@ -91,17 +91,130 @@
             menu.style.maxHeight = `${Math.round(menuHeight)}px`;
         }
 
-        function buildCustomSelect(selectOptions, { value = null, onChange = null, disabled = false } = {}) {
+        const FOCUSABLE_SELECTOR = [
+            'button:not(:disabled)',
+            'a[href]',
+            'input:not(:disabled):not([type="hidden"])',
+            'select:not(:disabled)',
+            'textarea:not(:disabled)',
+            'summary',
+            '[tabindex]:not([tabindex="-1"])',
+        ].join(', ');
+
+        function isElementVisibleForFocus(element) {
+            if (!element || element.hidden) return false;
+            if (typeof element.closest === 'function' && element.closest('[hidden], [aria-hidden="true"]')) {
+                return false;
+            }
+            if (element.classList && element.classList.contains('native-select-proxy')) return false;
+            if (element.style && (element.style.display === 'none' || element.style.visibility === 'hidden')) {
+                return false;
+            }
+            if (typeof windowRef.getComputedStyle === 'function') {
+                try {
+                    const style = windowRef.getComputedStyle(element);
+                    if (style && (style.display === 'none' || style.visibility === 'hidden')) return false;
+                } catch (_) {
+                    // ignore style read errors in synthetic environments
+                }
+            }
+            return true;
+        }
+
+        function getFocusableElements(container) {
+            if (!container || typeof container.querySelectorAll !== 'function') return [];
+            const candidates = Array.from(container.querySelectorAll(FOCUSABLE_SELECTOR));
+            return candidates.filter((el) => {
+                if (el.disabled) return false;
+                if (el.getAttribute && el.getAttribute('tabindex') === '-1') return false;
+                return isElementVisibleForFocus(el);
+            });
+        }
+
+        function focusFirstInContainer(container, preferred = null) {
+            if (!container) return false;
+            if (preferred && container.contains(preferred) && !preferred.disabled && isElementVisibleForFocus(preferred)) {
+                preferred.focus();
+                return true;
+            }
+            const focusables = getFocusableElements(container);
+            if (focusables.length) {
+                focusables[0].focus();
+                return true;
+            }
+            if (typeof container.focus === 'function') {
+                if (!container.hasAttribute('tabindex')) container.setAttribute('tabindex', '-1');
+                container.focus();
+                return true;
+            }
+            return false;
+        }
+
+        function trapFocusInContainer(container, event) {
+            if (!container || !event || event.key !== 'Tab') return false;
+            const focusables = getFocusableElements(container);
+            if (!focusables.length) {
+                event.preventDefault();
+                if (typeof container.focus === 'function') {
+                    if (!container.hasAttribute('tabindex')) container.setAttribute('tabindex', '-1');
+                    container.focus();
+                }
+                return true;
+            }
+            const first = focusables[0];
+            const last = focusables[focusables.length - 1];
+            const active = documentRef.activeElement;
+            if (event.shiftKey) {
+                if (!container.contains(active) || active === first || active === container) {
+                    event.preventDefault();
+                    last.focus();
+                    return true;
+                }
+            } else if (!container.contains(active) || active === last || active === container) {
+                event.preventDefault();
+                first.focus();
+                return true;
+            }
+            return false;
+        }
+
+        function restoreFocus(element) {
+            if (!element || !element.isConnected || element.disabled) return false;
+            if (!isElementVisibleForFocus(element)) return false;
+            if (typeof element.focus === 'function') {
+                element.focus();
+                return true;
+            }
+            return false;
+        }
+
+        function buildCustomSelect(selectOptions, {
+            value = null,
+            onChange = null,
+            disabled = false,
+            getOptions = null,
+            ariaLabel = '',
+            ariaLabelledBy = '',
+        } = {}) {
             const picker = documentRef.createElement('div');
             picker.className = 'custom-select';
             let currentValue = value;
             let isDisabled = !!disabled;
             let menu = null;
+            let typeaheadBuffer = '';
+            let typeaheadTimer = null;
+            const resolveOptions = () => {
+                const list = typeof getOptions === 'function' ? getOptions() : selectOptions;
+                return Array.isArray(list) ? list : [];
+            };
+
             const trigger = documentRef.createElement('button');
             trigger.type = 'button';
             trigger.className = 'custom-select-button';
             trigger.setAttribute('aria-haspopup', 'listbox');
             trigger.setAttribute('aria-expanded', 'false');
+            if (ariaLabel) trigger.setAttribute('aria-label', ariaLabel);
+            if (ariaLabelledBy) trigger.setAttribute('aria-labelledby', ariaLabelledBy);
             if (isDisabled) {
                 trigger.disabled = true;
                 picker.classList.add('disabled');
@@ -114,13 +227,21 @@
             trigger.append(label, chevron);
             picker.appendChild(trigger);
 
+            const clearTypeahead = () => {
+                typeaheadBuffer = '';
+                if (typeaheadTimer !== null) {
+                    windowRef.clearTimeout(typeaheadTimer);
+                    typeaheadTimer = null;
+                }
+            };
+
             const renderLabel = () => {
-                const match = selectOptions.find((entry) => entry.value === currentValue);
+                const match = resolveOptions().find((entry) => entry.value === currentValue);
                 label.textContent = match ? match.label : '';
             };
             const reposition = () => { if (menu) positionDropdownMenu(trigger, menu); };
             const onScroll = (event) => {
-                if (menu && event.target && menu.contains(event.target)) return;
+                if (menu && event.target && (event.target === menu || menu.contains(event.target))) return;
                 const target = event.target;
                 if (
                     target === windowRef || target === documentRef || target === documentRef.body
@@ -129,10 +250,137 @@
                 ) reposition();
             };
             const onMouseDown = (event) => {
-                if (!picker.contains(event.target) && !(menu && menu.contains(event.target))) close();
+                if (!picker.contains(event.target) && !(menu && menu.contains(event.target))) {
+                    close({ restoreFocus: false });
+                }
             };
-            const onKeyDown = (event) => { if (event.key === 'Escape') close(); };
-            const close = () => {
+
+            const getEnabledOptionButtons = () => {
+                if (!menu) return [];
+                return Array.from(menu.querySelectorAll('.custom-select-option'))
+                    .filter((btn) => btn.getAttribute('aria-disabled') !== 'true');
+            };
+
+            const focusOptionButton = (btn) => {
+                if (!btn) return;
+                try {
+                    btn.focus({ preventScroll: true });
+                } catch (_) {
+                    btn.focus();
+                }
+                if (typeof btn.scrollIntoView === 'function') {
+                    btn.scrollIntoView({ block: 'nearest' });
+                }
+            };
+
+            const commitOptionButton = (btn) => {
+                if (!btn || btn.getAttribute('aria-disabled') === 'true') return;
+                const entry = btn._selectEntry;
+                const nextVal = entry ? entry.value : btn.dataset.value;
+                const changed = currentValue !== nextVal;
+                currentValue = nextVal;
+                renderLabel();
+                close({ restoreFocus: true });
+                if (changed && typeof onChange === 'function') onChange(nextVal);
+            };
+
+            const onKeyDown = (event) => {
+                if (!menu) return;
+                const key = event.key;
+                if (key === 'Escape') {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    if (typeof event.stopImmediatePropagation === 'function') {
+                        event.stopImmediatePropagation();
+                    }
+                    close({ restoreFocus: true });
+                    return;
+                }
+                if (key === 'Tab') {
+                    close({ restoreFocus: true });
+                    return;
+                }
+                const enabled = getEnabledOptionButtons();
+                if (!enabled.length) return;
+                const active = documentRef.activeElement;
+                const currentIdx = enabled.indexOf(active);
+
+                if (key === 'ArrowDown') {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    const nextIdx = currentIdx < 0 ? 0 : Math.min(enabled.length - 1, currentIdx + 1);
+                    focusOptionButton(enabled[nextIdx]);
+                    return;
+                }
+                if (key === 'ArrowUp') {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    const nextIdx = currentIdx < 0 ? enabled.length - 1 : Math.max(0, currentIdx - 1);
+                    focusOptionButton(enabled[nextIdx]);
+                    return;
+                }
+                if (key === 'Home') {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    focusOptionButton(enabled[0]);
+                    return;
+                }
+                if (key === 'End') {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    focusOptionButton(enabled[enabled.length - 1]);
+                    return;
+                }
+                if (key === 'PageDown') {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    const nextIdx = Math.min(enabled.length - 1, Math.max(0, currentIdx) + 8);
+                    focusOptionButton(enabled[nextIdx]);
+                    return;
+                }
+                if (key === 'PageUp') {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    const nextIdx = Math.max(0, (currentIdx < 0 ? 0 : currentIdx) - 8);
+                    focusOptionButton(enabled[nextIdx]);
+                    return;
+                }
+                if (key === 'Enter' || key === ' ') {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    if (active && menu.contains(active) && active.classList.contains('custom-select-option')) {
+                        commitOptionButton(active);
+                    } else {
+                        close({ restoreFocus: true });
+                    }
+                    return;
+                }
+                if (key.length === 1 && !event.ctrlKey && !event.altKey && !event.metaKey) {
+                    const ch = key.toLowerCase();
+                    const repeated = typeaheadBuffer.length === 1 && typeaheadBuffer === ch;
+                    if (!repeated) typeaheadBuffer += ch;
+                    if (typeaheadTimer !== null) windowRef.clearTimeout(typeaheadTimer);
+                    typeaheadTimer = windowRef.setTimeout(() => {
+                        typeaheadBuffer = '';
+                        typeaheadTimer = null;
+                    }, 600);
+                    const start = repeated ? currentIdx + 1 : Math.max(0, currentIdx);
+                    const query = repeated ? ch : typeaheadBuffer;
+                    for (let offset = 0; offset < enabled.length; offset += 1) {
+                        const candidate = enabled[(start + offset) % enabled.length];
+                        const text = String(candidate.textContent || '').trim().toLowerCase();
+                        if (text.startsWith(query)) {
+                            event.preventDefault();
+                            event.stopPropagation();
+                            focusOptionButton(candidate);
+                            return;
+                        }
+                    }
+                }
+            };
+
+            const close = ({ restoreFocus: shouldRestoreFocus = false } = {}) => {
+                clearTypeahead();
                 if (!menu) return;
                 menu.remove();
                 menu = null;
@@ -142,27 +390,43 @@
                 documentRef.removeEventListener('keydown', onKeyDown, true);
                 windowRef.removeEventListener('resize', reposition, true);
                 windowRef.removeEventListener('scroll', onScroll, true);
+                if (shouldRestoreFocus && !isDisabled && !trigger.disabled && trigger.isConnected) {
+                    try {
+                        trigger.focus({ preventScroll: true });
+                    } catch (_) {
+                        trigger.focus();
+                    }
+                }
             };
-            const open = () => {
+
+            const open = ({ focusTarget = 'selected' } = {}) => {
                 if (menu || isDisabled || trigger.disabled) return;
+                clearTypeahead();
+                const entries = resolveOptions();
                 menu = documentRef.createElement('div');
                 menu.className = 'custom-select-menu';
                 menu.setAttribute('role', 'listbox');
-                for (const entry of selectOptions) {
+                menu.tabIndex = -1;
+                for (const entry of entries) {
+                    if (entry.hidden) continue;
                     const option = documentRef.createElement('button');
                     option.type = 'button';
+                    option.tabIndex = -1;
                     option.className = 'custom-select-option';
                     option.setAttribute('role', 'option');
+                    option.dataset.value = String(entry.value);
+                    option._selectEntry = entry;
                     option.textContent = entry.label;
                     const selected = entry.value === currentValue;
                     option.classList.toggle('selected', selected);
                     option.setAttribute('aria-selected', selected ? 'true' : 'false');
+                    if (entry.disabled) {
+                        option.classList.add('is-disabled');
+                        option.setAttribute('aria-disabled', 'true');
+                        if (entry.disabledReason) option.title = entry.disabledReason;
+                    }
                     option.addEventListener('click', () => {
-                        const changed = currentValue !== entry.value;
-                        currentValue = entry.value;
-                        renderLabel();
-                        close();
-                        if (changed && typeof onChange === 'function') onChange(currentValue);
+                        commitOptionButton(option);
                     });
                     menu.appendChild(option);
                 }
@@ -170,16 +434,45 @@
                 picker.classList.add('open');
                 trigger.setAttribute('aria-expanded', 'true');
                 positionDropdownMenu(trigger, menu);
-                const selected = menu.querySelector('.custom-select-option.selected');
-                if (selected && typeof selected.scrollIntoView === 'function') {
-                    selected.scrollIntoView({ block: 'nearest' });
+                const enabled = getEnabledOptionButtons();
+                let initial = null;
+                if (focusTarget === 'first') {
+                    initial = enabled[0] || null;
+                } else if (focusTarget === 'last') {
+                    initial = enabled[enabled.length - 1] || null;
+                } else {
+                    const selectedBtn = menu.querySelector('.custom-select-option.selected');
+                    initial = (selectedBtn && selectedBtn.getAttribute('aria-disabled') !== 'true')
+                        ? selectedBtn
+                        : (enabled[0] || null);
+                }
+                if (initial) {
+                    focusOptionButton(initial);
                 }
                 documentRef.addEventListener('mousedown', onMouseDown, true);
                 documentRef.addEventListener('keydown', onKeyDown, true);
                 windowRef.addEventListener('resize', reposition, true);
                 windowRef.addEventListener('scroll', onScroll, true);
             };
-            trigger.addEventListener('click', () => { if (menu) close(); else open(); });
+
+            trigger.addEventListener('click', () => { if (menu) close({ restoreFocus: true }); else open(); });
+            trigger.addEventListener('keydown', (event) => {
+                if (menu || isDisabled || trigger.disabled) return;
+                if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    open({ focusTarget: 'selected' });
+                } else if (event.key === 'Home') {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    open({ focusTarget: 'first' });
+                } else if (event.key === 'End') {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    open({ focusTarget: 'last' });
+                }
+            });
+
             Object.defineProperty(picker, 'value', {
                 get: () => currentValue,
                 set: (next) => { currentValue = next; renderLabel(); },
@@ -190,12 +483,145 @@
                     isDisabled = !!next;
                     trigger.disabled = isDisabled;
                     picker.classList.toggle('disabled', isDisabled);
-                    if (isDisabled) close();
+                    if (isDisabled) close({ restoreFocus: false });
                 },
             });
             picker.close = close;
+            picker.open = open;
+            picker.sync = renderLabel;
+            picker.trigger = trigger;
             renderLabel();
             return picker;
+        }
+
+        // Wraps a native <select> with a keyboard-accessible custom listbox
+        // while keeping the underlying <select> API (.value, .disabled,
+        // .options, change events, populateSelect, <label for=...>) intact.
+        function enhanceNativeSelect(selectEl) {
+            if (!selectEl || String(selectEl.tagName || '').toUpperCase() !== 'SELECT') return null;
+            if (selectEl._customSelect) {
+                selectEl._customSelect.sync();
+                return selectEl._customSelect;
+            }
+            const nativeFocus = typeof selectEl.focus === 'function' ? selectEl.focus.bind(selectEl) : null;
+
+            const getOptions = () => Array.from(selectEl.options || []).map((opt) => ({
+                value: opt.value,
+                label: opt.textContent || '',
+                disabled: !!opt.disabled,
+                hidden: !!opt.hidden,
+            }));
+
+            let ariaLabel = selectEl.getAttribute('aria-label') || '';
+            let ariaLabelledBy = selectEl.getAttribute('aria-labelledby') || '';
+            let associatedLabel = null;
+            if (!ariaLabel && !ariaLabelledBy && selectEl.id && documentRef && typeof documentRef.querySelector === 'function') {
+                associatedLabel = documentRef.querySelector(`label[for="${selectEl.id}"]`);
+                if (associatedLabel) {
+                    if (!associatedLabel.id) associatedLabel.id = `${selectEl.id}__label`;
+                    ariaLabelledBy = associatedLabel.id;
+                }
+            }
+
+            const picker = buildCustomSelect([], {
+                value: selectEl.value,
+                disabled: !!selectEl.disabled,
+                getOptions,
+                ariaLabel,
+                ariaLabelledBy,
+                onChange: (nextVal) => {
+                    selectEl.value = nextVal;
+                    selectEl.dispatchEvent(new windowRef.Event('change', { bubbles: true }));
+                    syncTitle();
+                },
+            });
+            if (selectEl.classList.contains('select-input-flex')) {
+                picker.classList.add('select-input-flex');
+            }
+            if (selectEl.id) picker.dataset.forSelect = selectEl.id;
+
+            const trigger = picker.trigger;
+            const origOpen = picker.open;
+            picker.open = (openOpts) => {
+                sync();
+                return origOpen(openOpts);
+            };
+            const syncTitle = () => {
+                const titleText = selectEl.getAttribute('data-custom-title') || selectEl.title || '';
+                if (titleText) trigger.title = titleText;
+                else trigger.removeAttribute('title');
+            };
+            const sync = () => {
+                const nextLabel = selectEl.getAttribute('aria-label') || '';
+                if (nextLabel) trigger.setAttribute('aria-label', nextLabel);
+                picker.hidden = !!selectEl.hidden;
+                picker.disabled = !!selectEl.disabled;
+                picker.value = selectEl.value;
+                picker.sync();
+                syncTitle();
+            };
+
+            selectEl.classList.add('native-select-proxy');
+            selectEl.tabIndex = -1;
+            selectEl.setAttribute('aria-hidden', 'true');
+            if (selectEl.parentNode) {
+                selectEl.parentNode.insertBefore(picker, selectEl.nextSibling);
+            }
+
+            if (associatedLabel) {
+                associatedLabel.addEventListener('click', (event) => {
+                    event.preventDefault();
+                    sync();
+                    if (!picker.disabled) trigger.focus();
+                });
+            }
+
+            try {
+                selectEl.focus = function focusEnhancedSelect(focusOpts) {
+                    sync();
+                    if (!picker.disabled && trigger && trigger.isConnected) {
+                        try {
+                            trigger.focus(focusOpts);
+                        } catch (_) {
+                            trigger.focus();
+                        }
+                        return;
+                    }
+                    if (nativeFocus) nativeFocus(focusOpts);
+                };
+            } catch (_) {
+                // ignore if host environment forbids shadowing focus
+            }
+
+            selectEl.addEventListener('change', sync);
+
+            let observer = null;
+            if (typeof windowRef.MutationObserver === 'function') {
+                observer = new windowRef.MutationObserver(() => {
+                    sync();
+                });
+                observer.observe(selectEl, {
+                    childList: true,
+                    subtree: true,
+                    characterData: true,
+                    attributes: true,
+                    attributeFilter: ['disabled', 'hidden', 'aria-label', 'title', 'data-custom-title'],
+                });
+            }
+
+            const handle = {
+                picker,
+                trigger,
+                sync,
+                close: (opts) => picker.close(opts),
+                disconnect: () => {
+                    if (observer) observer.disconnect();
+                    picker.close({ restoreFocus: false });
+                },
+            };
+            selectEl._customSelect = handle;
+            sync();
+            return handle;
         }
 
         // Binary on/off control with the same `.value` contract as buildCustomSelect,
@@ -259,14 +685,49 @@
             setPanelOpen,
             positionPopoverAtBaseline,
             positionDropdownMenu,
+            getFocusableElements,
+            focusFirstInContainer,
+            trapFocusInContainer,
+            restoreFocus,
             buildCustomSelect,
+            enhanceNativeSelect,
             buildToggleSwitch,
             init,
             destroy,
         };
     }
 
-    const api = { ALL_THEMES, THEME_ICONS, create };
+    function bindDialogFocus({
+        documentRef,
+        windowRef,
+        container,
+        preferred = null,
+        onEscape = null,
+        capture = false,
+    } = {}) {
+        const doc = documentRef || (container && container.ownerDocument) || root.document;
+        const win = windowRef || (doc && doc.defaultView) || root;
+        const helpers = create({ document: doc, window: win });
+        const previous = doc ? doc.activeElement : null;
+        helpers.focusFirstInContainer(container, preferred);
+        const onKeyDown = (event) => {
+            if (!event) return;
+            if (event.key === 'Tab') {
+                helpers.trapFocusInContainer(container, event);
+                return;
+            }
+            if (event.key === 'Escape' && typeof onEscape === 'function') {
+                onEscape(event);
+            }
+        };
+        if (doc) doc.addEventListener('keydown', onKeyDown, capture);
+        return () => {
+            if (doc) doc.removeEventListener('keydown', onKeyDown, capture);
+            helpers.restoreFocus(previous);
+        };
+    }
+
+    const api = { ALL_THEMES, THEME_ICONS, create, bindDialogFocus };
     root.SettingsUI = api;
     if (typeof module !== 'undefined') module.exports = api;
 })(typeof window !== 'undefined' ? window : globalThis);

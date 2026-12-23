@@ -92,13 +92,18 @@ function defaultFetchResponse(url, options = {}) {
         },
         '/ui-config': uiConfig,
         '/api-key-status': { status: 'ok' },
+        '/open-settings': { status: 'ok', opened: true },
+        '/feature-packs': { packs: options.featurePacks || {} },
         '/osc-translation': { enabled: false },
         '/audio-source': { source: 'system' },
         '/microphones': { available: false, devices: [] },
         '/account/balance': options.balancePayload || {},
         '/account/login-code': options.loginCodePayload || {},
         '/llm-refine': { mode: llmMode },
-        '/translation-mode': { mode: translationUiMode, needs_restart: false },
+        '/translation-mode': {
+            mode: options.method === 'POST' && options.body ? JSON.parse(options.body).mode : translationUiMode,
+            needs_restart: false,
+        },
     };
     const body = payloads[pathname] || {};
     return {
@@ -157,11 +162,12 @@ async function createPageHarness(options = {}) {
     const translationUiMode = normalizeTranslationUiMode(
         options.translationUiMode || (options.localStorage && options.localStorage.translationUiMode)
     );
-    const html = fs.readFileSync(path.join(STATIC_ROOT, 'index.html'), 'utf8');
+    const settings = options.page === 'settings';
+    const html = fs.readFileSync(path.join(STATIC_ROOT, settings ? 'settings.html' : 'index.html'), 'utf8');
     const virtualConsole = new VirtualConsole();
     if (options.forwardConsole) virtualConsole.sendTo(console);
     const dom = new JSDOM(html, {
-        url: options.url || 'http://localhost/',
+        url: options.url || (settings ? 'http://localhost/settings' : 'http://localhost/'),
         runScripts: 'outside-only',
         pretendToBeVisual: true,
         virtualConsole,
@@ -175,6 +181,7 @@ async function createPageHarness(options = {}) {
     const fetchCalls = installBrowserStubs(dom.window, options.fetch, {
         translationUiMode,
         uiConfig: options.uiConfig,
+        featurePacks: options.featurePacks,
         balancePayload: options.balancePayload,
         loginCodePayload: options.loginCodePayload,
     });
@@ -192,6 +199,7 @@ async function createPageHarness(options = {}) {
         dom.window.sessionStorage.setItem(key, String(value));
     }
     dom.window.__INITIAL_UI_CONFIG__ = options.initialUiConfig || {};
+    if (options.setupWindow) options.setupWindow(dom.window);
     loadPageScripts(dom.window);
     await flushTasks();
     const sockets = FakeWebSocket.instances;
@@ -202,6 +210,10 @@ async function createPageHarness(options = {}) {
         document: dom.window.document,
         sockets,
         fetchCalls,
+        openedSettings() {
+            return fetchCalls.filter(([url, request]) => url === '/open-settings' && request.method === 'POST')
+                .map(([, request]) => JSON.parse(request.body).section);
+        },
         translationUiMode,
         async emitFrame(frame) {
             const socket = sockets.at(-1);

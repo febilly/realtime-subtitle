@@ -37,6 +37,9 @@ class LocalInferenceSession(SonioxSession):
     with one revision chain per row and one shared local model.
     """
 
+    # Qwen3-ASR + LLM is the only Listen path that applies terminology hints.
+    TERMINOLOGY_ENABLED = True
+
     def __init__(self, logger_obj, broadcast_callback):
         super().__init__(logger_obj, broadcast_callback)
         self.target_lang_1 = config.canonicalize_target_lang(config.TARGET_LANG_1, "local") or "en"
@@ -68,7 +71,7 @@ class LocalInferenceSession(SonioxSession):
 
     def _machine_translation_wanted(self) -> bool:
         mode = str(self.translation or "one_way").strip().lower()
-        return mode != "none" and not self._translation_disabled and not self._suppress_soniox_translation
+        return mode != "none" and not self._translation_disabled and not self._translation_suppressed_effectively()
 
     def set_translation_target_lang(self, lang: str) -> tuple[bool, str]:
         normalized = config.canonicalize_target_lang(lang, "local")
@@ -168,6 +171,15 @@ class LocalInferenceSession(SonioxSession):
             name="LocalTranslationLoad", daemon=True,
         ).start()
 
+    def reload_asr(self) -> None:
+        """Reload the local ASR model in place when the selected model changes."""
+        if self._inference_backend == "remote":
+            return
+        recognizer = self._recognizer
+        if recognizer is None or self._local_stop_event is None:
+            return
+        recognizer.switch_asr_model(config.get_local_asr_model())
+
     def reload_machine_translation(self) -> None:
         """Reload the local translation model in place when the selected model changes."""
         if self._inference_backend == "remote":
@@ -212,7 +224,12 @@ class LocalInferenceSession(SonioxSession):
         if not config.RELAY_MODE or not config.RELAY_TOKEN or self._relay_link is not None:
             return
         self.relay_run_id = uuid.uuid4().hex
-        link = LocalRelayLink(self._handle_local_relay_frame, self._on_relay_link_state, self.relay_run_id)
+        link = LocalRelayLink(
+            self._handle_local_relay_frame,
+            self._on_relay_link_state,
+            self.relay_run_id,
+            stream_purpose=self._stream_purpose(),
+        )
         self._relay_link = link
         link.start()
 
@@ -376,7 +393,12 @@ class LocalInferenceSession(SonioxSession):
             if not normalize_server_url(self._server_url):
                 raise RuntimeError("远程推理服务器地址为空")
             if prepare_remote:
-                status = probe_remote_server(self._server_url)
+                try:
+                    status = probe_remote_server(self._server_url, timeout=self._remote_timeout)
+                except TypeError as exc:
+                    if "timeout" not in str(exc):
+                        raise
+                    status = probe_remote_server(self._server_url)
                 error = remote_readiness_error(status, translation_enabled=translation_enabled)
                 if error:
                     if "远程" not in error:
@@ -384,10 +406,15 @@ class LocalInferenceSession(SonioxSession):
                     raise RuntimeError(error)
             return
         status = get_all_local_models_status()
-        asr_status = status["asr"]["qwen3-asr"]
-        if not asr_status["ready"]:
+        asr_status = (
+            status.get("asr_selected")
+            or (status.get("asr") or {}).get("qwen3-asr")
+            or {}
+        )
+        if not asr_status.get("ready"):
+            asr_name = asr_status.get("display_name") or "Qwen3-ASR"
             issues = ", ".join(asr_status.get("runtime_issues") or [])
-            raise RuntimeError("Qwen3-ASR 未就绪" + (f"（缺少: {issues}）" if issues else ""))
+            raise RuntimeError(f"{asr_name} 未就绪" + (f"（缺少: {issues}）" if issues else ""))
         if translation_enabled:
             mt = (
                 status.get("translation_selected")
@@ -434,17 +461,14 @@ class LocalInferenceSession(SonioxSession):
                 self._local_live_rows.pop(row["id"], None)
             else:
                 self._local_live_rows[row["id"]] = row
-        with self._ipc_lock:
-            if self._ipc_pending_final:
-                frame["final_tokens"] = [self._minify_token({
-                    "text": self._ipc_pending_final, "speaker": "0",
-                    "translation_status": "original", "is_final": True,
-                }, is_final=True)]
-                self._ipc_pending_final = ""
-            frame["non_final_tokens"] = ([self._minify_token({
-                "text": self._ipc_ongoing_text, "speaker": "0",
-                "translation_status": "original", "is_final": False,
-            }, is_final=False)] if self._ipc_ongoing_text else [])
+        ipc_final_tokens, ipc_non_final_tokens = self._take_ipc_tokens()
+        if ipc_final_tokens:
+            frame["final_tokens"] = list(frame.get("final_tokens") or []) + ipc_final_tokens
+        existing_non_final = frame.get("non_final_tokens")
+        if ipc_non_final_tokens:
+            frame["non_final_tokens"] = list(existing_non_final or []) + ipc_non_final_tokens
+        elif existing_non_final is None:
+            frame["non_final_tokens"] = []
         asyncio.run_coroutine_threadsafe(self.broadcast_callback(frame), loop)
         if self.get_osc_translation_enabled():
             lines = []
@@ -519,7 +543,7 @@ class LocalInferenceSession(SonioxSession):
 
             remote_stream = RemoteSubtitleStreamClient(
                 self._server_url,
-                init_config=self._remote_stream_config(),
+                init_config={**self._remote_stream_config(), "segmentation_mode": "sentence"},
                 on_frame=self._on_remote_frame,
                 on_final=self._on_remote_final,
                 on_error=self._broadcast_local_error,
@@ -576,16 +600,18 @@ class LocalInferenceSession(SonioxSession):
             self._subtitle_pipeline = pipeline
             # Also catches a mode switch that landed while the models loaded.
             self._apply_machine_translation()
+            selected_asr = config.get_local_asr_model()
             recognizer = LocalQwenRecognizer(
                 self._on_recognition_result,
                 self._broadcast_local_error,
                 source_language="auto",
+                asr_model=selected_asr,
             )
             recognizer.start()
             self._recognizer = recognizer
             self.ws = recognizer
             self._start_audio_streamer(recognizer)
-            logger.info("Qwen3-ASR session started (inference=local)")
+            logger.info("Local ASR session started (asr=%s, inference=local)", selected_asr)
 
             stop_event = self._local_stop_event
             while stop_event is not None and not stop_event.wait(0.2):
@@ -645,14 +671,15 @@ class LocalInferenceSession(SonioxSession):
         loop: asyncio.AbstractEventLoop,
         translation_target_lang: Optional[str] = None,
     ) -> bool:
-        if self.thread and self.thread.is_alive():
+        thread = self.thread
+        if thread is not None and thread.is_alive():
             return False
         self._inference_backend = getattr(config, "LOCAL_INFERENCE_BACKEND", "local")
         self._server_url = getattr(config, "LOCAL_INFERENCE_SERVER_URL", "")
         self._remote_timeout = getattr(config, "LOCAL_INFERENCE_REMOTE_TIMEOUT_SECONDS", 10)
         self._translation_device = config.LOCAL_TRANSLATION_DEVICE
         requested_translation = str(translation or "one_way").strip().lower()
-        self._check_models(requested_translation != "none" and not self._suppress_soniox_translation)
+        self._check_models(requested_translation != "none" and not self._translation_suppressed_effectively())
         if translation_target_lang is not None:
             ok, message = self.set_translation_target_lang(translation_target_lang)
             if not ok:

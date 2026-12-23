@@ -200,6 +200,66 @@ describe('local subtitle row snapshots', () => {
             id: 'run-1', source: 'Forwarded row', translation: '已转写',
         });
     });
+
+    it('keeps an unfinished Listen sentence growing above concurrent Speak speech without splitting it', () => {
+        const session = createSession();
+        // Other person starts speaking an unfinished sentence (no separator yet)
+        session.applyUpdateFrame({
+            final_tokens: [{
+                text: '三角形の辺の長さがね、', is_final: true, speaker: '1', language: 'ja',
+                translation_status: 'original',
+            }],
+            non_final_tokens: [{
+                text: '三角形は', is_final: false, speaker: '1', language: 'ja',
+                translation_status: 'original',
+            }],
+        });
+        expect(displayedSources(session)).toEqual(['三角形の辺の長さがね、三角形は']);
+
+        // User speaks concurrently: appears immediately at bottom, pushing the other person's sentence up
+        session.applySpeakUpdate({
+            utterance_id: 'spk-1',
+            source: '好像是这样的。',
+            source_language: 'zh',
+            translation: 'そうみたいですね。',
+            target_language: 'ja',
+            is_final: true,
+        });
+        expect(displayedSources(session)).toEqual([
+            '三角形の辺の長さがね、三角形は',
+            '好像是这样的。',
+        ]);
+
+        // Other person continues and finishes their sentence: must keep growing ABOVE Speak, not split below it
+        session.applyUpdateFrame({
+            final_tokens: [
+                {
+                    text: '三角形はできないんだけど。', is_final: true, speaker: '1', language: 'ja',
+                    translation_status: 'original',
+                },
+                { is_separator: true, is_final: true },
+            ],
+            non_final_tokens: [],
+        });
+        expect(displayedSources(session)).toEqual([
+            '三角形の辺の長さがね、三角形はできないんだけど。',
+            '好像是这样的。',
+        ]);
+
+        // Other person's NEXT sentence (after separator) appears cleanly BELOW Speak
+        session.applyUpdateFrame({
+            final_tokens: [{
+                text: 'じゃ四角形の場合は', is_final: true, speaker: '1', language: 'ja',
+                translation_status: 'original',
+            }],
+            non_final_tokens: [],
+        });
+        expect(displayedSources(session)).toEqual([
+            '三角形の辺の長さがね、三角形はできないんだけど。',
+            '好像是这样的。',
+            'じゃ四角形の場合は',
+        ]);
+    });
 });
 
 describe('local subtitle DOM updates', () => {

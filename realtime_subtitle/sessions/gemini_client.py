@@ -94,7 +94,13 @@ def get_api_key() -> str:
         raise RuntimeError(f"Failed to parse temporary API Key: {e}")
 
 
-def get_setup_message(translation: str, translation_target_lang: str | None = None, layout: str = "setup_level") -> dict:
+def get_setup_message(
+    translation: str,
+    translation_target_lang: str | None = None,
+    layout: str = "setup_level",
+    *,
+    model: str | None = None,
+) -> dict:
     """构建Gemini Live API的setup消息。
 
     translation:
@@ -102,7 +108,7 @@ def get_setup_message(translation: str, translation_target_lang: str | None = No
     - "one_way": 翻译到 translation_target_lang
     - "two_way": Gemini Live Translation 仅支持单一目标语言；打印一次性警告后
       降级为 one_way，目标语言取 TARGET_LANG_1，其余行为与 one_way 一致
-      （echo 跟随 GEMINI_ECHO_TARGET_LANGUAGE）
+      （echo 恒为 false，见 GEMINI_ECHO_TARGET_LANGUAGE）
     """
     from realtime_subtitle.core.config import (
         TRANSLATION_TARGET_LANG,
@@ -123,7 +129,7 @@ def get_setup_message(translation: str, translation_target_lang: str | None = No
         # Gemini Live Translation supports only a single target language. For
         # two_way we print a one-time warning and then fall back to one-way into
         # TARGET_LANG_1; apart from the warning and the fixed target, behavior is
-        # identical to one_way (echo follows GEMINI_ECHO_TARGET_LANGUAGE).
+        # identical to one_way (echo is fixed off via GEMINI_ECHO_TARGET_LANGUAGE).
         if translation == "two_way":
             if not _warned_two_way:
                 print(
@@ -137,7 +143,7 @@ def get_setup_message(translation: str, translation_target_lang: str | None = No
 
         if effective_target is not None:
             canonical = canonicalize_language_code(effective_target)
-            if not is_supported_language_code(canonical):
+            if not is_supported_language_code(canonical, "gemini"):
                 raise ValueError(f"Unsupported translation target language: {effective_target}")
             target_lang = canonical
     else:
@@ -150,9 +156,12 @@ def get_setup_message(translation: str, translation_target_lang: str | None = No
 
     import realtime_subtitle.core.config as _config
 
+    effective_model = str(model or _config.GEMINI_MODEL or "").strip()
+    if effective_model.startswith("models/"):
+        effective_model = effective_model[len("models/"):]
     setup = {
-        # Read at call time: the model can be switched at runtime.
-        "model": f"models/{_config.GEMINI_MODEL}",
+        # Read at call time: the model can be switched at runtime (or overridden per stream).
+        "model": f"models/{effective_model}",
         "generationConfig": {
             "responseModalities": ["AUDIO"],
         },
@@ -258,6 +267,10 @@ def connect_live(
     translation_target_lang: str | None = None,
     sample_rate: int = 16000,
     run_id: str | None = None,
+    *,
+    hosted: bool | None = None,
+    model: str | None = None,
+    stream_purpose: str | None = None,
 ) -> GeminiLiveStream:
     """连接Gemini Live API并完成setup握手，返回可用的流包装对象。
 
@@ -269,13 +282,23 @@ def connect_live(
     # Hosted mode: connect through the subtitle-server relay. The server mints a
     # short-lived backend ticket URL and injects its own upstream key.
     import realtime_subtitle.core.config as _config
-    hosted = bool(_config.RELAY_MODE)
+    if hosted is None:
+        hosted = bool(_config.RELAY_MODE)
     relay_session_id = None
     if hosted:
         # Mirror the model the setup frame carries (models/<GEMINI_MODEL>) so the
         # relay can authorize/meter the stream before the first setup frame.
+        override_model = str(model or "").strip()
+        if override_model:
+            relay_model = override_model if override_model.startswith("models/") else f"models/{override_model}"
+        else:
+            relay_model = _config.relay_model_name("gemini")
         relay_info = _config.relay_connect_info(
-            "gemini", model=_config.relay_model_name("gemini"), run_id=run_id, audio_codec="opus",
+            "gemini",
+            model=relay_model,
+            run_id=run_id,
+            audio_codec="opus",
+            stream_purpose=stream_purpose,
         )
         relay_session_id = relay_info.get("session_id")
         url = relay_info["url"]
@@ -294,7 +317,9 @@ def connect_live(
     for layout in layouts:
         ws = sync_connect(url, **connect_kwargs)
         try:
-            setup_message = get_setup_message(translation, translation_target_lang, layout=layout)
+            setup_message = get_setup_message(
+                translation, translation_target_lang, layout=layout, model=model,
+            )
             ws.send(json.dumps(setup_message))
 
             # Wait for setupComplete before streaming audio.

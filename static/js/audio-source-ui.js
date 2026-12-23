@@ -25,6 +25,21 @@
         const clone = (value) => JSON.parse(JSON.stringify(value));
         const locked = () => options.isLocked && options.isLocked();
         const vrchatPackEnabled = () => (typeof options.isVrchatPackEnabled === 'function' ? !!options.isVrchatPackEnabled() : false);
+        const listenOnly = () => !!options.listenOnly && (typeof options.isVrchatPackEnabled !== 'function' || vrchatPackEnabled());
+        const listenTranslating = () => (
+            typeof options.isListenTranslationEnabled === 'function'
+                ? !!options.isListenTranslationEnabled()
+                : !(typeof options.getLanguageState === 'function' && options.getLanguageState()?.translationDisabled)
+        );
+        const popoverTitleKey = (isListenMode) => (
+            isListenMode
+                ? (listenTranslating() ? 'listen_popover_title' : 'listen_popover_title_asr')
+                : 'audio_capture_title'
+        );
+        let oscDraft = false;
+        let oscInitial = false;
+        let listenActiveDraft = true;
+        let listenActiveInitial = true;
         const node = (tag, className, text) => {
             const result = document.createElement(tag);
             result.className = className;
@@ -43,7 +58,7 @@
             captureError = data.capture_error || '';
             settings = data.settings || {
                 desktop_enabled: data.source !== 'microphone', microphone_enabled: ['microphone', 'mix'].includes(data.source),
-                desktop_mode: 'output', output_device_id: '', microphone_device_id: '', follow_vrchat_mic_mute: false, window: null, remember: false,
+                desktop_mode: 'output', output_device_id: '', microphone_device_id: '', follow_vrchat_mic_mute: false, window: null, remember: true,
             };
             button.classList.toggle('audio-window-waiting', !!(settings.desktop_enabled
                 && settings.desktop_mode === 'window' && settings.window
@@ -64,6 +79,16 @@
                 return false;
             } finally {
                 pendingStateRequests -= 1;
+            }
+        }
+
+        async function syncFromBackend() {
+            if (busy) return;
+            const previous = settings;
+            if (!await fetchState() || !panel || busy) return;
+            if (JSON.stringify(draft) === JSON.stringify(previous)) {
+                draft = clone(settings);
+                render();
             }
         }
 
@@ -107,8 +132,18 @@
         }
 
         function escape(event) {
+            if (!panel) return;
+            if (event.key === 'Tab') {
+                if (document.querySelector('.custom-select-menu:not([hidden])')) return;
+                if (typeof ui.trapFocusInContainer === 'function') {
+                    ui.trapFocusInContainer(panel, event);
+                }
+                return;
+            }
             if (event.key === 'Escape') {
-                if (document.querySelector('.custom-select-menu')) closePickers();
+                event.preventDefault();
+                event.stopPropagation();
+                if (document.querySelector('.custom-select-menu:not([hidden])')) closePickers();
                 else hide();
             }
         }
@@ -117,13 +152,13 @@
             if (!panel) return;
             ui.positionPopoverAtBaseline(panel, (baseline) => {
                 const contents = baseline.querySelectorAll('.audio-source-options');
-                contents[0].hidden = false;
-                contents[1].hidden = false;
-                // Reference: both desktop output and microphone capture expanded so
-                // expanding microphone never overflows the default window height.
-                // Availability warnings and validation are extra content.
-                contents[0].querySelectorAll('.field-hint').forEach((hint) => hint.remove());
-                baseline.querySelector('.audio-source-error').hidden = true;
+                if (contents[0]) {
+                    contents[0].hidden = false;
+                    contents[0].querySelectorAll('.field-hint').forEach((hint) => hint.remove());
+                }
+                if (contents[1]) contents[1].hidden = false;
+                const err = baseline.querySelector('.audio-source-error');
+                if (err) err.hidden = true;
             }, { verticalRatio: 0.15, minTop: 12 });
         }
 
@@ -152,8 +187,9 @@
         }
 
         function createDevicePicker(key, data) {
+            const kind = key === 'output_device_id' ? 'output' : 'microphone';
             const entries = [{ value: '', label: data.default?.name
-                ? t('microphone_device_default', { name: data.default.name }) : t('microphone_device_default_unknown') },
+                ? t(kind + '_device_default', { name: data.default.name }) : t(kind + '_device_default_unknown') },
             ...(data.devices || []).map((item) => ({ value: item.id, label: item.name }))];
             if (draft[key] && !entries.some((entry) => entry.value === draft[key])) {
                 entries.push({ value: draft[key], label: t('audio_device_missing') });
@@ -167,6 +203,7 @@
 
         function renderDesktopPicker() {
             if (!view) return;
+            const hadFocus = !!(view.desktopPicker && view.desktopPicker.contains(document.activeElement));
             unregisterPicker(view.desktopPicker);
             view.desktopPicker = null;
             while (view.desktopModes.nextSibling) {
@@ -175,6 +212,9 @@
             if (draft.desktop_mode === 'output') {
                 view.desktopPicker = createDevicePicker('output_device_id', lists.outputs);
                 view.desktopContent.appendChild(view.desktopPicker);
+                if (hadFocus && view.desktopPicker.trigger && !view.desktopPicker.trigger.disabled) {
+                    view.desktopPicker.trigger.focus();
+                }
                 return;
             }
             const entries = [{ value: '', label: t('audio_choose_window') },
@@ -207,6 +247,9 @@
             windowPicker.classList.toggle('audio-window-placeholder', selected < 0);
             view.desktopPicker = windowPicker;
             view.desktopContent.appendChild(windowPicker);
+            if (hadFocus && windowPicker.trigger && !windowPicker.trigger.disabled) {
+                windowPicker.trigger.focus();
+            }
             if (!lists.windows.available) {
                 view.desktopContent.appendChild(node('p', 'field-hint', t('audio_window_unsupported')));
             }
@@ -214,6 +257,7 @@
 
         function renderMicrophonePicker() {
             if (!view) return;
+            const hadFocus = !!(view.micPicker && view.micPicker.contains(document.activeElement));
             unregisterPicker(view.micPicker);
             const nextPicker = createDevicePicker('microphone_device_id', lists.microphones);
             if (view.micPicker && view.micPicker.parentNode === view.micContent) {
@@ -222,6 +266,9 @@
                 view.micContent.insertBefore(nextPicker, view.micContent.firstChild);
             }
             view.micPicker = nextPicker;
+            if (hadFocus && nextPicker.trigger && !nextPicker.trigger.disabled) {
+                nextPicker.trigger.focus();
+            }
         }
 
         function syncVrchatMuteRow() {
@@ -269,6 +316,12 @@
         function syncControlsEnabled(disabled) {
             if (!panel || !view) return;
             panel.querySelectorAll('button, input').forEach((element) => { element.disabled = !!disabled; });
+            const applyBtn = panel.querySelector('#applyAudioSettings');
+            if (applyBtn) {
+                applyBtn.classList.toggle('is-busy', !!busy);
+                if (busy) applyBtn.setAttribute('aria-busy', 'true');
+                else applyBtn.removeAttribute('aria-busy');
+            }
             if (!disabled) {
                 if (view.desktopPicker) {
                     view.desktopPicker.disabled = draft.desktop_mode === 'output'
@@ -285,12 +338,20 @@
             const box = node('section', 'settings-card audio-source-section');
             const row = node('label', 'settings-row');
             const label = node('span', 'settings-row-text', t(labelKey));
+            const icon = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+            icon.setAttribute('class', 'capture-icon');
+            icon.setAttribute('aria-hidden', 'true');
+            const use = document.createElementNS(icon.namespaceURI, 'use');
+            use.setAttribute('href', 'icons/lucide-sprite.svg#' + (enabledKey === 'desktop_enabled' ? 'volume-2' : 'mic'));
+            icon.appendChild(use);
+            row.appendChild(icon);
             label.id = `audio-${enabledKey}-label`;
             const content = node('div', 'audio-source-options');
             content.hidden = !draft[enabledKey];
             const toggle = ui.buildToggleSwitch({ value: String(draft[enabledKey]), onChange: (value) => {
                 draft[enabledKey] = value === 'true';
                 content.hidden = !draft[enabledKey];
+                if (view?.mixHint) view.mixHint.hidden = !(draft.desktop_enabled && draft.microphone_enabled);
                 clearError();
             } });
             toggle.id = `audio-${enabledKey}`;
@@ -301,25 +362,88 @@
         }
 
         function render() {
+            const isListenMode = listenOnly();
             if (view && panel.contains(view.desktopContent)) {
-                view.desktopToggle.value = String(draft.desktop_enabled);
-                view.desktopContent.hidden = !draft.desktop_enabled;
-                view.micToggle.value = String(draft.microphone_enabled);
-                view.micContent.hidden = !draft.microphone_enabled;
-                view.rememberSwitch.value = String(draft.remember);
+                const title = t(popoverTitleKey(isListenMode));
+                panel.setAttribute('aria-label', title);
+                const titleEl = panel.querySelector('.lang-popover-title');
+                if (titleEl) titleEl.textContent = title;
+                if (view.listenMasterToggle) {
+                    view.listenMasterToggle.value = String(listenActiveDraft);
+                    view.listenMasterToggle.setAttribute('aria-label', title);
+                }
+                if (view.desktopToggle) {
+                    view.desktopToggle.value = String(draft.desktop_enabled);
+                    view.desktopContent.hidden = !draft.desktop_enabled;
+                }
+                if (view.micToggle && view.micContent) {
+                    view.micToggle.value = String(draft.microphone_enabled);
+                    view.micContent.hidden = !draft.microphone_enabled;
+                }
+                if (view.mixHint) view.mixHint.hidden = !(draft.desktop_enabled && draft.microphone_enabled);
                 syncDesktopModeButtons();
                 renderDesktopPicker();
-                renderMicrophonePicker();
-                syncVrchatMuteRow();
+                if (!isListenMode) {
+                    renderMicrophonePicker();
+                    syncVrchatMuteRow();
+                }
                 syncControlsEnabled(busy);
                 clearError();
                 return;
             }
             closePickers();
             panel.replaceChildren();
-            panel.appendChild(node('h2', 'lang-popover-title', t('audio_capture_title')));
 
-            const desktopSection = section('audio_desktop_capture', 'desktop_enabled');
+            const scrollBody = node('div', 'popover-scroll-body');
+            const stickyFooter = node('div', 'popover-sticky-footer');
+
+            let listenMasterToggle = null;
+            if (isListenMode) {
+                const title = t(popoverTitleKey(true));
+                panel.setAttribute('aria-label', title);
+                const header = node('div', 'popover-header-row');
+                header.appendChild(node('h2', 'lang-popover-title', title));
+                if (typeof options.onToggleListen === 'function') {
+                    listenMasterToggle = ui.buildToggleSwitch({
+                        value: String(listenActiveDraft),
+                        onChange: (val) => {
+                            listenActiveDraft = val === 'true';
+                            clearError();
+                        },
+                    });
+                    listenMasterToggle.id = 'listenMasterToggle';
+                    listenMasterToggle.setAttribute('aria-label', title);
+                    header.appendChild(listenMasterToggle);
+                }
+                panel.appendChild(header);
+            } else {
+                panel.appendChild(node('h2', 'lang-popover-title', t('audio_capture_title')));
+            }
+
+            if (typeof options.onOpenMoreSettings === 'function') {
+                const moreRow = node('div', 'popover-more-row');
+                const moreBtn = node('button', 'link-button popover-more-button', t('popover_more_settings'));
+                moreBtn.type = 'button';
+                moreBtn.id = 'listenMoreSettingsButton';
+                moreBtn.addEventListener('click', () => {
+                    hide();
+                    options.onOpenMoreSettings('listen');
+                });
+                moreRow.appendChild(moreBtn);
+                panel.appendChild(moreRow);
+            }
+
+            let desktopSection;
+            if (isListenMode) {
+                draft.desktop_enabled = true;
+                draft.microphone_enabled = false;
+                const box = node('section', 'settings-card audio-source-section');
+                const content = node('div', 'audio-source-options');
+                box.appendChild(content);
+                desktopSection = { box, toggle: null, content };
+            } else {
+                desktopSection = section('audio_desktop_capture', 'desktop_enabled');
+            }
             const desktopModes = node('div', 'segmented-control');
             const desktopModeButtons = [];
             for (const [mode, label] of [['output', 'audio_output_mode'], ['window', 'audio_window_mode']]) {
@@ -339,26 +463,54 @@
                 desktopModeButtons.push(option);
                 desktopModes.appendChild(option);
             }
+            desktopModes.addEventListener('keydown', (event) => {
+                if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+                const enabled = desktopModeButtons.filter((btn) => !btn.disabled && !btn.hidden);
+                const idx = enabled.indexOf(document.activeElement);
+                if (idx < 0) return;
+                event.preventDefault();
+                let nextIdx = idx;
+                if (event.key === 'ArrowRight') nextIdx = (idx + 1) % enabled.length;
+                else if (event.key === 'ArrowLeft') nextIdx = (idx - 1 + enabled.length) % enabled.length;
+                else if (event.key === 'Home') nextIdx = 0;
+                else if (event.key === 'End') nextIdx = enabled.length - 1;
+                enabled[nextIdx].focus();
+            });
             desktopSection.content.appendChild(desktopModes);
-            panel.appendChild(desktopSection.box);
+            scrollBody.appendChild(desktopSection.box);
 
-            const micSection = section('audio_microphone_capture', 'microphone_enabled');
-            panel.appendChild(micSection.box);
+            let micSection = null;
+            let mixHint = null;
+            if (!isListenMode) {
+                micSection = section('audio_microphone_capture', 'microphone_enabled');
+                scrollBody.appendChild(micSection.box);
+                mixHint = node('p', 'field-hint audio-mix-hint', t('capture_mix_hint'));
+                mixHint.hidden = !(draft.desktop_enabled && draft.microphone_enabled);
+                scrollBody.appendChild(mixHint);
+            }
 
-            const remember = node('label', 'settings-row popover-remember');
-            const rememberText = node('span', 'settings-row-text', t('remember_my_settings'));
-            rememberText.id = 'rememberAudioSettingsLabel';
-            const rememberSwitch = ui.buildToggleSwitch({ value: String(draft.remember),
-                onChange: (value) => { draft.remember = value === 'true'; } });
-            rememberSwitch.id = 'rememberAudioSettings';
-            rememberSwitch.setAttribute('aria-labelledby', rememberText.id);
-            remember.append(rememberText, rememberSwitch);
-            panel.appendChild(remember);
+            // VRChat chatbox switch belonging exclusively to "Translate others"
+            let oscSwitch = null;
+            if (isListenMode && typeof options.getOscEnabled === 'function' && typeof options.setOscEnabled === 'function') {
+                const oscRow = node('label', 'settings-row popover-osc-row');
+                const oscText = node('span', 'settings-row-text', t('listen_send_to_chatbox'));
+                oscText.id = 'listenOscPopoverLabel';
+                oscSwitch = ui.buildToggleSwitch({
+                    value: String(oscDraft),
+                    onChange: (val) => { oscDraft = val === 'true'; },
+                });
+                oscSwitch.id = 'listenOscPopoverToggle';
+                oscSwitch.setAttribute('aria-labelledby', oscText.id);
+                oscRow.append(oscText, oscSwitch);
+                scrollBody.appendChild(oscRow);
+            }
+
+            panel.appendChild(scrollBody);
 
             const message = node('p', 'field-hint audio-source-error');
             message.setAttribute('role', 'alert');
             message.hidden = true;
-            panel.appendChild(message);
+            stickyFooter.appendChild(message);
 
             const actions = node('div', 'lang-popover-actions');
             const refresh = node('button', 'secondary-button', t('audio_refresh_sources'));
@@ -373,24 +525,30 @@
             apply.id = 'applyAudioSettings';
             apply.addEventListener('click', () => { void applyDraft(); });
             actions.append(refresh, cancel, apply);
-            panel.appendChild(actions);
+            stickyFooter.appendChild(actions);
+            panel.appendChild(stickyFooter);
 
             view = {
+                isListenMode,
+                mixHint,
+                listenMasterToggle,
                 desktopToggle: desktopSection.toggle,
                 desktopContent: desktopSection.content,
                 desktopModes,
                 desktopModeButtons,
                 desktopPicker: null,
-                micToggle: micSection.toggle,
-                micContent: micSection.content,
+                micToggle: micSection ? micSection.toggle : null,
+                micContent: micSection ? micSection.content : null,
                 micPicker: null,
                 followRow: null,
                 followToggle: null,
-                rememberSwitch,
+                oscSwitch,
             };
             renderDesktopPicker();
-            renderMicrophonePicker();
-            syncVrchatMuteRow();
+            if (!isListenMode) {
+                renderMicrophonePicker();
+                syncVrchatMuteRow();
+            }
         }
 
         async function refreshLists() {
@@ -411,12 +569,20 @@
         async function show() {
             if (locked() || busy) return false;
             if (panel) return hide();
+            document.querySelectorAll('.custom-tooltip.visible').forEach((el) => el.classList.remove('visible'));
             const token = ++generation;
             if (!await fetchState() || token !== generation || locked()) return false;
             draft = clone(settings);
-            panel = node('div', 'lang-popover audio-source-popover');
+            draft.remember = true;
+            oscInitial = typeof options.getOscEnabled === 'function' ? !!options.getOscEnabled() : false;
+            oscDraft = oscInitial;
+            listenActiveInitial = listenOnly() && typeof options.isListenActive === 'function'
+                ? !!options.isListenActive()
+                : true;
+            listenActiveDraft = listenActiveInitial;
+            panel = node('div', 'lang-popover audio-source-popover popover-flex-dialog');
             panel.setAttribute('role', 'dialog');
-            panel.setAttribute('aria-label', t('audio_capture_title'));
+            panel.setAttribute('aria-label', t(popoverTitleKey(listenOnly())));
             lists = { outputs: {}, microphones: {}, windows: { available: false, windows: [] } };
             document.body.appendChild(panel);
             render();
@@ -432,26 +598,55 @@
 
         async function applyDraft() {
             if (busy || !draft || locked()) return false;
-            if (!draft.desktop_enabled && !draft.microphone_enabled) {
+            const validSource = draft.microphone_enabled || draft.desktop_enabled;
+            const missingWindow = draft.desktop_enabled && draft.desktop_mode === 'window' && !draft.window;
+            if (listenActiveDraft && !validSource) {
                 error('audio_source_required');
                 return false;
             }
-            if (draft.desktop_enabled && draft.desktop_mode === 'window' && !draft.window) {
+            if (listenActiveDraft && missingWindow) {
                 error('audio_window_required');
                 return false;
             }
             busy = true;
             stateRequest += 1;
             syncControlsEnabled(true);
+            const isSplitListen = listenOnly();
+            const toggledListen = isSplitListen && typeof options.onToggleListen === 'function' && listenActiveDraft !== listenActiveInitial;
+            if (toggledListen && typeof options.onListenOptimistic === 'function') {
+                options.onListenOptimistic(listenActiveDraft);
+            }
             try {
-                accept(await request('/audio-source', {
-                    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ settings: draft }),
-                }));
+                // On Apply, stop first so a device or language change cannot
+                // restart the old input. Enabling waits until those changes finish.
+                if (isSplitListen && options.onToggleListen && !listenActiveDraft && listenActiveInitial) {
+                    await options.onToggleListen(false);
+                    listenActiveInitial = false;
+                }
+                draft.remember = true;
+                const audioChanged = !settings || JSON.stringify(draft) !== JSON.stringify(settings);
+                if (listenActiveDraft || (audioChanged && validSource && !missingWindow)) {
+                    accept(await request('/audio-source', {
+                        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ settings: draft }),
+                    }));
+                }
+                if (typeof options.setOscEnabled === 'function' && oscDraft !== oscInitial) {
+                    await options.setOscEnabled(oscDraft);
+                }
+                if (isSplitListen && typeof options.onToggleListen === 'function' && listenActiveDraft !== listenActiveInitial) {
+                    await options.onToggleListen(listenActiveDraft);
+                }
                 busy = false;
+                if (toggledListen && typeof options.onListenOptimistic === 'function') {
+                    options.onListenOptimistic(null);
+                }
                 hide();
                 return true;
             } catch (failure) {
                 busy = false;
+                if (toggledListen && typeof options.onListenOptimistic === 'function') {
+                    options.onListenOptimistic(null);
+                }
                 render();
                 error(failure.message === 'Selected audio window is unavailable' ? 'audio_window_missing' : 'audio_apply_failed');
                 return false;
@@ -462,11 +657,12 @@
 
         function refreshView() {
             if (!panel) return;
+            if (view && view.isListenMode !== listenOnly()) return hide();
             render();
             position();
         }
 
-        return { show, hide, fetchState, startMonitoring, applyDraft, refreshView, getDraft: () => draft, isOpen: () => !!panel };
+        return { show, hide, fetchState, syncFromBackend, startMonitoring, applyDraft, refreshView, getDraft: () => draft, isOpen: () => !!panel };
     }
 
     root.AudioSourceUI = { create };

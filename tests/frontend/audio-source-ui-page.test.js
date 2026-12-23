@@ -1,6 +1,66 @@
 const { createPageHarness, defaultFetchResponse } = require('./helpers/page-harness');
 
 describe('full-page audio window startup recovery', () => {
+    it('updates the sidebar and open audio panel when another window changes capture', async () => {
+        let source = 'system';
+        const page = await createPageHarness({
+            localStorage: {
+                'featurePacks.v1': JSON.stringify({ version: 1, confirmed: true, enabled: { vrchat: false } }),
+            },
+            fetch: async (url, options) => {
+                if (url === '/audio-source') return { ok: true, json: async () => ({ source }) };
+                return defaultFetchResponse(url, options);
+            },
+        });
+        try {
+            const doc = page.document;
+            doc.getElementById('audioSourceButton').click();
+            await page.flush(6);
+            const mic = doc.getElementById('audio-microphone_enabled');
+            expect(mic.getAttribute('aria-checked')).toBe('false');
+            source = 'mix';
+            await page.emitFrame({ type: 'audio_source_changed' });
+            expect(doc.querySelector('#audioSourceIcon use').getAttribute('href')).toMatch(/#blend$/);
+            expect(mic.getAttribute('aria-checked')).toBe('true');
+            expect(doc.querySelector('.audio-mix-hint').hidden).toBe(false);
+            mic.click();
+            source = 'microphone';
+            await page.emitFrame({ type: 'audio_source_changed' });
+            expect(doc.querySelector('#audioSourceIcon use').getAttribute('href')).toMatch(/#mic$/);
+            expect(mic.getAttribute('aria-checked')).toBe('false');
+            doc.getElementById('applyAudioSettings').previousElementSibling.click();
+            expect(page.fetchCalls.some(([url, req]) => url === '/audio-source' && req?.method === 'POST')).toBe(false);
+        } finally {
+            page.close();
+        }
+    });
+
+    it('hides the master toggle without the VRChat pack so unified capture stays enabled', async () => {
+        const page = await createPageHarness({
+            localStorage: {
+                listenEnabled: 'false',
+                'featurePacks.v1': JSON.stringify({ version: 1, confirmed: true, enabled: { vrchat: false } }),
+            },
+            uiConfig: { listen_enabled: false },
+            fetch: async (url, options) => {
+                if (url === '/listen/enabled') return { ok: true, json: async () => ({ enabled: true }) };
+                return defaultFetchResponse(url, options);
+            },
+        });
+        try {
+            const doc = page.document;
+            doc.getElementById('audioSourceButton').click();
+            await page.flush(6);
+            expect(doc.getElementById('listenMasterToggle')).toBeNull();
+            expect(doc.getElementById('audio-microphone_enabled')).not.toBeNull();
+            doc.getElementById('applyAudioSettings').click();
+            await page.flush();
+            expect(page.fetchCalls.some(([url]) => url === '/listen/enabled')).toBe(false);
+        } finally {
+            page.close();
+        }
+    });
+
     it.each([false, true])(
         'keeps startup recovery silent and flashes only while waiting (%j)', async (missing) => {
             const page = await createPageHarness({
@@ -31,7 +91,7 @@ describe('full-page audio window startup recovery', () => {
         },
     );
 
-    it('wires VRChat mic mute follow option with tooltip and updates when VRChat pack toggles', async () => {
+    it('uses listen-only desktop popover on main window while moving mic controls to speak popover', async () => {
         const { MESSAGES } = require('../../static/i18n.js');
         expect(MESSAGES.zh.audio_follow_vrchat_mute).toBe('跟随VRChat中麦克风静音状态');
         expect(MESSAGES.zh.audio_follow_vrchat_mute_hint).toBe('请在VRChat中使用切换麦。请勿使用按键麦。');
@@ -48,9 +108,9 @@ describe('full-page audio window startup recovery', () => {
             },
             fetch: async (url, options = {}) => {
                 if (url === '/audio-source') return { ok: true, json: async () => ({
-                    source: 'mix',
+                    source: 'system',
                     settings: {
-                        desktop_enabled: true, microphone_enabled: true, desktop_mode: 'output',
+                        desktop_enabled: true, microphone_enabled: false, desktop_mode: 'output',
                         output_device_id: '', microphone_device_id: '', follow_vrchat_mic_mute: false,
                         window: null, remember: false,
                     },
@@ -62,21 +122,16 @@ describe('full-page audio window startup recovery', () => {
         try {
             page.document.getElementById('audioSourceButton').click();
             await page.flush(6);
-            const label = page.document.getElementById('audio-follow_vrchat_mic_mute-label');
-            const toggle = page.document.getElementById('audio-follow_vrchat_mic_mute');
-            const row = toggle.closest('.audio-follow-vrchat-mute-row');
-            expect(label.textContent).toBe('Follow VRChat microphone mute state');
-            expect(label.classList.contains('audio-tooltip-underline')).toBe(true);
-            expect(toggle.getAttribute('aria-checked')).toBe('false');
-            expect(row.getAttribute('data-custom-title')).toBe('Please use toggle-to-mute in VRChat. Do not use push-to-talk.');
-
-            // Disabling VRChat pack via WebSocket updates the open popover immediately
-            page.sockets[0].onmessage({ data: JSON.stringify({
-                type: 'feature_packs',
-                packs: { vrchat: false, learning: false, obs: false, transcript: false },
-            }) });
-            await page.flush(2);
+            // Listen popover is listen-only: master Listen toggle + desktop output/window + More Settings, no mic section
+            expect(page.document.getElementById('listenMasterToggle')).not.toBeNull();
+            expect(page.document.getElementById('listenMoreSettingsButton')).not.toBeNull();
             expect(page.document.getElementById('audio-follow_vrchat_mic_mute')).toBeNull();
+
+            // Speak button opens the dedicated Microphone / Speak popover
+            page.document.getElementById('speakButton').click();
+            await page.flush(4);
+            expect(page.document.getElementById('speakMasterToggle')).not.toBeNull();
+            expect(page.document.getElementById('speakMoreSettingsButton')).not.toBeNull();
         } finally {
             page.close();
         }

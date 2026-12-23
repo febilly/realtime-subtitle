@@ -70,9 +70,17 @@ def monkeypatch_module(monkeypatch, name, module):
     """
     parent, child = _parent(name)
     if module is None:
-        monkeypatch.delitem(sys.modules, name, raising=False)
+        if name in sys.modules:
+            monkeypatch.delitem(sys.modules, name)
+        else:
+            monkeypatch.setitem(sys.modules, name, None)
+            sys.modules.pop(name, None)
         if parent is not None:
-            monkeypatch.delattr(parent, child, raising=False)
+            if hasattr(parent, child):
+                monkeypatch.delattr(parent, child)
+            else:
+                monkeypatch.setattr(parent, child, None, raising=False)
+                delattr(parent, child)
         return
     monkeypatch.setitem(sys.modules, name, module)
     if parent is not None:

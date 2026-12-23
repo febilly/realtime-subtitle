@@ -38,6 +38,7 @@ function setup(overrides = {}) {
     });
     return {
         dom,
+        catalog,
         state,
         controller,
         restartRecognition,
@@ -135,6 +136,15 @@ describe('LanguageUI', () => {
         expect(page.controller.show()).toBe(true);
         page.controller.destroy();
     });
+    it('seeds en/zh/ja/ko across Chinese script variants and respects saved choices', () => {
+        const { dom, controller, catalog } = setup();
+        catalog.setCodes(['ko', 'ja', 'zh-hans', 'en', 'fr']);
+        expect(controller.getFavoriteLanguages()).toEqual(['en', 'zh', 'ja', 'ko']);
+        dom.window.localStorage.setItem('favoriteLanguages', JSON.stringify(['fr', 'zh-hans']));
+        expect(controller.getFavoriteLanguages()).toEqual(['fr', 'zh']);
+        dom.window.close();
+    });
+
     it('coerces supported language codes and seeds favorites', () => {
         const { dom, controller } = setup();
         expect(controller.coerceSupportedLanguageCode('JA', 'en')).toBe('ja');
@@ -150,6 +160,23 @@ describe('LanguageUI', () => {
         expect(controller.getFavoriteLanguages()).toEqual(['en', 'zh', 'ja']);
         expect(warning).toHaveBeenCalledOnce();
         warning.mockRestore();
+        dom.window.close();
+    });
+
+    it('keeps menu scrolling separate from scrolling the enclosing settings page', () => {
+        const { dom, controller } = setup();
+        const picker = controller.buildPicker('en');
+        const parent = dom.window.document.createElement('div');
+        parent.appendChild(picker);
+        dom.window.document.body.appendChild(parent);
+        const trigger = picker.querySelector('button');
+        trigger.click();
+        const menu = dom.window.document.querySelector('.custom-select-menu');
+        menu.dispatchEvent(new dom.window.Event('scroll'));
+        expect(menu.hidden).toBe(false);
+        parent.dispatchEvent(new dom.window.Event('scroll'));
+        expect(menu.hidden).toBe(true);
+        expect(trigger.getAttribute('aria-expanded')).toBe('false');
         dom.window.close();
     });
 
@@ -332,5 +359,98 @@ describe('LanguageUI', () => {
         expect(tracked(addListener.mock.calls)).toHaveLength(2);
         expect(tracked(removeListener.mock.calls)).toHaveLength(2);
         dom.window.close();
+    });
+
+    it('shows 1 section without VRChat pack and always 2 sections (Listen + Speak) with VRChat pack, each gated by its own API', () => {
+        const dom = new JSDOM('<!doctype html><body><button id="languages"></button></body>', { url: 'http://localhost/' });
+        let vrchatOn = false;
+        const providerLanguages = {
+            soniox: ['en', 'zh', 'ja'],
+            gemini: ['zh-hans', 'zh-hant', 'en', 'fil'],
+            local: ['zh', 'en', 'ja'],
+        };
+        const state = {
+            uiTranslationMode: 'one_way',
+            backendTranslationMode: 'one_way',
+            twoWaySupported: true,
+            currentTranslationTargetLang: 'en',
+            defaultTranslationTargetLang: 'en',
+            backendTargetLang1: 'en',
+            backendTargetLang2: 'zh',
+            suppressTranslationDisplay: false,
+            translationProvider: 'soniox',
+            lockManualControls: false,
+        };
+        let speakCfg = {
+            enabled: false,
+            asr_provider: 'qwen',
+            mode: 'translate',
+            target_language: 'en',
+            fallback_language: '',
+            smart_target_primary: false,
+        };
+        const restartRecognition = vi.fn();
+        const applySpeakPatch = vi.fn((patch) => {
+            speakCfg = { ...speakCfg, ...patch };
+            return Promise.resolve({ config: speakCfg });
+        });
+        const catalog = LanguageCatalog.create(providerLanguages.soniox);
+        const controller = LanguageUI.create({
+            settingsUI: SettingsUI,
+            document: dom.window.document,
+            window: dom.window,
+            storage: dom.window.localStorage,
+            button: dom.window.document.getElementById('languages'),
+            t: (key) => key,
+            catalog,
+            getState: () => state,
+            updateState: (patch) => Object.assign(state, patch),
+            setUiTranslationMode: (mode) => { state.uiTranslationMode = mode; },
+            restartRecognition,
+            renderSubtitles: vi.fn(),
+            isVrchatPackEnabled: () => vrchatOn,
+            getSpeakConfig: () => speakCfg,
+            getSpeakLanguages: (provider) => LanguageCatalog.getSpeakLanguages(provider, providerLanguages),
+            applySpeakPatch,
+        });
+
+        try {
+            // VRChat pack OFF -> single Listen section only
+            controller.show();
+            expect(dom.window.document.querySelector('.lang-popover--dual')).toBeNull();
+            expect(dom.window.document.querySelector('.speak-lang-section')).toBeNull();
+            controller.hide();
+
+            // VRChat pack ON -> ALWAYS both Listen and Speak sections (even though speakCfg.enabled === false)
+            vrchatOn = true;
+            controller.show();
+            expect(dom.window.document.querySelector('.lang-popover--dual')).not.toBeNull();
+            expect(dom.window.document.querySelector('.listen-lang-section')).not.toBeNull();
+            expect(dom.window.document.querySelector('.speak-lang-section')).not.toBeNull();
+            expect(dom.window.document.querySelector('[data-role="listenProviderBadge"]').textContent).toBe('Soniox');
+            expect(dom.window.document.querySelector('[data-role="speakProviderBadge"]').textContent).toBe('Qwen');
+            // Qwen Speak shows both target and fallback pickers
+            expect(dom.window.document.querySelector('[data-role="speakTarget"]')).not.toBeNull();
+            expect(dom.window.document.querySelector('[data-role="speakFallback"]')).not.toBeNull();
+
+            // Changing Speak target language only -> patches Speak without restarting Listen
+            const speakTarget = dom.window.document.querySelector('[data-role="speakTarget"]');
+            speakTarget.value = 'ja';
+            speakTarget.dispatchEvent(new dom.window.Event('change'));
+            controller.applyDraft();
+            expect(applySpeakPatch).toHaveBeenCalledWith({ target_language: 'ja' });
+            expect(restartRecognition).not.toHaveBeenCalled();
+
+            // Switching Speak ASR provider to Gemini -> uses Gemini's 78-language list (including fil / zh-hans) and hides fallback
+            speakCfg = { ...speakCfg, asr_provider: 'gemini', target_language: 'zh-hans' };
+            controller.show();
+            expect(dom.window.document.querySelector('[data-role="speakProviderBadge"]').textContent).toBe('Gemini');
+            expect(dom.window.document.querySelector('[data-role="speakFallback"]')).toBeNull();
+            dom.window.document.querySelector('[data-role="speakTarget"] .custom-select-button').click();
+            expect(dom.window.document.querySelector('.custom-select-menu').textContent).toContain('Filipino');
+            controller.hide();
+        } finally {
+            dom.window.close();
+        }
     });
 });

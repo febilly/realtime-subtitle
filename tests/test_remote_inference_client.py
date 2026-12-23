@@ -308,3 +308,143 @@ def test_remote_session_wraps_connection_refused_and_uses_remote_error_code(monk
         {"type": "error", "code": "local_remote_error", "message": "connection refused"},
         {"type": "error", "code": "relay_error", "message": "relay dropped"},
     ]
+
+
+def test_trycloudflare_fallback_target_matches_only_wss_quick_tunnel_subdomains():
+    from realtime_subtitle.local_inference.remote_client import (
+        TRYCLOUDFLARE_EDGE_HOST,
+        _trycloudflare_fallback_target,
+    )
+
+    assert _trycloudflare_fallback_target("wss://alpha-beta.trycloudflare.com/s/tok") == (
+        TRYCLOUDFLARE_EDGE_HOST,
+        "alpha-beta.trycloudflare.com",
+        443,
+    )
+    assert _trycloudflare_fallback_target("wss://Alpha-Beta.TryCloudflare.com:8443/s/tok") == (
+        TRYCLOUDFLARE_EDGE_HOST,
+        "alpha-beta.trycloudflare.com",
+        8443,
+    )
+    assert _trycloudflare_fallback_target("ws://alpha-beta.trycloudflare.com/s/tok") is None
+    assert _trycloudflare_fallback_target("wss://trycloudflare.com/s/tok") is None
+    assert _trycloudflare_fallback_target("wss://a.b.trycloudflare.com/s/tok") is None
+    assert _trycloudflare_fallback_target("wss://example.com/s/tok") is None
+
+
+def test_connect_remote_sync_falls_back_to_trycloudflare_edge_on_dns_and_proxy_errors(monkeypatch):
+    import socket
+    from websockets.exceptions import ProxyError
+    import realtime_subtitle.local_inference.remote_client as rc
+
+    fake_sock = Mock()
+    fake_ws = object()
+    connect_calls = []
+
+    def fake_create_connection(addr, timeout=None):
+        connect_calls.append(("create_connection", addr, timeout))
+        return fake_sock
+
+    def fake_sync_connect(url, **kwargs):
+        connect_calls.append(("sync_connect", url, kwargs))
+        if "sock" not in kwargs:
+            raise socket.gaierror(11001, "getaddrinfo failed")
+        return fake_ws
+
+    monkeypatch.setattr(rc.socket, "create_connection", fake_create_connection)
+    monkeypatch.setattr(rc, "sync_connect", fake_sync_connect)
+
+    url = "wss://beach-coat.trycloudflare.com/s/tok123"
+    assert rc.connect_remote_sync(url, open_timeout=7.0, close_timeout=1) is fake_ws
+    assert connect_calls[0][0] == "sync_connect"
+    assert connect_calls[1][0] == "create_connection"
+    assert connect_calls[1][1] == ("trycloudflare.com", 443)
+    assert connect_calls[2][0] == "sync_connect"
+    assert connect_calls[2][1] == url
+    assert connect_calls[2][2]["sock"] is fake_sock
+    assert connect_calls[2][2]["server_hostname"] == "beach-coat.trycloudflare.com"
+
+    # Also falls back on ProxyError (e.g. proxy received NXDOMAIN).
+    connect_calls.clear()
+
+    def fake_proxy_fail(url, **kwargs):
+        connect_calls.append(("sync_connect", url, kwargs))
+        if "sock" not in kwargs:
+            raise ProxyError("proxy DNS failed")
+        return fake_ws
+
+    monkeypatch.setattr(rc, "sync_connect", fake_proxy_fail)
+    assert rc.connect_remote_sync(url, open_timeout=7.0) is fake_ws
+    assert len(connect_calls) == 3
+
+
+def test_connect_remote_sync_preserves_primary_dns_error_when_edge_resets_unknown_tunnel(monkeypatch):
+    import socket
+    import realtime_subtitle.local_inference.remote_client as rc
+
+    fake_sock = Mock()
+
+    def fake_sync_connect(url, **kwargs):
+        if "sock" not in kwargs:
+            raise socket.gaierror(11001, "getaddrinfo failed")
+        raise ConnectionResetError()
+
+    monkeypatch.setattr(rc.socket, "create_connection", lambda addr, timeout=None: fake_sock)
+    monkeypatch.setattr(rc, "sync_connect", fake_sync_connect)
+
+    with pytest.raises(socket.gaierror, match="11001"):
+        rc.connect_remote_sync("wss://dead-tunnel.trycloudflare.com/s/tok", open_timeout=5.0)
+    fake_sock.close.assert_called_once()
+
+    # Non-trycloudflare hosts do not trigger edge fallback.
+    create_mock = Mock(side_effect=AssertionError("unexpected edge fallback"))
+    monkeypatch.setattr(rc.socket, "create_connection", create_mock)
+    with pytest.raises(socket.gaierror):
+        rc.connect_remote_sync("wss://unknown.example.com/s/tok", open_timeout=5.0)
+
+
+def test_connect_remote_async_supports_context_manager_and_await_with_edge_fallback(monkeypatch):
+    import socket
+    import realtime_subtitle.local_inference.remote_client as rc
+
+    calls = []
+
+    class FakeWs:
+        def __init__(self):
+            self.closed = False
+
+        async def close(self):
+            self.closed = True
+
+    def fake_async_connect(url, **kwargs):
+        calls.append((url, kwargs))
+
+        async def _connect():
+            if "host" not in kwargs:
+                raise socket.gaierror(11001, "getaddrinfo failed")
+            return FakeWs()
+
+        return _connect()
+
+    monkeypatch.setattr(rc, "async_connect", fake_async_connect)
+
+    url = "wss://beach-coat.trycloudflare.com/s/tok123"
+
+    async def exercise():
+        async with rc.connect_remote_async(url, open_timeout=6.0, ping_interval=20) as ws1:
+            assert isinstance(ws1, FakeWs)
+            assert ws1.closed is False
+        assert ws1.closed is True
+
+        ws2 = await rc.connect_remote_async(url, open_timeout=6.0, close_timeout=1)
+        assert isinstance(ws2, FakeWs)
+        assert ws2.closed is False
+
+    asyncio.run(exercise())
+    assert len(calls) == 4
+    fallback_kwargs = calls[1][1]
+    assert fallback_kwargs["host"] == "trycloudflare.com"
+    assert fallback_kwargs["port"] == 443
+    assert fallback_kwargs["server_hostname"] == "beach-coat.trycloudflare.com"
+    assert fallback_kwargs["proxy"] is None
+    assert fallback_kwargs["ping_interval"] == 20

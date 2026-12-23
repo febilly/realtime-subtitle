@@ -77,6 +77,18 @@
     <path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0" />
     <circle cx="12" cy="12" r="3" />
   </symbol>
+  <symbol id="eye-original" viewBox="0 0 24 24">
+    <path d="M12 5A10.75 10.75 0 0 0 2.062 11.652a1 1 0 0 0 0 .696A10.75 10.75 0 0 0 12 19" />
+    <path d="M12 9a3 3 0 0 0 0 6" />
+    <path d="M12 5A10.75 10.75 0 0 1 21.938 11.652a1 1 0 0 1 0 .696A10.75 10.75 0 0 1 12 19" stroke-dasharray="2.2 2.2" opacity="0.72" />
+    <path d="M12 9a3 3 0 0 1 0 6" stroke-dasharray="1.8 1.8" opacity="0.72" />
+  </symbol>
+  <symbol id="eye-translation" viewBox="0 0 24 24">
+    <path d="M12 5A10.75 10.75 0 0 0 2.062 11.652a1 1 0 0 0 0 .696A10.75 10.75 0 0 0 12 19" stroke-dasharray="2.2 2.2" opacity="0.72" />
+    <path d="M12 9a3 3 0 0 0 0 6" stroke-dasharray="1.8 1.8" opacity="0.72" />
+    <path d="M12 5A10.75 10.75 0 0 1 21.938 11.652a1 1 0 0 1 0 .696A10.75 10.75 0 0 1 12 19" />
+    <path d="M12 9a3 3 0 0 1 0 6" />
+  </symbol>
   <symbol id="languages" viewBox="0 0 24 24">
     <path d="m5 8 6 6" />
     <path d="m4 14 6-6 2-3" />

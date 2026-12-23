@@ -307,6 +307,7 @@ def task_cloudflared() -> str:
 
         deadline = time.monotonic() + 45.0
         host = ""
+        registered_at: float | None = None
         dns_ready = False
         while time.monotonic() < deadline:
             if proc.poll() is not None:
@@ -320,17 +321,20 @@ def task_cloudflared() -> str:
                 if m:
                     host = m.group(1)
             if host and "Registered tunnel connection" in text:
-                try:
-                    socket.getaddrinfo(host, 443)
-                    dns_ready = True
+                if registered_at is None:
+                    registered_at = time.monotonic()
+                elif time.monotonic() - registered_at >= 2.0:
+                    try:
+                        socket.getaddrinfo(host, 443)
+                        dns_ready = True
+                    except OSError:
+                        pass
                     break
-                except OSError:
-                    pass
             time.sleep(0.5)
 
-        if host and proc.poll() is None:
+        if host and registered_at is not None and proc.poll() is None:
             url_path.write_text(f"wss://{host}/s/{remote_auth_token}\n", encoding="utf-8")
-            note = "registered + DNS" if dns_ready else "registered"
+            note = "registered + DNS" if dns_ready else "registered (DNS pending; edge fallback ready)"
             return f"cloudflared tunnel: {note} ({time.perf_counter() - t0:.1f}s)"
         time.sleep(attempt * 4)
 

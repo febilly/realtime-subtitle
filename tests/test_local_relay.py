@@ -14,7 +14,7 @@ def _wait(event, timeout=5.0):
 
 
 def _fake_config(url=None, error=None):
-    def relay_connect_info(provider, model=None, run_id=None):
+    def relay_connect_info(provider, model=None, run_id=None, stream_purpose=None):
         assert (provider, model) == ("local", "local")
         if error is not None:
             raise error
@@ -95,7 +95,7 @@ def test_transient_failure_retries(monkeypatch):
     calls = []
     second = threading.Event()
 
-    def relay_connect_info(provider, model=None, run_id=None):
+    def relay_connect_info(provider, model=None, run_id=None, stream_purpose=None):
         calls.append(provider)
         if len(calls) >= 2:
             second.set()

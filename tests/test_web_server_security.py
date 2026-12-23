@@ -36,7 +36,10 @@ def async_test(coro):
 
 class TestWebServerSecurity:
     @pytest.fixture(autouse=True)
-    def restore_sys_modules(self):
+    def restore_sys_modules(self, monkeypatch):
+        from realtime_subtitle.core import local_store
+        monkeypatch.setattr(local_store, "load", lambda: {})
+        monkeypatch.setattr(local_store, "merge", lambda **kwargs: {})
         orig_config = sys.modules.get("realtime_subtitle.core.config")
         # These tests patch aiohttp in sys.modules and expect web_server to bind
         # the mock, so a copy cached by an earlier test module must not be reused.
@@ -106,6 +109,7 @@ class TestWebServerSecurity:
             session.get_audio_capture_settings.return_value = settings
             server = module.WebServer(session, self.mock_logger())
             server.provider_manager = MagicMock()
+            server.broadcast_to_clients = AsyncMock()
             request = AsyncMock()
             request.remote = "127.0.0.1"
             request.json.return_value = {"settings": settings}
@@ -115,6 +119,13 @@ class TestWebServerSecurity:
             assert data["settings"] == settings
             session.set_audio_capture_settings.assert_called_once_with(settings, persist=True)
             server.provider_manager._capture_audio_preferences.assert_called_once_with(session)
+            server.broadcast_to_clients.assert_awaited_once_with({"type": "audio_source_changed"})
+
+            server.broadcast_to_clients.reset_mock()
+            session.set_audio_capture_settings.return_value = (False, "Selected audio window is unavailable")
+            _, status = await server.set_audio_source_handler(request)
+            assert status == 400
+            server.broadcast_to_clients.assert_not_awaited()
 
     @async_test
     async def test_missing_saved_window_status_is_reported_before_capture_starts(self):
@@ -321,6 +332,76 @@ class TestWebServerSecurity:
             manager.apply_provider.assert_awaited_once()
 
     @async_test
+    async def test_setup_returns_503_when_provider_switch_busy(self):
+        with patch_modules({
+            "aiohttp": MagicMock(),
+            "aiohttp.web": MagicMock(),
+            "realtime_subtitle.core.config": MagicMock(),
+            "realtime_subtitle.llm.llm_client": MagicMock(),
+        }):
+            import realtime_subtitle.web.web_server as ws_module
+            ws_module.LOCK_MANUAL_CONTROLS = False
+            from realtime_subtitle.web.web_server import WebServer
+            import aiohttp.web as web
+
+            ws = WebServer(self.mock_session(), self.mock_logger())
+            manager = self.mock_manager()
+            manager.apply_provider = AsyncMock(return_value={
+                "started": False,
+                "setup_required": False,
+                "downgraded_two_way": False,
+                "busy": True,
+                "error": "Previous recognition session is still shutting down; please retry.",
+            })
+            ws.provider_manager = manager
+
+            request = AsyncMock()
+            request.remote = "127.0.0.1"
+            request.json.return_value = {"provider": "gemini"}
+            web.json_response.side_effect = lambda data, status=200: (data, status)
+
+            response_data, status = await ws.setup_handler(request)
+
+            assert status == 503
+            assert response_data["status"] == "error"
+
+    @async_test
+    async def test_setup_forwards_target_lang_and_ui_translation_mode(self):
+        config_mock = MagicMock()
+        config_mock.canonicalize_language_code = lambda v: "ja" if v == "jp" else v
+        config_mock.is_supported_language_code = lambda v: v in ("zh", "en", "ja")
+        with patch_modules({
+            "aiohttp": MagicMock(),
+            "aiohttp.web": MagicMock(),
+            "realtime_subtitle.core.config": config_mock,
+            "realtime_subtitle.llm.llm_client": MagicMock(),
+        }):
+            import realtime_subtitle.web.web_server as ws_module
+            ws_module.LOCK_MANUAL_CONTROLS = False
+            from realtime_subtitle.web.web_server import WebServer
+            import aiohttp.web as web
+
+            ws = WebServer(self.mock_session(), self.mock_logger())
+            manager = self.mock_manager()
+            ws.provider_manager = manager
+
+            request = AsyncMock()
+            request.remote = "127.0.0.1"
+            request.json.return_value = {
+                "provider": "gemini",
+                "target_lang": "jp",
+                "ui_translation_mode": "fast",
+            }
+            web.json_response.side_effect = lambda data, status=200: (data, status)
+
+            response_data, status = await ws.setup_handler(request)
+
+            assert status == 200
+            assert response_data["status"] == "ok"
+            assert manager.apply_provider.await_args.kwargs["target_lang"] == "ja"
+            assert manager.apply_provider.await_args.kwargs["ui_translation_mode"] == "fast"
+
+    @async_test
     async def test_local_startup_setup_stays_paused_in_both_connection_modes(self):
         with patch_modules({
             "aiohttp": MagicMock(), "aiohttp.web": MagicMock(),
@@ -405,6 +486,80 @@ class TestWebServerSecurity:
             assert session.resume.call_args.kwargs["translation"] == "two_way"
 
     @async_test
+    async def test_pause_and_usage_limit_stop_ipc_and_sync_osc_state(self):
+        with patch_modules({
+            "aiohttp": MagicMock(), "aiohttp.web": MagicMock(),
+            "realtime_subtitle.core.config": MagicMock(), "realtime_subtitle.llm.llm_client": MagicMock(),
+        }):
+            import realtime_subtitle.web.web_server as ws_module
+            from realtime_subtitle.web.web_server import WebServer
+            import aiohttp.web as web
+
+            ws_module.LOCK_MANUAL_CONTROLS = False
+            session = self.mock_session()
+            session.is_paused = False
+            session.pause.return_value = True
+            ws = WebServer(session, self.mock_logger())
+            ws.provider_manager = self.mock_manager()
+            ws.provider_manager._sync_ipc = AsyncMock()
+            ws.ipc_server = MagicMock()
+            ws.ipc_server.broadcast_osc_state = AsyncMock()
+            ws.broadcast_to_clients = AsyncMock()
+            request = AsyncMock()
+            request.remote = "127.0.0.1"
+            web.json_response.side_effect = lambda data, status=200: (data, status)
+
+            _, status = await ws.pause_handler(request)
+            assert status == 200
+            ws.provider_manager._sync_ipc.assert_awaited_once_with(False)
+            ws.ipc_server.broadcast_osc_state.assert_awaited_once_with()
+
+            ws.provider_manager._sync_ipc.reset_mock()
+            ws.ipc_server.broadcast_osc_state.reset_mock()
+            from unittest.mock import patch
+            with patch.object(ws_module, "stop_session", new=AsyncMock()):
+                await ws.handle_usage_limit_pause("max_session")
+            ws.provider_manager._sync_ipc.assert_awaited_once_with(False)
+            ws.ipc_server.broadcast_osc_state.assert_awaited_once_with()
+
+    @async_test
+    async def test_listen_toggle_syncs_ipc_osc_state_after_updating_flag(self):
+        with patch_modules({
+            "aiohttp": MagicMock(), "aiohttp.web": MagicMock(),
+            "realtime_subtitle.core.config": MagicMock(), "realtime_subtitle.llm.llm_client": MagicMock(),
+        }):
+            import realtime_subtitle.web.web_server as ws_module
+            from realtime_subtitle.web.web_server import WebServer
+            import aiohttp.web as web
+
+            ws_module.LOCK_MANUAL_CONTROLS = False
+            session = self.mock_session()
+            session.is_paused = False
+            session.get_osc_translation_enabled.return_value = True
+            ws = WebServer(session, self.mock_logger())
+            ws.feature_packs = {"vrchat": True, "obs": False, "transcript": False}
+            ws.listen_enabled = False
+            ws._global_paused = False
+            ws.provider_manager = self.mock_manager()
+            ws.provider_manager._sync_ipc = AsyncMock()
+            observed = []
+
+            async def record_osc():
+                observed.append(ws._is_others_sending_osc())
+
+            ws.ipc_server = MagicMock()
+            ws.ipc_server.broadcast_osc_state = AsyncMock(side_effect=record_osc)
+            ws.broadcast_to_clients = AsyncMock()
+            request = AsyncMock()
+            request.remote = "127.0.0.1"
+            request.json.return_value = {"enabled": True}
+            web.json_response.side_effect = lambda data, status=200: (data, status)
+
+            _, status = await ws.listen_enabled_post_handler(request)
+            assert status == 200
+            assert observed == [True]
+
+    @async_test
     async def test_setup_invalid_provider(self):
         with patch_modules({
             "aiohttp": MagicMock(),
@@ -431,7 +586,7 @@ class TestWebServerSecurity:
             ws.provider_manager.apply_provider.assert_not_called()
 
     @async_test
-    async def test_restart_reports_conflict_when_session_start_is_ignored(self):
+    async def test_restart_reports_error_without_ignoring_when_session_start_fails(self):
         with patch_modules({
             "aiohttp": MagicMock(),
             "aiohttp.web": MagicMock(),
@@ -461,11 +616,9 @@ class TestWebServerSecurity:
 
             response_data, status = await ws.restart_handler(request)
 
-            assert status == 409
-            assert response_data == {
-                "status": "error",
-                "message": "Recognition session is still stopping; start request was ignored",
-            }
+            assert status == 503
+            assert response_data["message"] == "Recognition session could not start; please retry."
+            assert "ignored" not in response_data["message"]
             session.stop.assert_called_once_with()
             session.start.assert_called_once()
             ws.provider_manager._sync_ipc.assert_not_awaited()
@@ -949,7 +1102,10 @@ class TestWebServerSecurity:
             ("/speaker-labels", ws.speaker_labels_set_handler),
             ("/llm-refine", ws.llm_refine_set_handler),
             ("/subtitle-font", ws.subtitle_font_post_handler),
+            ("/subtitle-font/download", ws.subtitle_font_download_handler),
+            ("/subtitle-font/download/cancel", ws.subtitle_font_download_cancel_handler),
             ("/window-on-top", ws.window_on_top_handler),
+            ("/window-theme", ws.window_theme_handler),
             # account / credential status
             ("/api-key-status", ws.api_key_status_handler),
             ("/api/ipc_status", ws.ipc_status_handler),
@@ -968,3 +1124,35 @@ class TestWebServerSecurity:
             data = json.loads(resp.body.decode("utf-8")) if hasattr(resp, "body") else {}
             assert data.get("status") == "error", f"{path} did not return error status"
             assert data.get("message") == "localhost only", f"{path} did not return 'localhost only'"
+
+    @async_test
+    async def test_settings_unsaved_discarded_broadcasts_for_loopback_only(self):
+        with patch_modules({
+            "aiohttp": MagicMock(), "aiohttp.web": MagicMock(),
+            "realtime_subtitle.core.config": MagicMock(), "realtime_subtitle.llm.llm_client": MagicMock(),
+        }):
+            import realtime_subtitle.web.web_server as ws_module
+            from realtime_subtitle.web.web_server import WebServer
+            import aiohttp.web as web
+
+            ws_module.LOCK_MANUAL_CONTROLS = False
+            ws = WebServer(self.mock_session(), self.mock_logger())
+            ws.broadcast_to_clients = AsyncMock()
+            web.json_response.side_effect = lambda data, status=200: (data, status)
+
+            remote_req = AsyncMock(remote="192.168.1.50")
+            resp, status = await ws.settings_unsaved_discarded_handler(remote_req)
+            assert status == 403
+            ws.broadcast_to_clients.assert_not_awaited()
+
+            local_req = AsyncMock(remote="127.0.0.1")
+            resp, status = await ws.settings_unsaved_discarded_handler(local_req)
+            assert status == 200
+            assert resp == {"status": "ok"}
+            ws.broadcast_to_clients.assert_awaited_once_with({"type": "settings_unsaved_discarded"})
+
+            ws_module.LOCK_MANUAL_CONTROLS = True
+            ws.broadcast_to_clients.reset_mock()
+            resp, status = await ws.settings_unsaved_discarded_handler(local_req)
+            assert status == 403
+            ws.broadcast_to_clients.assert_not_awaited()

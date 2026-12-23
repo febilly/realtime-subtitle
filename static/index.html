@@ -9,10 +9,21 @@
     <title>Realtime Subtitle</title>
     <link rel="stylesheet" href="styles.css">
 </head>
-<body>
+<body class="dark-theme">
+    <script>
+        try {
+            var _t = localStorage.getItem('theme');
+            if (_t === 'light') {
+                document.body.classList.remove('dark-theme');
+            } else if (_t === 'chroma') {
+                document.body.classList.remove('dark-theme');
+                document.body.classList.add('chroma-theme');
+            }
+        } catch (_) {}
+    </script>
     <div class="main-container">
         <div class="content-area">
-            <div class="balance-bar" id="balanceBar" hidden>
+            <div class="balance-bar" id="balanceBar" data-tooltip-persist tabindex="0" hidden>
                 <span class="balance-item" id="balanceItem">
                     <span class="balance-label" id="balanceLabel">Balance</span>
                     <span class="balance-value" id="balanceValue">—</span>
@@ -20,7 +31,7 @@
                 <span class="balance-free-pools" id="freePools"></span>
                 <span class="balance-free-pools" id="subscriptionPools"></span>
                 <span class="balance-free-pools" id="llmSubscriptionPools"></span>
-                <span class="balance-item" id="sessionItem">
+                <span class="balance-item" id="sessionItem" hidden>
                     <span class="balance-label" id="sessionLabel">This session</span>
                     <span class="balance-value" id="sessionValue">0</span>
                 </span>
@@ -30,14 +41,19 @@
                 <button class="balance-toggle" id="balanceToggle" type="button" aria-expanded="true" title="Collapse balance details" aria-label="Collapse balance details" hidden></button>
             </div>
             <div class="subtitle-region">
-                <div class="subtitle-container" id="subtitleContainer">
+                <div class="subtitle-container" id="subtitleContainer" tabindex="0" role="log" aria-label="Subtitles">
                     <div class="empty-state">Waiting for subtitles…</div>
                 </div>
                 <div class="toast-container" id="toast" role="region" aria-live="polite" hidden></div>
             </div>
+            <!-- Single-line Speak status bar (visible when VRChat pack & Speak enabled) -->
+            <button class="speak-bar" id="speakBar" type="button" hidden aria-label="Translate my voice status">
+                <span class="speak-bar-status-dot" aria-hidden="true"></span>
+                <span class="speak-bar-status-text" id="speakBarStatusText"></span>
+            </button>
         </div>
 
-        <div class="button-bar">
+        <div class="button-bar button-bar-pending" id="buttonBar">
             <button class="control-button" id="pauseButton" type="button" title="Pause/Resume recognition">
                 <svg class="control-icon" id="pauseIcon" aria-hidden="true">
                     <use href="icons/lucide-sprite.svg#pause"></use>
@@ -50,16 +66,18 @@
                 </svg>
             </button>
 
-            <button class="control-button" id="themeToggle" type="button" title="Toggle theme">
-                <svg class="control-icon" id="themeIcon" aria-hidden="true">
-                    <use href="icons/lucide-sprite.svg#sun"></use>
-                </svg>
-            </button>
-
-            <button class="control-button" id="audioSourceButton" type="button" title="Switch audio source">
+            <button class="control-button source-control-button" id="audioSourceButton" type="button" title="Computer sound (listen)">
                 <svg class="control-icon" id="audioSourceIcon" aria-hidden="true">
                     <use href="icons/lucide-sprite.svg#volume-2"></use>
                 </svg>
+                <span class="source-status-dot" aria-hidden="true"></span>
+            </button>
+
+            <button class="control-button source-control-button" id="speakButton" type="button" title="Microphone (speak)">
+                <svg class="control-icon" id="speakIcon" aria-hidden="true">
+                    <use href="icons/lucide-sprite.svg#mic"></use>
+                </svg>
+                <span class="source-status-dot" aria-hidden="true"></span>
             </button>
 
             <button class="control-button" id="overlayButton" type="button" title="Toggle subtitle overlay window">
@@ -97,7 +115,8 @@
                 </svg>
             </button>
 
-            <button class="control-button" id="oscTranslationButton" type="button" title="Send translation to VRChat via OSC">
+            <!-- Listen OSC control is merged into the Listen popover -->
+            <button class="control-button" id="oscTranslationButton" type="button" title="Send translation to VRChat via OSC" hidden>
                 <svg class="control-icon" id="oscTranslationIcon" aria-hidden="true">
                     <use href="icons/lucide-sprite.svg#send-horizontal"></use>
                 </svg>
@@ -125,18 +144,13 @@
                 </svg>
             </button>
 
-            <!-- Shown by announcements.js only once there is at least one announcement. -->
-            <button class="control-button" id="announcementsButton" type="button" title="Announcements" aria-label="Announcements" hidden>
-                <svg class="control-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 21h4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
-            </button>
-
             <button class="control-button" id="settingsButton" type="button" title="Settings">
                 <svg class="control-icon" aria-hidden="true">
                     <use href="icons/lucide-sprite.svg#settings"></use>
                 </svg>
             </button>
 
-            <button class="control-button" id="ipcStatusButton" type="button" title="Yakutan 已连接" style="display: none; cursor: default;">
+            <button class="control-button" id="ipcStatusButton" type="button" title="Yakutan connected" data-i18n-title="ipc_status_connected" style="display: none; cursor: default;">
                 <svg class="control-icon" aria-hidden="true">
                     <use href="icons/lucide-sprite.svg#link"></use>
                 </svg>
@@ -144,336 +158,11 @@
         </div>
     </div>
 
-    <div class="settings-overlay" id="settingsOverlay" hidden></div>
-    <aside class="settings-panel" id="settingsPanel" aria-label="Settings" hidden>
-        <form class="settings-form" id="settingsForm">
-            <div class="settings-header">
-                <h1 id="settingsTitle">Settings</h1>
-                <button class="panel-close-button" id="settingsCloseButton" title="Close" aria-label="Close" type="button">
-                    <svg class="panel-close-icon" aria-hidden="true">
-                        <use href="icons/lucide-sprite.svg#x"></use>
-                    </svg>
-                </button>
-            </div>
-
-            <section class="settings-group">
-                <h2 class="settings-group-title" id="serviceGroupLabel">Service</h2>
-                <div class="settings-card">
-                    <section class="auth-section settings-item">
-                        <div class="settings-item-label" id="providerLabel">API selection</div>
-                        <fieldset class="segmented-control" id="providerFieldset" aria-label="Translation provider">
-                            <label class="segmented-option">
-                                <input type="radio" name="provider" value="soniox" id="providerSoniox">
-                                <span id="providerSonioxLabel">Soniox</span>
-                            </label>
-                            <label class="segmented-option">
-                                <input type="radio" name="provider" value="gemini" id="providerGemini">
-                                <span id="providerGeminiLabel">Gemini</span>
-                            </label>
-                            <label class="segmented-option">
-                                <input type="radio" name="provider" value="local" id="providerLocal">
-                                <span id="providerLocalLabel">Local</span>
-                            </label>
-                        </fieldset>
-                        <p class="field-hint" id="providerDescription"></p>
-                    </section>
-
-                    <section class="auth-section settings-item" id="providerModelSection" hidden>
-                        <div class="form-field">
-                            <span id="providerModelLabel">Model</span>
-                            <div id="providerModelPicker"></div>
-                        </div>
-                    </section>
-
-                    <section class="auth-section settings-item" id="translationModeSection" hidden>
-                        <div class="form-field" id="translationModeSettingField" hidden>
-                            <span id="translationModeSettingLabel">Translation mode</span>
-                            <div id="translationModePicker"></div>
-                        </div>
-                        <p class="field-hint" id="translationModeHint" hidden></p>
-                    </section>
-
-                    <section class="auth-section settings-item" id="sonioxRegionSection" hidden>
-                        <div class="form-field">
-                            <span id="sonioxRegionLabel">API region</span>
-                            <div id="sonioxRegionPicker"></div>
-                        </div>
-                    </section>
-
-                    <section class="auth-section settings-item" id="apiKeySection">
-                        <label class="form-field" for="apiKeyInput">
-                            <span id="apiKeyLabel">API Key</span>
-                            <input id="apiKeyInput" name="apiKey" type="password" autocomplete="off" spellcheck="false">
-                        </label>
-                        <p class="field-hint" id="apiKeyGetHint">
-                            <a id="apiKeyGetLink" href="#" target="_blank" rel="noopener noreferrer"></a>
-                        </p>
-                        <p class="field-hint" id="apiKeySourceHint"></p>
-                    </section>
-
-                    <section class="auth-section settings-item" id="localInferenceSection" hidden>
-                        <div class="settings-section-label" id="localInferenceLabel">Local models</div>
-                        <div class="form-field">
-                            <span id="localInferenceBackendLabel">Run location</span>
-                            <div id="localInferenceBackend"></div>
-                        </div>
-                        <div id="localRemoteControls" hidden>
-                            <label class="form-field" for="localRemoteServerUrl">
-                                <span id="localRemoteServerUrlLabel">Remote server address</span>
-                                <input id="localRemoteServerUrl" type="url" inputmode="url" spellcheck="false"
-                                       value="ws://127.0.0.1:18775">
-                            </label>
-                            <label class="form-field" for="localRemoteTimeoutSeconds">
-                                <span id="localRemoteTimeoutLabel">Connection timeout (seconds)</span>
-                                <input id="localRemoteTimeoutSeconds" type="number" min="1" max="600" step="1" placeholder="10">
-                            </label>
-                            <div class="local-model-header">
-                                <span class="local-model-status" id="localRemoteStatus">Not tested</span>
-                                <button class="secondary-button" id="localRemoteProbeButton" type="button">Test connection</button>
-                            </div>
-                        </div>
-                        <div id="localNativeControls">
-                            <div class="local-model-card local-models-summary-card">
-                                <div class="local-model-summary-row">
-                                    <div class="local-model-summary-text">
-                                        <span class="local-model-summary-role" id="localAsrLabel">Speech recognition</span>
-                                        <strong id="localAsrName">Qwen3-ASR 1.7B</strong>
-                                    </div>
-                                    <span class="local-model-status" id="localAsrStatus">Checking…</span>
-                                </div>
-                                <div class="local-model-summary-row">
-                                    <div class="local-model-summary-text">
-                                        <span class="local-model-summary-role" id="localTranslationLabel">Local translation</span>
-                                        <strong id="localTranslationName">Hy-MT3 1.8B (StreamRevise)</strong>
-                                    </div>
-                                    <span class="local-model-status" id="localTranslationStatus">Checking…</span>
-                                </div>
-                                <button class="secondary-button local-manage-models-button" id="localManageModelsButton" type="button">Manage local models</button>
-                            </div>
-                            <div class="form-field">
-                                <span id="localAsrDeviceLabel">Qwen decoder device</span>
-                                <div id="localAsrDevice"></div>
-                            </div>
-                            <div class="form-field">
-                                <span id="localEncoderDeviceLabel">Qwen audio encoder device</span>
-                                <div id="localEncoderDevice"></div>
-                            </div>
-                            <div class="form-field">
-                                <span id="localTranslationDeviceLabel">Translation model device</span>
-                                <div id="localTranslationDevice"></div>
-                            </div>
-                        </div>
-                        <label class="form-field range-field" for="localVadSilenceDuration">
-                            <span class="range-field-header">
-                                <span id="localVadSilenceLabel">Pause before a sentence ends</span>
-                                <output id="localVadSilenceValue" for="localVadSilenceDuration">0.8 s</output>
-                            </span>
-                            <span class="range-track" style="--default-frac: 0.25">
-                                <input id="localVadSilenceDuration" type="range" min="0.4" max="2" step="0.1" value="0.8" data-default="0.8">
-                                <span class="range-default-mark" id="localVadSilenceDefaultMark" aria-hidden="true"></span>
-                            </span>
-                        </label>
-                        <label class="form-field range-field" for="localMaxUpdateInterval">
-                            <span class="range-field-header">
-                                <span id="localMaxUpdateIntervalLabel">Subtitle refresh during nonstop speech</span>
-                                <output id="localMaxUpdateIntervalValue" for="localMaxUpdateInterval">4.0 s</output>
-                            </span>
-                            <span class="range-track" style="--default-frac: 0.428571">
-                                <input id="localMaxUpdateInterval" type="range" min="1" max="8" step="0.5" value="4" data-default="4">
-                                <span class="range-default-mark" id="localMaxUpdateIntervalDefaultMark" aria-hidden="true"></span>
-                            </span>
-                        </label>
-                    </section>
-                </div>
-            </section>
-
-            <p class="settings-error" id="settingsError" role="alert"></p>
-
-            <section class="settings-group" id="accountSection" hidden>
-                <h2 class="settings-group-title" id="accountLabel">Account</h2>
-                <div class="settings-card">
-                    <div class="auth-section settings-item account-info">
-                        <p class="field-hint" id="accountServerHint"></p>
-                        <p class="field-hint" id="accountIdentityHint"></p>
-                        <p class="field-hint" id="accountBalanceHint"></p>
-                        <div class="account-free-pools" id="accountFreePools"></div>
-                        <div class="account-free-pools" id="accountSubscriptionPools"></div>
-                        <div class="account-free-pools" id="accountLlmSubscriptionPools"></div>
-                    </div>
-                    <div class="auth-section settings-item">
-                        <label class="form-field" for="redeemInput">
-                            <span id="redeemLabel">Redeem code</span>
-                            <div class="redeem-row">
-                                <div class="embedded-paste-control redeem-code-control">
-                                    <input id="redeemInput" type="text" autocomplete="off" spellcheck="false">
-                                    <button class="embedded-paste-button redeem-paste-button" id="redeemPasteButton" type="button" aria-label="Paste" title="Paste">
-                                        <svg class="embedded-paste-icon redeem-paste-icon" aria-hidden="true">
-                                            <use href="icons/lucide-sprite.svg#clipboard-paste"></use>
-                                        </svg>
-                                    </button>
-                                </div>
-                                <button class="secondary-button" id="redeemButton" type="button">Redeem</button>
-                            </div>
-                        </label>
-                        <p class="field-hint" id="purchaseCreditsHint" hidden>
-                            <a id="purchaseCreditsLink" href="#" target="_blank" rel="noopener noreferrer">Click here to get more Credits</a>
-                        </p>
-                        <p class="field-hint" id="firstRedeemBonusHint" hidden></p>
-                    </div>
-                    <div class="settings-item">
-                        <div class="account-actions">
-                            <button class="secondary-button" id="copyInviteButton" type="button">Copy invite link</button>
-                            <button class="secondary-button" id="openUserWebButton" type="button">Open user web</button>
-                            <button class="secondary-button" id="reLoginButton" type="button">Re-verify</button>
-                            <button class="danger-button" id="logoutButton" type="button">Log out</button>
-                        </div>
-                    </div>
-                </div>
-            </section>
-
-            <section class="settings-group" id="runtimeControlsSection">
-                <h2 class="settings-group-title" id="runtimeControlsLabel">Recognition controls</h2>
-                <div class="settings-card">
-                    <label class="settings-item settings-row" id="autoRestartSettingField">
-                        <span class="settings-row-text" id="autoRestartSettingLabel">Auto restart on disconnect</span>
-                        <span id="autoRestartPicker"></span>
-                    </label>
-                    <label class="settings-item settings-row" id="sleepOnSilenceSettingField">
-                        <span class="settings-row-text" id="sleepOnSilenceSettingLabel">Sleep when no speech</span>
-                        <span id="sleepOnSilencePicker"></span>
-                    </label>
-                    <label class="settings-item settings-row" id="speakerLabelsSettingField">
-                        <span class="settings-row-text" id="speakerLabelsSettingLabel">Speaker labels</span>
-                        <span id="speakerLabelsPicker"></span>
-                    </label>
-                    <label class="settings-item settings-row" id="interruptRepairSettingField">
-                        <span class="settings-row-text" id="interruptRepairSettingLabel">Rejoin interrupted sentences</span>
-                        <span id="interruptRepairPicker"></span>
-                    </label>
-                    <div class="settings-item form-field" id="segmentModeSettingField">
-                        <span id="segmentModeSettingLabel">Segmentation mode</span>
-                        <div id="segmentModePicker"></div>
-                    </div>
-                </div>
-            </section>
-
-            <section class="settings-group" id="oscSettingsSection">
-                <h2 class="settings-group-title" id="oscSettingsLabel">OSC settings</h2>
-                <div class="settings-card">
-                    <label class="settings-item settings-row" id="oscSensitiveFilterSettingField">
-                        <span class="settings-row-text" id="oscSensitiveFilterSettingLabel">Filter sensitive words</span>
-                        <span id="oscSensitiveFilterPicker"></span>
-                    </label>
-                    <label class="settings-item settings-row" id="oscSensitiveFilterNoticeSettingField">
-                        <span class="settings-row-text" id="oscSensitiveFilterNoticeSettingLabel">Do not show sensitive-word filter notice</span>
-                        <span id="oscSensitiveFilterNoticePicker"></span>
-                    </label>
-                </div>
-            </section>
-
-            <section class="settings-group" id="learningSettingsSection" hidden>
-                <h2 class="settings-group-title" id="learningSettingsLabel">Language learning</h2>
-                <div class="settings-card" id="learningLanguagesList"></div>
-            </section>
-
-            <section class="settings-group" id="transcriptSettingsSection" hidden>
-                <h2 class="settings-group-title" id="transcriptSettingsLabel">Transcripts</h2>
-                <div class="settings-card">
-                    <label class="settings-item settings-row" id="transcriptAutoSaveField">
-                        <span class="settings-row-text" id="transcriptAutoSaveLabel">Auto-save transcripts</span>
-                        <span id="transcriptAutoSavePicker"></span>
-                    </label>
-                    <div class="settings-item form-field" id="transcriptFormatField">
-                        <span id="transcriptFormatLabel">Format</span>
-                        <div id="transcriptFormatPicker"></div>
-                    </div>
-                    <div class="settings-item form-field" id="transcriptFolderField">
-                        <span id="transcriptFolderLabel">Save folder</span>
-                        <p class="field-hint transcript-folder-path" id="transcriptFolderPath"></p>
-                        <div class="transcript-folder-actions" id="transcriptFolderActions">
-                            <button class="secondary-button" id="transcriptChangeFolderButton" type="button">Change</button>
-                            <button class="secondary-button" id="transcriptOpenFolderButton" type="button">Open folder</button>
-                        </div>
-                        <p class="field-hint" id="transcriptDesktopHint" hidden></p>
-                    </div>
-                </div>
-            </section>
-
-            <section class="settings-group" id="appearanceSection">
-                <h2 class="settings-group-title" id="appearanceLabel">Appearance</h2>
-                <div class="settings-card">
-                    <div class="settings-item form-field" id="subtitleFlowSettingField">
-                        <span id="subtitleFlowSettingLabel">Subtitle flow direction</span>
-                        <div id="subtitleFlowPicker"></div>
-                    </div>
-                    <label class="settings-item settings-row" id="bundledCjkFontField">
-                        <span class="settings-row-text">
-                            <span id="bundledCjkFontLabel">Use bundled CJK font</span>
-                            <span class="field-hint" id="bundledCjkFontHint">Prefer Noto Sans CJK for Chinese, Japanese, and Korean subtitles.</span>
-                        </span>
-                        <span id="bundledCjkFontPicker"></span>
-                    </label>
-                </div>
-            </section>
-
-            <section class="settings-group" id="vrOverlaySection" hidden>
-                <h2 class="settings-group-title" id="vrOverlaySectionLabel">VR subtitle overlay</h2>
-                <div class="settings-card">
-                    <div class="settings-item form-field" id="vrAttachModeSettingField">
-                        <span id="vrAttachModeSettingLabel">Position mode</span>
-                        <div class="input-with-button">
-                            <div class="vr-attach-mode-picker" id="vrAttachModePicker"></div>
-                            <button class="secondary-button" id="vrResetPositionButton" type="button">Reset position</button>
-                        </div>
-                        <p class="field-hint" id="vrOverlayHint"></p>
-                    </div>
-                </div>
-            </section>
-
-            <section class="settings-group" id="modeSection" hidden>
-                <h2 class="settings-group-title" id="modeLabel">Connection</h2>
-                <div class="settings-card">
-                    <div class="auth-section settings-item">
-                        <fieldset class="segmented-control" id="modeFieldset" aria-label="Connection mode">
-                            <label class="segmented-option">
-                                <input type="radio" name="connmode" value="relay" id="modeRelay">
-                                <span id="modeRelayLabel">Hosted</span>
-                            </label>
-                            <label class="segmented-option">
-                                <input type="radio" name="connmode" value="direct" id="modeDirect">
-                                <span id="modeDirectLabel">Own key</span>
-                            </label>
-                        </fieldset>
-                        <p class="field-hint" id="modeDescription"></p>
-                    </div>
-                </div>
-            </section>
-
-            <div class="settings-reset-row">
-                <button class="danger-button" id="resetAllButton" type="button"></button>
-            </div>
-
-            <div class="settings-footer-scroll">
-                <span id="settingsVersion"></span>
-                <span class="settings-footer-divider">|</span>
-                <a href="https://github.com/febilly/realtime-subtitle" target="_blank" rel="noopener noreferrer">GitHub</a>
-            </div>
-
-            <div class="settings-actions">
-                <div class="settings-actions-left">
-                    <button class="secondary-button" id="settingsFeaturePacksButton" type="button">Feature packs</button>
-                </div>
-                <div class="settings-actions-right">
-                    <button class="secondary-button" id="settingsCancelButton" type="button">Cancel</button>
-                    <button class="primary-button" id="settingsSaveButton" type="submit">Save</button>
-                </div>
-            </div>
-        </form>
-    </aside>
-
     <div class="confirm-overlay" id="confirmOverlay" hidden></div>
     <div class="confirm-dialog" id="confirmDialog" role="dialog" aria-modal="true" aria-labelledby="confirmMessage" hidden>
-        <p class="confirm-message" id="confirmMessage"></p>
+        <div class="dialog-scroll-body">
+            <p class="confirm-message" id="confirmMessage"></p>
+        </div>
         <div class="confirm-actions">
             <button class="secondary-button" id="confirmCancelButton" type="button"></button>
             <button class="secondary-button" id="confirmAltButton" type="button" hidden></button>
@@ -481,17 +170,64 @@
         </div>
     </div>
 
+    <!-- Upgrade first-launch welcome card -->
+    <div class="confirm-overlay" id="v6MigrationOverlay" hidden></div>
+    <div class="confirm-dialog v6-migration-dialog" id="v6MigrationDialog" role="dialog" aria-modal="true" aria-labelledby="v6MigrationTitle" hidden>
+        <div class="dialog-scroll-body">
+            <div class="v6-migration-header">
+                <div class="v6-migration-visual" aria-hidden="true">
+                    <span class="v6-migration-app-icon">
+                        <svg class="v6-migration-icon"><use href="icons/lucide-sprite.svg#subtitles"></use></svg>
+                    </span>
+                    <span class="v6-migration-plus">+</span>
+                    <span class="v6-migration-app-icon v6-migration-app-icon--accent">
+                        <svg class="v6-migration-icon"><use href="icons/lucide-sprite.svg#mic"></use></svg>
+                    </span>
+                </div>
+            </div>
+            <h1 class="v6-migration-title" id="v6MigrationTitle">Yakutan is now built in</h1>
+            <p class="field-hint v6-migration-intro" id="v6MigrationIntro"></p>
+            <div class="v6-migration-list">
+                <div class="v6-migration-row">
+                    <span class="v6-migration-feature-icon v6-migration-feature-icon--accent" aria-hidden="true">
+                        <svg class="v6-migration-icon"><use href="icons/lucide-sprite.svg#mic"></use></svg>
+                    </span>
+                    <div class="v6-migration-feature-body">
+                        <div class="v6-migration-feature-title" id="v6MigrationFeature1Title"></div>
+                        <div class="v6-migration-feature-desc" id="v6MigrationFeature1Desc"></div>
+                    </div>
+                </div>
+                <div class="v6-migration-row">
+                    <span class="v6-migration-feature-icon" aria-hidden="true">
+                        <svg class="v6-migration-icon"><use href="icons/lucide-sprite.svg#sliders-horizontal"></use></svg>
+                    </span>
+                    <div class="v6-migration-feature-body">
+                        <div class="v6-migration-feature-title" id="v6MigrationFeature2Title"></div>
+                        <div class="v6-migration-feature-desc" id="v6MigrationFeature2Desc"></div>
+                    </div>
+                </div>
+            </div>
+            <p class="v6-migration-note" id="v6MigrationNote"></p>
+        </div>
+        <div class="confirm-actions">
+            <button class="secondary-button" id="v6MigrationSettingsBtn" type="button">Settings</button>
+            <button class="primary-button" id="v6MigrationOkBtn" type="button">Got it</button>
+        </div>
+    </div>
+
     <div class="confirm-overlay" id="clientUpdateOverlay" hidden></div>
     <div class="client-update-dialog" id="clientUpdateDialog" role="dialog" aria-modal="true" aria-labelledby="clientUpdateTitle" hidden>
-        <h1 id="clientUpdateTitle">Update required</h1>
-        <p class="field-hint" id="clientUpdateBody"></p>
-        <div class="client-update-meta">
-            <div><span id="clientUpdateCurrentLabel">Current</span><strong id="clientUpdateCurrent">—</strong></div>
-            <div><span id="clientUpdateLatestLabel">Latest</span><strong id="clientUpdateLatest">—</strong></div>
-            <div><span id="clientUpdateMinimumLabel">Minimum</span><strong id="clientUpdateMinimum">—</strong></div>
+        <div class="dialog-scroll-body">
+            <h1 id="clientUpdateTitle">Update required</h1>
+            <p class="field-hint" id="clientUpdateBody"></p>
+            <div class="client-update-meta">
+                <div><span id="clientUpdateCurrentLabel">Current</span><strong id="clientUpdateCurrent">—</strong></div>
+                <div><span id="clientUpdateLatestLabel">Latest</span><strong id="clientUpdateLatest">—</strong></div>
+                <div><span id="clientUpdateMinimumLabel">Minimum</span><strong id="clientUpdateMinimum">—</strong></div>
+            </div>
+            <div class="client-update-notes" id="clientUpdateNotes" hidden></div>
+            <p class="field-hint field-hint-warn" id="clientUpdateNoUrl" hidden></p>
         </div>
-        <div class="client-update-notes" id="clientUpdateNotes" hidden></div>
-        <p class="field-hint field-hint-warn" id="clientUpdateNoUrl" hidden></p>
         <div class="client-update-actions">
             <button class="link-button client-update-direct-link" id="clientUpdateDirectButton" type="button">Switch to own key mode</button>
             <button class="secondary-button" id="clientUpdateLaterButton" type="button">Later</button>
@@ -502,9 +238,11 @@
     <!-- Feature packs picker dialog -->
     <div class="confirm-overlay" id="featurePackOverlay" hidden></div>
     <div class="feature-pack-dialog" id="featurePackDialog" role="dialog" aria-modal="true" aria-labelledby="featurePackTitle" hidden>
-        <h1 id="featurePackTitle">Choose feature packs</h1>
-        <p class="field-hint" id="featurePackHint">You can change these anytime in Settings.</p>
-        <div class="feature-pack-list" id="featurePackList"></div>
+        <div class="dialog-scroll-body">
+            <h1 id="featurePackTitle">Choose feature packs</h1>
+            <p class="field-hint" id="featurePackHint">You can change these anytime in Settings.</p>
+            <div class="feature-pack-list" id="featurePackList"></div>
+        </div>
         <div class="feature-pack-actions">
             <button class="secondary-button" id="featurePackCancelButton" type="button" hidden>Cancel</button>
             <button class="primary-button" id="featurePackConfirmButton" type="button">Confirm</button>
@@ -556,172 +294,6 @@
                     </ul>
                 </details>
             </section>
-
-            <section class="obs-dialog-section" id="obsPreviewSection">
-                <div class="obs-section-title" id="obsPreviewLabel">Preview</div>
-                <div class="obs-preview-box" id="obsPreviewBox">
-                    <iframe class="obs-preview-iframe" id="obsPreviewFrame" title="OBS subtitle preview" tabindex="-1"></iframe>
-                </div>
-            </section>
-
-            <details class="obs-settings-group" id="obsGroupText" data-obs-group="text" open>
-                <summary class="obs-group-summary">
-                    <span class="obs-group-title" id="obsGroupTextTitle">Text</span>
-                    <span class="obs-group-chevron" aria-hidden="true"></span>
-                </summary>
-                <div class="settings-card obs-group-card">
-                    <div class="settings-item form-field" id="obsDisplayContentSettingField">
-                        <span id="obsDisplayContentLabel">Display content</span>
-                        <div id="obsDisplayContentPicker"></div>
-                    </div>
-                    <label class="settings-item form-field range-field" id="obsFontSizeSettingField" for="obsFontSizeSlider">
-                        <span class="range-field-header">
-                            <span id="obsFontSizeLabel">Font size</span>
-                            <output id="obsFontSizeValue" for="obsFontSizeSlider">32 px</output>
-                        </span>
-                        <span class="range-track" style="--default-frac: 0.25;">
-                            <input id="obsFontSizeSlider" type="range" min="16" max="120" step="1" value="32" data-default="32">
-                            <span class="range-default-mark" id="obsFontSizeDefaultMark" aria-hidden="true"></span>
-                        </span>
-                    </label>
-                    <label class="settings-item form-field range-field" id="obsTranslationScaleField" for="obsTranslationScaleSlider">
-                        <span class="range-field-header">
-                            <span id="obsTranslationScaleLabel">Translation size</span>
-                            <output id="obsTranslationScaleValue" for="obsTranslationScaleSlider">100%</output>
-                        </span>
-                        <span class="range-track" style="--default-frac: 0.5;">
-                            <input id="obsTranslationScaleSlider" type="range" min="50" max="150" step="5" value="100" data-default="100">
-                            <span class="range-default-mark" id="obsTranslationScaleDefaultMark" aria-hidden="true"></span>
-                        </span>
-                    </label>
-                    <div class="settings-item form-field" id="obsFontFamilyField">
-                        <span id="obsFontFamilyLabel">Font</span>
-                        <div id="obsFontFamilyPicker"></div>
-                    </div>
-                    <label class="settings-item settings-row" id="obsBoldField">
-                        <span class="settings-row-text" id="obsBoldLabel">Bold</span>
-                        <span id="obsBoldPicker"></span>
-                    </label>
-                    <label class="settings-item settings-row" id="obsShowLangTagField">
-                        <span class="settings-row-text" id="obsShowLangTagLabel">Language tag</span>
-                        <span id="obsShowLangTagPicker"></span>
-                    </label>
-                </div>
-            </details>
-
-            <details class="obs-settings-group" id="obsGroupColor" data-obs-group="color">
-                <summary class="obs-group-summary">
-                    <span class="obs-group-title" id="obsGroupColorTitle">Color &amp; outline</span>
-                    <span class="obs-group-chevron" aria-hidden="true"></span>
-                </summary>
-                <div class="settings-card obs-group-card">
-                    <label class="settings-item settings-row obs-color-row" for="obsOriginalColorInput">
-                        <span class="settings-row-text" id="obsOriginalColorLabel">Original color</span>
-                        <span class="obs-color-control">
-                            <span class="obs-color-hex" id="obsOriginalColorValue">#e5e7eb</span>
-                            <input class="obs-color-input" id="obsOriginalColorInput" type="color" value="#e5e7eb">
-                        </span>
-                    </label>
-                    <label class="settings-item settings-row obs-color-row" for="obsTranslationColorInput">
-                        <span class="settings-row-text" id="obsTranslationColorLabel">Translation color</span>
-                        <span class="obs-color-control">
-                            <span class="obs-color-hex" id="obsTranslationColorValue">#e5e7eb</span>
-                            <input class="obs-color-input" id="obsTranslationColorInput" type="color" value="#e5e7eb">
-                        </span>
-                    </label>
-                    <label class="settings-item form-field range-field" id="obsOutlineWidthField" for="obsOutlineWidthSlider">
-                        <span class="range-field-header">
-                            <span id="obsOutlineWidthLabel">Outline width</span>
-                            <output id="obsOutlineWidthValue" for="obsOutlineWidthSlider">0 px</output>
-                        </span>
-                        <span class="range-track" style="--default-frac: 0;">
-                            <input id="obsOutlineWidthSlider" type="range" min="0" max="8" step="1" value="0" data-default="0">
-                            <span class="range-default-mark" id="obsOutlineWidthDefaultMark" aria-hidden="true"></span>
-                        </span>
-                    </label>
-                    <label class="settings-item settings-row obs-color-row" for="obsOutlineColorInput">
-                        <span class="settings-row-text" id="obsOutlineColorLabel">Outline color</span>
-                        <span class="obs-color-control">
-                            <span class="obs-color-hex" id="obsOutlineColorValue">#000000</span>
-                            <input class="obs-color-input" id="obsOutlineColorInput" type="color" value="#000000">
-                        </span>
-                    </label>
-                    <label class="settings-item settings-row" id="obsDropShadowField">
-                        <span class="settings-row-text" id="obsDropShadowLabel">Drop shadow</span>
-                        <span id="obsDropShadowPicker"></span>
-                    </label>
-                </div>
-            </details>
-
-            <details class="obs-settings-group" id="obsGroupBackground" data-obs-group="background">
-                <summary class="obs-group-summary">
-                    <span class="obs-group-title" id="obsGroupBackgroundTitle">Background</span>
-                    <span class="obs-group-chevron" aria-hidden="true"></span>
-                </summary>
-                <div class="settings-card obs-group-card">
-                    <div class="settings-item form-field" id="obsBgModeField">
-                        <span id="obsBgModeLabel">Background style</span>
-                        <div id="obsBgModePicker"></div>
-                    </div>
-                    <label class="settings-item settings-row obs-color-row" for="obsBgColorInput">
-                        <span class="settings-row-text" id="obsBgColorLabel">Background color</span>
-                        <span class="obs-color-control">
-                            <span class="obs-color-hex" id="obsBgColorValue">#000000</span>
-                            <input class="obs-color-input" id="obsBgColorInput" type="color" value="#000000">
-                        </span>
-                    </label>
-                    <label class="settings-item form-field range-field" id="obsBgOpacityField" for="obsBgOpacitySlider">
-                        <span class="range-field-header">
-                            <span id="obsBgOpacityLabel">Background opacity</span>
-                            <output id="obsBgOpacityValue" for="obsBgOpacitySlider">59%</output>
-                        </span>
-                        <span class="range-track" style="--default-frac: 0.59;">
-                            <input id="obsBgOpacitySlider" type="range" min="0" max="100" step="1" value="59" data-default="59">
-                            <span class="range-default-mark" id="obsBgOpacityDefaultMark" aria-hidden="true"></span>
-                        </span>
-                    </label>
-                </div>
-            </details>
-
-            <details class="obs-settings-group" id="obsGroupLayout" data-obs-group="layout">
-                <summary class="obs-group-summary">
-                    <span class="obs-group-title" id="obsGroupLayoutTitle">Layout</span>
-                    <span class="obs-group-chevron" aria-hidden="true"></span>
-                </summary>
-                <div class="settings-card obs-group-card">
-                    <div class="settings-item form-field" id="obsFlowDirectionField">
-                        <span id="obsFlowDirectionLabel">Subtitle flow direction</span>
-                        <div id="obsFlowDirectionPicker"></div>
-                    </div>
-                    <div class="settings-item form-field" id="obsAlignmentField">
-                        <span id="obsAlignmentLabel">Alignment</span>
-                        <div id="obsAlignmentPicker"></div>
-                    </div>
-                    <label class="settings-item form-field range-field" id="obsMaxSentencesField" for="obsMaxSentencesSlider">
-                        <span class="range-field-header">
-                            <span id="obsMaxSentencesLabel">Max sentences</span>
-                            <output id="obsMaxSentencesValue" for="obsMaxSentencesSlider">Unlimited</output>
-                        </span>
-                        <span class="range-track" style="--default-frac: 1;">
-                            <input id="obsMaxSentencesSlider" type="range" min="1" max="11" step="1" value="11" data-default="11">
-                            <span class="range-default-mark" id="obsMaxSentencesDefaultMark" aria-hidden="true"></span>
-                        </span>
-                    </label>
-                    <label class="settings-item form-field range-field" id="obsAutoHideField" for="obsAutoHideSlider">
-                        <span class="range-field-header">
-                            <span id="obsAutoHideLabel">Auto-hide when idle</span>
-                            <output id="obsAutoHideValue" for="obsAutoHideSlider">Off</output>
-                        </span>
-                        <span class="range-track" style="--default-frac: 0;">
-                            <input id="obsAutoHideSlider" type="range" min="0" max="30" step="1" value="0" data-default="0">
-                            <span class="range-default-mark" id="obsAutoHideDefaultMark" aria-hidden="true"></span>
-                        </span>
-                    </label>
-                    <div class="settings-item obs-reset-row">
-                        <button class="secondary-button" id="obsResetDefaultsButton" type="button">Reset style to defaults</button>
-                    </div>
-                </div>
-            </details>
         </div>
 
         <div class="obs-dialog-footer">
@@ -730,7 +302,7 @@
     </div>
     <!-- Subtitle-server sign-in (web one-time code) -->
     <div class="settings-overlay" id="loginOverlay" hidden></div>
-    <aside class="settings-panel" id="loginPanel" aria-label="Sign in" hidden>
+    <aside class="settings-panel" id="loginPanel" role="dialog" aria-modal="true" aria-label="Sign in" hidden>
         <form class="settings-form" id="loginForm">
             <div class="settings-header">
                 <h1 id="loginTitle">Sign in</h1>
@@ -787,37 +359,39 @@
     <div class="confirm-overlay own-key-overlay" id="ownKeyOverlay" hidden></div>
     <div class="confirm-dialog own-key-dialog" id="ownKeyDialog" role="dialog" aria-modal="true" aria-labelledby="ownKeyTitle" hidden>
         <form class="own-key-form" id="ownKeyForm" novalidate>
-            <h1 class="own-key-title" id="ownKeyTitle">Own API key</h1>
-            <section class="auth-section">
-                <div class="settings-item-label" id="ownKeyProviderLabel">API selection</div>
-                <fieldset class="segmented-control own-key-provider-fieldset" id="ownKeyProviderFieldset" aria-label="Translation provider">
-                    <label class="segmented-option">
-                        <input type="radio" name="ownKeyProvider" value="soniox" id="ownKeyProviderSoniox" checked>
-                        <span id="ownKeyProviderSonioxLabel">Soniox</span>
+            <div class="dialog-scroll-body own-key-scroll">
+                <h1 class="own-key-title" id="ownKeyTitle">Own API key</h1>
+                <section class="auth-section">
+                    <div class="settings-item-label" id="ownKeyProviderLabel">API selection</div>
+                    <fieldset class="segmented-control own-key-provider-fieldset" id="ownKeyProviderFieldset" aria-label="Translation provider">
+                        <label class="segmented-option">
+                            <input type="radio" name="ownKeyProvider" value="soniox" id="ownKeyProviderSoniox" checked>
+                            <span id="ownKeyProviderSonioxLabel">Soniox</span>
+                        </label>
+                        <label class="segmented-option">
+                            <input type="radio" name="ownKeyProvider" value="gemini" id="ownKeyProviderGemini">
+                            <span id="ownKeyProviderGeminiLabel">Gemini</span>
+                        </label>
+                    </fieldset>
+                </section>
+                <section class="auth-section own-key-region-section" id="ownKeyRegionSection">
+                    <div class="form-field">
+                        <span id="ownKeyRegionLabel">API region</span>
+                        <div id="ownKeySonioxRegionPicker"></div>
+                    </div>
+                </section>
+                <section class="auth-section">
+                    <label class="form-field" for="ownKeyApiKeyInput">
+                        <span id="ownKeyApiKeyLabel">Soniox API Key</span>
+                        <input id="ownKeyApiKeyInput" name="ownKeyApiKey" type="password" autocomplete="off" spellcheck="false">
                     </label>
-                    <label class="segmented-option">
-                        <input type="radio" name="ownKeyProvider" value="gemini" id="ownKeyProviderGemini">
-                        <span id="ownKeyProviderGeminiLabel">Gemini</span>
-                    </label>
-                </fieldset>
-            </section>
-            <section class="auth-section own-key-region-section" id="ownKeyRegionSection">
-                <div class="form-field">
-                    <span id="ownKeyRegionLabel">API region</span>
-                    <div id="ownKeySonioxRegionPicker"></div>
-                </div>
-            </section>
-            <section class="auth-section">
-                <label class="form-field" for="ownKeyApiKeyInput">
-                    <span id="ownKeyApiKeyLabel">Soniox API Key</span>
-                    <input id="ownKeyApiKeyInput" name="ownKeyApiKey" type="password" autocomplete="off" spellcheck="false">
+                    <p class="own-key-warning" id="ownKeyError" role="alert"></p>
+                </section>
+                <label class="form-field checkbox-field own-key-shortcut-field" id="ownKeyDesktopShortcutField" for="ownKeyDesktopShortcutCheckbox" hidden>
+                    <input id="ownKeyDesktopShortcutCheckbox" type="checkbox" checked>
+                    <span id="ownKeyDesktopShortcutLabel">Create desktop shortcut</span>
                 </label>
-                <p class="own-key-warning" id="ownKeyError" role="alert"></p>
-            </section>
-            <label class="form-field checkbox-field own-key-shortcut-field" id="ownKeyDesktopShortcutField" for="ownKeyDesktopShortcutCheckbox" hidden>
-                <input id="ownKeyDesktopShortcutCheckbox" type="checkbox" checked>
-                <span id="ownKeyDesktopShortcutLabel">Create desktop shortcut</span>
-            </label>
+            </div>
             <div class="own-key-actions">
                 <button class="secondary-button" id="ownKeyBackButton" type="button">Back</button>
                 <button class="primary-button" id="ownKeyConfirmButton" type="submit">Confirm</button>
@@ -862,16 +436,14 @@
     <script src="js/language-ui.js"></script>
     <script src="js/runtime-controls.js"></script>
     <script src="js/audio-source-ui.js"></script>
+    <script src="js/speak-ui.js"></script>
     <script src="js/recognition-controls.js"></script>
     <script src="js/settings-policy.js"></script>
+    <script src="js/tier-policy.js"></script>
     <script src="js/confirm-dialog.js"></script>
     <script src="js/local-model-dialog.js"></script>
-    <script src="js/reset-all-controller.js"></script>
     <script src="js/settings-setup.js"></script>
     <script src="js/settings-runtime.js"></script>
-    <script src="js/settings-panel.js"></script>
-    <script src="js/settings-save.js"></script>
-    <script src="js/settings-flow-controller.js"></script>
     <script src="js/settings-ui.js"></script>
     <script src="js/theme-controller.js"></script>
     <script src="js/ui-config-controller.js"></script>

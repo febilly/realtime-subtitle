@@ -51,29 +51,24 @@ def _clear_sleep_env(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "mode, expected_echo",
-    [
-        (None, True),              # default mode is "smart"
-        ("smart", True),
-        ("source_only", True),
-        ("translation_only", False),
-        ("bogus", True),           # invalid -> falls back to "smart"
-    ],
+    "mode",
+    [None, "smart", "source_only", "translation_only", "bogus"],
 )
-def test_echo_target_language_derived_from_osc_mode(
-    monkeypatch, restore_config_module, mode, expected_echo
+def test_echo_target_language_is_always_disabled(
+    monkeypatch, restore_config_module, mode
 ):
     config = _reload_config(monkeypatch, mode)
-    assert config.GEMINI_ECHO_TARGET_LANGUAGE is expected_echo
+    assert config.GEMINI_ECHO_TARGET_LANGUAGE is False
 
 
-def test_osc_mode_drives_echo_and_is_not_a_standalone_env(
+def test_osc_mode_does_not_drive_echo_and_old_env_is_ignored(
     monkeypatch, restore_config_module
 ):
-    # Setting the old standalone env must not override the derived value.
-    monkeypatch.setenv("GEMINI_ECHO_TARGET_LANGUAGE", "false")
+    # GEMINI_ECHO_TARGET_LANGUAGE is fixed off; neither OSC_SEND_TEXT_MODE nor
+    # the old standalone env may turn it back on.
+    monkeypatch.setenv("GEMINI_ECHO_TARGET_LANGUAGE", "true")
     config = _reload_config(monkeypatch, "smart")
-    assert config.GEMINI_ECHO_TARGET_LANGUAGE is True
+    assert config.GEMINI_ECHO_TARGET_LANGUAGE is False
 
 
 def test_sleep_tuning_reads_only_the_shared_name(

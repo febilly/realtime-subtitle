@@ -105,6 +105,8 @@ class RealtimeSessionBase:
     CHUNK_SIZE = 1600
     # Whether the live OSC preview is kept per speaker.
     OSC_PREVIEW_BY_SPEAKER = False
+    # Only the Qwen ASR + LLM path uses Yakutan's translation terminology.
+    TERMINOLOGY_ENABLED = False
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -181,12 +183,14 @@ class RealtimeSessionBase:
 
         self._ipc_lock = threading.Lock()
         self._ipc_ongoing_text = ""
-        self._ipc_pending_final = ""
+        self._ipc_pending_finals: list[str] = []
+        self._has_active_listen_non_final = False
         self.transcript_recorder = None
         self.feature_usage = None
         self._run_start_monotonic = time.monotonic()
         self._transcript_has_opened_stream = False
         self._preserve_transcript_run_once = False
+        self._preserve_usage_protection_once = False
 
     def set_transcript_recorder(self, recorder) -> None:
         self.transcript_recorder = recorder
@@ -196,10 +200,16 @@ class RealtimeSessionBase:
 
     def mark_preserve_transcript_run_once(self) -> None:
         self._preserve_transcript_run_once = True
+        self._preserve_usage_protection_once = True
 
     def _consume_preserve_transcript_run(self) -> bool:
         preserve = bool(self._preserve_transcript_run_once)
         self._preserve_transcript_run_once = False
+        return preserve
+
+    def _consume_preserve_usage_protection(self) -> bool:
+        preserve = bool(self._preserve_usage_protection_once)
+        self._preserve_usage_protection_once = False
         return preserve
 
     def _begin_transcript_run(self) -> None:
@@ -290,7 +300,8 @@ class RealtimeSessionBase:
         translation_target_lang: Optional[str] = None,
     ):
         """启动新的识别会话"""
-        if self.thread and self.thread.is_alive():
+        thread = self.thread
+        if thread is not None and thread.is_alive():
             print(f"⚠️  {self.PROVIDER_NAME} session already running, start request ignored")
             return False
 
@@ -328,16 +339,23 @@ class RealtimeSessionBase:
 
         if translation_target_lang is not None:
             self.set_translation_target_lang(translation_target_lang)
-        osc_manager.clear_history()
+        if hasattr(osc_manager, "clear_others_history"):
+            osc_manager.clear_others_history()
+        else:
+            osc_manager.clear_history()
 
         # 初始化日志文件（如果启用且还没有创建）
         if self.logger.enabled and self.logger.log_file is None:
             self.logger.init_log_file()
 
+        run_stop_event = threading.Event()
+        with self._stream_close_lock:
+            self.stop_event = run_stop_event
         self.thread = threading.Thread(
             target=self._run_session,
             args=(api_key, audio_format, translation, self.translation_target_lang, loop),
-            daemon=True
+            kwargs={"stop_event": run_stop_event},
+            daemon=True,
         )
         self.thread.start()
         return True
@@ -349,6 +367,7 @@ class RealtimeSessionBase:
         translation: str,
         translation_target_lang: str,
         loop: asyncio.AbstractEventLoop,
+        stop_event: Optional[threading.Event] = None,
     ) -> None:
         """Session thread body: the shared stream lifecycle (rollover, silence
         sleep) of stream_session_runtime, wired to this provider's hooks."""
@@ -389,6 +408,7 @@ class RealtimeSessionBase:
             settings=settings,
             hooks=hooks,
             audio_router_factory=self._audio_router_factory(),
+            stop_event=stop_event,
         )
 
     def stop(self):
@@ -426,18 +446,27 @@ class RealtimeSessionBase:
             self.thread = None
 
         if self.thread is None:
-            self.stop_event = None
-            osc_manager.clear_history()
+            with self._stream_close_lock:
+                if self.thread is None:
+                    self.stop_event = None
+            if hasattr(osc_manager, "clear_others_history"):
+                osc_manager.clear_others_history()
+            else:
+                osc_manager.clear_history()
             self._clear_segmentation_state()
             self._reset_osc_live_state()
             with self._ipc_lock:
                 self._ipc_ongoing_text = ""
-                self._ipc_pending_final = ""
+                self._ipc_pending_finals.clear()
+            self._has_active_listen_non_final = False
         self._end_transcript_run()
+        self._on_session_stopped(preserve_run=bool(self._preserve_usage_protection_once))
 
     def pause(self):
         """暂停识别"""
+        self._preserve_usage_protection_once = False
         if self.is_paused:
+            self._on_session_stopped(preserve_run=False)
             print("Pause requested but session already paused")
             return False
 
@@ -491,8 +520,64 @@ class RealtimeSessionBase:
             if ongoing:
                 self._ipc_ongoing_text = safe_text
             else:
-                self._ipc_pending_final = safe_text
+                self._ipc_pending_finals.append(safe_text)
                 self._ipc_ongoing_text = ""
+        self._flush_ipc_update(ongoing=ongoing)
+
+    def _flush_ipc_update(self, *, ongoing: bool) -> None:
+        """Immediately push IPC subtitle updates when an event loop is live."""
+        loop = getattr(self, "loop", None)
+        callback = getattr(self, "broadcast_callback", None)
+        if loop is None or loop.is_closed() or not callable(callback):
+            return
+        has_listen_non_final = bool(getattr(self, "_has_active_listen_non_final", False))
+        if not ongoing:
+            with self._ipc_lock:
+                pending_finals = list(self._ipc_pending_finals)
+                self._ipc_pending_finals.clear()
+            if not pending_finals:
+                return
+            payload: dict = {
+                "type": "update",
+                "final_tokens": [
+                    self._minify_token({
+                        "text": item,
+                        "speaker": "0",
+                        "translation_status": "original",
+                        "is_final": True,
+                    }, is_final=True)
+                    for item in pending_finals
+                ],
+            }
+            if not has_listen_non_final:
+                payload["non_final_tokens"] = []
+        else:
+            if has_listen_non_final:
+                return
+            with self._ipc_lock:
+                ongoing_text = self._ipc_ongoing_text
+            if not ongoing_text:
+                return
+            payload = {
+                "type": "update",
+                "non_final_tokens": [
+                    self._minify_token({
+                        "text": ongoing_text,
+                        "speaker": "0",
+                        "translation_status": "original",
+                        "is_final": False,
+                    }, is_final=False)
+                ],
+            }
+        coro = callback(payload)
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+        if running_loop is loop:
+            loop.create_task(coro)
+        else:
+            asyncio.run_coroutine_threadsafe(coro, loop)
 
     def get_translation_target_lang(self) -> str:
         return str(self.translation_target_lang or "en")
@@ -542,6 +627,19 @@ class RealtimeSessionBase:
 
     def _on_llm_refine_mode_changed(self, mode: str) -> None:
         """React to a new LLM refine mode (after it is stored)."""
+
+    def _on_stream_became_active(self) -> None:
+        """Called when the active provider stream opens or wakes from silence sleep."""
+
+    def _on_stream_became_inactive(self) -> None:
+        """Called when the active provider stream sleeps or exits."""
+
+    def _on_session_stopped(self, *, preserve_run: bool = False) -> None:
+        """Called at the end of stop() to reset or freeze per-session trackers."""
+
+    def _check_usage_limit(self, loop: asyncio.AbstractEventLoop) -> bool:
+        """Return True when a provider usage limit triggered an auto-pause."""
+        return False
 
     # ------------------------------------------------------------------
     # Audio capture and devices
@@ -734,6 +832,14 @@ class RealtimeSessionBase:
 
     def set_vrchat_pack_enabled(self, enabled: bool) -> None:
         self._vrchat_pack_enabled = bool(enabled)
+        if not self._vrchat_pack_enabled:
+            if hasattr(osc_manager, "cancel_pending"):
+                osc_manager.cancel_pending()
+            if hasattr(osc_manager, "clear_others_history"):
+                osc_manager.clear_others_history()
+            else:
+                osc_manager.clear_history()
+            self._reset_osc_live_state()
         self._sync_vrchat_mic_mute_state()
         if self._vrchat_pack_enabled:
             self._ensure_vrchat_mute_listener()
@@ -743,6 +849,10 @@ class RealtimeSessionBase:
         follow = bool(settings.get("follow_vrchat_mic_mute", False))
         vrchat_pack = bool(getattr(self, "_vrchat_pack_enabled", True))
         return bool(MUTE_MIC_WHEN_VRCHAT_SELF_MUTED) and vrchat_pack and follow
+
+    def _stream_purpose(self) -> str:
+        """Report 'listen' when the VRChat pack separates Listen/Speak, else 'general'."""
+        return "listen" if getattr(self, "_vrchat_pack_enabled", True) else "general"
 
     def _sync_vrchat_mic_mute_state(self) -> None:
         effective = self._effective_mute_mic_when_vrchat_muted()
@@ -984,19 +1094,29 @@ class RealtimeSessionBase:
     # ------------------------------------------------------------------
 
     def get_osc_translation_enabled(self) -> bool:
-        return self.osc_translation_enabled
+        if not getattr(self, "_vrchat_pack_enabled", True):
+            return False
+        return bool(self.osc_translation_enabled)
 
     def set_osc_translation_enabled(self, enabled: bool):
         """开启或关闭翻译结果通过 OSC 发送"""
         value = bool(enabled)
         self.osc_translation_enabled = value
         if not value:
-            osc_manager.clear_history()
+            if hasattr(osc_manager, "cancel_pending"):
+                osc_manager.cancel_pending()
+            if hasattr(osc_manager, "clear_others_history"):
+                osc_manager.clear_others_history()
+            else:
+                osc_manager.clear_history()
             self._reset_osc_live_state()
         
         if ipc_server and hasattr(ipc_server, "broadcast_osc_state"):
             try:
-                asyncio.create_task(ipc_server.broadcast_osc_state(value))
+                if callable(getattr(ipc_server, "is_others_sending_osc", None)):
+                    asyncio.create_task(ipc_server.broadcast_osc_state())
+                else:
+                    asyncio.create_task(ipc_server.broadcast_osc_state(value))
             except Exception as e:
                 logger.warning("[IPC] Failed to broadcast OSC state: %s", e)
 
@@ -1025,21 +1145,23 @@ class RealtimeSessionBase:
         ipc_final_tokens = []
         ipc_non_final_tokens = []
         with self._ipc_lock:
-            if self._ipc_pending_final:
-                ipc_final_tokens.append(self._minify_token({
-                    "text": self._ipc_pending_final,
-                    "speaker": "0",
-                    "translation_status": "original",
-                    "is_final": True,
-                }, is_final=True))
-                self._ipc_pending_final = ""
-            if self._ipc_ongoing_text:
-                ipc_non_final_tokens.append(self._minify_token({
-                    "text": self._ipc_ongoing_text,
-                    "speaker": "0",
-                    "translation_status": "original",
-                    "is_final": False,
-                }, is_final=False))
+            pending_finals = list(self._ipc_pending_finals)
+            self._ipc_pending_finals.clear()
+            ongoing_text = self._ipc_ongoing_text
+        for pending in pending_finals:
+            ipc_final_tokens.append(self._minify_token({
+                "text": pending,
+                "speaker": "0",
+                "translation_status": "original",
+                "is_final": True,
+            }, is_final=True))
+        if ongoing_text:
+            ipc_non_final_tokens.append(self._minify_token({
+                "text": ongoing_text,
+                "speaker": "0",
+                "translation_status": "original",
+                "is_final": False,
+            }, is_final=False))
         return ipc_final_tokens, ipc_non_final_tokens
 
     def _broadcast_token_update(
@@ -1051,6 +1173,10 @@ class RealtimeSessionBase:
     ) -> bool:
         """Send one "update" frame (IPC messages mixed in as speaker 0) when
         there is anything to show. Returns whether a frame was sent."""
+        visible_non_final_tokens = [
+            self._minify_non_final_token(t) for t in non_final_tokens if not self._is_internal_token(t)
+        ]
+        self._has_active_listen_non_final = bool(visible_non_final_tokens)
         ipc_final_tokens, ipc_non_final_tokens = self._take_ipc_tokens()
         if not (outgoing_final_tokens or separator_tokens or non_final_tokens
                 or ipc_final_tokens or ipc_non_final_tokens):
@@ -1059,17 +1185,20 @@ class RealtimeSessionBase:
             self.broadcast_callback({
                 "type": "update",
                 "final_tokens": outgoing_final_tokens + [self._minify_token(t) for t in separator_tokens] + ipc_final_tokens,
-                "non_final_tokens": [self._minify_non_final_token(t) for t in non_final_tokens if not self._is_internal_token(t)] + ipc_non_final_tokens
+                "non_final_tokens": visible_non_final_tokens + ipc_non_final_tokens
             }),
             loop
         )
         return True
 
     def _reset_osc_live_state(self, speaker: Optional[str] = None) -> None:
-        if speaker is None:
-            self._osc_live_last_text_by_speaker.clear()
+        live_map = getattr(self, "_osc_live_last_text_by_speaker", None)
+        if not isinstance(live_map, dict):
             return
-        self._osc_live_last_text_by_speaker.pop(str(speaker), None)
+        if speaker is None:
+            live_map.clear()
+            return
+        live_map.pop(str(speaker), None)
 
     def _maybe_send_live_osc_translation(self, non_final_tokens: list[dict]) -> None:
         """在非 Pure LLM 模式下，实时发送最新翻译（ongoing=True）。"""
@@ -1211,11 +1340,11 @@ class RealtimeSessionBase:
                 timeout_seconds=config.llm_timeout_seconds(),
             )
         llm_config = LlmConfig(
-            base_url=(LLM_BASE_URL or "").strip(),
-            api_key=get_llm_api_key(),
-            model=(LLM_MODEL or "").strip(),
-            extra_headers=LLM_REQUEST_HEADERS or None,
-            extra_json=LLM_REQUEST_JSON or None,
+            base_url=(config.LLM_BASE_URL or "").strip(),
+            api_key=config.get_llm_api_key(),
+            model=(config.LLM_MODEL or "").strip(),
+            extra_headers=config.LLM_REQUEST_HEADERS or None,
+            extra_json=config.LLM_REQUEST_JSON or None,
         )
         return await chat_completion(
             llm_config,
@@ -1234,6 +1363,7 @@ class RealtimeSessionBase:
             context_items,
             target_lang=target_lang if (isinstance(target_lang, str) and target_lang.strip())
             else self.get_translation_target_lang(),
+            terminology_enabled=bool(self.TERMINOLOGY_ENABLED),
         )
 
     async def _perform_translate(self, source: str, context_items: list, target_lang: str | None = None) -> dict:
@@ -1245,6 +1375,7 @@ class RealtimeSessionBase:
             context_items,
             target_lang=target_lang if (isinstance(target_lang, str) and target_lang.strip())
             else self.get_translation_target_lang(),
+            terminology_enabled=bool(self.TERMINOLOGY_ENABLED),
         )
 
     @staticmethod
@@ -1312,6 +1443,8 @@ class RealtimeSessionBase:
             if target_loop is not None and not target_loop.is_closed():
                 frame = {
                     "type": "relay_billing_state",
+                    "peer_usage": data.get("peer_usage"),
+                    "settled_session_id": data.get("settled_session_id"),
                     "session_id": data.get("session_id") or self._active_relay_session_id,
                     "duration_seconds": data.get("duration_seconds", 0),
                     "price_per_second": data.get("price_per_second", 0),
@@ -1374,12 +1507,12 @@ class RealtimeSessionBase:
         return getattr(live_config, f"{self.CONFIG_PREFIX}_{suffix}")
 
     def _sleep_idle_seconds(self) -> float | None:
-        # Read dynamically: the active key (and thus whether silence-sleep is
-        # enabled) can change at runtime via provider/key hot-switch.
+        # Read dynamically: the active key and slider timeout can change at runtime.
         if not self._provider_config("SLEEP_ON_SILENCE"):
             return None
         try:
-            value = float(SLEEP_IDLE_SECONDS)
+            import realtime_subtitle.core.config as live_config
+            value = float(getattr(live_config, "SLEEP_IDLE_SECONDS", SLEEP_IDLE_SECONDS))
         except Exception:
             return None
         if value <= 0:

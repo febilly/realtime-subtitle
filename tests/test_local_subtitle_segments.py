@@ -6,6 +6,19 @@ import pytest
 from realtime_subtitle.local_inference.subtitle_segments import StickySubtitleSegments
 
 
+def test_silence_mode_keeps_one_id_until_reset_even_for_long_revisions():
+    speak = StickySubtitleSegments(silence_only=True)
+    listen = StickySubtitleSegments()
+    first, = speak.update("First. Second?")
+    assert len(listen.update("First. Second?")) == 2
+    revised = "Corrected! " * 40
+    current, = speak.update(revised)
+    assert current.id == first.id
+    assert current.text == revised
+    speak.reset()
+    assert speak.update("Next.")[0].id != first.id
+
+
 SHARED_SPLIT_CASES = [
     case
     for case in json.loads(

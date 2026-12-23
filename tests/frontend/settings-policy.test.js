@@ -46,6 +46,23 @@ describe('SettingsPolicy recognition models', () => {
         expect(SettingsPolicy.latestProviderModel(PROVIDER_MODELS, 'gemini')).toBe('gemini-4-live-translate');
     });
 
+    it('uses explicit default model when it differs from the latest option', () => {
+        const models = {
+            soniox: {
+                current: 'stt-rt-v5',
+                default: 'stt-rt-v5',
+                options: [
+                    { id: 'stt-rt-v6', label: 'Soniox STT v6', latest: true },
+                    { id: 'stt-rt-v5', label: 'Soniox STT v5', latest: false, sunset_date: '2027-01-31' },
+                ],
+            },
+        };
+        expect(SettingsPolicy.latestProviderModel(models, 'soniox')).toBe('stt-rt-v6');
+        expect(SettingsPolicy.defaultProviderModel(models, 'soniox')).toBe('stt-rt-v5');
+        // Falls back to latest when explicit default is absent.
+        expect(SettingsPolicy.defaultProviderModel(PROVIDER_MODELS, 'soniox')).toBe('stt-rt-v6');
+    });
+
     it('restores a saved older model at startup and leaves the newest default alone', () => {
         const base = {
             translationProvider: 'soniox',

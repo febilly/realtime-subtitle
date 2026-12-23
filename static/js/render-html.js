@@ -217,7 +217,7 @@
 
             container.querySelectorAll('.empty-state').forEach((node) => node.remove());
             Array.from(container.children).forEach((child) => {
-                if (child.classList && child.classList.contains('subtitle-block')) return;
+                if (child.classList && (child.classList.contains('subtitle-block') || child.classList.contains('speak-timeline-entry'))) return;
                 if (child.querySelector && child.querySelector('.sentence-block')) return;
                 child.remove();
             });
@@ -411,6 +411,9 @@
         }
 
         function renderSpeakerLabelHtml(speaker) {
+            if (speaker === '__self__') {
+                return `<div class="speaker-label speaker-self">${escape(translate('speak_me_badge'))}</div>`;
+            }
             return `<div class="speaker-label ${getSpeakerClass(speaker)}">${escape(translate('speaker_label', { speaker }))}</div>`;
         }
 
@@ -429,10 +432,10 @@
                 : '';
             const content = `${label}${sentences}`;
             if (!content.trim()) return '';
-            const className = speaker === previousSpeaker
-                ? 'subtitle-block same-speaker'
-                : 'subtitle-block';
-            return `<div class="${className}" dir="${direction}">${content}</div>`;
+            const classes = ['subtitle-block'];
+            if (speaker === previousSpeaker) classes.push('same-speaker');
+            if (speaker === '__self__') classes.push('subtitle-block-self');
+            return `<div class="${classes.join(' ')}" dir="${direction}">${content}</div>`;
         }
 
         return {

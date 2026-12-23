@@ -152,8 +152,7 @@ describe('audio source selector', () => {
         const page = setup();
         await page.controller.show();
         page.document.getElementById('audio-desktop_enabled').click();
-        const remember = page.document.getElementById('rememberAudioSettings');
-        remember.click();
+        expect(page.document.getElementById('rememberAudioSettings')).toBeNull();
         expect(page.controller.getDraft()).toMatchObject({ desktop_enabled: false, microphone_enabled: false, remember: true });
         expect(await page.controller.applyDraft()).toBe(false);
         expect(page.document.querySelector('[role="alert"]').textContent).toBe('audio_source_required');
@@ -163,25 +162,23 @@ describe('audio source selector', () => {
         page.dom.window.close();
     });
 
-    it('cancels all draft changes, including the remember switch', async () => {
+    it('cancels all draft changes when closed without applying', async () => {
         const page = setup();
         await page.controller.show();
         page.document.getElementById('audio-microphone_enabled').click();
-        page.document.getElementById('rememberAudioSettings').click();
         page.controller.hide();
         await page.controller.show();
-        expect(page.controller.getDraft()).toEqual(initial());
+        expect(page.controller.getDraft()).toEqual({ ...initial(), remember: true });
         expect(page.posts()).toHaveLength(0);
         page.controller.hide();
         page.dom.window.close();
     });
 
-    it('applies both sources and remember together; only the accepted response changes the toolbar', async () => {
+    it('applies both sources with remember always enabled; only the accepted response changes the toolbar', async () => {
         const page = setup();
         await page.controller.show();
         page.onApplied.mockClear();
         page.document.getElementById('audio-microphone_enabled').click();
-        page.document.getElementById('rememberAudioSettings').click();
         expect(page.onApplied).not.toHaveBeenCalled();
         expect(await page.controller.applyDraft()).toBe(true);
         expect(page.saved()).toMatchObject({ desktop_enabled: true, microphone_enabled: true, remember: true });
@@ -203,14 +200,12 @@ describe('audio source selector', () => {
         page.dom.window.close();
     });
 
-    it('keeps a rejected draft open without applying the remember switch', async () => {
+    it('keeps a rejected draft open without mutating saved settings', async () => {
         const page = setup({ reject: true });
         await page.controller.show();
-        page.document.getElementById('rememberAudioSettings').click();
         page.onApplied.mockClear();
         expect(await page.controller.applyDraft()).toBe(false);
         expect(page.controller.isOpen()).toBe(true);
-        expect(page.document.getElementById('rememberAudioSettings').getAttribute('aria-checked')).toBe('true');
         expect(page.document.querySelector('[role="alert"]').textContent).toBe('audio_window_missing');
         expect(page.saved().remember).toBe(false);
         expect(page.onApplied).not.toHaveBeenCalled();
@@ -319,11 +314,10 @@ describe('audio source selector', () => {
             await page.controller.show();
             const desktopToggle = page.document.getElementById('audio-desktop_enabled');
             const micToggle = page.document.getElementById('audio-microphone_enabled');
-            const rememberToggle = page.document.getElementById('rememberAudioSettings');
 
             expect(desktopToggle.closest('.settings-row').tagName).toBe('LABEL');
             expect(micToggle.closest('.settings-row').tagName).toBe('LABEL');
-            expect(rememberToggle.closest('.settings-row').tagName).toBe('LABEL');
+            expect(page.document.getElementById('rememberAudioSettings')).toBeNull();
 
             desktopToggle.click();
             expect(page.document.getElementById('audio-desktop_enabled')).toBe(desktopToggle);
@@ -338,6 +332,45 @@ describe('audio source selector', () => {
         } finally {
             page.controller.hide();
             page.dom.window.close();
+        }
+    });
+
+    it('switches the listen popover title between translate and recognize and updates on refreshView', async () => {
+        const dom = new JSDOM('<button id="audio"></button>', { url: 'http://localhost' });
+        const { document } = dom.window;
+        let translating = true;
+        const controller = AudioSourceUI.create({
+            document,
+            window: dom.window,
+            fetch: async (url) => ({
+                ok: true,
+                json: async () => (url === '/audio-source'
+                    ? { source: 'system', settings: initial() }
+                    : { available: true, devices: [], windows: [] }),
+            }),
+            settingsUI: SettingsUI,
+            t: (key) => key,
+            button: document.getElementById('audio'),
+            listenOnly: true,
+            isVrchatPackEnabled: () => true,
+            isListenTranslationEnabled: () => translating,
+            onToggleListen: async () => {},
+        });
+        try {
+            await controller.show();
+            const panel = document.querySelector('.audio-source-popover');
+            expect(panel.querySelector('.lang-popover-title').textContent).toBe('listen_popover_title');
+            expect(panel.getAttribute('aria-label')).toBe('listen_popover_title');
+            expect(document.getElementById('listenMasterToggle').getAttribute('aria-label')).toBe('listen_popover_title');
+
+            translating = false;
+            controller.refreshView();
+            expect(panel.querySelector('.lang-popover-title').textContent).toBe('listen_popover_title_asr');
+            expect(panel.getAttribute('aria-label')).toBe('listen_popover_title_asr');
+            expect(document.getElementById('listenMasterToggle').getAttribute('aria-label')).toBe('listen_popover_title_asr');
+        } finally {
+            controller.hide();
+            dom.window.close();
         }
     });
 });

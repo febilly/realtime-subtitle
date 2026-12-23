@@ -48,8 +48,14 @@
                 elements.restartButton,
                 elements.pauseButton,
                 elements.audioSourceButton,
+                elements.speakButton,
                 elements.oscTranslationButton,
+                elements.obsCopyLinkButton,
+                elements.exportTranscriptButton,
+                elements.furiganaButton,
                 elements.translationLangButton,
+                elements.settingsButton,
+                elements.overlayButton,
             ]) {
                 if (control) control.style.display = locked ? 'none' : '';
             }

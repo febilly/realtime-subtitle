@@ -62,8 +62,17 @@
 
         function emptyStateText() {
             const view = state();
+            if (view.bothSwitchesOff) return t('both_switches_off_hint');
             return t(view.translationProvider === 'local' && view.isPaused
                 ? 'local_start_hint' : 'empty_state');
+        }
+
+        function isSelfSentence(sentence) {
+            if (!sentence) return false;
+            return (
+                (Array.isArray(sentence.originalTokens) && sentence.originalTokens.some((tok) => tok && tok.is_self))
+                || (Array.isArray(sentence.translationTokens) && sentence.translationTokens.some((tok) => tok && tok.is_self))
+            );
         }
 
         function getLlmSentenceId(sentence) {
@@ -82,6 +91,7 @@
         }
 
         function shouldHideBuiltinTranslation(sentence, sourceText, hasRefined, view) {
+            if (isSelfSentence(sentence)) return false;
             if (!view.translateMode || !sourceText || hasRefined) return false;
             return sentenceHasTranslationTokenAtOrAfter(
                 sentence,
@@ -240,7 +250,9 @@
                 } else if (override) {
                     body = `<span class="subtitle-text" lang="${sentence.translationLang || ''}">${escapeHtml(displayTranslation || '')}</span>`;
                 } else {
-                    const provisional = view.translationUiMode === 'hybrid'
+                    const selfLine = isSelfSentence(sentence);
+                    const provisional = !selfLine
+                        && view.translationUiMode === 'hybrid'
                         && !hasRefined
                         && !confirmed
                         && sentenceHasTranslationTokenAtOrAfter(
@@ -332,7 +344,11 @@
             });
             const { speakerBlocks, showOriginal, showTranslation } = model;
             if (speakerBlocks.length === 0) {
-                container.innerHTML = `<div class="empty-state">${escapeHtml(emptyStateText())}</div>`;
+                if (container.querySelector('.speak-timeline-entry')) {
+                    container.querySelectorAll('.subtitle-block, .empty-state').forEach((el) => el.remove());
+                } else {
+                    container.innerHTML = `<div class="empty-state">${escapeHtml(emptyStateText())}</div>`;
+                }
                 scroll.restoreAfterEmpty(scrollState);
                 return { rendered: false, empty: true, blocked: false };
             }
@@ -392,8 +408,8 @@
                     sentenceHtml,
                     previousSpeaker,
                     direction: firstDirection,
-                    showSpeakerLabel: viewState.speakerDiarizationEnabled
-                        && !viewState.hideSpeakerLabels,
+                    showSpeakerLabel: block.speaker === '__self__'
+                        || (viewState.speakerDiarizationEnabled && !viewState.hideSpeakerLabels),
                 });
                 if (blockHtml) {
                     html += blockHtml;
@@ -405,7 +421,11 @@
                 return { rendered: false, empty: false, blocked: true };
             }
             if (!html) {
-                container.innerHTML = `<div class="empty-state">${escapeHtml(emptyStateText())}</div>`;
+                if (container.querySelector('.speak-timeline-entry')) {
+                    container.querySelectorAll('.subtitle-block, .empty-state').forEach((el) => el.remove());
+                } else {
+                    container.innerHTML = `<div class="empty-state">${escapeHtml(emptyStateText())}</div>`;
+                }
                 scroll.restoreAfterEmpty(scrollState);
                 return { rendered: false, empty: true, blocked: false };
             }

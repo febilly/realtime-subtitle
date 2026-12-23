@@ -45,6 +45,11 @@ def test_one_way_uses_translation_target_lang_param(gemini_client):
     assert config["targetLanguageCode"] == _gemini_lang("zh-hans")
 
 
+def test_default_setup_disables_echo_target_language(gemini_client):
+    config = _translation_config(gemini_client.get_setup_message("one_way", "zh-hans"))
+    assert config["echoTargetLanguage"] is False
+
+
 def test_two_way_falls_back_to_target_lang_1(gemini_client, monkeypatch):
     monkeypatch.setattr(gemini_client, "TARGET_LANG_1", "ja")
     monkeypatch.setattr(gemini_client, "GEMINI_ECHO_TARGET_LANGUAGE", True)
@@ -108,12 +113,13 @@ def test_relay_connect_live_uses_server_minted_ws_url(gemini_client, monkeypatch
         def close(self, code=None, reason=None):
             close_calls.append((code, reason))
 
-    def relay_connect_info(provider=None, model=None, translation=None, run_id=None, audio_codec=None):
+    def relay_connect_info(provider=None, model=None, translation=None, run_id=None, audio_codec=None, stream_purpose=None):
         relay_calls.append({
             "provider": provider,
             "model": model,
             "translation": translation,
             "run_id": run_id, "audio_codec": audio_codec,
+            "stream_purpose": stream_purpose,
         })
         return {
             "url": "wss://relay-2.example.invalid/?ticket=test",
@@ -144,6 +150,7 @@ def test_relay_connect_live_uses_server_minted_ws_url(gemini_client, monkeypatch
         "model": f"models/{config.GEMINI_MODEL}",
         "translation": None,
         "run_id": "abc123def456", "audio_codec": "opus",
+        "stream_purpose": None,
     }]
     # The reason has to reach the close frame; it is how the server tells a
     # deliberate stop from a dropped connection.

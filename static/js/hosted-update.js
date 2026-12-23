@@ -63,7 +63,11 @@
         const directButton = elements.directButton || null;
         const laterButton = elements.laterButton || null;
         const updateButton = elements.updateButton || null;
+        const documentRef = options.document || (dialog && dialog.ownerDocument) || (windowRef && windowRef.document) || root.document;
         let resolver = null;
+        let dialogFocusCleanup = null;
+        let checkedThisLaunch = false;
+        let lastCheckResult = true;
 
         function state(modeOverride = null) {
             const current = getState() || {};
@@ -81,6 +85,11 @@
         function close(result) {
             if (overlay) overlay.hidden = true;
             if (dialog) dialog.hidden = true;
+            if (dialogFocusCleanup) {
+                const cleanup = dialogFocusCleanup;
+                dialogFocusCleanup = null;
+                cleanup();
+            }
             if (resolver) {
                 const resolve = resolver;
                 resolver = null;
@@ -155,6 +164,46 @@
             }
             overlay.hidden = false;
             dialog.hidden = false;
+            if (dialogFocusCleanup) dialogFocusCleanup();
+            const previous = documentRef ? documentRef.activeElement : null;
+            const preferred = (updateButton && !updateButton.disabled && !updateButton.hidden)
+                ? updateButton
+                : ((laterButton && !laterButton.hidden && !laterButton.disabled) ? laterButton : directButton);
+            if (preferred && typeof preferred.focus === 'function') preferred.focus();
+            const onKeyDown = (event) => {
+                if (!dialog || dialog.hidden) return;
+                if (event.key === 'Tab') {
+                    const focusables = Array.from(dialog.querySelectorAll('button:not(:disabled), a[href], [tabindex]:not([tabindex="-1"])'))
+                        .filter((el) => !el.hidden && !(el.closest && el.closest('[hidden]')));
+                    if (focusables.length) {
+                        const first = focusables[0];
+                        const last = focusables[focusables.length - 1];
+                        const active = documentRef ? documentRef.activeElement : null;
+                        if (event.shiftKey) {
+                            if (!dialog.contains(active) || active === first) {
+                                event.preventDefault();
+                                last.focus();
+                            }
+                        } else if (!dialog.contains(active) || active === last) {
+                            event.preventDefault();
+                            first.focus();
+                        }
+                    }
+                    return;
+                }
+                if (event.key === 'Escape' && !updateState.forced) {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    close('later');
+                }
+            };
+            if (documentRef) documentRef.addEventListener('keydown', onKeyDown);
+            dialogFocusCleanup = () => {
+                if (documentRef) documentRef.removeEventListener('keydown', onKeyDown);
+                if (previous && previous.isConnected && !previous.disabled && typeof previous.focus === 'function') {
+                    previous.focus();
+                }
+            };
             return new Promise((resolve) => { resolver = resolve; });
         }
 
@@ -177,6 +226,12 @@
 
         async function ensureVersion({ candidateMode = null, background = false } = {}) {
             const updateState = state(candidateMode);
+            if (background && updateState.forced) return true;
+            // Never stack a second update dialog on one that is already up.
+            if (resolver) return !updateState.forced;
+            // Only check once per launch; later calls must wait for a restart.
+            if (checkedThisLaunch) return lastCheckResult;
+            checkedThisLaunch = true;
             let newerThanLastCheck = false;
             if (updateState.latest) {
                 let lastCheckedVersion = '';
@@ -193,11 +248,9 @@
             if (!updateState.needed) {
                 rememberCheckedVersion(updateState.latest);
                 if (!background) await checked();
+                lastCheckResult = true;
                 return true;
             }
-            if (background && updateState.forced) return true;
-            // Never stack a second update dialog on one that is already up.
-            if (resolver) return !updateState.forced;
             let dialogPromise;
             const display = () => {
                 if (!updateState.forced) {
@@ -216,6 +269,7 @@
                 if (!newerThanLastCheck && lastShown && now() - lastShown < reminderMs) {
                     rememberCheckedVersion(updateState.latest);
                     if (!background) await checked();
+                    lastCheckResult = true;
                     return true;
                 }
             }
@@ -231,11 +285,16 @@
             });
             if (background) {
                 void settled.catch(() => {});
+                lastCheckResult = true;
                 return true;
             }
             const action = await settled;
-            if (updateState.forced && action === 'direct') return false;
-            return !updateState.forced;
+            if (updateState.forced && action === 'direct') {
+                lastCheckResult = false;
+                return false;
+            }
+            lastCheckResult = !updateState.forced;
+            return lastCheckResult;
         }
 
         function rememberCheckedVersion(version) {

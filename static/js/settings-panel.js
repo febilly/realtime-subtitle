@@ -51,6 +51,7 @@
         const mirroredSelectHosts = new WeakSet();
         let lastLocalDevices = [];
         let lastLocalModels = {};
+        let selectedAsrModel = '';
         let selectedTranslationModel = '';
         let localStatusLoaded = false;
         let localDraftDirty = false;
@@ -61,6 +62,7 @@
         let providerChangeSeq = 0;
         let lastLocalBackend = 'local';
         let localBackendChangeSeq = 0;
+        let lastRemoteStatus = null;
 
         function state() {
             const value = getState();
@@ -132,7 +134,7 @@
 
         function getProviderDisplayName(provider) {
             if (provider === 'gemini') return t('provider_gemini');
-            if (provider === 'local') return t('provider_local');
+            if (provider === 'local') return t('speak_asr_self_hosted');
             return t('provider_soniox');
         }
 
@@ -141,8 +143,8 @@
         }
 
         function getProviderDescription(provider) {
-            // Local recognition runs on this computer even in hosted mode.
-            if (getMode() === 'relay' && provider !== 'local') {
+            if (provider === 'local') return t('speak_engine_self_hosted_desc');
+            if (getMode() === 'relay') {
                 const info = relayPricing && relayPricing[provider];
                 if (!info) return t('provider_relay_desc_loading');
                 const summary = freePoolsSummary(info.free_pools);
@@ -219,8 +221,11 @@
 
         function getDesiredProviderModel(provider) {
             const providerModels = state().providerModels;
+            const defaultModel = typeof policy.defaultProviderModel === 'function'
+                ? policy.defaultProviderModel(providerModels, provider)
+                : policy.latestProviderModel(providerModels, provider);
             return policy.savedProviderModel(loadProviderSettings(), provider, providerModels)
-                || policy.latestProviderModel(providerModels, provider)
+                || defaultModel
                 || policy.backendProviderModel(providerModels, provider);
         }
 
@@ -242,11 +247,14 @@
             providerModelPickerProvider = null;
             const options = policy.providerModelOptions(state().providerModels, provider);
             if (!options.length) return;
+            const lang = (root.I18N && root.I18N.lang) || 'en';
             const selectOptions = options.map((option) => ({
                 value: option.id,
-                label: option.latest
-                    ? t('provider_model_latest', { model: option.label || option.id })
-                    : (option.label || option.id),
+                label: typeof policy.formatProviderModelLabel === 'function'
+                    ? policy.formatProviderModelLabel(option, { t, lang })
+                    : (option.latest
+                        ? t('provider_model_latest', { model: option.label || option.id })
+                        : (option.label || option.id)),
             }));
             const value = options.some((option) => option.id === selectedModel)
                 ? selectedModel
@@ -422,7 +430,10 @@
         function renderLocalDevicePickers(devices, { asrDevice, encoderDevice, translationDevice } = {}) {
             if (Array.isArray(devices)) lastLocalDevices = devices;
             const deviceOptions = localDeviceOptions(lastLocalDevices);
-            const markDirty = () => { localDraftDirty = true; };
+            const markDirty = () => {
+                localDraftDirty = true;
+                call('onLocalDraftChange');
+            };
             populateLocalSelect(elements.localAsrDevice, 'asrDevice', deviceOptions, asrDevice || 'auto', {
                 onChange: markDirty,
             });
@@ -479,16 +490,19 @@
         }
 
         function renderRemoteStatus(remoteStatus) {
-            const element = elements.localRemoteStatus;
-            if (!element) return;
             const status = remoteStatus && typeof remoteStatus === 'object' ? remoteStatus : null;
-            const ready = !!(status && status.ready);
-            const detail = status && (status.error || status.health);
-            element.textContent = ready
-                ? t('local_remote_ready')
-                : (detail ? String(detail) : t('local_remote_not_tested'));
-            element.classList.toggle('ready', ready);
-            element.classList.toggle('missing', !!status && !ready);
+            lastRemoteStatus = status;
+            const element = elements.localRemoteStatus;
+            if (element) {
+                const ready = !!(status && status.ready);
+                const detail = status && (status.error || status.health);
+                element.textContent = ready
+                    ? t('local_remote_ready')
+                    : (detail ? String(detail) : t('local_remote_not_tested'));
+                element.classList.toggle('ready', ready);
+                element.classList.toggle('missing', !!status && !ready);
+            }
+            call('onRemoteStatusChange', lastRemoteStatus);
         }
 
         // [config key, slider, value label, default mark]
@@ -526,7 +540,18 @@
             }
         }
 
+        function getSelectedAsrModelId(config = lastLocalConfig) {
+            if (localDraftDirty && selectedAsrModel) return selectedAsrModel;
+            if (config && config.asr_model) return config.asr_model;
+            if (selectedAsrModel) return selectedAsrModel;
+            if (lastLocalModels.asr_selected && lastLocalModels.asr_selected.engine) {
+                return lastLocalModels.asr_selected.engine;
+            }
+            return lastLocalModels.default_asr_model || 'qwen3-asr';
+        }
+
         function getSelectedTranslationModelId(config = lastLocalConfig) {
+            if (localDraftDirty && selectedTranslationModel) return selectedTranslationModel;
             if (config && config.translation_model) return config.translation_model;
             if (selectedTranslationModel) return selectedTranslationModel;
             if (lastLocalModels.translation_selected && lastLocalModels.translation_selected.engine) {
@@ -535,11 +560,41 @@
             return lastLocalModels.default_translation_model || 'hymt3-1.8b';
         }
 
+        function setSelectedModels({ asr_model, translation_model } = {}) {
+            if (!asr_model && !translation_model) return;
+            localDraftDirty = true;
+            if (asr_model) selectedAsrModel = asr_model;
+            if (translation_model) selectedTranslationModel = translation_model;
+            updateLocalModelsSummary();
+        }
+
+        function getSelectedModelReadiness() {
+            const models = lastLocalModels || {};
+            const asrMap = models.asr || {};
+            const activeAsrId = getSelectedAsrModelId();
+            const asr = asrMap[activeAsrId] || models.asr_selected || asrMap['qwen3-asr'];
+            const translationMap = models.translation || {};
+            const activeMtId = getSelectedTranslationModelId();
+            const translation = translationMap[activeMtId]
+                || models.translation_selected
+                || translationMap['hymt3-1.8b']
+                || translationMap.hymt2;
+            return {
+                asrReady: asr ? !!asr.ready : undefined,
+                mtReady: translation ? !!translation.ready : undefined,
+            };
+        }
+
         function updateLocalModelsSummary() {
             const models = lastLocalModels || {};
-            const asr = (models.asr && models.asr['qwen3-asr']) || {};
+            const asrMap = models.asr || {};
+            const activeAsrId = getSelectedAsrModelId();
+            const asr = asrMap[activeAsrId]
+                || models.asr_selected
+                || asrMap['qwen3-asr']
+                || {};
             if (elements.localAsrName) {
-                elements.localAsrName.textContent = asr.display_name || 'Qwen3-ASR 1.7B';
+                elements.localAsrName.textContent = asr.display_name || (activeAsrId === 'qwen3-asr' ? 'Qwen3-ASR 1.7B' : activeAsrId);
             }
             renderModelState(elements.localAsrStatus, !!asr.ready);
 
@@ -561,6 +616,9 @@
             const backend = normalizeLocalBackend(config.backend);
             lastLocalBackend = backend;
             renderLocalBackendPicker(backend);
+            if (config.asr_model) {
+                selectedAsrModel = config.asr_model;
+            }
             if (config.translation_model) {
                 selectedTranslationModel = config.translation_model;
             }
@@ -592,8 +650,13 @@
                 const models = data.models || {};
                 lastLocalModels = models;
                 lastLocalConfig = data.config || {};
-                if (lastLocalConfig.translation_model) {
-                    selectedTranslationModel = lastLocalConfig.translation_model;
+                if (!localDraftDirty) {
+                    if (lastLocalConfig.asr_model) {
+                        selectedAsrModel = lastLocalConfig.asr_model;
+                    }
+                    if (lastLocalConfig.translation_model) {
+                        selectedTranslationModel = lastLocalConfig.translation_model;
+                    }
                 }
                 const savedLocal = loadProviderSettings().localConfig || {};
                 const localConfig = {
@@ -656,7 +719,9 @@
                 }
                 return !!(data.remote_status && data.remote_status.ready);
             } catch (error) {
-                renderRemoteStatus({ ready: false, error: String(error) });
+                if (!elements.localRemoteServerUrl || elements.localRemoteServerUrl.value.trim() === serverUrl) {
+                    renderRemoteStatus({ ready: false, error: String(error) });
+                }
                 return false;
             } finally {
                 if (button) button.disabled = false;
@@ -691,7 +756,10 @@
                 apiKey: elements.apiKeyInput ? elements.apiKeyInput.value : '',
             };
             if (draft.model) {
-                draft.modelIsLatest = draft.model === policy.latestProviderModel(state().providerModels, provider);
+                const defaultModel = typeof policy.defaultProviderModel === 'function'
+                    ? policy.defaultProviderModel(state().providerModels, provider)
+                    : policy.latestProviderModel(state().providerModels, provider);
+                draft.modelIsLatest = draft.model === defaultModel;
             }
             if (provider === 'local') {
                 const backend = getLocalBackend();
@@ -703,6 +771,9 @@
                         ? elements.localTranslationDevice.value
                         : 'auto',
                 };
+                if (selectedAsrModel) {
+                    draft.localConfig.asr_model = selectedAsrModel;
+                }
                 if (selectedTranslationModel) {
                     draft.localConfig.translation_model = selectedTranslationModel;
                 }
@@ -760,6 +831,7 @@
                 snapshot.localConfig = {
                     backend: draft.localConfig.backend || 'local',
                     asr_device: draft.localConfig.asr_device || 'auto',
+                    asr_model: draft.localConfig.asr_model || null,
                     encoder_device: draft.localConfig.encoder_device || 'auto',
                     translation_device: draft.localConfig.translation_device || 'auto',
                     translation_model: draft.localConfig.translation_model || null,
@@ -777,6 +849,7 @@
             if (!a || !b) return false;
             return a.backend === b.backend
                 && a.asr_device === b.asr_device
+                && (a.asr_model || null) === (b.asr_model || null)
                 && a.encoder_device === b.encoder_device
                 && a.translation_device === b.translation_device
                 && (a.translation_model || null) === (b.translation_model || null)
@@ -866,7 +939,7 @@
             setText('providerLabel', 'api_selection');
             setText('providerSonioxLabel', 'provider_soniox');
             setText('providerGeminiLabel', 'provider_gemini');
-            setText('providerLocalLabel', 'provider_local');
+            setText('providerLocalLabel', 'speak_asr_self_hosted');
             updateProviderAvailability();
             setText('localInferenceLabel', 'local_models');
             setText('localInferenceBackendLabel', 'local_inference_backend');
@@ -1043,6 +1116,7 @@
                 void refreshLocalInferenceStatus();
             }
             lastLocalBackend = next;
+            call('onLocalDraftChange');
         }
 
         async function handleProviderChange() {
@@ -1128,15 +1202,20 @@
                 elements.localEncoderDevice,
                 elements.localTranslationDevice,
             ]) {
-                bind(select, 'change', () => { localDraftDirty = true; });
+                bind(select, 'change', () => { localDraftDirty = true; call('onLocalDraftChange'); });
             }
             for (const field of [elements.localRemoteServerUrl, elements.localRemoteTimeoutSeconds]) {
-                bind(field, 'input', () => { localDraftDirty = true; renderRemoteStatus(null); });
+                bind(field, 'input', () => {
+                    localDraftDirty = true;
+                    renderRemoteStatus(null);
+                    call('onLocalDraftChange');
+                });
             }
             for (const [, slider, output, mark] of localTimingSliders()) {
                 bind(slider, 'input', () => {
                     localDraftDirty = true;
                     renderTimingSlider(slider, output, mark);
+                    call('onLocalDraftChange');
                 });
             }
             return true;
@@ -1165,18 +1244,25 @@
             applyI18n,
             applyModeVisibility,
             applyRemoteServerSelection,
+            resetLocalDraft(config) {
+                localDraftDirty = false;
+                applyLocalInferenceConfig(config);
+            },
             close,
             destroy,
             fetchRelayPricing,
             getDebugState,
             getDraft,
             getMode,
+            getRemoteStatus: () => lastRemoteStatus,
             refreshLocalInferenceStatus,
             probeRemoteInference,
             getProviderDescription,
             getSelectedProvider,
             getSelectedSonioxRegion,
             getSelectedProviderModel,
+            getSelectedModelReadiness,
+            setSelectedModels,
             hasUnsavedChanges,
             hide,
             init,

@@ -288,6 +288,8 @@ def replay(
     clock = {"t": _ts(records[0]) if records else 0.0}
     real_monotonic = module.time.monotonic
     real_run_threadsafe = module.asyncio.run_coroutine_threadsafe
+    real_llm_available = module.is_llm_refine_available
+    llm_ok_state = {"value": False}
 
     def done_future():
         future = concurrent.futures.Future()
@@ -309,6 +311,7 @@ def replay(
 
     module.time.monotonic = lambda: clock["t"]
     module.asyncio.run_coroutine_threadsafe = run_threadsafe
+    module.is_llm_refine_available = lambda: llm_ok_state["value"]
     errors: list[str] = []
     try:
         session = module.SonioxSession(MagicMock(), broadcast)
@@ -330,6 +333,7 @@ def replay(
             session._segment_mode = segment_mode or record.get("segment_mode") or "punctuation"
             session._llm_refine_mode = record.get("llm_refine_mode") or "off"
             session._suppress_soniox_translation = bool(record.get("suppress_soniox_translation"))
+            llm_ok_state["value"] = session._suppress_soniox_translation
             key = record.get("stream_key") or record.get("stream") or "?"
             state = streams.setdefault(key, {"finals": [], "sent": 0})
             try:
@@ -341,6 +345,7 @@ def replay(
     finally:
         module.time.monotonic = real_monotonic
         module.asyncio.run_coroutine_threadsafe = real_run_threadsafe
+        module.is_llm_refine_available = real_llm_available
         event_loop.close()
     return frames, errors
 

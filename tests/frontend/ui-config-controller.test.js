@@ -47,6 +47,7 @@ function createHarness(options = {}) {
         setLanguageListFromCodes: action('languages'),
         resetFirstRedeemBonus: action('bonus'),
         updateBalanceBarVisibility: action('balance'),
+        renderBalanceView: action('renderBalanceView'),
         updateAccountSection: action('account'),
         updateSettingsButtonVisibility: action('settings'),
         applyBundledCjkFontPreference: action('disableFont'),
@@ -217,9 +218,7 @@ describe('UiConfigController state mapping and action order', () => {
         expect(page.translationModeController.applyBackendConfig)
             .toHaveBeenCalledWith(data, { currentBootId: 'boot-old' });
         expect(page.normalizeSonioxRegion).toHaveBeenCalledWith(' EU ');
-        expect(page.actions.applyBundledCjkFontPreference).toHaveBeenCalledWith(
-            false, { persist: false, sync: false },
-        );
+        expect(page.actions.applyBundledCjkFontPreference).not.toHaveBeenCalled();
         expect(page.events.map(([name]) => name)).toEqual([
             'translation',
             'sessionCostReset',
@@ -229,7 +228,6 @@ describe('UiConfigController state mapping and action order', () => {
             'account',
             'settings',
             'segment',
-            'disableFont',
             'renderFont',
             'speakerConfig',
             'sleepConfig',
@@ -292,5 +290,19 @@ describe('UiConfigController state mapping and action order', () => {
             server_official_url: 'https://official.example',
         });
         expect(page.runtime.relayServerUrl).toBe('https://official.example');
+    });
+
+    it('updates systemHour12 and refreshes the balance tooltip when it changes', () => {
+        const page = createHarness({ state: { systemHour12: null } });
+        page.controller.apply({ system_hour12: true });
+        expect(page.runtime.systemHour12).toBe(true);
+        expect(page.actions.renderBalanceView).toHaveBeenCalledTimes(1);
+
+        page.controller.apply({ system_hour12: true });
+        expect(page.actions.renderBalanceView).toHaveBeenCalledTimes(1);
+
+        page.controller.apply({ system_hour12: false });
+        expect(page.runtime.systemHour12).toBe(false);
+        expect(page.actions.renderBalanceView).toHaveBeenCalledTimes(2);
     });
 });

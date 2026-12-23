@@ -123,6 +123,8 @@
         let pickerOpen = false;
         let pickerSelection = {};
         let pickerResolve = null;
+        let pickerKeydownHandler = null;
+        let pickerPreviousFocus = null;
 
         function runtimeState() {
             const value = getRuntimeState();
@@ -258,20 +260,33 @@
 
         function applyBackendPacks(packs) {
             if (!packs || typeof packs !== 'object') return false;
-            let changed = false;
+            const changedPacks = [];
             const nextEnabled = { ...state.enabled };
             for (const pack of PACKS) {
                 if (typeof packs[pack.id] === 'boolean' && nextEnabled[pack.id] !== packs[pack.id]) {
                     nextEnabled[pack.id] = packs[pack.id];
-                    changed = true;
+                    changedPacks.push(pack);
                 }
             }
-            if (!changed) return false;
+            if (!changedPacks.length) return false;
+            let confirmed = !!state.confirmed;
+            if (!confirmed && storage && typeof storage.getItem === 'function') {
+                try {
+                    const raw = storage.getItem(STORAGE_KEY);
+                    if (raw) {
+                        const parsed = JSON.parse(raw);
+                        if (parsed && parsed.confirmed) confirmed = true;
+                    }
+                } catch (_) {
+                    // ignore storage read errors
+                }
+            }
             saveState({
                 ...state,
+                confirmed,
                 enabled: nextEnabled,
             });
-            for (const pack of PACKS) {
+            for (const pack of changedPacks) {
                 applyPackVisibility(pack);
                 invokeHook(pack.id, isEnabled(pack.id));
             }
@@ -377,10 +392,19 @@
         }
 
         function closePicker(result) {
+            if (pickerKeydownHandler && documentRef) {
+                documentRef.removeEventListener('keydown', pickerKeydownHandler);
+                pickerKeydownHandler = null;
+            }
             const { overlay, dialog } = getPickerElements();
             if (overlay) overlay.hidden = true;
             if (dialog) dialog.hidden = true;
             pickerOpen = false;
+            const toRestore = pickerPreviousFocus;
+            pickerPreviousFocus = null;
+            if (toRestore && toRestore.isConnected && !toRestore.disabled && typeof toRestore.focus === 'function') {
+                toRestore.focus();
+            }
             const resolve = pickerResolve;
             pickerResolve = null;
             if (typeof resolve === 'function') {
@@ -408,6 +432,7 @@
                 });
             }
             pickerOpen = true;
+            pickerPreviousFocus = documentRef ? documentRef.activeElement : null;
             if (state.confirmed) {
                 pickerSelection = getEnabledMap();
             } else {
@@ -419,8 +444,40 @@
             overlay.hidden = false;
             dialog.hidden = false;
 
+            const firstControl = dialog.querySelector('input:not(:disabled), button:not(:disabled)') || confirmButton;
+            if (firstControl && typeof firstControl.focus === 'function') firstControl.focus();
+
             return new Promise((resolve) => {
                 pickerResolve = resolve;
+                if (documentRef) {
+                    pickerKeydownHandler = (event) => {
+                        if (event.key === 'Tab') {
+                            const focusables = Array.from(dialog.querySelectorAll('input:not(:disabled), button:not(:disabled), a[href], [tabindex]:not([tabindex="-1"])'))
+                                .filter((el) => !el.hidden && !(el.closest && el.closest('[hidden]')));
+                            if (focusables.length) {
+                                const first = focusables[0];
+                                const last = focusables[focusables.length - 1];
+                                const active = documentRef.activeElement;
+                                if (event.shiftKey) {
+                                    if (!dialog.contains(active) || active === first) {
+                                        event.preventDefault();
+                                        last.focus();
+                                    }
+                                } else if (!dialog.contains(active) || active === last) {
+                                    event.preventDefault();
+                                    first.focus();
+                                }
+                            }
+                            return;
+                        }
+                        if (cancellable && event.key === 'Escape') {
+                            event.preventDefault();
+                            event.stopPropagation();
+                            closePicker(null);
+                        }
+                    };
+                    documentRef.addEventListener('keydown', pickerKeydownHandler);
+                }
                 if (confirmButton) {
                     confirmButton.onclick = () => {
                         const result = confirmSelection(pickerSelection);

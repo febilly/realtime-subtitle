@@ -73,6 +73,43 @@ def _fresh_osc_manager():
     return osc
 
 
+def test_speak_groups_roll_together_and_previews_are_replaced(monkeypatch):
+    osc = _fresh_osc_manager()
+    monkeypatch.setattr(osc, "send_text_sync", lambda *_, **kwargs: None)
+    send = osc.add_speak_lines_and_send
+    assert send(["hello", "你好"]) == "hello\n你好"
+    assert send(["draft", "草稿"], ongoing=True, record_history=False).endswith("draft\n草稿")
+    assert send(["next", "下句"]) == "hello\n你好\nnext\n下句"
+    for i in range(5):
+        text = send([f"T{i}", f"S{i}"])
+    assert text.splitlines() == [f"{lang}{i}" for i in range(1, 5) for lang in "TS"]
+    text = send(["a" * 120, "b" * 80])
+    assert len(text) <= 144
+    assert [line[:1] for line in text.splitlines()] == ["a", "b"]
+    osc._message_history[-1].timestamp -= 11
+    assert send(["fresh"]) == "fresh"
+
+
+def test_speak_arrows_follow_mixed_mode_for_history_and_drafts(monkeypatch):
+    osc = _fresh_osc_manager()
+    sent = []
+    monkeypatch.setattr(osc, "send_text_sync", lambda text, ongoing, **kwargs: sent.append(text))
+    send = osc.add_speak_lines_and_send
+    assert send(["one", "一"]) == "one\n一"
+    osc.add_message_and_send("other", speaker="1")
+    assert sent[-1] == ">>> one\n>>> 一\nS1：other"
+    assert send(["two", "二"], combined_with_others=True) == (
+        ">>> one\n>>> 一\nS1：other\n>>> two\n>>> 二"
+    )
+    assert send(["draft", "草稿"], ongoing=True, record_history=False) == (
+        "one\n一\ntwo\n二\ndraft\n草稿"
+    )
+    assert send(["three", "三"]) == "one\n一\ntwo\n二\nthree\n三"
+    long_group = send(["a" * 100, "b" * 100], combined_with_others=True)
+    assert len(long_group) <= 144
+    assert [line[:5] for line in long_group.splitlines()] == [">>> a", ">>> b"]
+
+
 def test_add_external_message_sends_message():
     osc = _fresh_osc_manager()
     mock_client = MagicMock()

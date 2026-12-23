@@ -42,7 +42,7 @@ from protocol import (  # noqa: E402
     validate_auth_path,
     warmup_prompt,
 )
-from stream_session import check_stream_dependencies, handle_subtitle_stream  # noqa: E402
+from stream_session import check_stream_dependencies, handle_subtitle_stream, handle_text_translation  # noqa: E402
 
 
 def parse_args() -> argparse.Namespace:
@@ -441,6 +441,7 @@ async def main() -> None:
                 )
                 await websocket.send(json.dumps({
                     "type": "health_ok",
+                    "text_translation": True,
                     "protocol_version": PROTOCOL_VERSION,
                     "service": STREAM_SERVICE,
                     "audio_encoding": REQUIRED_AUDIO_ENCODING,
@@ -452,6 +453,9 @@ async def main() -> None:
                 return
             if message.get("type") != "init":
                 await websocket.send(json.dumps({"type": "error", "code": "init_required"}))
+                return
+            if message.get("service") == "text_translation":
+                await handle_text_translation(websocket, message, hymt, _translate, args.history_limit)
                 return
             await handle_subtitle_stream(
                 websocket,

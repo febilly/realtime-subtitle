@@ -1,3 +1,7 @@
+const INITIAL_UI_CONFIG = (window.__INITIAL_UI_CONFIG__ && typeof window.__INITIAL_UI_CONFIG__ === 'object')
+    ? window.__INITIAL_UI_CONFIG__
+    : {};
+
 const customTooltip = CustomTooltip.create({ document, window });
 customTooltip.init();
 
@@ -14,10 +18,12 @@ const autoRestartButton = document.getElementById('autoRestartButton');
 const autoRestartIcon = document.getElementById('autoRestartIcon');
 const audioSourceButton = document.getElementById('audioSourceButton');
 const audioSourceIcon = document.getElementById('audioSourceIcon');
+const speakButton = document.getElementById('speakButton');
+const speakBar = document.getElementById('speakBar');
 const overlayButton = document.getElementById('overlayButton');
 const overlayIcon = document.getElementById('overlayIcon');
 const vrOverlayButton = document.getElementById('vrOverlayButton');
-let overlayOpen = false;  // 原生字幕悬浮窗当前是否打开
+let overlayOpen = !!INITIAL_UI_CONFIG.overlay_open;  // 原生字幕悬浮窗当前是否打开
 const segmentModeButton = document.getElementById('segmentModeButton');
 const segmentModeText = document.getElementById('segmentModeText');
 const displayModeButton = document.getElementById('displayModeButton');
@@ -46,29 +52,115 @@ const escapeHtml = RenderHtml.createEscapeHtml(document);
 const baseBackendLocalizer = BackendMessage.createLocalizer({ t });
 const localizeBackendMessage = (message) => window.ContentI18n.serverMessage(baseBackendLocalizer(message), I18N.lang);
 
-const INITIAL_UI_CONFIG = (window.__INITIAL_UI_CONFIG__ && typeof window.__INITIAL_UI_CONFIG__ === 'object')
-    ? window.__INITIAL_UI_CONFIG__
-    : {};
-
 // 由后端下发：锁定“手动控制”相关 UI
 let lockManualControls = !!INITIAL_UI_CONFIG.lock_manual_controls;
+let isRemoteClient = !!INITIAL_UI_CONFIG.is_remote_client;
+let settingsWindowAvailable = INITIAL_UI_CONFIG.settings_window_available;
+
+function applyRemoteReadonlyMode(remote) {
+    isRemoteClient = !!remote;
+    document.body.classList.toggle('remote-readonly', isRemoteClient);
+}
+if (isRemoteClient) applyRemoteReadonlyMode(true);
+
+let settingsPopupRef = null;
+
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('beforeunload', () => {
+        try {
+            if (settingsPopupRef && !settingsPopupRef.closed) settingsPopupRef.close();
+        } catch (_) {}
+    });
+}
+
+function formatSettingsHash(section = 'listen', focus = '') {
+    const sec = encodeURIComponent(String(section || 'listen'));
+    const foc = String(focus || '').trim().toLowerCase();
+    return foc ? `${sec}?focus=${encodeURIComponent(foc)}` : sec;
+}
+
+function openSettingsPopupSync(section = 'listen', options = {}) {
+    if (typeof window === 'undefined' || typeof window.open !== 'function') return false;
+    const focus = options && options.focus ? String(options.focus).trim().toLowerCase() : '';
+    const hashFragment = formatSettingsHash(section, focus);
+    try {
+        if (settingsPopupRef && !settingsPopupRef.closed) {
+            try {
+                if (settingsPopupRef.SettingsApp && typeof settingsPopupRef.SettingsApp.selectSection === 'function') {
+                    settingsPopupRef.SettingsApp.selectSection(section, focus ? { focus } : {});
+                } else {
+                    settingsPopupRef.location.hash = hashFragment;
+                }
+            } catch (_) {}
+            try { settingsPopupRef.focus(); } catch (_) {}
+            return true;
+        }
+    } catch (_) {
+        settingsPopupRef = null;
+    }
+    const w = 860;
+    const h = 620;
+    const availW = (window.screen && window.screen.availWidth) || 1280;
+    const availH = (window.screen && window.screen.availHeight) || 800;
+    const availL = (window.screen && window.screen.availLeft) || 0;
+    const availT = (window.screen && window.screen.availTop) || 0;
+    const left = Math.max(availL, Math.round(availL + (availW - w) / 2));
+    const top = Math.max(availT, Math.round(availT + (availH - h) / 2));
+    const features = `popup=yes,width=${w},height=${h},left=${left},top=${top},resizable=yes,scrollbars=yes`;
+    const popup = window.open(`/settings#${hashFragment}`, 'realtime-subtitle-settings', features);
+    if (popup) {
+        settingsPopupRef = popup;
+        try { popup.focus(); } catch (_) {}
+        return true;
+    }
+    return false;
+}
+
+async function openDedicatedSettingsWindow(section = 'listen', options = {}) {
+    if (lockManualControls || isRemoteClient) return;
+    const focus = options && options.focus ? String(options.focus).trim().toLowerCase() : '';
+    if (settingsWindowAvailable !== false) {
+        try {
+            const body = focus ? { section, focus } : { section };
+            const response = await fetch('/open-settings', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(body),
+            });
+            if (response.status === 403) return;
+            if (response.ok && (await response.json()).opened) return;
+        } catch (_) {
+            // A local browser can still open the standalone page directly.
+        }
+    }
+    if (!openSettingsPopupSync(section, { focus })) {
+        // Automatic opens can be blocked by a browser's popup policy.
+        showToast(t('settings'), false, {
+            actionLabel: t('open_settings'),
+            onAction: () => openSettingsPopupSync(section, { focus }),
+        });
+    }
+}
+
+function maybeOpenRequiredSettings() {
+    if (isRemoteClient) return;
+    const action = SettingsPolicy.resolveForceOpenAction({
+        lockManualControls,
+        connectionMode: settingsPorts.getConnectionMode(),
+        serverSettings: settingsPorts.loadServerSettings(),
+        setupRequired,
+    });
+    if (action === 'login') hostedPorts.openLogin({ forced: true });
+    if (action === 'settings') void openDedicatedSettingsWindow('listen');
+    return action;
+}
 
 // 由后端下发：当前 provider 及能力（segment_mode 等）。
 let translationProvider = 'soniox';
 let segmentModeSupported = true;
 let twoWaySupported = true;
 
-// ===== 运行时 provider/key（热切换）+ 设置面板状态 =====
 const settingsButton = document.getElementById('settingsButton');
-const settingsOverlay = document.getElementById('settingsOverlay');
-const settingsPanel = document.getElementById('settingsPanel');
-const settingsForm = document.getElementById('settingsForm');
-const settingsCloseButton = document.getElementById('settingsCloseButton');
-const settingsCancelButton = document.getElementById('settingsCancelButton');
-const settingsSaveButton = document.getElementById('settingsSaveButton');
-const settingsFeaturePacksButton = document.getElementById('settingsFeaturePacksButton');
-const resetAllButton = document.getElementById('resetAllButton');
-const settingsErrorEl = document.getElementById('settingsError');
 const confirmOverlay = document.getElementById('confirmOverlay');
 const confirmDialog = document.getElementById('confirmDialog');
 const confirmMessageEl = document.getElementById('confirmMessage');
@@ -96,53 +188,18 @@ const localModelDialog = LocalModelDialog.create({
     t,
     showConfirm: confirmController.show,
     showToast: (...args) => showToast(...args),
-    // Refresh settings & persist model selection whenever models change.
-    onDownloadsEnded: () => { void settingsPanelController.refreshLocalInferenceStatus(); },
     onModelsChanged: (data = {}) => {
-        if (data && data.config && data.config.translation_model) {
+        if (data && data.config && (data.config.asr_model || data.config.translation_model)) {
             const saved = settingsPorts.loadProviderSettings();
             saved.localConfig = {
                 ...(saved.localConfig || {}),
-                translation_model: data.config.translation_model,
+                ...(data.config.asr_model ? { asr_model: data.config.asr_model } : {}),
+                ...(data.config.translation_model ? { translation_model: data.config.translation_model } : {}),
             };
             settingsPorts.saveProviderSettings(saved);
         }
-        void settingsPanelController.refreshLocalInferenceStatus();
     },
 });
-const resetAllController = ResetAllController.create({
-    document,
-    window,
-    fetch,
-    localStorage,
-    sessionStorage,
-    t,
-    showConfirm: confirmController.show,
-});
-const apiKeyInput = document.getElementById('apiKeyInput');
-const apiKeySourceHint = document.getElementById('apiKeySourceHint');
-const providerDescription = document.getElementById('providerDescription');
-const apiKeyGetLink = document.getElementById('apiKeyGetLink');
-const sonioxRegionSection = document.getElementById('sonioxRegionSection');
-const sonioxRegionPickerHost = document.getElementById('sonioxRegionPicker');
-const microphoneDeviceSection = document.getElementById('microphoneDeviceSection');
-const microphoneDevicePickerHost = document.getElementById('microphoneDevicePicker');
-const microphoneDeviceHint = document.getElementById('microphoneDeviceHint');
-const outputDeviceSection = document.getElementById('outputDeviceSection');
-const outputDevicePickerHost = document.getElementById('outputDevicePicker');
-const outputDeviceHint = document.getElementById('outputDeviceHint');
-const bundledCjkFontPickerHost = document.getElementById('bundledCjkFontPicker');
-const runtimeControlsSection = document.getElementById('runtimeControlsSection');
-const autoRestartPickerHost = document.getElementById('autoRestartPicker');
-const sleepOnSilencePickerHost = document.getElementById('sleepOnSilencePicker');
-const speakerLabelsSettingField = document.getElementById('speakerLabelsSettingField');
-const speakerLabelsPickerHost = document.getElementById('speakerLabelsPicker');
-const segmentModeSettingField = document.getElementById('segmentModeSettingField');
-const segmentModePickerHost = document.getElementById('segmentModePicker');
-const translationModeSection = document.getElementById('translationModeSection');
-const translationModeSettingField = document.getElementById('translationModeSettingField');
-const translationModePickerHost = document.getElementById('translationModePicker');
-const translationModeHintEl = document.getElementById('translationModeHint');
 const uiFeedbackController = UiFeedbackController.create({
     document,
     fetch,
@@ -211,11 +268,11 @@ const BUNDLED_CJK_FONT_STORAGE_KEY = 'useBundledCjkFont';
 
 let backendBootId = '';
 let setupRequired = false;
-let envKeyPresent = { soniox: false, gemini: false };
 let backendKeySource = 'env';
 let backendSonioxRegion = 'us';
 // True when the backend pins a custom Soniox endpoint; region is not selectable.
 let backendSonioxCustomUrl = false;
+let envKeyPresent = { soniox: false, gemini: false };
 // Recognition model per provider from /ui-config:
 // { soniox: { current, options: [{ id, label, latest }] }, gemini: {...} }.
 let providerModels = {};
@@ -245,15 +302,8 @@ const controlPorts = {
     applyBottomSafeArea: () => mobileSafeAreaController.apply(),
     updateAutoRestartButton: () => { recognitionControls.updateAutoRestartButton(); },
     updateAudioSourceButton: () => { runtimeControls.updateAudioSourceButton(); },
+    refreshAudioSourceView: () => { audioSourceUi.refreshView(); },
     setTranslationUiMode: (mode, options = {}) => translationModeController.setTranslationUiMode(mode, options),
-    setSleepOnSilenceEnabled: (enabled) => setSleepOnSilenceEnabled(enabled),
-    setInterruptRepairEnabled: (enabled) => setInterruptRepairEnabled(enabled),
-    setOscSensitiveFilterEnabled: (enabled) => setOscSensitiveFilterEnabled(enabled),
-    setOscSensitiveFilterNoticeDisabled: (disabled) => (
-        setOscSensitiveFilterNoticeDisabled(disabled)
-    ),
-    setSpeakerLabelsHidden: (hidden) => speakerLabelController.setHidden(hidden),
-    setSegmentMode: (mode) => segmentModeController.setMode(mode),
     updateFuriganaButton: () => furiganaToggleController.updateButton(),
     restartRecognition: (options = {}) => recognitionControls.restartRecognition(options),
     triggerAutoRestart: () => recognitionControls.triggerAutoRestart(),
@@ -287,19 +337,6 @@ const settingsPorts = {
     },
     buildCustomSelect: (options, config = {}) => settingsUi.buildCustomSelect(options, config),
     buildToggleSwitch: (config = {}) => settingsUi.buildToggleSwitch(config),
-    renderMicrophoneDevicePicker: () => settingsRuntime.renderMicrophoneDevicePicker(),
-    renderOutputDevicePicker: () => settingsRuntime.renderOutputDevicePicker(),
-    fetchMicrophoneDevices: () => settingsRuntime.fetchMicrophoneDevices(),
-    fetchOutputDevices: () => settingsRuntime.fetchOutputDevices(),
-    renderBundledCjkFontPicker: () => settingsRuntime.renderBundledCjkFontPicker(),
-    updateTranslationModeHint: () => { settingsRuntime.updateTranslationModeHint(); },
-    renderTranslationModePicker: () => settingsRuntime.renderTranslationModePicker(),
-    renderSegmentModePicker: () => settingsRuntime.renderSegmentModePicker(),
-    renderRuntimeSettingsPickers: () => settingsRuntime.renderRuntimeSettingsPickers(),
-    updateSettingsButtonVisibility: () => { settingsPanelController.updateButtonVisibility(); },
-    getSelectedProvider: () => settingsPanelController.getSelectedProvider(),
-    setModeRadio: (mode) => { settingsPanelController.setMode(mode); },
-    applyModeSectionsVisibility: (mode) => { settingsPanelController.applyModeVisibility(mode); },
     pushSetup: (provider, apiKey, options = {}) => settingsSetup.push(provider, apiKey, options),
     syncProviderFromStorage: async (options) => { if (!offlineMode) await settingsSetup.syncFromStorage(options); },
     fetchUiConfig: () => uiConfigController.fetch(),
@@ -313,106 +350,11 @@ let obsController = null;
 
 const settingsRuntime = SettingsRuntime.create({
     document,
-    fetch,
     storage: localStorage,
+    fetch,
     t,
-    localizeBackendMessage,
-    buildCustomSelect: settingsPorts.buildCustomSelect,
-    buildToggleSwitch: settingsPorts.buildToggleSwitch,
-    console,
-    elements: {
-        runtimeControlsSection,
-        microphoneDeviceSection,
-        microphoneDevicePickerHost,
-        microphoneDeviceHint,
-        outputDeviceSection,
-        outputDevicePickerHost,
-        outputDeviceHint,
-        autoRestartSettingField: document.getElementById('autoRestartSettingField'),
-        autoRestartPickerHost,
-        sleepOnSilenceSettingField: document.getElementById('sleepOnSilenceSettingField'),
-        sleepOnSilencePickerHost,
-        speakerLabelsSettingField,
-        speakerLabelsPickerHost,
-        oscSensitiveFilterPickerHost: document.getElementById('oscSensitiveFilterPicker'),
-        oscSensitiveFilterNoticePickerHost: document.getElementById('oscSensitiveFilterNoticePicker'),
-        interruptRepairSettingField: document.getElementById('interruptRepairSettingField'),
-        interruptRepairPickerHost: document.getElementById('interruptRepairPicker'),
-        bundledCjkFontPickerHost,
-        bundledCjkFontHint: document.getElementById('bundledCjkFontHint'),
-        translationModeSection,
-        translationModeSettingField,
-        translationModePickerHost,
-        translationModeHint: translationModeHintEl,
-        segmentModeSettingField,
-        segmentModePickerHost,
-        subtitleFlowPickerHost: document.getElementById('subtitleFlowPicker'),
-        vrOverlaySection: document.getElementById('vrOverlaySection'),
-        vrAttachModePickerHost: document.getElementById('vrAttachModePicker'),
-    },
-    getState: () => ({
-        get selectedProvider() { return settingsPorts.getSelectedProvider(); },
-        get providerSettings() { return settingsPorts.loadProviderSettings(); },
-        get autoRestartEnabled() { return autoRestartEnabled; },
-        get sleepOnSilenceEnabled() { return sleepOnSilenceEnabled; },
-        get interruptRepairEnabled() { return interruptRepairEnabled; },
-        get oscSensitiveFilterEnabled() { return oscSensitiveFilterEnabled; },
-        get oscSensitiveFilterNoticeDisabled() { return oscSensitiveFilterNoticeDisabled; },
-        get interruptRepairSupported() { return interruptRepairSupported; },
-        get hideSpeakerLabels() { return speakerLabelController.isHidden(); },
-        get customFontAvailable() { return customFontAvailable; },
-        get useBundledCjkFont() { return useBundledCjkFont; },
-        get llmRefineAvailable() { return translationModeController.isAvailable(); },
-        get lockManualControls() { return lockManualControls; },
-        get translationUiMode() { return translationModeController.getTranslationUiMode(); },
-        get defaultTranslationUiMode() { return TranslationModeController.DEFAULT_TRANSLATION_UI_MODE; },
-        get translationUiModes() { return translationModeController.getAvailableTranslationModes(); },
-        get segmentModeSupported() { return segmentModeSupported; },
-        get segmentMode() { return segmentModeController.getMode(); },
-        get segmentModes() { return controlPorts.getSegmentModes(); },
-        get subtitleFlowDirection() { return subtitleFlowDirection; },
-        get vrOverlayAvailable() { return runtimeControls.isVrOverlayAvailable(); },
-        get vrAttachMode() { return runtimeControls.getVrAttachMode(); },
-        get vrchatPackEnabled() { return featurePacks ? featurePacks.isEnabled('vrchat') : true; },
-    }),
-    updateState: (patch) => {
-        if (Object.prototype.hasOwnProperty.call(patch, 'autoRestartEnabled')) {
-            autoRestartEnabled = patch.autoRestartEnabled;
-        }
-        if (Object.prototype.hasOwnProperty.call(patch, 'sleepOnSilenceEnabled')) {
-            sleepOnSilenceEnabled = patch.sleepOnSilenceEnabled;
-        }
-        if (Object.prototype.hasOwnProperty.call(patch, 'interruptRepairEnabled')) {
-            interruptRepairEnabled = patch.interruptRepairEnabled;
-        }
-        if (Object.prototype.hasOwnProperty.call(patch, 'oscSensitiveFilterEnabled')) {
-            oscSensitiveFilterEnabled = patch.oscSensitiveFilterEnabled;
-        }
-        if (Object.prototype.hasOwnProperty.call(patch, 'oscSensitiveFilterNoticeDisabled')) {
-            oscSensitiveFilterNoticeDisabled = patch.oscSensitiveFilterNoticeDisabled;
-        }
-        if (Object.prototype.hasOwnProperty.call(patch, 'useBundledCjkFont')) {
-            useBundledCjkFont = patch.useBundledCjkFont;
-        }
-    },
-    actions: {
-        updateAutoRestartButton: controlPorts.updateAutoRestartButton,
-        setSleepOnSilenceEnabled: controlPorts.setSleepOnSilenceEnabled,
-        setInterruptRepairEnabled: controlPorts.setInterruptRepairEnabled,
-        setOscSensitiveFilterEnabled: controlPorts.setOscSensitiveFilterEnabled,
-        setOscSensitiveFilterNoticeDisabled: controlPorts.setOscSensitiveFilterNoticeDisabled,
-        setSpeakerLabelsHidden: controlPorts.setSpeakerLabelsHidden,
-        setSegmentMode: controlPorts.setSegmentMode,
-        setTranslationUiMode: controlPorts.setTranslationUiMode,
-        confirmLocalTranslationModel: (args) => confirmLocalTranslationModel(args),
-        setVrAttachMode: (mode) => runtimeControls.setVrAttachMode(mode),
-        setSubtitleFlowDirection: (direction) => setSubtitleFlowDirection(direction, {
-            persist: true,
-            render: true,
-        }),
-        commitLearningLanguagesDraft: () => (learningLanguages ? learningLanguages.commitDraft() : false),
-        commitTranscriptSettingsDraft: () => (transcriptController ? transcriptController.commitDraft() : false),
-    },
+    getState: () => ({ providerSettings: settingsPorts.loadProviderSettings() }),
+    updateState: (patch) => { useBundledCjkFont = patch.useBundledCjkFont; },
 });
 
 settingsPorts.applyBundledCjkFontPreference(useBundledCjkFont, { sync: true });
@@ -442,6 +384,7 @@ let backendLoggedIn = false;
 // STT billing factor for soniox 准确 mode (built-in translation off), delivered by
 // the server via /ui-config. 1 = no discount; applied to the live cost estimate.
 let sonioxNoTranslationFactor = 1;
+let systemHour12 = null;
 let hostedAccount = null;
 
 const hostedPorts = {
@@ -458,6 +401,7 @@ const hostedPorts = {
     openLogin: (options = {}) => hostedLogin.open(options),
     hideLogin: () => hostedLogin.hide(),
     updateBalanceBarVisibility: () => hostedBalance.updateBalanceBarVisibility(),
+    renderBalanceView: () => hostedBalance.renderBalanceView(),
     fetchBalance: (options = {}) => hostedBalance.fetchBalance(options),
     freePoolsSummary: (pools) => hostedBalance.freePoolsSummary(pools),
     sessionCostResume: (frame) => hostedBalance.sessionCostResume(frame),
@@ -474,7 +418,6 @@ const speakerLabelController = SpeakerLabelController.create({
     console,
     getRuntimeState: () => ({ lockManualControls, translationProvider }),
     getStoredPreference: () => settingsRuntime.getStoredHideSpeakerLabelsSetting(),
-    renderPicker: () => settingsRuntime.renderSpeakerLabelsPicker(),
     renderSubtitles: () => subtitleRuntimeController.render(),
 });
 const oscTranslationController = OscTranslationController.create({
@@ -522,7 +465,6 @@ const segmentModeController = SegmentModeController.create({
     console,
     getRuntimeState: () => ({ lockManualControls, segmentModeSupported }),
     isTranslateMode: () => translationModeController.isTranslateMode(),
-    renderPicker: () => settingsRuntime.renderSegmentModePicker(),
 });
 segmentModeController.init();
 const translationModeController = TranslationModeController.create({
@@ -540,10 +482,12 @@ const translationModeController = TranslationModeController.create({
         enforceTranslateSegmentMode: segmentModeController.enforceTranslateMode,
         updateSegmentModeButton: segmentModeController.updateButton,
         renderSubtitles: () => subtitleRuntimeController.render(),
-        updateTranslationModeHint: settingsPorts.updateTranslationModeHint,
-        renderTranslationModePicker: settingsPorts.renderTranslationModePicker,
         restartRecognition: controlPorts.restartRecognition,
-        updateLanguageControl: () => languageUi.updateAvailability(),
+        updateLanguageControl: () => {
+            languageUi.updateAvailability();
+            controlPorts.updateAudioSourceButton();
+            controlPorts.refreshAudioSourceView();
+        },
     },
 });
 const subtitleSession = SubtitleSession.create({
@@ -557,6 +501,7 @@ const subtitleSession = SubtitleSession.create({
 // 由后端下发：默认翻译目标语言（ISO 639-1）
 let defaultTranslationTargetLang = 'en';
 let currentTranslationTargetLang = 'en';
+let providerLanguages = null;
 
 // Language metadata and transient selector UI live outside the application
 // coordinator. The backend remains authoritative for the provider-specific list.
@@ -583,6 +528,7 @@ const languageUi = LanguageUI.create({
         setupRequired,
         backendBootId,
         translationDisabled: translationProvider === 'local' && translationModeController.getTranslationUiMode() === 'off',
+        speakTranslationDisabled: !!(offlineMode && offlineModels && offlineModels.translation === false),
     }),
     updateState: (patch) => {
         if (Object.prototype.hasOwnProperty.call(patch, 'currentTranslationTargetLang')) {
@@ -601,6 +547,14 @@ const languageUi = LanguageUI.create({
     setUiTranslationMode,
     restartRecognition: controlPorts.restartRecognition,
     renderSubtitles: () => subtitleRuntimeController.render(),
+    isVrchatPackEnabled: () => isVrchatPackOn(),
+    getSpeakConfig: () => (typeof speakUi !== 'undefined' && speakUi && typeof speakUi.getConfig === 'function'
+        ? speakUi.getConfig()
+        : null),
+    getSpeakLanguages: (provider) => LanguageCatalog.getSpeakLanguages(provider, providerLanguages),
+    applySpeakPatch: (patch) => (typeof speakUi !== 'undefined' && speakUi && typeof speakUi.pushPatch === 'function'
+        ? speakUi.pushPatch(patch)
+        : Promise.resolve(null)),
 });
 languageUi.init();
 
@@ -626,7 +580,6 @@ async function setOscSensitiveFilterEnabled(enabled) {
         const data = await response.json().catch(() => ({}));
         oscSensitiveFilterEnabled = typeof data.enabled === 'boolean' ? data.enabled : !!enabled;
         settingsStore.saveOscSensitiveFilterEnabled(oscSensitiveFilterEnabled);
-        settingsRuntime.renderOscSensitiveFilterPicker();
         return true;
     } catch (error) {
         console.error('Error setting OSC sensitive word filter:', error);
@@ -660,7 +613,6 @@ async function setOscSensitiveFilterNoticeDisabled(disabled) {
             ? data.disabled
             : !!disabled;
         settingsStore.saveOscSensitiveFilterNoticeDisabled(oscSensitiveFilterNoticeDisabled);
-        settingsRuntime.renderOscSensitiveFilterNoticePicker();
         return true;
     } catch (error) {
         console.error('Error setting OSC sensitive word filter notice:', error);
@@ -683,18 +635,21 @@ function applyOscSensitiveFilterNoticeConfig(data = {}) {
     }
 }
 
-async function setSleepOnSilenceEnabled(enabled) {
+async function setSleepOnSilenceEnabled(enabled, idleSeconds = null) {
     try {
+        const body = { enabled: !!enabled };
+        if (typeof idleSeconds === 'number' && Number.isFinite(idleSeconds) && idleSeconds > 0) {
+            body.idle_seconds = Math.round(idleSeconds);
+        }
         const response = await fetch('/sleep-on-silence', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ enabled: !!enabled }),
+            body: JSON.stringify(body),
         });
         if (!response.ok) return false;
         const data = await response.json().catch(() => ({}));
         sleepOnSilenceEnabled = typeof data.enabled === 'boolean' ? data.enabled : !!enabled;
         settingsStore.saveSleepOnSilenceEnabled(sleepOnSilenceEnabled);
-        settingsRuntime.renderSleepOnSilencePicker();
         return true;
     } catch (error) {
         console.error('Error setting automatic sleep:', error);
@@ -705,13 +660,19 @@ async function setSleepOnSilenceEnabled(enabled) {
 function applySleepOnSilenceConfig(data = {}) {
     if (typeof data.sleep_on_silence_enabled !== 'boolean') return;
     const stored = settingsStore.readSleepOnSilenceEnabled();
+    let storedIdle = null;
+    try {
+        const raw = localStorage.getItem('sleepIdleSeconds');
+        if (raw !== null) {
+            const parsed = Number(raw);
+            if (Number.isFinite(parsed) && parsed > 0) storedIdle = Math.round(parsed);
+        }
+    } catch (_) {}
     sleepOnSilenceEnabled = stored === null ? data.sleep_on_silence_enabled : stored;
-    if (
-        stored !== null
-        && !lockManualControls
-        && stored !== data.sleep_on_silence_enabled
-    ) {
-        void setSleepOnSilenceEnabled(stored);
+    const needsSync = stored !== null && stored !== data.sleep_on_silence_enabled;
+    const needsIdleSync = storedIdle !== null && storedIdle !== Number(data.sleep_idle_seconds || 30);
+    if (!lockManualControls && (needsSync || needsIdleSync)) {
+        void setSleepOnSilenceEnabled(sleepOnSilenceEnabled, storedIdle);
     }
 }
 
@@ -728,7 +689,6 @@ async function setInterruptRepairEnabled(enabled) {
             ? data.enabled
             : !!enabled;
         settingsStore.saveInterruptRepairEnabled(interruptRepairEnabled);
-        settingsRuntime.renderInterruptRepairPicker();
         return true;
     } catch (error) {
         console.error('Error setting interrupted sentence repair:', error);
@@ -829,7 +789,7 @@ const subtitleRenderer = SubtitleRenderer.create({
         displayMode,
         suppressTranslationDisplay,
         translateMode: controlPorts.isLlmTranslateMode(),
-        translationUiMode: translationModeController.getTranslationUiMode(),
+        translationUiMode: translationModeController.getEffectiveTranslationUiMode(),
         llmRefineDiffMode,
         currentTranslationTargetLang,
         furiganaEnabled: furiganaToggleController.isEnabled(),
@@ -837,6 +797,7 @@ const subtitleRenderer = SubtitleRenderer.create({
         speakerDiarizationEnabled: speakerLabelController.isDiarizationEnabled(),
         hideSpeakerLabels: speakerLabelController.isHidden(),
         flowDirection: subtitleFlowDirection,
+        bothSwitchesOff: isBothSwitchesOff(),
     }),
 });
 const subtitleRuntimeController = SubtitleRuntimeController.create({
@@ -844,7 +805,7 @@ const subtitleRuntimeController = SubtitleRuntimeController.create({
     renderer: subtitleRenderer,
     getState: () => ({
         translateMode: controlPorts.isLlmTranslateMode(),
-        translationUiMode: translationModeController.getTranslationUiMode(),
+        translationUiMode: translationModeController.getEffectiveTranslationUiMode(),
     }),
 });
 
@@ -872,7 +833,64 @@ const subtitleFrameController = SubtitleFrameController.create({
 let shouldReconnect = true;  // 是否应该自动重连
 let isRestarting = false;    // 是否正在重启中
 let isPaused = false;        // 是否暂停中
+let listenEnabled = typeof INITIAL_UI_CONFIG.listen_enabled === 'boolean'
+    ? INITIAL_UI_CONFIG.listen_enabled
+    : localStorage.getItem('listenEnabled') !== 'false';
 let audioSource = 'system';  // 音频输入来源
+
+function isVrchatPackOn() {
+    return featurePacks ? featurePacks.isEnabled('vrchat') : true;
+}
+
+function isListenTranslationEnabled() {
+    if (uiTranslationMode === 'none') return false;
+    if (translationModeController.getTranslationUiMode() === 'off') return false;
+    return true;
+}
+
+function isBothSwitchesOff() {
+    if (!isVrchatPackOn()) return false;
+    const speakOn = !!(speakUi && speakUi.getConfig().enabled);
+    return !listenEnabled && !speakOn;
+}
+
+let hostedBalance = null;
+
+function syncSwitchIndicators() {
+    const vrchatOn = isVrchatPackOn();
+    if (audioSourceButton) {
+        audioSourceButton.classList.toggle('listen-active', vrchatOn && listenEnabled);
+        audioSourceButton.classList.toggle('is-paused', !!isPaused && (!vrchatOn || listenEnabled));
+    }
+    runtimeControls.updateAudioSourceButton();
+    const bothOff = isBothSwitchesOff();
+    if (pauseButton) {
+        pauseButton.disabled = bothOff || lockManualControls;
+        pauseButton.classList.toggle('is-disabled', bothOff);
+        pauseButton.title = bothOff ? t('pause_disabled_both_off') : t(isPaused ? 'resume' : 'pause');
+    }
+    if (subtitleSession.buildRenderTokens().length === 0) {
+        subtitleRuntimeController.render();
+    }
+    if (typeof hostedBalance !== 'undefined' && hostedBalance && typeof hostedBalance.renderBalanceView === 'function') {
+        hostedBalance.renderBalanceView();
+    }
+}
+
+async function setListenEnabled(enabled) {
+    const next = !!enabled;
+    const resp = await fetch('/listen/enabled', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: next }),
+    });
+    const data = await resp.json();
+    if (!resp.ok || data.enabled !== next) throw new Error(data.message || t('audio_apply_failed'));
+    listenEnabled = next;
+    localStorage.setItem('listenEnabled', String(next));
+    syncSwitchIndicators();
+    return listenEnabled;
+}
 
 const webSocketController = WebSocketController.create({
     window,
@@ -885,8 +903,13 @@ const webSocketController = WebSocketController.create({
 
 const runtimeControls = RuntimeControls.create({
     showAudioSource: () => audioSourceUi.show(),
+    overlayAvailable: INITIAL_UI_CONFIG.overlay_available,
+    vrOverlayAvailable: INITIAL_UI_CONFIG.vr_overlay_available,
+    vrOverlayOpen: INITIAL_UI_CONFIG.vr_overlay_open,
+    vrOverlayConnected: INITIAL_UI_CONFIG.vr_overlay_connected,
     elements: {
         displayModeButton,
+        displayModeIcon: displayModeText,
         pauseButton,
         pauseIcon,
         audioSourceButton,
@@ -906,6 +929,8 @@ const runtimeControls = RuntimeControls.create({
         isPaused,
         audioSource,
         overlayOpen,
+        listenEnabled,
+        listenTranslationEnabled: isListenTranslationEnabled(),
         lockManualControls,
         vrchatPackEnabled: featurePacks ? featurePacks.isEnabled('vrchat') : true,
     }),
@@ -919,13 +944,94 @@ const runtimeControls = RuntimeControls.create({
 
 const audioSourceUi = AudioSourceUI.create({
     document, window, fetch, t, button: audioSourceButton,
-    isLocked: () => lockManualControls,
-    isVrchatPackEnabled: () => (featurePacks ? featurePacks.isEnabled('vrchat') : true),
+    listenOnly: !!speakButton,
+    languageUI: languageUi,
+    getLanguageState: () => ({
+        translationDisabled: translationModeController.getTranslationUiMode() === 'off',
+        twoWaySupported: !!twoWaySupported,
+        defaultTranslationTargetLang: currentTranslationTargetLang || 'zh',
+    }),
+    getOscEnabled: () => !!(oscTranslationButton && oscTranslationButton.classList.contains('active')),
+    setOscEnabled: async (enabled) => {
+        try {
+            await fetch('/osc-translation', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ enabled: !!enabled }),
+            });
+            await oscTranslationController.fetchStatus();
+        } catch (_) {}
+    },
+    isLocked: () => lockManualControls || isRemoteClient,
+    isVrchatPackEnabled: () => isVrchatPackOn(),
+    isListenTranslationEnabled: () => isListenTranslationEnabled(),
+    isListenActive: () => listenEnabled,
+    onListenOptimistic: (pendingEnabled) => {
+        if (!audioSourceButton) return;
+        const vrchatOn = isVrchatPackOn();
+        const effective = pendingEnabled === null ? listenEnabled : !!pendingEnabled;
+        audioSourceButton.classList.toggle('listen-active', vrchatOn && effective);
+        audioSourceButton.classList.toggle('is-paused', !!isPaused && (!vrchatOn || effective));
+    },
+    onToggleListen: async (enabled) => {
+        await setListenEnabled(enabled);
+    },
+    onOpenMoreSettings: (section) => { void openDedicatedSettingsWindow(section || 'listen'); },
     onApplied: (source) => {
         audioSource = source;
         runtimeControls.updateAudioSourceButton();
     },
 });
+
+const speakUi = (typeof SpeakUI !== 'undefined' && speakButton)
+    ? SpeakUI.create({
+        isOffline: () => offlineMode,
+        isHosted: () => settingsPorts.getConnectionMode() === 'relay',
+        document,
+        window,
+        fetch,
+        storage: localStorage,
+        t,
+        settingsUI: SettingsUI,
+        languageUI: languageUi,
+        button: speakButton,
+        speakBar,
+        isLocked: () => lockManualControls || isRemoteClient,
+        isVrchatPackEnabled: () => isVrchatPackOn(),
+        isTranslationDisabled: () => !!(offlineMode && offlineModels && offlineModels.translation === false),
+        onOpenMoreSettings: (section) => { void openDedicatedSettingsWindow(section || 'speak'); },
+        onSpeakUpdate: (frame) => {
+            if (subtitleSession.applySpeakUpdate(frame).changed) {
+                subtitleRuntimeController.render();
+            }
+        },
+        onSpeakBillingState: (frame) => {
+            if (hostedBalance && typeof hostedBalance.handleSpeakBillingState === 'function') {
+                hostedBalance.handleSpeakBillingState(frame);
+            }
+        },
+        onSpeakBillingExhausted: (frame) => {
+            void handleBillingExhausted(frame, { stream: 'speak' });
+        },
+        onStateChanged: (nextState) => {
+            if (subtitleContainer && nextState && nextState.config) {
+                subtitleContainer.classList.toggle('hide-self-subtitles', nextState.config.show_self_in_main === false);
+            }
+            syncSwitchIndicators();
+        },
+        onToast: (msg, type) => showToast(msg, type === 'error'),
+    })
+    : null;
+if (speakUi) {
+    speakUi.init();
+    speakUi.setVrchatPackEnabled(isVrchatPackOn());
+    if (subtitleContainer && typeof speakUi.getConfig === 'function') {
+        subtitleContainer.classList.toggle('hide-self-subtitles', speakUi.getConfig().show_self_in_main === false);
+    }
+    if (INITIAL_UI_CONFIG.speak_enabled) {
+        speakUi.applyFullState({ config: { enabled: true } });
+    }
+}
 
 const recognitionControls = RecognitionControls.create({
     elements: {
@@ -978,6 +1084,10 @@ const appShellController = AppShellController.create({
         translationLangButton,
         segmentModeButton,
         oscTranslationButton,
+        speakButton,
+        obsCopyLinkButton: document.getElementById('obsCopyLinkButton'),
+        exportTranscriptButton: document.getElementById('exportTranscriptButton'),
+        furiganaButton,
         subtitleContainer,
         ipcStatusButton: document.getElementById('ipcStatusButton'),
     },
@@ -989,7 +1099,11 @@ const appShellController = AppShellController.create({
     },
     actions: {
         updatePauseButtonUi: runtimeControls.updatePauseButtonUi,
-        updateLanguageControl: () => languageUi.updateAvailability(),
+        updateLanguageControl: () => {
+            languageUi.updateAvailability();
+            controlPorts.updateAudioSourceButton();
+            controlPorts.refreshAudioSourceView();
+        },
         updateOverlayButton: runtimeControls.updateOverlayButton,
         updateVrOverlayButton: runtimeControls.updateVrOverlayButton,
         updateAutoRestartButton: recognitionControls.updateAutoRestartButton,
@@ -1025,7 +1139,6 @@ async function recoverFromTemporaryKeySessionExpiry() {
         const fastModeApplied = await translationModeController.setTranslationUiMode('fast', {
             restartIfNeeded: false,
         });
-        settingsPorts.renderTranslationModePicker();
         if (!fastModeApplied) {
             showToast(t('connection_error_try_again'), true);
             return;
@@ -1074,7 +1187,7 @@ function billingExhaustedActions(switchTo) {
         actions.push({ label: t('get_more_credits'), onAction: openCreditsPurchasePage });
         actions.push({ label: t('invite_friends_for_rewards'), onAction: openInviteRewardsPage });
     } else if (!switchTo) {
-        actions.push({ label: t('open_settings'), onAction: () => settingsFlowController.open({ forced: false }) });
+        actions.push({ label: t('open_settings'), onAction: () => openDedicatedSettingsWindow('account') });
     }
     return actions;
 }
@@ -1099,7 +1212,11 @@ function dailyFreeResetText(balance, nowDate = new Date()) {
     const sameLocalDay = reset.getFullYear() === nowDate.getFullYear()
         && reset.getMonth() === nowDate.getMonth()
         && reset.getDate() === nowDate.getDate();
-    const time = reset.toLocaleTimeString(I18N.lang, { hour: '2-digit', minute: '2-digit' });
+    const time = Hosted.Billing.formatDailyResetTime({
+        nowMs: nowDate.getTime(),
+        lang: I18N.lang,
+        hour12: systemHour12,
+    });
     return t('billing_daily_reset', {
         day: t(sameLocalDay ? 'billing_reset_today' : 'billing_reset_tomorrow'),
         time,
@@ -1127,7 +1244,6 @@ async function switchHostedProvider(provider) {
             restartIfNeeded: false,
             provider,
         });
-        settingsPorts.renderTranslationModePicker();
         if (!fastModeApplied) {
             showToast(t('connection_error_try_again'), true);
             return false;
@@ -1137,7 +1253,6 @@ async function switchHostedProvider(provider) {
             restartIfNeeded: false,
             provider,
         });
-        settingsPorts.renderTranslationModePicker();
         if (!hybridModeApplied) {
             showToast(t('connection_error_try_again'), true);
             return false;
@@ -1190,41 +1305,140 @@ function renderServerNotice(notice) {
     showToast(t(`${messageKey}_${period}`), false, toastOptions);
 }
 
-async function handleBillingExhausted() {
+const EXHAUSTION_DEBOUNCE_MS = 1500;
+let exhaustionMergeWindowUntil = 0;
+let lastExhaustedTier = null;
+const pendingExhaustedStreams = new Set();
+
+function resolveExhaustionActionLabel(actionId) {
+    switch (actionId) {
+        case 'switch_standard': return t('v6_exhausted_switch_standard');
+        case 'top_up': return t('v6_exhausted_top_up');
+        case 'subscribe_gemini': return t('v6_exhausted_subscribe');
+        case 'upgrade_large': return t('v6_exhausted_upgrade_large');
+        case 'invite': return t('invite_friends_for_rewards');
+        default: return t('open_settings');
+    }
+}
+
+async function switchExhaustedStreamsToStandard() {
+    const switchListen = pendingExhaustedStreams.has('listen')
+        || TierPolicy.tierForListenProvider(translationProvider) === 'premium';
+    const switchSpeak = pendingExhaustedStreams.has('speak')
+        && speakUi && isVrchatPackOn() && !offlineMode;
+    if (switchListen) {
+        await switchHostedProvider('gemini');
+    }
+    if (switchSpeak) {
+        await speakUi.pushPatch({ asr_provider: 'gemini', enabled: true });
+    }
+    pendingExhaustedStreams.clear();
+}
+
+function buildExhaustionToastActions(plan) {
+    const actions = [];
+    for (const item of (plan.actions || [])) {
+        if (item.id === 'switch_standard') {
+            actions.push({
+                label: resolveExhaustionActionLabel(item.id),
+                onAction: () => { void switchExhaustedStreamsToStandard(); },
+            });
+        } else if (item.id === 'top_up' || item.id === 'subscribe_gemini' || item.id === 'upgrade_large') {
+            actions.push({
+                label: resolveExhaustionActionLabel(item.id),
+                onAction: openCreditsPurchasePage,
+            });
+        } else if (item.id === 'invite') {
+            actions.push({
+                label: resolveExhaustionActionLabel(item.id),
+                onAction: openInviteRewardsPage,
+            });
+        }
+    }
+    if (!actions.length) {
+        actions.push({ label: t('open_settings'), onAction: () => openDedicatedSettingsWindow('account') });
+    }
+    return actions;
+}
+
+async function handleBillingExhausted(frame = null, { stream = 'listen' } = {}) {
     hostedBalance.expand();
+    const provider = stream === 'speak'
+        ? ((frame && frame.provider) || (speakUi && speakUi.getConfig().asr_provider) || 'qwen')
+        : ((frame && frame.provider) || translationProvider);
+    const exhaustedTier = stream === 'speak'
+        ? TierPolicy.tierForSpeakProvider(provider)
+        : TierPolicy.tierForListenProvider(provider);
+
+    if (exhaustedTier === 'local' || settingsPorts.getConnectionMode() !== 'relay') {
+        showStandardBillingExhaustedToast();
+        return;
+    }
+
+    const nowMs = Date.now();
+    if (nowMs < exhaustionMergeWindowUntil && lastExhaustedTier === exhaustedTier) {
+        pendingExhaustedStreams.add(stream);
+        return;
+    }
+    exhaustionMergeWindowUntil = nowMs + EXHAUSTION_DEBOUNCE_MS;
+    lastExhaustedTier = exhaustedTier;
+    pendingExhaustedStreams.clear();
+    pendingExhaustedStreams.add(stream);
+
     if (checkingAlternativeQuota) return;
-    const current = translationProvider;
-    if (!PROVIDER_LABELS[current] || settingsPorts.getConnectionMode() !== 'relay') {
-        showStandardBillingExhaustedToast();
-        return;
-    }
-    const alternative = current === 'soniox' ? 'gemini' : 'soniox';
     checkingAlternativeQuota = true;
-    const [currentBalance, alternativeBalance] = await Promise.all([
-        hostedBalance.fetchProviderBalance(current),
-        hostedBalance.fetchProviderBalance(alternative),
-    ]);
+    const geminiBalance = await hostedBalance.fetchProviderBalance('gemini');
     checkingAlternativeQuota = false;
-    const resetText = dailyFreeResetText(currentBalance);
-    const switchTo = providerIsUsable(alternativeBalance) ? alternative : null;
-    if (!resetText && !switchTo) {
-        showStandardBillingExhaustedToast();
-        return;
-    }
-    const lines = [];
-    if (resetText) lines.push(resetText);
-    if (switchTo) {
-        // Gemini only offers the fast translation mode, so say so up front.
-        lines.push(t(switchTo === 'gemini' ? 'billing_alternative_body_fast' : 'billing_alternative_body', {
-            provider: PROVIDER_LABELS[switchTo],
-        }));
-    }
-    showToast(lines.join('\n'), true, {
-        title: t(resetText ? 'billing_daily_free_title' : 'billing_provider_exhausted_title', {
-            provider: PROVIDER_LABELS[current],
-        }),
-        actions: billingExhaustedActions(switchTo),
+
+    const plan = TierPolicy.buildExhaustionPlan({
+        exhaustedTier,
+        geminiBalance,
+        hasPurchaseUrl: !!creditsPurchaseUrl,
+        hasInvite: !!hostedAccount,
     });
+
+    const lines = [];
+    if (exhaustedTier === 'standard') {
+        const resetText = dailyFreeResetText(geminiBalance);
+        if (resetText) lines.push(resetText);
+    }
+    if (plan.hasActiveSubWithQuota && plan.subQuota) {
+        const subTime = TierPolicy.formatQuotaDuration(
+            plan.subQuota.remaining,
+            plan.subQuota.pricePerSecond,
+            { unlimited: plan.subQuota.unlimited, unlimitedLabel: t('balance_free_unlimited'), t },
+        );
+        lines.push(t(plan.bodyKey, { time: subTime }));
+    } else {
+        lines.push(t(plan.bodyKey));
+    }
+
+    if (exhaustedTier === 'premium') {
+        dismissSubscriptionSwitchPrompt();
+    }
+
+    showToast(lines.join('\n'), true, {
+        title: t(plan.titleKey),
+        actions: buildExhaustionToastActions(plan),
+    });
+}
+
+function handleUsageLimitPaused(frame = {}) {
+    const focus = frame.limit_kind === 'max_same_lang' ? 'max_same_lang' : 'max_session';
+    const canOpenSettings = !lockManualControls && !isRemoteClient;
+    showToast(t('usage_protection_paused_notice'), false, {
+        persistent: true,
+        ...(canOpenSettings ? {
+            actionLabel: t('usage_protection_paused_action'),
+            onAction: () => { void openDedicatedSettingsWindow('listen', { focus }); },
+        } : {}),
+    });
+}
+
+function dismissUsageLimitToast() {
+    if (typeof uiFeedbackController.dismissToast === 'function') {
+        uiFeedbackController.dismissToast(t('usage_protection_paused_notice'));
+    }
 }
 
 const sessionFrameController = SessionFrameController.create({
@@ -1239,8 +1453,10 @@ const sessionFrameController = SessionFrameController.create({
     actions: {
         syncPauseState: runtimeControls.syncPauseState,
         handleHostedSessionFrame: (frame) => hostedController.handleSessionFrame(frame),
+        handleUsageLimitPaused,
+        dismissUsageLimitToast,
         showToast,
-        openSettings: (options) => settingsFlowController.open(options),
+        openSettings: () => { void openDedicatedSettingsWindow(); },
         loadServerSettings: settingsPorts.loadServerSettings,
         saveServerSettings: settingsPorts.saveServerSettings,
         updateBalanceBarVisibility: hostedPorts.updateBalanceBarVisibility,
@@ -1251,23 +1467,42 @@ const sessionFrameController = SessionFrameController.create({
         triggerAutoRestart: controlPorts.triggerAutoRestart,
     },
 });
+function applyUiLanguagePreference(rawLang, { persist = true } = {}) {
+    if (!window.I18N || typeof window.I18N.normalizePreferredLang !== 'function') return;
+    const key = window.I18N.storageKey || 'uiLanguage';
+    const nextPref = window.I18N.normalizePreferredLang(rawLang);
+    if (persist) {
+        try {
+            if (localStorage.getItem(key) !== nextPref) localStorage.setItem(key, nextPref);
+        } catch (_) {}
+    }
+    const nextResolved = nextPref === 'auto' ? window.I18N.autoLang : nextPref;
+    if (nextResolved && nextResolved !== window.I18N.lang) {
+        try {
+            if (window.location && typeof window.location.reload === 'function') {
+                window.location.reload();
+            }
+        } catch (_) {}
+    }
+}
+
 const runtimeFrameController = RuntimeFrameController.create({
     t,
     getState: () => ({ lockManualControls, oscSensitiveFilterNoticeDisabled }),
     actions: {
         applyBundledCjkFontPreference: settingsPorts.applyBundledCjkFontPreference,
+        applyUiLanguagePreference,
         syncOverlayState: runtimeControls.syncOverlayState,
         syncVrOverlayState: runtimeControls.syncVrOverlayState,
         syncIpcStatus: appShellController.syncIpcStatus,
         displayErrorMessage,
-        openSettings: (options) => settingsFlowController.open(options),
+        openSettings: () => { void openDedicatedSettingsWindow(); },
         handleApiKeyFailure,
         addLlmCost: (credits, details) => hostedBalance.addLlmCost(credits, details),
         handleRelayStreamStarted: (frame) => hostedBalance.handleRelayStreamStarted(frame),
         handleRelayStreamEnded: (frame) => hostedBalance.handleRelayStreamEnded(frame),
         handleRelayBillingState: (frame) => hostedBalance.handleRelayBillingState(frame),
         setTranslationUiMode: controlPorts.setTranslationUiMode,
-        renderTranslationModePicker: settingsPorts.renderTranslationModePicker,
         showToast,
         showServerNotice,
         restartRecognition: controlPorts.restartRecognition,
@@ -1337,25 +1572,188 @@ controlPorts.applyBottomSafeArea();
 appShellController.applyManualControlPolicy();
 appShellController.applyStaticText();
 
-const settingsUi = SettingsUI.create({
-    document,
-    window,
-    storage: localStorage,
-    actions: {
-        openSettings: (options) => settingsFlowController.open(options),
-        closeSettings: () => settingsFlowController.requestClose(),
-        cancelSettings: () => settingsFlowController.close(),
-        openFeaturePacks: () => featurePacks.openPicker({ cancellable: true }),
-        handleResetAll: resetAllController.handle,
-        handleSettingsSave: (event) => settingsFlowController.handleSubmit(event),
-    },
-});
+const settingsUi = SettingsUI.create({ document, window, storage: localStorage });
+settingsButton.addEventListener('click', () => { void openDedicatedSettingsWindow(); });
+
+async function quickSwitchListenTier(tier) {
+    const provider = TierPolicy.listenProviderForTier(tier);
+    if (provider === translationProvider) return true;
+    const mode = settingsPorts.getConnectionMode() === 'relay' ? 'relay' : 'direct';
+    const saved = settingsPorts.loadProviderSettings();
+    const server = settingsPorts.loadServerSettings();
+
+    if (provider === 'local') {
+        const localConfig = saved.localConfig || {};
+        if (localConfig.backend !== 'remote') {
+            const localMode = localStorage.getItem(TierPolicy.LOCAL_TRANSLATION_MODE_KEY) || 'hybrid';
+            const llmAvailable = translationModeController.isAvailable();
+            const needsTranslation = LocalModelDialog.needsMachineTranslation({
+                uiTranslationMode: 'one_way',
+                translationUiMode: localMode,
+                llmAvailable,
+            });
+            const check = await localModelDialog.confirmLocalProvider({
+                llmAvailable,
+                needsTranslation,
+                modelId: localConfig.translation_model,
+                asrId: localConfig.asr_model,
+                allowRemote: !offlineMode,
+                initialServerUrl: localConfig.server_url,
+            });
+            if (!check.ok) return false;
+            const refreshedLocal = settingsPorts.loadProviderSettings().localConfig || localConfig;
+            saved.localConfig = check.remoteServerUrl
+                ? { ...refreshedLocal, backend: 'remote', server_url: check.remoteServerUrl }
+                : refreshedLocal;
+        }
+        const localTransMode = localStorage.getItem(TierPolicy.LOCAL_TRANSLATION_MODE_KEY) || 'hybrid';
+        await translationModeController.setTranslationUiMode(localTransMode, {
+            restartIfNeeded: false,
+            provider: 'local',
+        });
+        const result = await settingsSetup.push('local', null, {
+            silent: true,
+            mode,
+            token: mode === 'relay' ? (server.token || null) : null,
+            localConfig: saved.localConfig || {},
+        });
+        if (!result || !result.ok) {
+            void openDedicatedSettingsWindow('models');
+            return false;
+        }
+        saved.providerOverride = 'local';
+        settingsPorts.saveProviderSettings(saved);
+        return true;
+    }
+
+    const defaultMode = TierPolicy.defaultTranslationModeForListenProvider(provider);
+    await translationModeController.setTranslationUiMode(defaultMode, {
+        restartIfNeeded: false,
+        provider,
+    });
+    const apiKey = mode === 'direct' ? (saved.keys && saved.keys[provider] ? saved.keys[provider] : null) : null;
+    const result = await settingsSetup.push(provider, apiKey, {
+        silent: true,
+        mode,
+        region: provider === 'soniox' ? (saved.sonioxRegion || null) : null,
+        token: mode === 'relay' ? (server.token || null) : null,
+    });
+    if (!result || !result.ok || (result.data && result.data.setup_required)) {
+        if (mode === 'direct') void openDedicatedSettingsWindow('account');
+        else showToast(t('connection_error_try_again'), true);
+        return false;
+    }
+    saved.providerOverride = provider;
+    settingsPorts.saveProviderSettings(saved);
+    return true;
+}
+
+async function quickSwitchSpeakTier(tier) {
+    if (!speakUi) return false;
+    const saved = settingsPorts.loadProviderSettings();
+    const deploy = (saved.localConfig && saved.localConfig.backend === 'remote') ? 'remote' : 'local';
+    const asrProvider = TierPolicy.speakProviderForTier(tier, deploy);
+    const res = await speakUi.pushPatch({ asr_provider: asrProvider });
+    return !!res;
+}
+
+let subSwitchPromptShownKey = null;
+let activeSubSwitchToastMessage = null;
+
+function dismissSubscriptionSwitchPrompt() {
+    if (activeSubSwitchToastMessage !== null) {
+        uiFeedbackController.dismissToast(activeSubSwitchToastMessage);
+        activeSubSwitchToastMessage = null;
+    }
+    subSwitchPromptShownKey = null;
+}
+
+async function switchBothTiersToStandard() {
+    let switched = false;
+    if (translationProvider === 'soniox') {
+        const ok = await quickSwitchListenTier('standard');
+        if (ok) switched = true;
+    }
+    if (isVrchatPackOn() && speakUi) {
+        const speakCfg = speakUi.getConfig();
+        if (speakCfg && speakCfg.asr_provider === 'qwen') {
+            const ok = await quickSwitchSpeakTier('standard');
+            if (ok) switched = true;
+        }
+    }
+    return switched;
+}
+
+function maybePromptSubscriptionSwitch() {
+    if (lockManualControls || isRemoteClient || offlineMode || updateDialogShowing()) return false;
+    if (loginPanel && !loginPanel.hidden) return false;
+    const toastHost = document.getElementById('toast');
+    if (toastHost && toastHost.querySelector('.toast.error')) return false;
+    if (settingsPorts.getConnectionMode() !== 'relay' || !backendLoggedIn) return false;
+    if (typeof TierPolicy === 'undefined' || typeof TierPolicy.detectSubscriptionSwitchPrompt !== 'function') return false;
+    const balance = hostedBalance.currentBalanceView();
+    if (!balance) return false;
+    const speakCfg = speakUi ? speakUi.getConfig() : null;
+    const speakEnabled = isVrchatPackOn() && !!(speakCfg && speakCfg.enabled);
+    const speakProvider = (speakCfg && speakCfg.asr_provider) || 'qwen';
+    const prompt = TierPolicy.detectSubscriptionSwitchPrompt({
+        balance,
+        listenProvider: translationProvider,
+        speakProvider,
+        speakEnabled,
+        storage: localStorage,
+    });
+    if (!prompt.shouldPrompt) return false;
+    if (subSwitchPromptShownKey === prompt.subKey) return false;
+    subSwitchPromptShownKey = prompt.subKey;
+    const timeText = TierPolicy.formatQuotaDuration(
+        prompt.quota.remaining,
+        prompt.quota.pricePerSecond,
+        { unlimited: prompt.quota.unlimited, unlimitedLabel: t('balance_free_unlimited'), t },
+    );
+    const bodyKey = (prompt.listenIsPremium && (prompt.speakIsPremium || (isVrchatPackOn() && speakProvider === 'qwen')))
+        ? 'v6_sub_switch_body_both'
+        : 'v6_sub_switch_body';
+    const message = t(bodyKey, { time: timeText });
+    activeSubSwitchToastMessage = message;
+    showToast(message, false, {
+        title: t('v6_sub_switch_title'),
+        onDismiss: () => {
+            if (activeSubSwitchToastMessage === message) activeSubSwitchToastMessage = null;
+            TierPolicy.markSubscriptionSwitchSeen(localStorage, prompt.subKey);
+        },
+        actions: [
+            {
+                label: t('v6_sub_switch_confirm'),
+                onAction: async () => {
+                    if (activeSubSwitchToastMessage === message) activeSubSwitchToastMessage = null;
+                    const ok = await switchBothTiersToStandard();
+                    if (ok) {
+                        TierPolicy.markSubscriptionSwitchSeen(localStorage, prompt.subKey);
+                    } else {
+                        subSwitchPromptShownKey = null;
+                    }
+                },
+            },
+            {
+                label: t('v6_sub_switch_keep'),
+                onAction: () => {
+                    if (activeSubSwitchToastMessage === message) activeSubSwitchToastMessage = null;
+                    TierPolicy.markSubscriptionSwitchSeen(localStorage, prompt.subKey);
+                },
+            },
+        ],
+    });
+    return true;
+}
+
 transcriptController = TranscriptController.create({
     document,
     storage: localStorage,
     fetch,
     t,
     showToast,
+    desktopAvailable: !!INITIAL_UI_CONFIG.transcript_desktop_available,
     userAgent: navigator.userAgent,
     buildToggleSwitch: settingsPorts.buildToggleSwitch,
     buildCustomSelect: settingsPorts.buildCustomSelect,
@@ -1371,6 +1769,7 @@ obsController = ObsController.create({
     t,
     getLang: () => (window.I18N && window.I18N.lang) || 'en',
     showToast,
+    desktopAvailable: !!INITIAL_UI_CONFIG.obs_desktop_available,
     userAgent: navigator.userAgent,
     buildCustomSelect: settingsPorts.buildCustomSelect,
     buildToggleSwitch: settingsPorts.buildToggleSwitch,
@@ -1398,8 +1797,12 @@ featurePacks = FeaturePacks.create({
                     void oscTranslationController.disable();
                     void runtimeControls.closeVrOverlayForPack();
                 }
-                settingsRuntime.renderVrAttachModePicker();
+                if (speakUi) speakUi.setVrchatPackEnabled(false);
+                languageUi.invalidate();
+                languageUi.updateAvailability();
                 audioSourceUi.refreshView();
+                runtimeControls.updateAudioSourceButton();
+                syncSwitchIndicators();
             },
             onEnable: () => {
                 oscTranslationController.updateButton();
@@ -1407,8 +1810,12 @@ featurePacks = FeaturePacks.create({
                 if (featurePacksRuntimeActive) {
                     void runtimeControls.restoreVrOverlayState();
                 }
-                settingsRuntime.renderVrAttachModePicker();
+                if (speakUi) speakUi.setVrchatPackEnabled(true);
+                languageUi.invalidate();
+                languageUi.updateAvailability();
                 audioSourceUi.refreshView();
+                runtimeControls.updateAudioSourceButton();
+                syncSwitchIndicators();
             },
         },
         learning: {
@@ -1439,6 +1846,7 @@ featurePacks = FeaturePacks.create({
     },
 });
 featurePacks.applyAll({ sync: false });
+featurePacks.applyI18n();
 featurePacksRuntimeActive = true;
 transcriptController.init();
 obsController.init();
@@ -1466,6 +1874,9 @@ const themeController = ThemeController.create({
     setControlIcon: ControlIcon.set,
 });
 themeController.init();
+syncSwitchIndicators();
+const buttonBarEl = document.getElementById('buttonBar');
+if (buttonBarEl) buttonBarEl.classList.remove('button-bar-pending');
 
 function updateUiConfigState(patch) {
     if (Object.prototype.hasOwnProperty.call(patch, 'offlineMode')) offlineMode = patch.offlineMode;
@@ -1478,6 +1889,7 @@ function updateUiConfigState(patch) {
             case 'defaultTranslationTargetLang': defaultTranslationTargetLang = value; break;
             case 'currentTranslationTargetLang': currentTranslationTargetLang = value; break;
             case 'translationProvider': translationProvider = value; break;
+            case 'providerLanguages': providerLanguages = value; break;
             case 'segmentModeSupported': segmentModeSupported = value; break;
             case 'interruptRepairSupported': interruptRepairSupported = value; break;
             case 'interruptRepairEnabled': interruptRepairEnabled = value; break;
@@ -1486,10 +1898,10 @@ function updateUiConfigState(patch) {
             case 'twoWaySupported': twoWaySupported = value; break;
             case 'backendBootId': backendBootId = value; break;
             case 'setupRequired': setupRequired = value; break;
-            case 'envKeyPresent': envKeyPresent = value; break;
             case 'backendKeySource': backendKeySource = value; break;
             case 'backendSonioxRegion': backendSonioxRegion = value; break;
             case 'backendSonioxCustomUrl': backendSonioxCustomUrl = value; break;
+            case 'envKeyPresent': envKeyPresent = value || { soniox: false, gemini: false }; break;
             case 'providerModels': providerModels = value; break;
             case 'relayAvailable': relayAvailable = value; break;
             case 'relayServerUrl': relayServerUrl = value; break;
@@ -1508,6 +1920,7 @@ function updateUiConfigState(patch) {
             case 'suppressTranslationDisplay': suppressTranslationDisplay = value; break;
             case 'llmRefineDiffMode': llmRefineDiffMode = value; break;
             case 'customFontAvailable': customFontAvailable = value; break;
+            case 'systemHour12': systemHour12 = value; break;
             default: break;
         }
     }
@@ -1528,6 +1941,7 @@ const uiConfigController = UiConfigController.create({
         backendTranslationMode,
         uiTranslationMode,
         lockManualControls,
+        systemHour12,
     }),
     updateState: updateUiConfigState,
     actions: {
@@ -1536,15 +1950,13 @@ const uiConfigController = UiConfigController.create({
         setLanguageListFromCodes: languageUi.setLanguageCodes,
         resetFirstRedeemBonus: (value) => hostedBalance.resetFirstRedeemBonus(value),
         updateBalanceBarVisibility: hostedPorts.updateBalanceBarVisibility,
+        renderBalanceView: hostedPorts.renderBalanceView,
         updateAccountSection: hostedPorts.updateAccountSection,
-        updateSettingsButtonVisibility: settingsPorts.updateSettingsButtonVisibility,
         applyBundledCjkFontPreference: settingsPorts.applyBundledCjkFontPreference,
         applySleepOnSilenceConfig,
         applyOscSensitiveFilterConfig,
         applyOscSensitiveFilterNoticeConfig,
         applyInterruptRepairConfig,
-        renderBundledCjkFontPicker: settingsPorts.renderBundledCjkFontPicker,
-        renderRuntimeSettingsPickers: settingsPorts.renderRuntimeSettingsPickers,
         applyLockPauseRestartControlsUI: appShellController.applyManualControlPolicy,
         enforceTranslateSegmentMode: controlPorts.enforceTranslateSegmentMode,
         syncTranslationModeWithBackend: () => { languageUi.updateAvailability(); return languageUi.syncBackendMode(); },
@@ -1553,6 +1965,22 @@ const uiConfigController = UiConfigController.create({
         },
         applyObsConfig: (data) => {
             if (obsController) obsController.applyConfig(data);
+        },
+        applyMergeClientConfig: (data) => {
+            if (typeof data.is_remote_client === 'boolean') {
+                applyRemoteReadonlyMode(data.is_remote_client);
+            }
+            if (typeof data.settings_window_available === 'boolean') {
+                settingsWindowAvailable = data.settings_window_available;
+            }
+            if (typeof data.listen_enabled === 'boolean') {
+                listenEnabled = data.listen_enabled;
+            }
+            if (speakUi) {
+                speakUi.setVrchatPackEnabled(isVrchatPackOn());
+                if (data.speak) speakUi.applyFullState(data.speak);
+            }
+            syncSwitchIndicators();
         },
     },
 });
@@ -1566,16 +1994,27 @@ function setUiTranslationMode(mode, { persistOnly = false } = {}) {
         return;
     }
     suppressTranslationDisplay = (translationProvider === 'gemini' && mode === 'none');
+    controlPorts.updateAudioSourceButton();
+    controlPorts.refreshAudioSourceView();
 }
 
 void controlPorts.refreshOverlayState();
 void runtimeControls.restoreVrOverlayState();
-document.getElementById('vrResetPositionButton')?.addEventListener('click', () => {
-    void runtimeControls.resetVrOverlayPosition();
-});
-
-
 function handleMessageFrame(data) {
+    if (data && data.type === 'settings_open_login') {
+        if (!lockManualControls && !isRemoteClient) {
+            pushedOverrideBootId = null;
+            hostedPorts.openLogin({ forced: false });
+            void uiConfigController.fetch();
+        }
+        return;
+    }
+    if (data && data.type === 'settings_unsaved_discarded') {
+        if (!isRemoteClient) {
+            showToast(t('settings_unsaved_discarded_toast'), false);
+        }
+        return;
+    }
     if (data && data.type === 'session_connected') {
         reportedReadingFeatures.clear();
     }
@@ -1600,178 +2039,25 @@ function handleMessageFrame(data) {
         void hostedAccount.maybeShowTicketUnreadReminder();
         return;
     }
+    if (data && data.type === 'audio_source_changed') {
+        if (!isRemoteClient) void audioSourceUi.syncFromBackend();
+        return;
+    }
+    if (data && data.type === 'listen_enabled' && typeof data.enabled === 'boolean') {
+        listenEnabled = data.enabled;
+        if (typeof data.paused === 'boolean') isPaused = data.paused;
+        audioSourceUi.refreshView();
+        syncSwitchIndicators();
+        return;
+    }
+    if (data && data.type === 'recognition_paused') {
+        if (typeof data.listen_enabled === 'boolean') listenEnabled = data.listen_enabled;
+        syncSwitchIndicators();
+    }
+    if (speakUi && speakUi.handleWsFrame(data)) return;
     if (subtitleFrameController.handle(data)) return;
     if (sessionFrameController.handle(data)) return;
     runtimeFrameController.handle(data);
-}
-
-// ===================== Settings panel (provider + API key) =====================
-
-const settingsPanelController = SettingsPanel.create({
-    showConfirm: confirmController.show,
-    policy: SettingsPolicy,
-    billing: Hosted.Billing,
-    document,
-    fetch,
-    t,
-    buildCustomSelect: settingsPorts.buildCustomSelect,
-    loadProviderSettings: settingsPorts.loadProviderSettings,
-    saveProviderSettings: settingsPorts.saveProviderSettings,
-    freePoolsSummary: hostedPorts.freePoolsSummary,
-    getState: () => ({
-        offlineMode,
-        lockManualControls,
-        relayAvailable,
-        connectionMode: settingsPorts.getConnectionMode(),
-        translationProvider,
-        backendSonioxRegion,
-        backendSonioxCustomUrl,
-        providerModels,
-        envKeyPresent,
-        setupRequired,
-        clientVersion,
-        canRefreshBalance: backendLoggedIn || !!settingsPorts.loadServerSettings().token,
-    }),
-    actions: {
-        renderMicrophoneDevicePicker: settingsPorts.renderMicrophoneDevicePicker,
-        renderRuntimeSettingsPickers: settingsPorts.renderRuntimeSettingsPickers,
-        renderBundledCjkFontPicker: settingsPorts.renderBundledCjkFontPicker,
-        renderTranslationModePicker: settingsPorts.renderTranslationModePicker,
-        applyFeaturePacksI18n: () => {
-            featurePacks.applyI18n();
-            if (learningLanguages) learningLanguages.applyI18n();
-            if (transcriptController) transcriptController.applyI18n();
-            if (obsController) obsController.applyI18n();
-            furiganaToggleController.updateButton();
-        },
-        fetchMicrophoneDevices: settingsPorts.fetchMicrophoneDevices,
-        fetchBalance: hostedPorts.fetchBalance,
-        updateAccountSection: hostedPorts.updateAccountSection,
-        confirmLocalProvider: (args) => confirmLocalProviderSwitch(args),
-        normalizeProviderTranslationMode: (provider, previousProvider) => {
-            if (previousProvider !== 'local' || provider === 'local') return;
-            if (settingsRuntime.getDraft().translationUiMode !== 'off') return;
-            settingsRuntime.setDraft({ translationUiMode: 'hybrid' });
-        },
-        hasUnsavedChanges: () => (
-            settingsRuntime.hasPendingChanges()
-            || !!(learningLanguages && learningLanguages.hasPendingChanges())
-            || !!(transcriptController && transcriptController.hasPendingChanges())
-        ),
-        resetExternalDrafts: () => {
-            if (learningLanguages) learningLanguages.resetDraft();
-            if (transcriptController) transcriptController.resetDraft();
-        },
-        closeExternalPickers: () => {
-            settingsRuntime.closeOpenPickers();
-            if (transcriptController) transcriptController.closeOpenPickers();
-        },
-        openLocalModelManager: () => localModelDialog.openManager(),
-    },
-    elements: {
-        settingsButton,
-        overlayButton,
-        overlay: settingsOverlay,
-        panel: settingsPanel,
-        form: settingsForm,
-        closeButton: settingsCloseButton,
-        cancelButton: settingsCancelButton,
-        saveButton: settingsSaveButton,
-        featurePacksButton: settingsFeaturePacksButton,
-        resetButton: resetAllButton,
-        errorElement: settingsErrorEl,
-        apiKeyLabel: document.getElementById('apiKeyLabel'),
-        apiKeyInput,
-        apiKeySourceHint,
-        providerDescription,
-        apiKeyGetLink,
-        sonioxRegionSection,
-        sonioxRegionPickerHost,
-        providerModelSection: document.getElementById('providerModelSection'),
-        providerModelPickerHost: document.getElementById('providerModelPicker'),
-        modeSection: document.getElementById('modeSection'),
-        accountSection: document.getElementById('accountSection'),
-        apiKeySection: document.getElementById('apiKeySection'),
-        localInferenceSection: document.getElementById('localInferenceSection'),
-        localInferenceBackend: document.getElementById('localInferenceBackend'),
-        localNativeControls: document.getElementById('localNativeControls'),
-        localRemoteControls: document.getElementById('localRemoteControls'),
-        localRemoteServerUrl: document.getElementById('localRemoteServerUrl'),
-        localRemoteTimeoutSeconds: document.getElementById('localRemoteTimeoutSeconds'),
-        localRemoteStatus: document.getElementById('localRemoteStatus'),
-        localRemoteProbeButton: document.getElementById('localRemoteProbeButton'),
-        localAsrName: document.getElementById('localAsrName'),
-        localAsrStatus: document.getElementById('localAsrStatus'),
-        localTranslationName: document.getElementById('localTranslationName'),
-        localTranslationStatus: document.getElementById('localTranslationStatus'),
-        localManageModelsButton: document.getElementById('localManageModelsButton'),
-        localAsrDevice: document.getElementById('localAsrDevice'),
-        localEncoderDevice: document.getElementById('localEncoderDevice'),
-        localTranslationDevice: document.getElementById('localTranslationDevice'),
-        localVadSilenceDuration: document.getElementById('localVadSilenceDuration'),
-        localVadSilenceValue: document.getElementById('localVadSilenceValue'),
-        localVadSilenceDefaultMark: document.getElementById('localVadSilenceDefaultMark'),
-        localMaxUpdateInterval: document.getElementById('localMaxUpdateInterval'),
-        localMaxUpdateIntervalValue: document.getElementById('localMaxUpdateIntervalValue'),
-        localMaxUpdateIntervalDefaultMark: document.getElementById('localMaxUpdateIntervalDefaultMark'),
-        modeDescription: document.getElementById('modeDescription'),
-        redeemPasteButton: document.getElementById('redeemPasteButton'),
-        versionElement: document.getElementById('settingsVersion'),
-    },
-});
-settingsPanelController.init();
-
-// First switch to the local provider: offer the model downloads before the
-// switch. Choosing ASR only lands on 准确 (LLM) or, without an LLM, no translation.
-async function confirmLocalProviderSwitch() {
-    const llmAvailable = translationModeController.isAvailable();
-    const translationUiMode = settingsRuntime.getDraft().translationUiMode
-        || translationModeController.getTranslationUiMode();
-    const localConfig = settingsPanelController.getDraft().localConfig || {};
-    const needsTranslation = LocalModelDialog.needsMachineTranslation({
-        uiTranslationMode,
-        translationUiMode,
-        llmAvailable,
-    });
-    const result = await localModelDialog.confirmLocalProvider({
-        llmAvailable,
-        needsTranslation,
-        modelId: localConfig.translation_model,
-        allowRemote: !offlineMode,
-        initialServerUrl: localConfig.server_url || '',
-    });
-    if (result.ok && !result.skippedTranslation && !result.remoteServerUrl
-        && needsTranslation && localConfig.backend !== 'remote') {
-        await localModelDialog.maybePromptHymt3Upgrade({ needsTranslation });
-    }
-    if (result.ok && result.skippedTranslation) {
-        if (llmAvailable) {
-            settingsRuntime.setDraft({ translationUiMode: 'accurate' });
-            const picker = settingsRuntime.getPickers().translationMode;
-            if (picker) picker.value = 'accurate';
-            settingsRuntime.updateTranslationModeHint();
-        } else {
-            settingsRuntime.setDraft({ translationUiMode: 'off' });
-            const picker = settingsRuntime.getPickers().translationMode;
-            if (picker) picker.value = 'off';
-            settingsRuntime.updateTranslationModeHint();
-        }
-    }
-    return result;
-}
-
-async function confirmLocalTranslationModel(args = {}) {
-    const localConfig = settingsPanelController.getDraft().localConfig || {};
-    // A remote inference server runs Hy-MT2 itself.
-    if (localConfig.backend === 'remote') return true;
-    const ok = await localModelDialog.confirmTranslationModel({
-        ...args,
-        modelId: localConfig.translation_model,
-    });
-    if (ok) {
-        await localModelDialog.maybePromptHymt3Upgrade({ needsTranslation: true });
-    }
-    return ok;
 }
 
 function shouldCheckStartupLocalModels() {
@@ -1817,7 +2103,7 @@ async function fallbackToSonioxAfterLocalStartupFailure() {
     }
 
     // Show the provider selector at the top, and leave recognition paused.
-    settingsFlowController.open({ scrollTop: true });
+    void openDedicatedSettingsWindow('listen');
 }
 
 // Startup restore: local mode must not silently proceed when its models are
@@ -1887,66 +2173,6 @@ async function ensureStartupLocalModels() {
     return false;
 }
 
-const settingsFlowController = SettingsFlowController.create({
-    panel: settingsPanelController,
-    policy: SettingsPolicy,
-    t,
-    getState: () => ({
-        lockManualControls,
-        connectionMode: settingsPorts.getConnectionMode(),
-        serverSettings: settingsPorts.loadServerSettings(),
-        setupRequired,
-    }),
-    updateState: (patch) => {
-        if (Object.prototype.hasOwnProperty.call(patch, 'setupRequired')) {
-            setupRequired = patch.setupRequired;
-        }
-    },
-    submit: (event) => settingsSaveController.handleSubmit(event),
-    confirmUnsavedChanges: () => confirmController.choose(t('settings_unsaved_confirm'), {
-        okLabel: t('save'),
-        altLabel: t('settings_unsaved_discard'),
-        cancelLabel: t('cancel'),
-    }),
-    actions: { openLogin: hostedPorts.openLogin, showToast },
-});
-const settingsSaveController = SettingsSave.create({
-    runtime: settingsRuntime,
-    setup: settingsSetup,
-    t,
-    localizeBackendMessage,
-    getDraft: settingsPanelController.getDraft,
-    getState: () => ({ envKeyPresent }),
-    loadProviderSettings: settingsPorts.loadProviderSettings,
-    saveProviderSettings: settingsPorts.saveProviderSettings,
-    loadServerSettings: settingsPorts.loadServerSettings,
-    saveServerSettings: settingsPorts.saveServerSettings,
-    ensureHostedVersionAllowed: hostedPorts.ensureHostedVersionAllowed,
-    actions: {
-        setSaving: settingsPanelController.setSaving,
-        setError: settingsPanelController.setError,
-        refreshProviderFields: settingsPanelController.refreshProviderFields,
-        hideSettingsPanel: settingsFlowController.hide,
-        openLogin: hostedPorts.openLogin,
-        finishHotSettingsSave: settingsFlowController.finishHotSave,
-        clearSubtitleState: subtitleRuntimeController.clear,
-        populateSettingsForm: () => settingsPanelController.populate(),
-        confirmLocalProvider: (args) => confirmLocalProviderSwitch(args),
-        applyRemoteServerSelection: (selection) => settingsPanelController.applyRemoteServerSelection(selection),
-        refreshLocalInferenceStatus: () => settingsPanelController.refreshLocalInferenceStatus(),
-    },
-});
-
-settingsUi.init({
-    settingsButton,
-    closeButton: settingsCloseButton,
-    cancelButton: settingsCancelButton,
-    featurePacksButton: settingsFeaturePacksButton,
-    resetButton: resetAllButton,
-    overlay: settingsOverlay,
-    form: settingsForm,
-});
-
 // ===================== Relay (hosted) client: login / account / balance =====================
 
 const clientUpdateOverlay = document.getElementById('clientUpdateOverlay');
@@ -1964,15 +2190,8 @@ const clientUpdateNoUrl = document.getElementById('clientUpdateNoUrl');
 const clientUpdateDirectButton = document.getElementById('clientUpdateDirectButton');
 const clientUpdateLaterButton = document.getElementById('clientUpdateLaterButton');
 const clientUpdateButton = document.getElementById('clientUpdateButton');
-const announcements = SubtitleAnnouncements.create({
-    endpoint: '/account/announcements',
-    // Keyed by the official site so read state survives switching to a relay mirror.
-    getStorageKey: () => 'announcementReads:v1:' + (INITIAL_UI_CONFIG.server_official_url || relayServerUrl),
-});
-announcements.bind(document);
 const hostedUpdate = HostedUpdate.create({
     timedNotifications,
-    onChecked: () => announcements.check({ autoPopup: true }),
     // After "later" (or leaving for direct mode) the held-back reminders get their turn.
     onDismissed: () => {
         void timedNotifications.tick();
@@ -2047,7 +2266,6 @@ const hostedMode = HostedMode.create({
                 silent: true, mode: 'direct', startPaused: true, offlineMode: true,
                 localConfig: { ...settingsStore.loadProviderSettings().localConfig, backend: 'local' },
             });
-            if (result.ok) settingsPanelController.populate();
             return result;
         },
         openLogin: hostedPorts.openLogin,
@@ -2055,15 +2273,12 @@ const hostedMode = HostedMode.create({
         applyLoginI18n: hostedPorts.applyLoginI18n,
         updateLoginSubmitState: hostedPorts.updateLoginSubmitState,
         resetBootGuard: () => { pushedOverrideBootId = null; },
-        hideSettingsPanel: settingsFlowController.hide,
         ensureHostedVersionAllowed: hostedPorts.ensureHostedVersionAllowed,
         syncProviderFromStorage: settingsPorts.syncProviderFromStorage,
-        maybeForceOpenSettings: settingsFlowController.maybeForceOpen,
+        maybeForceOpenSettings: maybeOpenRequiredSettings,
         updateBalanceBarVisibility: hostedPorts.updateBalanceBarVisibility,
-        setModeRadio: settingsPorts.setModeRadio,
-        applyModeSectionsVisibility: settingsPorts.applyModeSectionsVisibility,
         updateAccountSection: hostedPorts.updateAccountSection,
-        openSettings: settingsFlowController.open,
+        openSettings: () => { void openDedicatedSettingsWindow(); },
         maybeShowFeaturePacksPicker: (mode) => featurePacks.maybeShowOnModeEnter(mode),
     },
 });
@@ -2102,6 +2317,7 @@ const ownKeyDialog = OwnKeyDialog.create({
         translationProvider,
         backendSonioxRegion,
         backendSonioxCustomUrl,
+        envKeyPresent,
     }),
     actions: {
         pushSetup: settingsPorts.pushSetup,
@@ -2159,6 +2375,7 @@ const hostedLogin = HostedLogin.create({
         openOwnKeyDialog: ownKeyDialog.open,
         hideOwnKeyDialog: ownKeyDialog.hide,
         maybeShowFeaturePacksPicker: () => featurePacks.maybeShowAfterLogin(),
+        maybeShowV6MigrationCard: () => maybeShowV6MigrationCard(),
     },
     elements: {
         overlay: loginOverlay,
@@ -2180,7 +2397,8 @@ const balanceBar = document.getElementById('balanceBar');
 const balanceToggle = document.getElementById('balanceToggle');
 const balanceActionItem = document.getElementById('balanceActionItem');
 const balanceOpenSettingsButton = document.getElementById('balanceOpenSettingsButton');
-const hostedBalance = HostedBalance.create({
+hostedBalance = HostedBalance.create({
+    balanceChannel: isRemoteClient ? null : HostedBalance.openBalanceChannel(),
     Billing: Hosted.Billing,
     document,
     fetch,
@@ -2190,14 +2408,22 @@ const hostedBalance = HostedBalance.create({
         backendLoggedIn,
         hasToken: !!settingsPorts.loadServerSettings().token,
         translationProvider,
+        listenEnabled: !isVrchatPackOn() || listenEnabled,
+        speakEnabled: isVrchatPackOn() && !!(typeof speakUi !== 'undefined' && speakUi && speakUi.getConfig().enabled),
+        speakProvider: (typeof speakUi !== 'undefined' && speakUi && speakUi.getConfig().asr_provider) || 'qwen',
         uiTranslationMode,
         translationUiMode: translationModeController.getTranslationUiMode(),
         sonioxNoTranslationFactor,
+        systemHour12,
         creditsPurchaseUrl,
+        vrchatPackEnabled: isVrchatPackOn(),
     }),
     onAccountSectionChanged: hostedPorts.updateAccountSection,
-    onAccountBalanceChanged: hostedPorts.updateAccountBalance,
-    onOpenSettings: settingsFlowController.open,
+    onAccountBalanceChanged: () => {
+        hostedPorts.updateAccountBalance();
+        maybePromptSubscriptionSwitch();
+    },
+    onOpenSettings: () => { void openDedicatedSettingsWindow('account'); },
     onPurchaseCredits: openCreditsPurchasePage,
     elements: {
         balanceBar,
@@ -2228,34 +2454,8 @@ hostedAccount = HostedAccount.create({
     loadServerSettings: settingsPorts.loadServerSettings,
     saveServerSettings: settingsPorts.saveServerSettings,
     balance: hostedBalance,
-    actions: {
-        showToast,
-        setBackendLoggedIn: (value) => { backendLoggedIn = !!value; },
-        resetBootGuard: () => { pushedOverrideBootId = null; },
-        hideSettingsPanel: settingsFlowController.hide,
-        openLogin: hostedPorts.openLogin,
-        openSettings: settingsFlowController.open,
-    },
-    elements: {
-        serverHint: document.getElementById('accountServerHint'),
-        identityHint: document.getElementById('accountIdentityHint'),
-        purchaseHint: document.getElementById('purchaseCreditsHint'),
-        purchaseLink: document.getElementById('purchaseCreditsLink'),
-        firstBonusHint: document.getElementById('firstRedeemBonusHint'),
-        balanceHint: document.getElementById('accountBalanceHint'),
-        freePools: document.getElementById('accountFreePools'),
-        subscriptionPools: document.getElementById('accountSubscriptionPools'),
-        llmSubscriptionPools: document.getElementById('accountLlmSubscriptionPools'),
-        redeemButton: document.getElementById('redeemButton'),
-        redeemInput: document.getElementById('redeemInput'),
-        redeemPasteButton: document.getElementById('redeemPasteButton'),
-        reLoginButton: document.getElementById('reLoginButton'),
-        logoutButton: document.getElementById('logoutButton'),
-        copyInviteButton: document.getElementById('copyInviteButton'),
-        openUserWebButton: document.getElementById('openUserWebButton'),
-    },
+    actions: { showToast },
 });
-hostedAccount.init();
 
 const hostedController = Hosted.createController({
     ensureStartupConnection: () => hostedMode.ensureStartupConnection(),
@@ -2270,7 +2470,7 @@ const hostedController = Hosted.createController({
     fetchLlmRefineStatus: settingsPorts.fetchLlmRefineStatus,
     fetchApiKeyStatus,
     fetchOscTranslationStatus: controlPorts.fetchOscTranslationStatus,
-    maybeForceOpenSettings: settingsFlowController.maybeForceOpen,
+    maybeForceOpenSettings: maybeOpenRequiredSettings,
     updateBalanceBarVisibility: hostedPorts.updateBalanceBarVisibility,
     maybeShowInviteReminder: () => hostedAccount.maybeShowInviteReminder(),
     startTicketNotifications: () => hostedAccount.startTicketNotifications(),
@@ -2280,18 +2480,139 @@ const hostedController = Hosted.createController({
     isPaused: () => isPaused,
 });
 
+let hadPriorSettingsAtStartup = null;
+
+function maybeShowV6MigrationCard() {
+    if (lockManualControls || isRemoteClient || updateDialogShowing()) return false;
+    if (loginPanel && !loginPanel.hidden) return false;
+    if (featurePacks && typeof featurePacks.isPickerOpen === 'function' && featurePacks.isPickerOpen()) return false;
+    if (typeof TierPolicy === 'undefined') return false;
+    const overlay = document.getElementById('v6MigrationOverlay');
+    const dialog = document.getElementById('v6MigrationDialog');
+    if (!overlay || !dialog || !dialog.hidden) return false;
+    const latestModel = SettingsPolicy.defaultProviderModel(providerModels, translationProvider) || '';
+    const currentModel = SettingsPolicy.backendProviderModel(providerModels, translationProvider) || '';
+    const info = TierPolicy.detectV6Migration({
+        storage: localStorage,
+        hadPriorSettings: hadPriorSettingsAtStartup,
+        vrchatPackEnabled: isVrchatPackOn(),
+        currentListenProvider: translationProvider,
+        currentTranslationMode: translationModeController.getTranslationUiMode(),
+        currentModel,
+        latestModel,
+    });
+    if (!info.shouldShow) return false;
+
+    const set = (id, text) => {
+        const el = document.getElementById(id);
+        if (el) el.textContent = text;
+    };
+    set('v6MigrationTitle', t('v6_migration_title'));
+    set('v6MigrationIntro', t('v6_migration_intro'));
+    set('v6MigrationFeature1Title', t('v6_migration_feature_voice_title'));
+    set('v6MigrationFeature1Desc', t('v6_migration_feature_voice_desc'));
+    set('v6MigrationFeature2Title', t('v6_migration_feature_unified_title'));
+    set('v6MigrationFeature2Desc', t('v6_migration_feature_unified_desc'));
+    set('v6MigrationNote', t(info.customized ? 'v6_migration_note_custom' : 'v6_migration_note'));
+    set('v6MigrationSettingsBtn', t('settings'));
+    set('v6MigrationOkBtn', t('v6_migration_got_it'));
+
+    const previousFocus = document.activeElement;
+    const onKeyDown = (event) => {
+        if (!event || dialog.hidden) return;
+        if (event.key === 'Tab') {
+            const focusables = Array.from(dialog.querySelectorAll('button:not(:disabled), a[href], [tabindex]:not([tabindex="-1"])'))
+                .filter((el) => !el.hidden && !(el.closest && el.closest('[hidden]')));
+            if (focusables.length) {
+                const first = focusables[0];
+                const last = focusables[focusables.length - 1];
+                if (event.shiftKey) {
+                    if (!dialog.contains(document.activeElement) || document.activeElement === first) {
+                        event.preventDefault();
+                        last.focus();
+                    }
+                } else if (!dialog.contains(document.activeElement) || document.activeElement === last) {
+                    event.preventDefault();
+                    first.focus();
+                }
+            }
+            return;
+        }
+        if (event.key === 'Escape') {
+            event.preventDefault();
+            dismiss();
+        }
+    };
+    const dismiss = () => {
+        document.removeEventListener('keydown', onKeyDown);
+        TierPolicy.markV6MigrationShown(localStorage);
+        overlay.hidden = true;
+        dialog.hidden = true;
+        if (previousFocus && previousFocus.isConnected && !previousFocus.disabled && typeof previousFocus.focus === 'function') {
+            previousFocus.focus();
+        }
+    };
+    const okBtn = document.getElementById('v6MigrationOkBtn');
+    const settingsBtn = document.getElementById('v6MigrationSettingsBtn');
+    if (okBtn) okBtn.onclick = dismiss;
+    if (settingsBtn) {
+        settingsBtn.onclick = () => {
+            dismiss();
+            const targetTab = (featurePacks && typeof featurePacks.isEnabled === 'function' && featurePacks.isEnabled('vrchat'))
+                ? 'speak'
+                : 'listen';
+            void openDedicatedSettingsWindow(targetTab);
+        };
+    }
+    overlay.onclick = dismiss;
+    document.addEventListener('keydown', onKeyDown);
+    overlay.hidden = false;
+    dialog.hidden = false;
+    if (okBtn && typeof okBtn.focus === 'function') okBtn.focus();
+    return true;
+}
+
 document.addEventListener('DOMContentLoaded', () => {
+    hadPriorSettingsAtStartup = !!(
+        localStorage.getItem('providerSettings.v1')
+        || localStorage.getItem('subtitleServer.v1')
+        || localStorage.getItem('speakSettings.v1')
+    );
     void audioSourceUi.fetchState();
     audioSourceUi.startMonitoring();
     void featurePacks.syncToBackend();
     if (learningLanguages) void learningLanguages.syncToBackend();
     if (transcriptController) void transcriptController.syncToBackend();
     if (obsController) void obsController.syncToBackend();
-    void hostedController.startup().then(() => {
+    void hostedController.startup().then(async () => {
         timedNotifications.start();
-        void featurePacks.maybeShowStartupPicker();
+        await featurePacks.maybeShowStartupPicker();
+        maybeShowV6MigrationCard();
     });
 });
 
-timedNotifications.addUngated('update', () => hostedUpdate.ensure({ background: true }));
 timedNotifications.add('invite', () => hostedAccount.maybeShowInviteReminder());
+
+window.addEventListener('storage', (event) => {
+    if (!event || !event.key) return;
+    if (event.key === 'theme' && event.newValue) {
+        themeController.apply(event.newValue);
+    } else if (event.key === 'subtitleFlowDirection' && event.newValue) {
+        subtitleFlowDirection = settingsStore.loadSubtitleFlowDirection();
+        setSubtitleFlowDirection(subtitleFlowDirection, { persist: false, render: true });
+    } else if (event.key === 'autoRestartEnabled') {
+        autoRestartEnabled = lockManualControls || settingsStore.loadAutoRestartEnabled();
+        recognitionControls.updateAutoRestartButton();
+    } else if (event.key === BUNDLED_CJK_FONT_STORAGE_KEY) {
+        useBundledCjkFont = event.newValue === 'true';
+        settingsPorts.applyBundledCjkFontPreference(useBundledCjkFont, { persist: false, sync: false });
+    } else if (event.key === ((window.I18N && window.I18N.storageKey) || 'uiLanguage')) {
+        applyUiLanguagePreference(event.newValue, { persist: false });
+    } else if (event.key === 'providerSettings.v1' || event.key === 'translationUiMode' || event.key === 'subtitleServer.v1') {
+        void uiConfigController.fetch();
+    } else if (event.key === 'featurePacks.v1' && featurePacks) {
+        void fetch('/feature-packs').then((r) => r.json()).then((d) => {
+            if (d && d.packs) featurePacks.applyBackendPacks(d.packs);
+        }).catch(() => {});
+    }
+});
