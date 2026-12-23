@@ -152,6 +152,7 @@ class GeminiMicClient:
         on_error,
         on_state,
         on_billing_state=None,
+        on_drain_done=None,
         transport=None,
         feature_usage=None,
         audio_router_factory=None,
@@ -167,6 +168,7 @@ class GeminiMicClient:
         self._on_error = on_error
         self._on_state = on_state
         self._on_billing_state = on_billing_state
+        self._on_drain_done = on_drain_done
         self._transport = transport
         self._feature_usage = feature_usage
         self._audio_router_factory = audio_router_factory
@@ -193,6 +195,9 @@ class GeminiMicClient:
         self._warmup_retry_at = 0.0
         self._stop = threading.Event()
         self._active = threading.Event()
+        self._drain_lock = threading.Lock()
+        self._drain_pending_finalize = False
+        self._drain_deadline = 0.0
         self._turn_epoch = 0
         self._stream_epoch = 0
         self._consecutive_errors = 0
@@ -519,25 +524,57 @@ class GeminiMicClient:
             self._active.set()
         self._thread.start()
 
-    def pause(self):
+    def _is_draining(self) -> bool:
+        with self._drain_lock:
+            return self._drain_deadline > 0.0
+
+    def _notify_drain_done(self) -> None:
+        if callable(self._on_drain_done):
+            try:
+                self._on_drain_done()
+            except Exception:
+                pass
+
+    def pause(self, *, finalize: bool = False):
         self._active.clear()
         self._sleeping = False
-        self._turn_epoch += 1
         self._discard_warmup_stream("mic_stop")
+        with self._stream_lock:
+            cur = self._stream
         router = self._audio_router
         if router is not None:
-            with self._stream_lock:
-                cur = self._stream
             if cur is not None:
                 router.clear_target(cur)
             router.reset_sleep_tracking()
+        if (
+            finalize
+            and cur is not None
+            and not self._stop.is_set()
+            and self._stream_epoch == self._turn_epoch
+        ):
+            with self._drain_lock:
+                self._drain_pending_finalize = True
+                self._drain_deadline = time.monotonic() + 1.5
+            return
+        with self._drain_lock:
+            self._drain_pending_finalize = False
+            self._drain_deadline = 0.0
+        self._turn_epoch += 1
 
     def resume(self):
+        with self._drain_lock:
+            if self._drain_deadline > 0.0:
+                self._drain_pending_finalize = False
+                self._drain_deadline = 0.0
+                self._turn_epoch += 1
         self._active.set()
 
     def stop(self):
         self._stop.set()
         self._sleeping = False
+        with self._drain_lock:
+            self._drain_pending_finalize = False
+            self._drain_deadline = 0.0
         self._active.set()
         self._discard_warmup_stream("mic_stop")
         self._close_audio_router()
@@ -627,6 +664,7 @@ class GeminiMicClient:
             self._active.wait()
             silent_rollover = False
             went_to_sleep = False
+            did_drain = False
             try:
                 if self._stop.is_set():
                     return
@@ -698,9 +736,29 @@ class GeminiMicClient:
                         if router is not None:
                             router.set_target(current_stream)
                 self._on_state("listening")
-                while (self._active.is_set() and not self._stop.is_set()
+                while ((self._active.is_set() or self._is_draining()) and not self._stop.is_set()
                        and self._stream_epoch == self._turn_epoch):
                     now = time.monotonic()
+                    with self._drain_lock:
+                        drain_deadline = self._drain_deadline
+                        need_finalize = self._drain_pending_finalize
+                        if need_finalize:
+                            self._drain_pending_finalize = False
+                    draining = drain_deadline > 0.0
+                    if draining:
+                        did_drain = True
+                        if need_finalize:
+                            try:
+                                if hasattr(current_stream, "finalize"):
+                                    current_stream.finalize()
+                            except Exception:
+                                logger.debug("[Speak/Gemini] Stream finalize on mute failed", exc_info=True)
+                        if now >= drain_deadline:
+                            if self._source.strip():
+                                self._emit(True)
+                            with self._drain_lock:
+                                self._drain_deadline = 0.0
+                            break
                     current_sleep_enabled = self._sleep_idle_seconds is not None
                     if current_sleep_enabled != self._sleep_enabled:
                         self._sleep_enabled = current_sleep_enabled
@@ -718,28 +776,42 @@ class GeminiMicClient:
                         self._consecutive_errors = 0
                     self._flush_if_due()
                     if (
-                        self._sleep_enabled
+                        not draining
+                        and self._sleep_enabled
                         and self._audio_router is not None
                         and self._audio_router.sleep_ready()
                         and self._enter_silence_sleep(current_stream)
                     ):
                         went_to_sleep = True
                         break
-                    if self._should_start_warmup(now):
+                    if not draining and self._should_start_warmup(now):
                         self._start_warmup()
-                    swapped = self._maybe_swap_to_warmup(now)
+                    swapped = None if draining else self._maybe_swap_to_warmup(now)
                     if swapped is not None:
                         current_stream = swapped
                     try:
                         raw = current_stream.recv(timeout=0.25)
                     except TimeoutError:
                         continue
-                    if (not self._active.is_set() or self._stop.is_set()
+                    if ((not self._active.is_set() and not self._is_draining()) or self._stop.is_set()
                             or self._stream_epoch != self._turn_epoch):
                         break
                     frame = json.loads(raw)
                     self._consecutive_errors = 0
                     self._receive(frame)
+                    if draining:
+                        content = frame.get("serverContent") or frame.get("server_content") or {}
+                        turn_done = bool(
+                            content.get("turnComplete")
+                            or content.get("turn_complete")
+                            or frame.get("goAway") is not None
+                            or frame.get("go_away") is not None
+                        )
+                        if turn_done:
+                            with self._drain_lock:
+                                self._drain_deadline = 0.0
+                            break
+                        continue
                     if "goAway" in frame or "go_away" in frame:
                         silent_rollover = True
                         logger.info("[Speak/Gemini] Server sent goAway; seamlessly rolling over stream")
@@ -782,6 +854,12 @@ class GeminiMicClient:
                         self._on_state("connecting")
                     self._stop.wait(delay)
             finally:
+                if did_drain:
+                    with self._drain_lock:
+                        self._drain_pending_finalize = False
+                        self._drain_deadline = 0.0
+                    if not self._stop.is_set():
+                        self._notify_drain_done()
                 if not went_to_sleep:
                     old_stream = self._set_active_stream(None)
                     self._reset_turn()

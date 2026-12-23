@@ -6,6 +6,7 @@ Listen can share model weights and credentials, never the audio or connection.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import threading
 import time
@@ -62,6 +63,7 @@ class _MicMeterAndGateSink:
         *,
         on_level: Callable[[float], None],
         on_gate_closed: Optional[Callable[[], None]] = None,
+        on_mute_tail_done: Optional[Callable[[], None]] = None,
         vad_gate_enabled: bool = False,
         vad_threshold: float = 0.50,
         tail_protection_ms: int = 200,
@@ -73,6 +75,7 @@ class _MicMeterAndGateSink:
         self._downstream_send = downstream_send
         self._on_level = on_level
         self._on_gate_closed = on_gate_closed
+        self._on_mute_tail_done = on_mute_tail_done
         self._vad_gate_enabled = bool(vad_gate_enabled)
         self._vad_threshold = float(vad_threshold)
         self._tail_s = max(0.0, float(tail_protection_ms) / 1000.0)
@@ -85,6 +88,10 @@ class _MicMeterAndGateSink:
         self._quiet_samples = 0
         self._last_level_emit = 0.0
         self._muted = False
+        self._vrchat_muted = False
+        self._vrchat_mute_stop_after_tail = False
+        self._vrchat_mute_tail_samples = 0
+        self._vrchat_mute_tail_total_samples = 0
         self._speech_epoch = 0
         self._last_loud_at = 0.0
         self._vad_lock = threading.Lock()
@@ -187,8 +194,54 @@ class _MicMeterAndGateSink:
                 self._quiet_samples = 0
                 self._pre_roll.clear()
                 self._pre_roll_size = 0
+                self._vrchat_mute_stop_after_tail = False
+                self._vrchat_mute_tail_samples = 0
+                self._vrchat_mute_tail_total_samples = 0
                 self._reset_vad_stream_locked()
         if muted:
+            self._on_level(0.0)
+
+    def set_vrchat_muted(
+        self,
+        muted: bool,
+        *,
+        skip_tail: bool = False,
+        stop_after_tail: bool = False,
+    ) -> None:
+        """Keep real audio for ``tail_protection_ms`` after VRChat mute.
+
+        When ``stop_after_tail`` is False (Gemini), switches to continuous digital
+        silence frames afterwards. When True (Qwen/Local/Remote), hard-mutes at
+        the end of the tail and triggers ``on_mute_tail_done``.
+        """
+        with self._vad_lock:
+            new_muted = bool(muted)
+            if new_muted == self._vrchat_muted:
+                return
+            self._vrchat_muted = new_muted
+            if new_muted:
+                self._vrchat_mute_stop_after_tail = bool(stop_after_tail)
+                tail_total = 0 if skip_tail else int(self._sample_rate * self._tail_s)
+                self._vrchat_mute_tail_samples = 0
+                self._vrchat_mute_tail_total_samples = tail_total
+                if tail_total == 0:
+                    self._in_speech = False
+                    self._quiet_samples = 0
+                    self._pre_roll.clear()
+                    self._pre_roll_size = 0
+                    self._reset_vad_stream_locked()
+                    if self._vrchat_mute_stop_after_tail:
+                        self._muted = True
+            else:
+                self._vrchat_mute_stop_after_tail = False
+                self._vrchat_mute_tail_samples = 0
+                self._vrchat_mute_tail_total_samples = 0
+                self._in_speech = False
+                self._quiet_samples = 0
+                self._pre_roll.clear()
+                self._pre_roll_size = 0
+                self._reset_vad_stream_locked()
+        if new_muted:
             self._on_level(0.0)
 
     def update_vad(self, *, enabled: bool, threshold: float, tail_protection_ms: int) -> None:
@@ -203,6 +256,8 @@ class _MicMeterAndGateSink:
             self._vad_gate_enabled = new_enabled
             self._vad_threshold = float(threshold)
             self._tail_s = max(0.0, float(tail_protection_ms) / 1000.0)
+            if self._vrchat_muted and self._vrchat_mute_tail_total_samples > 0:
+                self._vrchat_mute_tail_total_samples = int(self._sample_rate * self._tail_s)
 
     def send(self, data: bytes) -> None:
         if not data or self._muted:
@@ -210,19 +265,49 @@ class _MicMeterAndGateSink:
         samples = np.frombuffer(data, dtype=np.int16)
         if samples.size == 0:
             return
-        rms = float(np.sqrt(np.mean(samples.astype(np.float32) ** 2)) / 32768.0)
-        level = min(1.0, rms * 6.0)
         now = time.monotonic()
-        if now - self._last_level_emit >= 0.08:
-            self._last_level_emit = now
-            self._on_level(level)
+        if not self._vrchat_muted:
+            rms = float(np.sqrt(np.mean(samples.astype(np.float32) ** 2)) / 32768.0)
+            level = min(1.0, rms * 6.0)
+            if now - self._last_level_emit >= 0.08:
+                self._last_level_emit = now
+                self._on_level(level)
+        else:
+            rms = 0.0
 
         to_send: list[bytes] = []
         gate_closed = False
+        mute_tail_done = False
         with self._vad_lock:
             if self._muted:
                 return
-            if not self._vad_gate_enabled:
+            if self._vrchat_muted:
+                remaining_tail = self._vrchat_mute_tail_total_samples - self._vrchat_mute_tail_samples
+                if remaining_tail > 0:
+                    self._vrchat_mute_tail_samples += samples.size
+                    if remaining_tail >= samples.size:
+                        to_send.append(data)
+                    else:
+                        keep_bytes = remaining_tail * 2
+                        if self._vrchat_mute_stop_after_tail:
+                            to_send.append(data[:keep_bytes])
+                        else:
+                            to_send.append(data[:keep_bytes] + b"\x00" * (len(data) - keep_bytes))
+                    if self._vrchat_mute_tail_samples >= self._vrchat_mute_tail_total_samples:
+                        self._in_speech = False
+                        self._quiet_samples = 0
+                        self._pre_roll.clear()
+                        self._pre_roll_size = 0
+                        self._reset_vad_stream_locked()
+                        if self._vrchat_mute_stop_after_tail:
+                            self._muted = True
+                            mute_tail_done = True
+                elif self._vrchat_mute_stop_after_tail:
+                    self._muted = True
+                    mute_tail_done = True
+                else:
+                    to_send.append(b"\x00" * len(data))
+            elif not self._vad_gate_enabled:
                 to_send.append(data)
             else:
                 if self._detect_speech_locked(data, rms):
@@ -267,6 +352,11 @@ class _MicMeterAndGateSink:
         if gate_closed and callable(self._on_gate_closed):
             try:
                 self._on_gate_closed()
+            except Exception:
+                pass
+        if mute_tail_done and callable(self._on_mute_tail_done):
+            try:
+                self._on_mute_tail_done()
             except Exception:
                 pass
 
@@ -348,6 +438,13 @@ class SpeakSession:
         self._partial_flush_gate_delay_s = 1.5
         self._partial_flush_idle_delay_s: Optional[float] = None
         self._partial_flush_grace_s = 1.5
+        self._mute_flush_grace_s = 2.5
+        self._mute_drain_generation: Optional[int] = None
+        self._mute_drain_id = 0
+        self._mute_keep_alive = False
+        self._mute_tail_pending = False
+        self._mute_tail_token = 0
+        self._mute_tail_task: Optional[asyncio.Task] = None
         self._fallback_finalized: deque[Tuple[float, str, str]] = deque(maxlen=16)
         self._session_billing_by_id: Dict[str, Tuple[float, float]] = {}
         self._billing_run = 0
@@ -467,6 +564,7 @@ class SpeakSession:
                 "target_language", "secondary_target_language", "mode", "fallback_language",
                 "smart_target_primary", "smart_target_secondary", "formality",
             )):
+                self._invalidate_mute_drain()
                 self._session_generation += 1
                 self._reset_utterance()
                 self._context_pairs.clear()
@@ -535,11 +633,7 @@ class SpeakSession:
     def set_transcript_recorder(self, recorder) -> None:
         self._transcript_recorder = recorder
 
-    def _can_send_osc(self) -> bool:
-        if self._osc_manager is None:
-            return False
-        if not self._running or self._paused or self._muted_by_vrchat:
-            return False
+    def _check_external_can_send_osc(self) -> bool:
         if callable(self._can_send_osc_checker):
             try:
                 if not self._can_send_osc_checker():
@@ -547,6 +641,20 @@ class SpeakSession:
             except Exception:
                 return False
         return True
+
+    def _can_send_osc(self) -> bool:
+        if self._osc_manager is None or not self._running or self._paused:
+            return False
+        if self._muted_by_vrchat and not self._mute_keep_alive:
+            return False
+        return self._check_external_can_send_osc()
+
+    def _can_send_osc_for_drain(self, drain_id: int) -> bool:
+        if self._osc_manager is None or not self._running or self._paused:
+            return False
+        if self._muted_by_vrchat and drain_id != self._mute_drain_id:
+            return False
+        return self._check_external_can_send_osc()
 
     def _record_transcript_final(self, payload: Dict[str, Any]) -> None:
         recorder = self._transcript_recorder
@@ -590,6 +698,7 @@ class SpeakSession:
                 return
             if self.config.asr_provider in ("local", "remote") and self.config.local_translation_mode in ("fast", "off"):
                 return
+            self._invalidate_mute_drain()
             self._session_generation += 1
             self._reset_utterance()
             if self.config.asr_provider == "remote" and self._should_use_remote_bundled() != self._remote_bundled:
@@ -1108,6 +1217,7 @@ class SpeakSession:
                     on_error=self._on_qwen_asr_error,
                     on_state=self._on_asr_state_change,
                     on_billing_state=self._on_speak_billing_state,
+                    on_drain_done=self._on_asr_drain_done,
                     transport=self._gemini_transport,
                     feature_usage=self._feature_usage,
                     model=self.config.gemini_model,
@@ -1161,6 +1271,7 @@ class SpeakSession:
                     on_final=lambda row: self._on_remote_row(row, True),
                     on_error=self._on_local_asr_error,
                     on_disconnect=self._on_remote_disconnect,
+                    on_drain_done=self._on_asr_drain_done,
                     timeout=core_config.LOCAL_INFERENCE_REMOTE_TIMEOUT_SECONDS,
                 )
                 muted = self.config.follow_vrchat_mute and self._osc_manager.get_last_mute_value() is True
@@ -1194,6 +1305,7 @@ class SpeakSession:
                 self._asr_client.send,
                 on_level=self._on_mic_level,
                 on_gate_closed=self._on_vad_gate_closed,
+                on_mute_tail_done=self._on_mic_mute_tail_done,
                 final_silence_s=self.config.vad_silence_duration,
                 vad_gate_enabled=effective_vad_enabled,
                 vad_threshold=self.config.vad_threshold,
@@ -1247,6 +1359,7 @@ class SpeakSession:
             })
 
     async def _stop_locked(self) -> None:
+        self._invalidate_mute_drain()
         self._session_generation += 1
         self._running = False
         had_active_utterance = bool(self._current_utterance_id)
@@ -1260,7 +1373,9 @@ class SpeakSession:
         if self._audio_sink is not None:
             self._audio_sink.set_muted(True)
         self._mic_level = 0.0
+        self._cancel_mute_tail()
         self._muted_by_vrchat = False
+        self._mute_keep_alive = False
 
         if self._mute_listener_registered:
             self._osc_manager.remove_mute_listener(self._on_vrchat_mute_changed)
@@ -1299,34 +1414,197 @@ class SpeakSession:
         if cancel is not None:
             cancel()
 
+    def _invalidate_mute_drain(self) -> None:
+        self._mute_drain_generation = None
+        self._mute_drain_id += 1
+
+    def _end_mute_drain(self, generation: Optional[int] = None) -> None:
+        if generation is None or self._mute_drain_generation == generation:
+            self._mute_drain_generation = None
+
+    @staticmethod
+    def _pause_asr(asr: Any, *, finalize: bool) -> None:
+        pause = getattr(asr, "pause", None)
+        if not callable(pause):
+            return
+        if finalize:
+            try:
+                sig = inspect.signature(pause)
+                if "finalize" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                ):
+                    pause(finalize=True)
+                    return
+            except (TypeError, ValueError):
+                pass
+        pause()
+
+    def _cancel_mute_tail(self) -> None:
+        self._mute_tail_pending = False
+        self._mute_tail_token += 1
+        task, self._mute_tail_task = self._mute_tail_task, None
+        if task is not None and not task.done():
+            try:
+                if task is asyncio.current_task():
+                    return
+            except RuntimeError:
+                pass
+            task.cancel()
+
+    def _on_mic_mute_tail_done(self) -> None:
+        loop = self.loop
+        if loop is None or loop.is_closed() or not self._running:
+            return
+        token = self._mute_tail_token
+        loop.call_soon_threadsafe(self._finish_mute_tail, token)
+
+    def _schedule_mute_tail_watchdog(self, token: int, delay: float) -> None:
+        loop = self.loop
+        if loop is None or loop.is_closed():
+            return
+        task = loop.create_task(self._mute_tail_watchdog(token, float(delay)))
+        task.add_done_callback(self._log_future_exception)
+        self._mute_tail_task = task
+
+    async def _mute_tail_watchdog(self, token: int, delay: float) -> None:
+        try:
+            await asyncio.sleep(max(0.01, delay))
+        except asyncio.CancelledError:
+            return
+        if self._mute_tail_task is asyncio.current_task():
+            self._mute_tail_task = None
+        self._finish_mute_tail(token)
+
+    def _finish_mute_tail(self, token: int) -> None:
+        if not self._mute_tail_pending or token != self._mute_tail_token:
+            return
+        self._cancel_mute_tail()
+        self._mute_keep_alive = False
+        if not self._running or self._paused or not self._muted_by_vrchat:
+            return
+        self._begin_mute_drain()
+
+    def _begin_mute_drain(self) -> None:
+        self._cancel_speak_osc()
+        self._cancel_partial_flush()
+        self._preview_revision += 1
+        self._mute_drain_id += 1
+        drain_id = self._mute_drain_id
+        drain_gen = self._session_generation
+        self._mute_drain_generation = drain_gen
+        drain_uid = self._current_utterance_id
+        if drain_uid or self._latest_source:
+            try:
+                self._osc_manager.set_typing_sync(False)
+            except Exception:
+                pass
+        if self._audio_sink is not None:
+            self._audio_sink.set_vrchat_muted(False)
+            self._audio_sink.set_muted(True)
+        asr = self._asr_client
+        if asr is not None:
+            try:
+                self._pause_asr(asr, finalize=True)
+            except Exception:
+                logger.debug("[Speak] Mute transition error", exc_info=True)
+        self._state = "muted"
+        self._broadcast_async(self.get_status_payload())
+        has_finalizing_asr = asr is not None and callable(getattr(asr, "pause", None))
+        delay = self._mute_flush_grace_s if has_finalizing_asr else 0.0
+        self._schedule_mute_flush(drain_uid, drain_gen, drain_id, delay=delay)
+
     def _apply_vrchat_mute(self, muted: bool) -> None:
+        was_muted = self._muted_by_vrchat
         self._muted_by_vrchat = bool(muted)
         effective_mute = self._paused or self._muted_by_vrchat
-        pending_snapshot = None
+        if (
+            effective_mute
+            and not self._paused
+            and self._running
+            and self._mute_tail_pending
+        ):
+            return
+        keep_alive_silence = bool(
+            effective_mute
+            and not self._paused
+            and self._running
+            and self.config.asr_provider == "gemini"
+            and (
+                self._mute_keep_alive
+                or (not was_muted and self._audio_sink is not None and self._asr_client is not None)
+            )
+        )
+        if keep_alive_silence:
+            self._cancel_mute_tail()
+            self._mute_keep_alive = True
+            if self._audio_sink is not None:
+                self._audio_sink.set_muted(False)
+                self._audio_sink.set_vrchat_muted(True, stop_after_tail=False)
+            self._state = "muted"
+            self._broadcast_async(self.get_status_payload())
+            return
+
+        should_tail_then_drain = bool(
+            effective_mute
+            and not self._paused
+            and not was_muted
+            and self._running
+            and self._audio_sink is not None
+            and self._asr_client is not None
+            and int(self.config.tail_protection_ms) > 0
+        )
+        if should_tail_then_drain:
+            self._cancel_mute_tail()
+            self._mute_keep_alive = True
+            self._mute_tail_pending = True
+            token = self._mute_tail_token
+            self._audio_sink.set_muted(False)
+            self._audio_sink.set_vrchat_muted(True, stop_after_tail=True)
+            self._state = "muted"
+            self._broadcast_async(self.get_status_payload())
+            self._schedule_mute_tail_watchdog(
+                token, float(self.config.tail_protection_ms) / 1000.0 + 0.06
+            )
+            return
+
+        self._cancel_mute_tail()
+        self._mute_keep_alive = False
+        should_drain = bool(
+            effective_mute
+            and not self._paused
+            and not was_muted
+            and self._running
+        )
+        if should_drain:
+            self._begin_mute_drain()
+            return
         if effective_mute:
             self._cancel_speak_osc()
-            if self._current_utterance_id and self._latest_source:
-                pending_snapshot = (
-                    self._current_utterance_id,
-                    self._latest_source,
-                    self._latest_source_lang,
-                    list(self._drafts),
-                )
+            self._invalidate_mute_drain()
+            had_active = bool(self._current_utterance_id or self._latest_source)
             self._session_generation += 1
             self._reset_utterance()
-            if pending_snapshot is not None:
+            if had_active:
                 try:
                     self._osc_manager.set_typing_sync(False)
                 except Exception:
                     pass
+        else:
+            # Unmuted: clear mute-drain marker while keeping the current generation
+            # alive so any in-flight final can still complete normally.
+            self._end_mute_drain()
+            if self._current_utterance_id and self._latest_source and self.config.asr_provider == "qwen":
+                self._schedule_partial_flush(self._current_utterance_id, self._session_generation)
+
         if self._audio_sink is not None:
+            self._audio_sink.set_vrchat_muted(False)
             self._audio_sink.set_muted(effective_mute)
         asr = self._asr_client
         if asr is not None:
             try:
-                if effective_mute and hasattr(asr, "pause"):
-                    asr.pause()
-                elif not effective_mute and hasattr(asr, "resume"):
+                if effective_mute:
+                    self._pause_asr(asr, finalize=False)
+                elif hasattr(asr, "resume"):
                     asr.resume()
             except Exception:
                 logger.debug("[Speak] Mute transition error", exc_info=True)
@@ -1335,55 +1613,89 @@ class SpeakSession:
         else:
             self._state = "muted" if self._muted_by_vrchat else "listening"
         self._broadcast_async(self.get_status_payload())
-        if pending_snapshot is not None and self.loop and not self.loop.is_closed():
-            fut = asyncio.run_coroutine_threadsafe(
-                self._finalize_dangling_on_mute(*pending_snapshot),
-                self.loop,
-            )
-            fut.add_done_callback(self._log_future_exception)
 
-    async def _finalize_dangling_on_mute(
+    def _schedule_mute_flush(
         self,
-        uid: str,
-        source_text: str,
-        source_lang: str,
-        drafts: List[_Draft],
+        uid: Optional[str],
+        generation: int,
+        drain_id: int,
+        *,
+        delay: float,
     ) -> None:
-        """Close an already-rendered partial cleanly when muting so it does not stay blue forever."""
-        c = self.config
-        detected = source_lang or (c.source_language if c.source_language != "auto" else detect_simple_language(source_text))
-        targets = (None, None)
-        if c.mode != "asr_only" and self._translator is not None:
-            targets = resolve_effective_targets(
-                source_language=detected, target_language=c.target_language,
-                secondary_target_language=c.secondary_target_language, fallback_language=c.fallback_language,
-                smart_primary=c.smart_target_primary, smart_secondary=c.smart_target_secondary,
-                smart_selector=self._smart_selector,
-            )
-        primary, secondary = targets
-        best_draft = None
-        tokens = draft_source_tokens(source_text)
-        longest = 0
-        for d in drafts:
-            if d.targets != targets:
-                continue
-            prefix = draft_source_tokens(d.source)
-            if prefix and len(prefix) >= longest and tokens[:len(prefix)] == prefix:
-                best_draft, longest = d, len(prefix)
-        translation = best_draft.translations[0] if best_draft else ""
-        second = best_draft.translations[1] if best_draft else ""
-        await self._emit_update(
-            utterance_id=uid,
-            source=source_text,
-            source_language=detected,
-            translated_source=best_draft.source if best_draft else source_text,
-            translation=translation,
-            target_language=primary or "",
-            secondary_translation=second,
-            secondary_target_language=secondary or "",
-            is_final=True,
-            expect_translation=bool(primary),
-            send_osc=False,
+        self._cancel_partial_flush()
+        loop = self.loop
+        if loop is None or loop.is_closed():
+            return
+        task = loop.create_task(
+            self._mute_flush_watchdog(uid, generation, drain_id, float(delay))
+        )
+        task.add_done_callback(self._log_future_exception)
+        self._partial_flush_task = task
+
+    async def _mute_flush_watchdog(
+        self,
+        uid: Optional[str],
+        generation: int,
+        drain_id: int,
+        delay: float,
+    ) -> None:
+        if delay > 0:
+            try:
+                await asyncio.sleep(delay)
+            except asyncio.CancelledError:
+                return
+        if (
+            not self._muted_by_vrchat
+            or self._mute_drain_generation != generation
+            or self._mute_drain_id != drain_id
+            or not self._accepts_generation(generation, is_final=True)
+        ):
+            return
+        if self._final_lock.locked() or (uid is not None and self._finalizing_uid == uid):
+            return
+        latest = self._latest_source.strip()
+        if not latest or (uid is not None and self._current_utterance_id != uid):
+            self._end_mute_drain(generation)
+            return
+        active_uid = self._current_utterance_id
+        fallback_tid = self._latest_source_task_id
+        fallback_lang = self._latest_source_lang
+        norm_latest = self._norm_dedupe_text(latest)
+        if norm_latest:
+            self._fallback_finalized.append((time.monotonic(), fallback_tid, norm_latest))
+        logger.info("[Speak] Finalizing utterance on VRChat mute (uid=%s)", active_uid)
+        if self._partial_flush_task is asyncio.current_task():
+            self._partial_flush_task = None
+        await self._process_asr_result(
+            latest,
+            True,
+            {
+                "language": fallback_lang,
+                "task_id": fallback_tid,
+                "_fallback_final": True,
+                "_mute_drain_id": drain_id,
+            },
+            generation,
+        )
+        self._end_mute_drain(generation)
+
+    def _on_asr_drain_done(self) -> None:
+        loop = self.loop
+        if loop is None or loop.is_closed() or not self._running:
+            return
+        gen = self._session_generation
+        loop.call_soon_threadsafe(self._schedule_drain_done_finalize, gen)
+
+    def _schedule_drain_done_finalize(self, generation: int) -> None:
+        if not self._muted_by_vrchat or self._mute_drain_generation != generation:
+            return
+        if self._final_lock.locked() or self._finalizing_uid is not None:
+            return
+        if not self._latest_source.strip():
+            self._end_mute_drain(generation)
+            return
+        self._schedule_mute_flush(
+            self._current_utterance_id, generation, self._mute_drain_id, delay=0.1
         )
 
     # ── Audio level & ASR callbacks ───────────────────────────────────
@@ -1614,7 +1926,7 @@ class SpeakSession:
     def _arm_partial_flush_after_gate_close(self) -> None:
         if self.config.asr_provider != "qwen":
             return
-        if not self._running or self._paused or self._muted_by_vrchat:
+        if not self._running or self._paused or (self._muted_by_vrchat and not self._mute_keep_alive):
             return
         if self._current_utterance_id and self._latest_source:
             self._schedule_partial_flush(
@@ -1633,11 +1945,20 @@ class SpeakSession:
         loop.call_soon_threadsafe(self._schedule_task_ended_finalize, gen)
 
     def _schedule_task_ended_finalize(self, generation: int) -> None:
-        if self.config.asr_provider != "qwen" or not self._active(generation):
+        if self.config.asr_provider != "qwen":
+            return
+        is_mute_drain = self._muted_by_vrchat and self._mute_drain_generation == generation
+        if not is_mute_drain and not self._active(generation):
             return
         if self._final_lock.locked() or self._finalizing_uid is not None:
             return
         uid = self._current_utterance_id
+        if is_mute_drain:
+            if not self._latest_source.strip():
+                self._end_mute_drain(generation)
+                return
+            self._schedule_mute_flush(uid, generation, self._mute_drain_id, delay=0.25)
+            return
         if not uid or not self._latest_source:
             if self._state == "speaking":
                 self._state = "listening"
@@ -1793,14 +2114,26 @@ class SpeakSession:
 
     def _handle_asr_result(self, text: str, is_final: bool, raw: Dict[str, Any]) -> None:
         cleaned = str(text or "").strip()
-        if not cleaned or not self._running or self._paused or self._muted_by_vrchat:
+        if not cleaned or not self._running or self._paused:
             return
+        gen = self._session_generation
+        if self._muted_by_vrchat and not self._mute_keep_alive:
+            if self._mute_drain_generation != gen:
+                return
+            if not is_final:
+                self._latest_source = cleaned
+                lang = str(raw.get("language") or "").strip()
+                if lang and lang != "auto":
+                    self._latest_source_lang = lang
+                if raw.get("task_id"):
+                    self._latest_source_task_id = str(raw.get("task_id"))
+                return
+            raw = {**raw, "_mute_drain_id": self._mute_drain_id}
         if is_final and self._audio_sink is not None:
             self._audio_sink.mark_utterance_finalized()
         loop = self.loop
         if loop is None or loop.is_closed():
             return
-        gen = self._session_generation
         fut = asyncio.run_coroutine_threadsafe(
             self._process_asr_result(cleaned, is_final, raw, gen),
             loop,
@@ -1831,13 +2164,24 @@ class SpeakSession:
         return best
 
     def _active(self, generation):
-        return (generation == self._session_generation and self._running
-                and not self._paused and not self._muted_by_vrchat)
+        return (
+            generation == self._session_generation
+            and self._running
+            and not self._paused
+            and (not self._muted_by_vrchat or self._mute_keep_alive)
+        )
+
+    def _accepts_generation(self, generation: int, *, is_final: bool = False) -> bool:
+        if generation != self._session_generation or not self._running or self._paused:
+            return False
+        if not self._muted_by_vrchat or self._mute_keep_alive:
+            return True
+        return bool(is_final and self._mute_drain_generation == generation)
 
     async def _process_asr_result(self, text: str, final: bool, raw: dict, generation: int) -> None:
         from realtime_subtitle.text.sentence_segmentation import split_text_at_sentence_boundaries
 
-        if not self._active(generation):
+        if not self._accepts_generation(generation, is_final=final):
             return
         self._asr_revision += 1
         revision = self._asr_revision
@@ -1875,13 +2219,18 @@ class SpeakSession:
             self._finalizing_uid = None
 
     async def _process_utterance(self, source_text, is_final, raw, generation, *, group=None, last=True):
-        if not self._active(generation):
+        if not self._accepts_generation(generation, is_final=is_final):
             return
         if not self._current_utterance_id:
             self._current_utterance_id = f"spk-{uuid.uuid4().hex[:10]}"
         uid = self._current_utterance_id
         self._last_speech_ts = time.time()
-        self._state = "listening" if is_final else "speaking"
+        if self._paused:
+            self._state = "paused"
+        elif self._muted_by_vrchat:
+            self._state = "muted"
+        else:
+            self._state = "listening" if is_final else "speaking"
         c = self.config
         detected = str(raw.get("language") or "").strip()
         if not detected or detected == "auto":
@@ -1982,7 +2331,8 @@ class SpeakSession:
             translate(1, secondary, self._secondary_translator, self._secondary_context),
             return_exceptions=True,
         )
-        if (not self._active(generation) or self._current_utterance_id != uid
+        if (not self._accepts_generation(generation, is_final=is_final)
+                or self._current_utterance_id != uid
                 or (not is_final and revision != self._preview_revision)):
             return
         texts = ["", ""]
@@ -1997,13 +2347,17 @@ class SpeakSession:
                     texts[i] = result.text
                     filler |= result.filler_only
         translation, second = texts
+        is_mute_drain_final = bool(
+            is_final and self._muted_by_vrchat and self._mute_drain_generation == generation
+        )
         if is_final and self._local_llm_translator is not None and (translation or second):
             await self._emit_update(
                 utterance_id=uid, source=source_text,
                 source_language=detected, translated_source=segment, translation=translation,
                 target_language=primary or "", secondary_translation=second,
                 secondary_target_language=secondary or "", is_final=False,
-                expect_translation=bool(primary), send_osc=c.send_partial_to_chatbox,
+                expect_translation=bool(primary),
+                send_osc=(c.send_partial_to_chatbox and not is_mute_drain_final),
                 group=group, last=last,
             )
 
@@ -2021,7 +2375,7 @@ class SpeakSession:
                 refine(secondary, self._local_secondary_llm_translator, second, self._secondary_context),
                 return_exceptions=True,
             )
-            if not self._active(generation) or self._current_utterance_id != uid:
+            if not self._accepts_generation(generation, is_final=is_final) or self._current_utterance_id != uid:
                 return
             for i, res in enumerate(refined_results):
                 if isinstance(res, BaseException):
@@ -2029,6 +2383,9 @@ class SpeakSession:
                 elif res is not None and not res.error and not res.filler_only and res.text:
                     texts[i] = res.text
             translation, second = texts
+        mute_drain_id = raw.get("_mute_drain_id") if is_final else None
+        if mute_drain_id is None and is_final and self._muted_by_vrchat and self._mute_drain_generation == generation:
+            mute_drain_id = self._mute_drain_id
         if is_final:
             self._asr_context_lines.append((time.monotonic(), f"自己：{source_text[:380]}"))
             if translation:
@@ -2059,6 +2416,7 @@ class SpeakSession:
             secondary_target_language=secondary or "", is_final=is_final,
             expect_translation=bool(primary), send_osc=(is_final or c.send_partial_to_chatbox)
             and not (filler and not any(texts)), group=group, last=last,
+            mute_drain_id=mute_drain_id,
         )
 
     def _emit_translation_error(self, message: str) -> None:
@@ -2147,9 +2505,15 @@ class SpeakSession:
         send_osc: bool,
         group: Optional[dict] = None,
         last: bool = True,
+        mute_drain_id: Optional[int] = None,
     ) -> None:
         sent_to_osc = False
-        if send_osc and self._can_send_osc():
+        can_send_fn = (
+            (lambda _id=mute_drain_id: self._can_send_osc_for_drain(_id))
+            if (is_final and mute_drain_id is not None)
+            else self._can_send_osc
+        )
+        if send_osc and can_send_fn():
             lines = self._build_chatbox_lines(
                 source=source,
                 translated_source=translated_source,
@@ -2172,7 +2536,7 @@ class SpeakSession:
                             ongoing=not is_final,
                             combined_with_others=combined_with_others,
                             record_history=is_final,
-                            can_send=self._can_send_osc,
+                            can_send=can_send_fn,
                         )
                         sent_to_osc = bool(res)
                     else:

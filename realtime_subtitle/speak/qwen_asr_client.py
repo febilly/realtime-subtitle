@@ -326,7 +326,7 @@ class QwenAudio3WsClient:
                 except Exception:
                     pass
 
-    def pause(self) -> None:
+    def pause(self, *, finalize: bool = False) -> None:
         """Pause streaming (e.g. VRChat MuteSelf=True) and finalize active task."""
         if self._paused:
             return
@@ -334,7 +334,7 @@ class QwenAudio3WsClient:
         loop = self._loop
         if loop and not loop.is_closed() and self._send_queue is not None:
             try:
-                loop.call_soon_threadsafe(self._enqueue_nowait, ("__FINISH_PAUSE__", None))
+                loop.call_soon_threadsafe(self._enqueue_nowait, ("__FINISH_PAUSE__", bool(finalize)))
             except Exception:
                 pass
 
@@ -801,8 +801,9 @@ class QwenAudio3WsClient:
                         return "stopped"
 
                     if kind == "__FINISH_PAUSE__":
+                        finalize = bool(data)
                         had_audio = self._audio_sent_in_task
-                        if self._task_id:
+                        if not finalize and self._task_id:
                             self._muted_task_ids.add(self._task_id)
                             if len(self._muted_task_ids) > 32:
                                 self._muted_task_ids.clear()
@@ -853,6 +854,8 @@ class QwenAudio3WsClient:
                         continue
 
                     if kind == "audio" and data:
+                        if self._paused and not task_active:
+                            continue
                         just_started = False
                         if not task_active:
                             await start_new_task_pipelined()
