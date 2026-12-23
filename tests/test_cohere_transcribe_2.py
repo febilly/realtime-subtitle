@@ -375,6 +375,7 @@ while True:
 
 
 def test_recognizer_selects_cohere_engine(monkeypatch):
+    from realtime_subtitle.local_inference import asr_cohere
     from realtime_subtitle.local_inference import recognizer as recognizer_mod
 
     created = []
@@ -391,7 +392,7 @@ def test_recognizer_selects_cohere_engine(monkeypatch):
             pass
 
     monkeypatch.setattr(recognizer_mod, "is_asr_cached", lambda eng: eng == "cohere-transcribe-2")
-    monkeypatch.setattr(recognizer_mod, "SharedCohereStream", FakeCohereEngine)
+    monkeypatch.setattr(asr_cohere, "SharedCohereStream", FakeCohereEngine)
 
     rec = recognizer_mod.LocalQwenRecognizer(
         Mock(), Mock(), source_language="ja", corpus_text="terms", asr_model="cohere-transcribe-2"

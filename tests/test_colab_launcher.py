@@ -53,6 +53,39 @@ def test_build_runtime_bundle_is_deterministic_and_contains_required_v2_files(tm
         assert b"LOCAL_VAD_SILENCE_DURATION" not in sh_data
 
 
+def test_runtime_bundle_imports_server_and_stream_modules_in_isolation(tmp_path):
+    tar_path = tmp_path / "bundle.tar.gz"
+    colab_launcher.build_runtime_bundle(ROOT, tar_path)
+    unpacked = tmp_path / "unpacked"
+    unpacked.mkdir()
+    with tarfile.open(tar_path, "r:gz") as tf:
+        if hasattr(tarfile, "data_filter"):
+            tf.extractall(unpacked, filter="data")
+        else:
+            tf.extractall(unpacked)
+
+    check = (
+        "import os, sys\n"
+        f"repo = os.path.normcase(os.path.abspath({str(ROOT)!r}))\n"
+        f"rs_dir = os.path.normcase(os.path.abspath({str(RS_DIR)!r}))\n"
+        f"os.chdir({str(unpacked)!r})\n"
+        f"sys.path = [{str(unpacked / 'runtime')!r}, {str(unpacked)!r}] + [\n"
+        "    p for p in sys.path\n"
+        "    if p and os.path.normcase(os.path.abspath(p)) not in (repo, rs_dir)\n"
+        "]\n"
+        "from realtime_subtitle.local_inference.model_manager import (\n"
+        "    LOCAL_RUNTIME_REPO, QWEN3_ASR_DIR_NAME, QWEN3_ASR_VARIANTS, TRANSLATION_MODEL_SPECS,\n"
+        ")\n"
+        "import protocol, stream_session, server\n"
+        "from realtime_subtitle.audio.opus_audio import RawOpusDecoder\n"
+        "from realtime_subtitle.local_inference.recognizer import LocalQwenRecognizer\n"
+        "from realtime_subtitle.local_inference.subtitle_pipeline import LocalSubtitlePipeline\n"
+        "from realtime_subtitle.shared.hymt_languages import normalize_hymt_language\n"
+    )
+    result = subprocess.run([sys.executable, "-c", check], capture_output=True, text=True)
+    assert result.returncode == 0, f"Isolated bundle import failed:\nSTDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}"
+
+
 def test_colab_forwards_asr_overrides(monkeypatch):
     overrides = {
         "QWEN_WORKERS": "2",

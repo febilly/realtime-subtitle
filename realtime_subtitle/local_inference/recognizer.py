@@ -22,7 +22,6 @@ import numpy as np
 import realtime_subtitle.core.config as config
 import realtime_subtitle.text.sentence_segmentation as sentence_segmentation
 from . import LOCAL_INFERENCE_DISPLAY_NAMES, get_engine_runtime_issues
-from .asr_cohere import SharedCohereStream
 from .asr_qwen3 import Qwen3ASREngine
 from .boundary_scout import (
     NemotronBoundaryScout,
@@ -234,6 +233,7 @@ class LocalQwenRecognizer:
             runtime_label = "transcribe.cpp" if engine_id == "cohere-transcribe-2" else "llama.cpp"
             raise RuntimeError(f"{display_name} 模型或 {runtime_label} 运行时尚未就绪。")
         if engine_id == "cohere-transcribe-2":
+            from .asr_cohere import SharedCohereStream
             engine: Any = SharedCohereStream(corpus_text=self._corpus_text or None)
             engine.set_language(self._source_language)
         else:
