@@ -60,7 +60,7 @@ body.use-bundled-cjk-fonts {
 
 body {
     font-family: var(--app-font-stack);
-    background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+    background: #000000;
     min-height: 100vh;
     overflow: hidden;
     transition: background 0.3s ease;
