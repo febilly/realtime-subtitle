@@ -780,4 +780,87 @@ describe('ObsApp WebSocket & preview orchestration', () => {
         expect(previewDom.window.sessionStorage.getItem('obsBuildReloaded')).toBeNull();
         previewApp.dispose();
     });
+
+    it('hides speak_update by default in OBS and toggles live via speak_config without consuming maxSentences or borrowing listen spec translations', async () => {
+        const dom = createDom();
+        dom.window.requestAnimationFrame = (cb) => { cb(); return 1; };
+        const fetchMock = vi.fn(async () => ({ ok: true, json: async () => ({}) }));
+
+        const app = ObsApp.create({
+            window: dom.window,
+            document: dom.window.document,
+            fetch: fetchMock,
+            ObsRenderer,
+            SubtitleSession,
+            SubtitleFrameController,
+            WsClient,
+        });
+        const container = dom.window.document.getElementById('obsTextContainer');
+        app.renderer.setPackEnabled(true);
+        app.renderer.setSettings({ maxSentences: 1, displayContent: 'both' });
+
+        // Listen sentence + self speak_update while default show_self_in_obs is false
+        app.handleFrame({
+            type: 'update',
+            final_tokens: [{ text: 'Friend speaking', is_final: true, language: 'en', translation_status: 'original' }],
+            non_final_tokens: [],
+        });
+        app.handleFrame({
+            type: 'speak_update',
+            utterance_id: 'u-1',
+            source: '我自己说的话',
+            source_language: 'zh',
+            translation: 'What I said',
+            target_language: 'en',
+            is_final: true,
+        });
+
+        expect(container.textContent).toContain('Friend speaking');
+        expect(container.textContent).not.toContain('我自己说的话');
+        expect(container.textContent).not.toContain('What I said');
+
+        // Turn on show_self_in_obs via live speak_config WS frame
+        app.handleFrame({
+            type: 'speak_config',
+            config: { enabled: true, show_self_in_obs: true },
+        });
+        expect(container.textContent).toContain('我自己说的话');
+        expect(container.textContent).toContain('What I said');
+
+        // Stale /ui-config response must not overwrite live speak_config WS frame
+        app.applyUiConfig({
+            provider: 'soniox',
+            translation_ui_mode: 'accurate',
+            llm_refine_available: true,
+            llm_refine_mode: 'translate',
+            speak: { config: { show_self_in_obs: false } },
+        });
+        expect(container.textContent).toContain('我自己说的话');
+        expect(container.textContent).toContain('What I said');
+
+        // Self utterances without translation must not borrow listen speculative translations in accurate mode
+        app.session.applySpecTranslation({ source: '无翻译自说', translation: 'WRONG SPEC', target_lang: 'en' });
+        app.handleFrame({
+            type: 'speak_update',
+            utterance_id: 'u-2',
+            source: '无翻译自说',
+            source_language: 'zh',
+            translation: '',
+            target_language: 'en',
+            is_final: true,
+        });
+        expect(container.textContent).toContain('无翻译自说');
+        expect(container.textContent).not.toContain('WRONG SPEC');
+
+        // Turn off show_self_in_obs again: self disappears and listen line reappears under maxSentences=1
+        app.handleFrame({
+            type: 'speak_config',
+            config: { enabled: true, show_self_in_obs: false },
+        });
+        expect(container.textContent).toContain('Friend speaking');
+        expect(container.textContent).not.toContain('无翻译自说');
+        expect(container.textContent).not.toContain('我自己说的话');
+
+        app.dispose();
+    });
 });

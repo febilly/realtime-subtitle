@@ -95,6 +95,7 @@
             options.previewLang || queryParams.get('lang') || (windowRef.navigator && windowRef.navigator.language),
         );
         let receivedPreviewMessage = false;
+        let receivedSpeakConfigFrame = false;
         let messageListener = null;
         let pageBuildVersion = null;
         let reloadedBuildVersion = null;
@@ -169,6 +170,7 @@
             suppressTranslationDisplay: false,
             currentTranslationTargetLang: '',
             isPaused: false,
+            showSelfInObs: false,
         };
 
         const session = subtitleSessionApi.create();
@@ -297,6 +299,9 @@
             if (typeof data.recognition_paused === 'boolean') {
                 uiState.isPaused = data.recognition_paused;
             }
+            if (!receivedSpeakConfigFrame && data.speak && data.speak.config && typeof data.speak.config.show_self_in_obs === 'boolean') {
+                uiState.showSelfInObs = data.speak.config.show_self_in_obs;
+            }
             if (typeof session.setTranslationModes === 'function') {
                 session.setTranslationModes({
                     translateMode: uiState.translateMode,
@@ -337,6 +342,21 @@
             if (data.type === 'obs_settings' && data.settings && typeof data.settings === 'object') {
                 renderer.setSettings(data.settings);
                 renderSubtitles();
+                return true;
+            }
+            if (data.type === 'speak_config' && data.config && typeof data.config === 'object') {
+                if (typeof data.config.show_self_in_obs === 'boolean') {
+                    receivedSpeakConfigFrame = true;
+                    uiState.showSelfInObs = data.config.show_self_in_obs;
+                    renderer.setUiState(uiState);
+                    renderSubtitles();
+                }
+                return true;
+            }
+            if (data.type === 'speak_update') {
+                if (typeof session.applySpeakUpdate === 'function' && session.applySpeakUpdate(data).changed) {
+                    scheduleRender();
+                }
                 return true;
             }
             if (data.type === 'recognition_paused') {

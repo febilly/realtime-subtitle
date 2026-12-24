@@ -90,6 +90,7 @@
             translationUiMode: 'fast',
             suppressTranslationDisplay: false,
             currentTranslationTargetLang: '',
+            showSelfInObs: false,
             ...(options.uiState && typeof options.uiState === 'object' ? options.uiState : {}),
         };
         let autoHideTimer = null;
@@ -193,7 +194,16 @@
             });
         }
 
+        function isSelfSentence(sentence) {
+            if (!sentence) return false;
+            return (
+                (Array.isArray(sentence.originalTokens) && sentence.originalTokens.some((tok) => tok && tok.is_self))
+                || (Array.isArray(sentence.translationTokens) && sentence.translationTokens.some((tok) => tok && tok.is_self))
+            );
+        }
+
         function shouldHideBuiltinTranslation(sentence, sourceText, hasRefined) {
+            if (isSelfSentence(sentence)) return false;
             if (!uiState.translateMode || !sourceText || hasRefined) return false;
             return sentenceHasTranslationTokenAtOrAfter(
                 sentence,
@@ -250,6 +260,8 @@
                     });
                 return formatOverlayLine('translation', sentence.translationLang, body, marginBottomPx);
             }
+
+            if (isSelfSentence(sentence)) return '';
 
             if (uiState.translationUiMode === 'accurate' && (!showOriginal || sentence.originalTokens.length > 0)) {
                 const override = sentenceId ? (session.getTranslationOverride(sentenceId) || '').trim() : '';
@@ -353,6 +365,7 @@
             const allSentences = [];
             for (const block of model.speakerBlocks || []) {
                 for (const sentence of block.sentences || []) {
+                    if (!uiState.showSelfInObs && isSelfSentence(sentence)) continue;
                     allSentences.push(sentence);
                 }
             }

@@ -305,6 +305,7 @@ class SpeakConfig:
     show_original_in_chatbox: bool = True
     show_self_in_main: bool = True
     show_self_in_overlay: bool = True
+    show_self_in_obs: bool = False
     send_partial_to_chatbox: bool = True
     follow_vrchat_mute: bool = False
     vad_enabled: bool = True
@@ -389,6 +390,7 @@ class SpeakConfig:
             "show_original_in_chatbox",
             "show_self_in_main",
             "show_self_in_overlay",
+            "show_self_in_obs",
             "follow_vrchat_mute",
             "vad_enabled",
             "hotwords_enabled",

@@ -1496,6 +1496,7 @@
                 smart_target_secondary: !!sp.smart_target_secondary,
                 show_self_in_main: sp.show_self_in_main !== false,
                 show_self_in_overlay: sp.show_self_in_overlay !== false,
+                show_self_in_obs: !!sp.show_self_in_obs,
                 show_original_in_chatbox: sp.show_original_in_chatbox !== false,
                 follow_vrchat_mute: !!sp.follow_vrchat_mute,
                 vad_enabled: sp.vad_enabled !== false,
@@ -2542,6 +2543,7 @@
             speakDisplayCardTitle: 'settings_speak_display_card',
             speakShowSelfMainLabel: 'settings_speak_show_self_main',
             speakShowSelfOverlayLabel: 'settings_speak_show_self_overlay',
+            speakShowSelfObsLabel: 'settings_speak_show_self_obs',
             speakChatboxCardTitle: 'settings_card_chatbox',
             speakShowOriginalLabel: 'settings_speak_show_original',
             speakFollowMuteLabel: 'settings_speak_follow_mute',
@@ -3489,6 +3491,7 @@
 
         $('speakShowSelfMainToggle').checked = c.show_self_in_main !== false;
         $('speakShowSelfOverlayToggle').checked = c.show_self_in_overlay !== false;
+        $('speakShowSelfObsToggle').checked = !!c.show_self_in_obs;
         $('speakShowOriginalToggle').checked = !!c.show_original_in_chatbox;
         $('speakFollowMuteToggle').checked = !!c.follow_vrchat_mute;
         $('sharedSensitiveFilterToggle').checked = !!draft.shared.sensitive_filter;
@@ -4484,6 +4487,11 @@
         $('speakShowSelfOverlayToggle').addEventListener('change', (e) => {
             if (!draft) return;
             draft.speak.show_self_in_overlay = e.target.checked;
+            syncDirtyState();
+        });
+        $('speakShowSelfObsToggle').addEventListener('change', (e) => {
+            if (!draft) return;
+            draft.speak.show_self_in_obs = e.target.checked;
             syncDirtyState();
         });
         $('speakShowOriginalToggle').addEventListener('change', (e) => {

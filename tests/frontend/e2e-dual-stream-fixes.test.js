@@ -268,11 +268,14 @@ describe('Speak self-speech visibility toggles (main window & overlay)', () => {
         try {
             const mainToggle = domSettings.window.document.getElementById('speakShowSelfMainToggle');
             const overlayToggle = domSettings.window.document.getElementById('speakShowSelfOverlayToggle');
+            const obsToggle = domSettings.window.document.getElementById('speakShowSelfObsToggle');
             expect(mainToggle).not.toBeNull();
             expect(overlayToggle).not.toBeNull();
+            expect(obsToggle).not.toBeNull();
             const grid = mainToggle.closest('.tile-grid');
             expect(grid).not.toBeNull();
             expect(overlayToggle.closest('.tile-grid')).toBe(grid);
+            expect(obsToggle.closest('.tile-grid')).toBe(grid);
         } finally {
             domSettings.window.close();
         }

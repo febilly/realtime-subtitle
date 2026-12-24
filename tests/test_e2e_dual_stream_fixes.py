@@ -538,17 +538,21 @@ def test_11a_speak_config_show_self_defaults_and_non_restart_patch():
     cfg = SpeakConfig()
     assert cfg.show_self_in_main is True
     assert cfg.show_self_in_overlay is True
+    assert cfg.show_self_in_obs is False
     d = cfg.to_dict()
     assert d["show_self_in_main"] is True
     assert d["show_self_in_overlay"] is True
+    assert d["show_self_in_obs"] is False
 
     needs_restart = cfg.apply_patch({
         "show_self_in_main": False,
         "show_self_in_overlay": False,
+        "show_self_in_obs": True,
     })
     assert needs_restart is False
     assert cfg.show_self_in_main is False
     assert cfg.show_self_in_overlay is False
+    assert cfg.show_self_in_obs is True
 
 
 def test_11b_overlay_model_hides_and_restores_speak_segments_only():
