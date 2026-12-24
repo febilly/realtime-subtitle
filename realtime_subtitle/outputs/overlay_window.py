@@ -1166,9 +1166,19 @@ class SubtitleModel:
         self._local_segment_order = []
         self._local_tombstones = set()
         self._local_insert_counter = 0
+        # Own-speech rows (speak_update) share the chronological timeline but
+        # stay separate from Listen local_segments so backend `order` values
+        # and local_reset frames never collide with or wipe own speech.
+        self.speak_segments = {}
+        self._speak_segment_order = []
+        self._speak_insert_counter = 0
         self._arrival_counter = 0
         self._ordinary_position = 0
-        self._open_ordinary_position = None
+        self._open_ordinary_positions = {}
+        self._last_source_position_by_speaker = {}
+        self._sentence_display_positions = {}
+        self._last_ordinary_original_speaker = None
+        self._last_ordinary_position = None
         self._last_arrival_kind = None
 
     def clear(self, preserve_existing=False):
@@ -1181,16 +1191,91 @@ class SubtitleModel:
         else:
             self.final_tokens = []
         self.non_final_tokens = []
-        self._open_ordinary_position = None
+        self._open_ordinary_positions.clear()
 
         if not preserve_existing:
             self.local_segments.clear()
             self._local_segment_order = []
             self._local_tombstones.clear()
             self._local_insert_counter = 0
+            self.speak_segments.clear()
+            self._speak_segment_order = []
+            self._speak_insert_counter = 0
             self._arrival_counter = 0
             self._ordinary_position = 0
+            self._last_source_position_by_speaker.clear()
+            self._sentence_display_positions.clear()
+            self._last_ordinary_original_speaker = None
+            self._last_ordinary_position = None
             self._last_arrival_kind = None
+
+    def _next_arrival_position(self) -> int:
+        self._arrival_counter += 1
+        return self._arrival_counter
+
+    @staticmethod
+    def _is_translation_token(token: dict) -> bool:
+        return (token.get("translation_status") or "original") == "translation"
+
+    @staticmethod
+    def _token_sentence_id(token: dict) -> str:
+        raw = token.get("llm_sentence_id")
+        return str(raw).strip() if raw is not None else ""
+
+    def _resolve_translation_position(self, token: dict) -> float:
+        sid = self._token_sentence_id(token)
+        if sid and sid in self._sentence_display_positions:
+            return self._sentence_display_positions[sid]
+        speaker = _ensure_speaker(token.get("speaker"))
+        open_entry = self._open_ordinary_positions.get(speaker)
+        if open_entry is not None:
+            return open_entry["position"]
+        if speaker in self._last_source_position_by_speaker:
+            return self._last_source_position_by_speaker[speaker]
+        return self._next_arrival_position()
+
+    def _allocate_original_position(self, token: dict, *, is_final: bool) -> float:
+        speaker = _ensure_speaker(token.get("speaker"))
+        sid = self._token_sentence_id(token)
+        open_entry = self._open_ordinary_positions.get(speaker)
+        if open_entry is not None and sid and open_entry["sentence_id"] and open_entry["sentence_id"] != sid:
+            open_entry = None
+        if open_entry is None:
+            pos = (
+                self._sentence_display_positions[sid]
+                if sid and sid in self._sentence_display_positions
+                else self._next_arrival_position()
+            )
+            open_entry = {"position": pos, "sentence_id": sid, "has_final": bool(is_final)}
+            self._open_ordinary_positions[speaker] = open_entry
+        else:
+            if is_final:
+                open_entry["has_final"] = True
+            if not open_entry["sentence_id"] and sid:
+                open_entry["sentence_id"] = sid
+        if sid:
+            self._sentence_display_positions[sid] = open_entry["position"]
+        self._last_source_position_by_speaker[speaker] = open_entry["position"]
+        self._last_ordinary_original_speaker = speaker
+        self._last_ordinary_position = open_entry["position"]
+        self._ordinary_position = open_entry["position"]
+        return open_entry["position"]
+
+    def _close_ordinary_separator_position(self) -> float:
+        if (
+            self._last_ordinary_original_speaker is not None
+            and self._last_ordinary_original_speaker in self._open_ordinary_positions
+        ):
+            entry = self._open_ordinary_positions.pop(self._last_ordinary_original_speaker)
+            return entry["position"]
+        if len(self._open_ordinary_positions) == 1:
+            only_speaker = next(iter(self._open_ordinary_positions))
+            entry = self._open_ordinary_positions.pop(only_speaker)
+            return entry["position"]
+        if self._open_ordinary_positions:
+            self._open_ordinary_positions.clear()
+            return self._last_ordinary_position if self._last_ordinary_position is not None else self._ordinary_position
+        return self._last_ordinary_position if self._last_ordinary_position is not None else self._ordinary_position
 
     def apply_update(self, data: dict):
         # Match the browser: IPC/ordinary content in this frame precedes new
@@ -1199,41 +1284,53 @@ class SubtitleModel:
         incoming_final = [tk for tk in (data.get("final_tokens") or []) if tk.get("text") != "<end>"]
         incoming_live = [tk for tk in (data.get("non_final_tokens") or []) if tk.get("text") != "<end>"]
         if incoming_final:
-            if self._last_arrival_kind == "local":
-                self._open_ordinary_position = None
+            has_final_original = any(
+                not tk.get("is_separator") and not self._is_translation_token(tk)
+                for tk in incoming_final
+            )
+            if has_final_original and self._last_arrival_kind == "local":
+                self._open_ordinary_positions.clear()
             for tk in incoming_final:
                 if tk.get("is_separator"):
-                    pos = (
-                        self._open_ordinary_position
-                        if self._open_ordinary_position is not None
-                        else self._ordinary_position
-                    )
+                    pos = self._close_ordinary_separator_position()
                     self.final_tokens.append(dict(tk, _overlay_position=pos))
-                    self._open_ordinary_position = None
+                elif self._is_translation_token(tk):
+                    pos = self._resolve_translation_position(tk)
+                    self._last_ordinary_position = pos
+                    self._ordinary_position = pos
+                    self.final_tokens.append(dict(tk, _overlay_position=pos))
                 else:
-                    if self._open_ordinary_position is None:
-                        self._arrival_counter += 1
-                        self._open_ordinary_position = self._arrival_counter
-                    self._ordinary_position = self._open_ordinary_position
-                    self.final_tokens.append(dict(tk, _overlay_position=self._open_ordinary_position))
-            self._last_arrival_kind = "ordinary"
-        if "non_final_tokens" in data:
-            if incoming_live:
-                if self._last_arrival_kind == "local":
-                    self._open_ordinary_position = None
-                if self._open_ordinary_position is None:
-                    self._arrival_counter += 1
-                    self._open_ordinary_position = self._arrival_counter
-                self._ordinary_position = self._open_ordinary_position
-                self.non_final_tokens = [
-                    dict(tk, _overlay_position=self._open_ordinary_position)
-                    for tk in incoming_live
-                ]
+                    pos = self._allocate_original_position(tk, is_final=True)
+                    self.final_tokens.append(dict(tk, _overlay_position=pos))
+            if has_final_original:
                 self._last_arrival_kind = "ordinary"
-            else:
-                self.non_final_tokens = []
-                if not self.final_tokens or self.final_tokens[-1].get("is_separator"):
-                    self._open_ordinary_position = None
+        if "non_final_tokens" in data:
+            has_live_original = any(
+                not tk.get("is_separator") and not self._is_translation_token(tk)
+                for tk in incoming_live
+            )
+            if has_live_original and self._last_arrival_kind == "local":
+                self._open_ordinary_positions.clear()
+            active_live_speakers = set()
+            positioned_live = []
+            for tk in incoming_live:
+                if tk.get("is_separator"):
+                    positioned_live.append(dict(tk, _overlay_position=self._ordinary_position))
+                elif self._is_translation_token(tk):
+                    pos = self._resolve_translation_position(tk)
+                    positioned_live.append(dict(tk, _overlay_position=pos))
+                else:
+                    active_live_speakers.add(_ensure_speaker(tk.get("speaker")))
+                    pos = self._allocate_original_position(tk, is_final=False)
+                    positioned_live.append(dict(tk, _overlay_position=pos))
+            self.non_final_tokens = positioned_live
+            for spk in [
+                speaker for speaker, entry in self._open_ordinary_positions.items()
+                if not entry["has_final"] and speaker not in active_live_speakers
+            ]:
+                self._open_ordinary_positions.pop(spk, None)
+            if has_live_original:
+                self._last_arrival_kind = "ordinary"
         self._apply_local_segments(data)
 
     def retract(self, sentence_id) -> bool:
@@ -1321,13 +1418,14 @@ class SubtitleModel:
         ]
 
         for sid, tokens in by_sid.items():
+            pos = self._sentence_display_positions.get(sid, self._ordinary_position)
             for raw_tok in tokens:
                 tok = dict(raw_tok)
                 tok["is_final"] = True
                 tok["translation_status"] = "translation"
                 tok["llm_sentence_id"] = sid
                 tok["pair_by_id"] = True
-                tok["_overlay_position"] = self._ordinary_position
+                tok["_overlay_position"] = pos
                 self.final_tokens.append(tok)
         return True
 
@@ -1348,6 +1446,7 @@ class SubtitleModel:
             order = None
         if order is not None and not math.isfinite(order):
             order = None
+        is_self = bool(value.get("is_self")) or identifier.startswith("speak:")
         return {
             "id": identifier,
             "source": str(value.get("source") or ""),
@@ -1357,6 +1456,7 @@ class SubtitleModel:
             "order": order,
             "revision": revision,
             "is_final": bool(value.get("is_final")),
+            "is_self": is_self,
             "requires_translation": value.get("requires_translation") is not False,
         }
 
@@ -1369,6 +1469,26 @@ class SubtitleModel:
                 row.get("_insert_order", 0),
             )
         self._local_segment_order.sort(key=key)
+
+    def _smallest_display_position_after(self, lower_bound: float) -> float:
+        best = float("inf")
+        for tk in self.final_tokens:
+            pos = tk.get("_overlay_position")
+            if isinstance(pos, (int, float)) and lower_bound < pos < best:
+                best = pos
+        for tk in self.non_final_tokens:
+            pos = tk.get("_overlay_position")
+            if isinstance(pos, (int, float)) and lower_bound < pos < best:
+                best = pos
+        for row in self.local_segments.values():
+            pos = row.get("_display_position")
+            if isinstance(pos, (int, float)) and lower_bound < pos < best:
+                best = pos
+        for row in self.speak_segments.values():
+            pos = row.get("_display_position")
+            if isinstance(pos, (int, float)) and lower_bound < pos < best:
+                best = pos
+        return best
 
     def _apply_local_segments(self, data: dict):
         if data.get("local_reset"):
@@ -1390,7 +1510,24 @@ class SubtitleModel:
         new_ids = set()
         for raw in data.get("local_segments") or []:
             row = self._normalise_local_segment(raw)
-            if row is None or row["id"] in self._local_tombstones:
+            if row is None:
+                continue
+            if row["is_self"]:
+                current = self.speak_segments.get(row["id"])
+                if current is not None and row["revision"] <= current["revision"]:
+                    continue
+                if current is None:
+                    row["_insert_order"] = self._speak_insert_counter
+                    self._speak_insert_counter += 1
+                    row["_display_position"] = self._next_arrival_position()
+                    self.speak_segments[row["id"]] = row
+                    self._speak_segment_order.append(row["id"])
+                else:
+                    row["_insert_order"] = current["_insert_order"]
+                    row["_display_position"] = current["_display_position"]
+                    self.speak_segments[row["id"]] = row
+                continue
+            if row["id"] in self._local_tombstones:
                 continue
             current = self.local_segments.get(row["id"])
             if current is not None and row["revision"] <= current["revision"]:
@@ -1412,34 +1549,48 @@ class SubtitleModel:
             if identifier in new_ids:
                 row = self.local_segments[identifier]
                 index = self._local_segment_order.index(row["id"])
-                previous = self.local_segments[self._local_segment_order[index - 1]] if index else None
-                following = next((self.local_segments[other] for other in self._local_segment_order[index + 1:]
-                                  if "_display_position" in self.local_segments[other]), None)
+                previous = next(
+                    (
+                        self.local_segments[other]
+                        for other in reversed(self._local_segment_order[:index])
+                        if "_display_position" in self.local_segments[other]
+                    ),
+                    None,
+                )
+                following = next(
+                    (
+                        self.local_segments[other]
+                        for other in self._local_segment_order[index + 1:]
+                        if "_display_position" in self.local_segments[other]
+                    ),
+                    None,
+                )
                 if previous and following:
-                    row["_display_position"] = (previous["_display_position"] + following["_display_position"]) / 2
+                    upper = min(
+                        following["_display_position"],
+                        self._smallest_display_position_after(previous["_display_position"]),
+                    )
+                    row["_display_position"] = (previous["_display_position"] + upper) / 2
                 elif following:
                     row["_display_position"] = following["_display_position"] - 0.001
                 else:
-                    self._arrival_counter += 1
-                    row["_display_position"] = self._arrival_counter
-                    if not str(identifier).startswith("speak:"):
-                        self._last_arrival_kind = "local"
-                        self._open_ordinary_position = None
+                    row["_display_position"] = self._next_arrival_position()
+                    self._last_arrival_kind = "local"
+                    self._open_ordinary_positions.clear()
 
-    def _local_render_tokens(self):
+    def _segment_render_tokens(self, order_list, segment_map):
         tokens = []
-        show_self = getattr(self, "show_self_segments", True)
-        for identifier in self._local_segment_order:
-            if not show_self and str(identifier).startswith("speak:"):
-                continue
-            row = self.local_segments.get(identifier)
+        for identifier in order_list:
+            row = segment_map.get(identifier)
             if not row:
                 continue
             final = row["is_final"]
+            speaker = "__self__" if row.get("is_self") else "0"
             tokens.append({
                 "text": row["source"],
                 "is_final": final,
-                "speaker": "0",
+                "speaker": speaker,
+                "is_self": bool(row.get("is_self")),
                 "language": row["source_language"],
                 "source_language": row["source_language"],
                 "translation_status": (
@@ -1451,7 +1602,8 @@ class SubtitleModel:
                 tokens.append({
                     "text": row["translation"],
                     "is_final": final,
-                    "speaker": "0",
+                    "speaker": speaker,
+                    "is_self": bool(row.get("is_self")),
                     "language": row["target_language"],
                     "source_language": row["source_language"],
                     "translation_status": "translation",
@@ -1460,7 +1612,13 @@ class SubtitleModel:
             # Row snapshots are already presentation units.  This also keeps
             # their translation attached to the matching source row.
             tokens.append({"is_separator": True, "is_final": final, "separator_type": "local",
-                           "llm_sentence_id": identifier})
+                           "llm_sentence_id": identifier, "is_self": bool(row.get("is_self"))})
+        return tokens
+
+    def _local_render_tokens(self):
+        tokens = self._segment_render_tokens(self._local_segment_order, self.local_segments)
+        if getattr(self, "show_self_segments", True):
+            tokens.extend(self._segment_render_tokens(self._speak_segment_order, self.speak_segments))
         return tokens
 
     # --- 构建渲染 token（final + non-final，必要时补 speculative 分隔） ---
@@ -1490,7 +1648,17 @@ class SubtitleModel:
             for tk in tokens:
                 groups.setdefault(tk.get("_overlay_position", 0), []).append(tk)
             for tk in local:
-                position = self.local_segments[tk["llm_sentence_id"]]["_display_position"]
+                sid = tk["llm_sentence_id"]
+                row = (
+                    self.speak_segments.get(sid)
+                    if tk.get("is_self")
+                    else self.local_segments.get(sid)
+                )
+                if row is None:
+                    row = self.local_segments.get(sid) or self.speak_segments.get(sid)
+                if row is None:
+                    continue
+                position = row["_display_position"]
                 groups.setdefault(position, []).append(tk)
             tokens = []
             for _, group in sorted(groups.items()):
@@ -1640,7 +1808,7 @@ class SubtitleModel:
 
     def trim_final_tokens_to_recent_sentences(self, max_sentences: int) -> None:
         """Trim history on the same sentence boundaries used for display."""
-        if max_sentences <= 0 or not (self.final_tokens or self.local_segments):
+        if max_sentences <= 0 or not (self.final_tokens or self.local_segments or self.speak_segments):
             return
 
         saved_non_final = self.non_final_tokens
@@ -1669,6 +1837,10 @@ class SubtitleModel:
                 self.local_segments.pop(identifier)
                 self._local_segment_order.remove(identifier)
                 self._local_tombstones.add(identifier)
+        for identifier, row in list(self.speak_segments.items()):
+            if row["is_final"] and identifier not in retained_local_ids:
+                self.speak_segments.pop(identifier)
+                self._speak_segment_order.remove(identifier)
         retained_token_ids = {
             id(token)
             for sentence in retained
@@ -2689,30 +2861,32 @@ class OverlayWindow(QWidget):
             reported.add(feature)
 
     def _apply_speak_update_to_model(self, data: dict):
-        orders = getattr(self, "_speak_orders", None)
-        if orders is None:
-            orders = {}
-            self._speak_orders = orders
+        revisions = getattr(self, "_speak_revisions", None)
+        if revisions is None:
+            revisions = {}
+            self._speak_revisions = revisions
             self._speak_order_seq = 0
-        uid = str(data.get("utterance_id") or "").strip() or f"spk-{self._speak_order_seq}"
-        if uid not in orders:
+        uid = str(data.get("utterance_id") or "").strip()
+        if not uid:
             self._speak_order_seq += 1
-            orders[uid] = self._speak_order_seq
-            if len(orders) > 80:
-                oldest = next(iter(orders))
-                orders.pop(oldest, None)
+            uid = f"spk-{self._speak_order_seq}"
+        next_rev = revisions.get(uid, 0) + 1
+        revisions[uid] = next_rev
+        if len(revisions) > 80:
+            oldest = next(iter(revisions))
+            revisions.pop(oldest, None)
         translation = str(data.get("translation") or "").strip()
         secondary = str(data.get("secondary_translation") or "").strip()
         combined_tr = f"{translation}\n{secondary}" if (translation and secondary) else (translation or secondary)
         segment = {
             "id": f"speak:{uid}",
-            "order": orders[uid],
-            "revision": int(time.time() * 1000),
+            "revision": next_rev,
             "source": str(data.get("source") or ""),
             "source_language": str(data.get("source_language") or ""),
             "translation": combined_tr,
             "target_language": str(data.get("target_language") or ""),
             "is_final": bool(data.get("is_final")),
+            "is_self": True,
             "requires_translation": bool(combined_tr),
         }
         self.model.apply_update({"local_segments": [segment]})
@@ -2786,6 +2960,9 @@ class OverlayWindow(QWidget):
                 speak_orders = getattr(self, "_speak_orders", None)
                 if isinstance(speak_orders, dict):
                     speak_orders.clear()
+                speak_revisions = getattr(self, "_speak_revisions", None)
+                if isinstance(speak_revisions, dict):
+                    speak_revisions.clear()
                 if hasattr(self, "_speak_order_seq"):
                     self._speak_order_seq = 0
                 if hasattr(self, "_speak_order"):
@@ -2921,7 +3098,7 @@ class OverlayWindow(QWidget):
         """限制历史句子数量，避免 build_blocks / setHtml 随时间越跑越慢卡 CPU。"""
         cap = max(120, max_lines * 12)
         ft = self.model.final_tokens
-        if len(ft) + len(self.model.local_segments) > cap:
+        if len(ft) + len(self.model.local_segments) + len(self.model.speak_segments) > cap:
             self.model.trim_final_tokens_to_recent_sentences(max(20, max_lines * 4))
 
     def _render(self):
@@ -3217,24 +3394,32 @@ class SpeakOverlayWindow(OverlayWindow):
         super()._on_message(raw)
 
     def _apply_speak_update(self, data: dict):
-        uid = str(data.get("utterance_id") or "").strip() or f"spk-{self._speak_order}"
-        if uid not in self._speak_orders:
+        revisions = getattr(self, "_speak_revisions", None)
+        if revisions is None:
+            revisions = {}
+            self._speak_revisions = revisions
+        uid = str(data.get("utterance_id") or "").strip()
+        if not uid:
             self._speak_order += 1
-            self._speak_orders[uid] = self._speak_order
-            if len(self._speak_orders) > 80:
-                oldest = next(iter(self._speak_orders))
-                self._speak_orders.pop(oldest, None)
+            uid = f"spk-{self._speak_order}"
+        next_rev = revisions.get(uid, 0) + 1
+        revisions[uid] = next_rev
+        if len(revisions) > 80:
+            oldest = next(iter(revisions))
+            revisions.pop(oldest, None)
         translation = str(data.get("translation") or "").strip()
         secondary = str(data.get("secondary_translation") or "").strip()
         combined_tr = f"{translation}\n{secondary}" if (translation and secondary) else (translation or secondary)
         segment = {
             "id": uid,
-            "order": self._speak_orders[uid],
+            "revision": next_rev,
             "source": str(data.get("source") or "").strip(),
             "source_language": str(data.get("source_language") or "").strip(),
             "translation": combined_tr,
             "target_language": str(data.get("target_language") or "").strip(),
             "is_final": bool(data.get("is_final")),
+            "is_self": True,
+            "requires_translation": bool(combined_tr),
         }
         self.model.apply_update({"type": "update", "local_segments": [segment]})
         self._render()

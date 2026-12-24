@@ -2105,24 +2105,32 @@ class SpeakVrOverlayWindow(VrOverlayWindow):
             self.reset_position()
             return
         if mtype == "speak_update":
-            uid = str(data.get("utterance_id") or "").strip() or f"spk-{self._speak_order}"
-            if uid not in self._speak_orders:
+            revisions = getattr(self, "_speak_revisions", None)
+            if revisions is None:
+                revisions = {}
+                self._speak_revisions = revisions
+            uid = str(data.get("utterance_id") or "").strip()
+            if not uid:
                 self._speak_order += 1
-                self._speak_orders[uid] = self._speak_order
-                if len(self._speak_orders) > 80:
-                    oldest = next(iter(self._speak_orders))
-                    self._speak_orders.pop(oldest, None)
+                uid = f"spk-{self._speak_order}"
+            next_rev = revisions.get(uid, 0) + 1
+            revisions[uid] = next_rev
+            if len(revisions) > 80:
+                oldest = next(iter(revisions))
+                revisions.pop(oldest, None)
             translation = str(data.get("translation") or "").strip()
             secondary = str(data.get("secondary_translation") or "").strip()
             combined_tr = f"{translation}\n{secondary}" if (translation and secondary) else (translation or secondary)
             segment = {
                 "id": uid,
-                "order": self._speak_orders[uid],
+                "revision": next_rev,
                 "source": str(data.get("source") or "").strip(),
                 "source_language": str(data.get("source_language") or "").strip(),
                 "translation": combined_tr,
                 "target_language": str(data.get("target_language") or "").strip(),
                 "is_final": bool(data.get("is_final")),
+                "is_self": True,
+                "requires_translation": bool(combined_tr),
             }
             self.model.apply_update({"type": "update", "local_segments": [segment]})
             self._render()

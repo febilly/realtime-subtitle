@@ -142,6 +142,33 @@
             throw new Error('RenderHtml DOM patcher requires a container');
         }
 
+        function nextMatchingElementSibling(node, className) {
+            let cursor = node ? node.nextElementSibling : null;
+            while (cursor) {
+                if (cursor.classList && cursor.classList.contains(className)) return cursor;
+                cursor = cursor.nextElementSibling;
+            }
+            return null;
+        }
+
+        function placeChildInOrder(parent, node, nextAnchor, className) {
+            if (node.parentNode !== parent) {
+                if (nextAnchor && nextAnchor.parentNode === parent) {
+                    parent.insertBefore(node, nextAnchor);
+                } else {
+                    parent.appendChild(node);
+                }
+                return;
+            }
+            if (nextMatchingElementSibling(node, className) !== nextAnchor) {
+                if (nextAnchor && nextAnchor.parentNode === parent) {
+                    parent.insertBefore(node, nextAnchor);
+                } else {
+                    parent.appendChild(node);
+                }
+            }
+        }
+
         function updateSentenceBlocksInPlace(
             existingBlock,
             newBlock,
@@ -157,6 +184,7 @@
                 }
             });
 
+            const orderedNodes = [];
             for (let index = 0; index < newSentences.length; index += 1) {
                 const newSentence = newSentences[index];
                 const sentenceId = newSentence.dataset.sentenceId;
@@ -175,27 +203,25 @@
                             existingSentence.innerHTML = newSentence.innerHTML;
                         }
                     }
+                    orderedNodes.push(existingSentence);
                     continue;
                 }
 
                 const clone = newSentence.cloneNode(true);
-                let inserted = false;
-                for (let nextIndex = index + 1; nextIndex < newSentences.length; nextIndex += 1) {
-                    const nextId = newSentences[nextIndex].dataset.sentenceId;
-                    const nextExisting = nextId ? existingById.get(nextId) : null;
-                    if (nextExisting && nextExisting.parentNode) {
-                        nextExisting.parentNode.insertBefore(clone, nextExisting);
-                        inserted = true;
-                        break;
-                    }
-                }
-                if (!inserted) existingBlock.appendChild(clone);
                 existingById.set(sentenceId, clone);
+                orderedNodes.push(clone);
             }
 
             existingById.forEach((node, id) => {
                 if (!newSentenceIds.has(id)) node.remove();
             });
+
+            let nextAnchor = null;
+            for (let index = orderedNodes.length - 1; index >= 0; index -= 1) {
+                const node = orderedNodes[index];
+                placeChildInOrder(existingBlock, node, nextAnchor, 'sentence-block');
+                nextAnchor = node;
+            }
         }
 
         function patch(html) {
@@ -230,6 +256,7 @@
                 });
                 const keepIds = new Set();
                 const nextBlockHtml = new Map();
+                const orderedBlocks = [];
 
                 for (let index = 0; index < newBlocks.length; index += 1) {
                     const newBlock = newBlocks[index];
@@ -252,29 +279,27 @@
                             );
                         }
                         keepIds.add(id);
+                        orderedBlocks.push(existingBlock);
                         continue;
                     }
 
                     const wrapper = newBlock.cloneNode(true);
                     wrapper.dataset.blockId = id;
-                    let inserted = false;
-                    for (let nextIndex = index + 1; nextIndex < newBlocks.length; nextIndex += 1) {
-                        const nextId = ensureBlockId(newBlocks[nextIndex], nextIndex);
-                        const nextExisting = existingById.get(nextId);
-                        if (nextExisting && nextExisting.parentNode) {
-                            nextExisting.parentNode.insertBefore(wrapper, nextExisting);
-                            inserted = true;
-                            break;
-                        }
-                    }
-                    if (!inserted) container.appendChild(wrapper);
                     keepIds.add(id);
+                    orderedBlocks.push(wrapper);
                 }
 
                 existingBlocks.forEach((block, index) => {
                     const id = ensureBlockId(block, index);
                     if (!keepIds.has(id)) block.remove();
                 });
+
+                let nextBlockAnchor = null;
+                for (let index = orderedBlocks.length - 1; index >= 0; index -= 1) {
+                    const node = orderedBlocks[index];
+                    placeChildInOrder(container, node, nextBlockAnchor, 'subtitle-block');
+                    nextBlockAnchor = node;
+                }
 
                 renderedSentences.clear();
                 nextSentenceHtml.forEach((value, key) => renderedSentences.set(key, value));

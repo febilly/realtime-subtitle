@@ -260,6 +260,191 @@ describe('local subtitle row snapshots', () => {
             'じゃ四角形の場合は',
         ]);
     });
+
+    it('interleaves local Listen rows and Speak utterances chronologically regardless of backend order scale', () => {
+        for (const baseOrder of [0, 1798000000.0]) {
+            const session = createSession();
+            session.applyUpdateFrame({
+                local_segments: [row('local-1', '别人第一句', { order: baseOrder, is_final: true })],
+            });
+            session.applySpeakUpdate({
+                utterance_id: 'spk-1',
+                source: '我第一句',
+                source_language: 'zh',
+                translation: 'My first',
+                target_language: 'en',
+                is_final: false,
+            });
+            session.applyUpdateFrame({
+                local_segments: [row('local-2', '别人第二句', { order: baseOrder + 0.0001, is_final: true })],
+            });
+            // In-place revision of first Speak utterance keeps its original chronological slot
+            session.applySpeakUpdate({
+                utterance_id: 'spk-1',
+                source: '我第一句说完',
+                source_language: 'zh',
+                translation: 'My first finished',
+                target_language: 'en',
+                is_final: true,
+            });
+            session.applySpeakUpdate({
+                utterance_id: 'spk-2',
+                source: '我第二句',
+                source_language: 'zh',
+                is_final: true,
+            });
+            session.applyUpdateFrame({
+                local_segments: [row('local-3', '别人第三句', { order: baseOrder + 0.0002, is_final: true })],
+            });
+
+            expect(displayedSources(session)).toEqual([
+                '别人第一句',
+                '我第一句说完',
+                '别人第二句',
+                '我第二句',
+                '别人第三句',
+            ]);
+
+            // Listen local_reset must not wipe Speak history, and later Listen rows follow it
+            session.applyUpdateFrame({
+                local_reset: true,
+                local_segments: [row('local-4', '重置后别人新句', { order: baseOrder + 1.0, is_final: true })],
+            });
+            expect(displayedSources(session)).toEqual([
+                '我第一句说完',
+                '我第二句',
+                '重置后别人新句',
+            ]);
+        }
+    });
+
+    it('does not let delayed Gemini/Soniox translation tokens push later Listen sentences above Speak', () => {
+        const session = createSession();
+        // Listen sentence 1 source + separator (Gemini style)
+        session.applyUpdateFrame({
+            final_tokens: [
+                {
+                    text: 'First from other.', is_final: true, speaker: '0', language: 'en',
+                    translation_status: 'original', llm_sentence_id: 'g-1', pair_by_id: true,
+                },
+                { is_separator: true, is_final: true, separator_type: 'punctuation' },
+            ],
+            non_final_tokens: [],
+        });
+        // Delayed translation for g-1 arrives with NO trailing separator
+        session.applyUpdateFrame({
+            final_tokens: [{
+                text: '别人说的第一句。', is_final: true, speaker: '0', language: 'zh',
+                translation_status: 'translation', llm_sentence_id: 'g-1', pair_by_id: true,
+            }],
+            non_final_tokens: [],
+        });
+        // User speaks two utterances
+        session.applySpeakUpdate({
+            utterance_id: 'spk-1',
+            source: '我插话一',
+            source_language: 'zh',
+            is_final: true,
+        });
+        session.applySpeakUpdate({
+            utterance_id: 'spk-2',
+            source: '我插话二',
+            source_language: 'zh',
+            is_final: true,
+        });
+        // Listen sentence 2 arrives after Speak — must stay BELOW spk-1 and spk-2
+        session.applyUpdateFrame({
+            final_tokens: [
+                {
+                    text: 'Second from other.', is_final: true, speaker: '0', language: 'en',
+                    translation_status: 'original', llm_sentence_id: 'g-2', pair_by_id: true,
+                },
+                { is_separator: true, is_final: true, separator_type: 'punctuation' },
+            ],
+            non_final_tokens: [],
+        });
+        session.applyUpdateFrame({
+            final_tokens: [{
+                text: '别人说的第二句。', is_final: true, speaker: '0', language: 'zh',
+                translation_status: 'translation', llm_sentence_id: 'g-2', pair_by_id: true,
+            }],
+            non_final_tokens: [],
+        });
+        session.applySpeakUpdate({
+            utterance_id: 'spk-3',
+            source: '我插话三',
+            source_language: 'zh',
+            is_final: true,
+        });
+
+        const model = RenderModel.buildRenderModel({
+            tokens: session.buildRenderTokens(),
+            displayMode: 'both',
+        });
+        expect(model.sentences.map((s) => ({
+            speaker: s.speaker,
+            orig: s.originalTokens.map((t) => t.text).join(''),
+            trans: s.translationTokens.map((t) => t.text).join(''),
+        }))).toEqual([
+            { speaker: '0', orig: 'First from other.', trans: '别人说的第一句。' },
+            { speaker: '__self__', orig: '我插话一', trans: '' },
+            { speaker: '__self__', orig: '我插话二', trans: '' },
+            { speaker: '0', orig: 'Second from other.', trans: '别人说的第二句。' },
+            { speaker: '__self__', orig: '我插话三', trans: '' },
+        ]);
+    });
+
+    it('tracks open Listen positions per speaker and clears vanished non-final ghosts before Speak', () => {
+        const session = createSession();
+        // Speaker 1 starts an unfinished sentence
+        session.applyUpdateFrame({
+            final_tokens: [{
+                text: 'Spk1 part1 ', is_final: true, speaker: '1', language: 'en',
+                translation_status: 'original',
+            }],
+            non_final_tokens: [{
+                text: 'ghost', is_final: false, speaker: '2', language: 'en',
+                translation_status: 'original',
+            }],
+        });
+        // Speaker 2 ghost non-final disappears without finalizing
+        session.applyUpdateFrame({ non_final_tokens: [] });
+        // User speaks
+        session.applySpeakUpdate({
+            utterance_id: 'spk-1',
+            source: 'Me in middle',
+            source_language: 'en',
+            is_final: true,
+        });
+        // Speaker 2 starts a real sentence AFTER Speak -> must appear BELOW Speak
+        session.applyUpdateFrame({
+            final_tokens: [
+                {
+                    text: 'Spk2 after me.', is_final: true, speaker: '2', language: 'en',
+                    translation_status: 'original',
+                },
+                { is_separator: true, is_final: true },
+            ],
+            non_final_tokens: [],
+        });
+        // Speaker 1 finishes the earlier sentence -> stays ABOVE Speak
+        session.applyUpdateFrame({
+            final_tokens: [
+                {
+                    text: 'part2.', is_final: true, speaker: '1', language: 'en',
+                    translation_status: 'original',
+                },
+                { is_separator: true, is_final: true },
+            ],
+            non_final_tokens: [],
+        });
+
+        expect(displayedSources(session)).toEqual([
+            'Spk1 part1 part2.',
+            'Me in middle',
+            'Spk2 after me.',
+        ]);
+    });
 });
 
 describe('local subtitle DOM updates', () => {

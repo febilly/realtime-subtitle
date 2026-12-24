@@ -18,8 +18,11 @@
         return next;
     }
 
-    function mergeFinalTokens(tokens, previousMergedIndex = 0) {
+    function mergeFinalTokens(tokens, previousMergedIndex = 0, options = {}) {
         if (!tokens.length) return previousMergedIndex;
+        const canMerge = options && typeof options.canMerge === 'function'
+            ? options.canMerge
+            : null;
         const safeStart = Math.max(0, previousMergedIndex - 1);
         const startIndex = Math.min(safeStart, tokens.length - 1);
         let writeIndex = startIndex;
@@ -53,6 +56,7 @@
                     && (nextToken.translation_status || 'original') === (currentToken.translation_status || 'original')
                     && nextToken.source_language === currentToken.source_language
                     && (!mergedSentenceId || !nextSentenceId || nextSentenceId === mergedSentenceId)
+                    && (!canMerge || canMerge(currentToken, nextToken))
                 ) {
                     mergedText += nextToken.text || '';
                     if (!mergedSentenceId && nextSentenceId) mergedSentenceId = nextSentenceId;

@@ -128,3 +128,130 @@ def test_native_window_renders_local_frames_without_generic_tokens(monkeypatch, 
         win.hide()
         win.deleteLater()
         app.processEvents()
+
+
+def test_overlay_interleaves_local_listen_and_speak_chronologically_across_order_scales():
+    for base_order in (0.0, 1798000000.0):
+        model = SubtitleModel()
+        model.apply_update({"local_segments": [row("local-1", "别人第一句", order=base_order, final=True)]})
+        model.apply_update({"local_segments": [{
+            "id": "speak:spk-1", "order": 1, "revision": 1, "source": "我第一句",
+            "source_language": "zh", "translation": "My first", "target_language": "en",
+            "is_final": False, "is_self": True,
+        }]})
+        model.apply_update({"local_segments": [row("local-2", "别人第二句", order=base_order + 0.0001, final=True)]})
+        model.apply_update({"local_segments": [{
+            "id": "speak:spk-1", "order": 1, "revision": 2, "source": "我第一句说完",
+            "source_language": "zh", "translation": "My first done", "target_language": "en",
+            "is_final": True, "is_self": True,
+        }]})
+        model.apply_update({"local_segments": [{
+            "id": "speak:spk-2", "order": 2, "revision": 1, "source": "我第二句",
+            "source_language": "zh", "translation": "", "target_language": "en",
+            "is_final": True, "is_self": True, "requires_translation": False,
+        }]})
+        model.apply_update({"local_segments": [row("local-3", "别人第三句", order=base_order + 0.0002, final=True)]})
+
+        assert sources(model) == [
+            "别人第一句",
+            "我第一句说完",
+            "别人第二句",
+            "我第二句",
+            "别人第三句",
+        ]
+
+        # local_reset clears only Listen local rows, preserving Speak rows
+        model.apply_update({
+            "local_reset": True,
+            "local_segments": [row("local-4", "重置后新句", order=base_order + 1.0, final=True)],
+        })
+        assert sources(model) == ["我第一句说完", "我第二句", "重置后新句"]
+
+
+def test_overlay_delayed_translation_does_not_push_later_listen_above_speak():
+    model = SubtitleModel()
+    model.apply_update({
+        "final_tokens": [
+            {"text": "First other.", "speaker": "0", "translation_status": "original",
+             "is_final": True, "llm_sentence_id": "g-1", "pair_by_id": True},
+            {"is_separator": True, "is_final": True},
+        ],
+        "non_final_tokens": [],
+    })
+    # Delayed translation with no separator (Gemini Live Translate pattern)
+    model.apply_update({
+        "final_tokens": [
+            {"text": "别人第一句。", "speaker": "0", "translation_status": "translation",
+             "is_final": True, "llm_sentence_id": "g-1", "pair_by_id": True},
+        ],
+        "non_final_tokens": [],
+    })
+    model.apply_update({"local_segments": [{
+        "id": "speak:spk-1", "revision": 1, "source": "我插话一",
+        "source_language": "zh", "translation": "", "target_language": "en",
+        "is_final": True, "is_self": True, "requires_translation": False,
+    }]})
+    model.apply_update({
+        "final_tokens": [
+            {"text": "Second other.", "speaker": "0", "translation_status": "original",
+             "is_final": True, "llm_sentence_id": "g-2", "pair_by_id": True},
+            {"is_separator": True, "is_final": True},
+        ],
+        "non_final_tokens": [],
+    })
+    model.apply_update({
+        "final_tokens": [
+            {"text": "别人第二句。", "speaker": "0", "translation_status": "translation",
+             "is_final": True, "llm_sentence_id": "g-2", "pair_by_id": True},
+        ],
+        "non_final_tokens": [],
+    })
+    model.apply_update({"local_segments": [{
+        "id": "speak:spk-2", "revision": 1, "source": "我插话二",
+        "source_language": "zh", "translation": "", "target_language": "en",
+        "is_final": True, "is_self": True, "requires_translation": False,
+    }]})
+
+    rendered = [
+        (
+            "".join(t["text"] for t in s["original"]),
+            "".join(t["text"] for t in s["translation"]),
+        )
+        for b in model.build_blocks()
+        for s in b["sentences"]
+    ]
+    assert rendered == [
+        ("First other.", "别人第一句。"),
+        ("我插话一", ""),
+        ("Second other.", "别人第二句。"),
+        ("我插话二", ""),
+    ]
+
+
+def test_overlay_same_ms_speak_updates_and_speak_only_overlay_do_not_drop_frames(monkeypatch, tmp_path):
+    app = QApplication.instance() or QApplication([])
+    settings = overlay_window.QSettings(str(tmp_path / "overlay2.ini"), overlay_window.QSettings.IniFormat)
+    monkeypatch.setattr(overlay_window, "QSettings", lambda *args: settings)
+    monkeypatch.setattr(OverlayWindow, "_init_ws", lambda self: None)
+    monkeypatch.setattr(OverlayWindow, "_apply_windows_no_activate_style", lambda self: None)
+    win = OverlayWindow("http://127.0.0.1:1")
+    speak_win = overlay_window.SpeakOverlayWindow("http://127.0.0.1:1")
+    try:
+        win._on_message(json.dumps({
+            "type": "speak_update", "utterance_id": "u1", "source": "草稿", "is_final": False,
+        }))
+        win._on_message(json.dumps({
+            "type": "speak_update", "utterance_id": "u1", "source": "定稿", "translation": "Final", "is_final": True,
+        }))
+        assert sources(win.model) == ["定稿"]
+
+        speak_win._on_message(json.dumps({
+            "type": "speak_update", "utterance_id": "u2", "source": "独立窗口发言", "translation": "Solo", "is_final": True,
+        }))
+        assert sources(speak_win.model) == ["独立窗口发言"]
+    finally:
+        for w in (win, speak_win):
+            w._hover_timer.stop()
+            w.hide()
+            w.deleteLater()
+        app.processEvents()

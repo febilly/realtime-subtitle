@@ -158,4 +158,31 @@ describe('RenderHtml incremental DOM patching', () => {
         expect(renderedSentences.has('sent-2')).toBe(false);
         dom.window.close();
     });
+
+    it('reorders existing blocks and sentences in place when their relative order changes', () => {
+        const { dom, container, renderer } = createRenderer();
+        const patcher = renderer.createDomPatcher({
+            container,
+            renderedSentences: new Map(),
+            renderedBlocks: new Map(),
+        });
+
+        patcher.patch(
+            block(renderer, [sentence(renderer, 'sent-a', 'Alpha')], { speaker: '1' })
+            + block(renderer, [sentence(renderer, 'sent-b', 'Beta')], { speaker: '__self__' }),
+        );
+        const nodeA = container.querySelector('[data-sentence-id="sent-a"]');
+        const nodeB = container.querySelector('[data-sentence-id="sent-b"]');
+
+        patcher.patch(
+            block(renderer, [sentence(renderer, 'sent-b', 'Beta')], { speaker: '__self__' })
+            + block(renderer, [sentence(renderer, 'sent-a', 'Alpha')], { speaker: '1' }),
+        );
+        const texts = Array.from(container.querySelectorAll('.sentence-block'))
+            .map((el) => el.dataset.sentenceId);
+        expect(texts).toEqual(['sent-b', 'sent-a']);
+        expect(container.querySelector('[data-sentence-id="sent-a"]')).toBe(nodeA);
+        expect(container.querySelector('[data-sentence-id="sent-b"]')).toBe(nodeB);
+        dom.window.close();
+    });
 });

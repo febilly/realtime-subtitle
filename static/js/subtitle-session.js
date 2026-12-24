@@ -23,13 +23,23 @@
         let localSegmentOrder = [];
         const localTombstones = new Set();
         let localOrderCounter = 0;
+        // Own-speech rows (speak_update) live on the shared chronological
+        // timeline but keep their own store so their utterance order never
+        // collides with Listen local ASR backend `order` values or resets.
+        const speakSegments = new Map();
+        let speakSegmentOrder = [];
+        let speakSegmentInsertCounter = 0;
         // Render keys describe token identity; these positions describe when a
-        // complete ordinary/local display unit first arrived. Keep them apart
-        // so revisions retain their DOM key while mixed providers stay in time
-        // order.
+        // complete ordinary/local/speak display unit first arrived. Keep them
+        // apart so revisions retain their DOM key while mixed providers stay
+        // in chronological order.
         const ordinaryDisplayPositions = new Map();
+        const openOrdinaryPositions = new Map();
+        const lastSourcePositionBySpeaker = new Map();
+        const sentenceDisplayPositions = new Map();
         let displayPositionCounter = 0;
-        let openOrdinaryDisplayPosition = null;
+        let lastOrdinaryOriginalSpeaker = null;
+        let lastOrdinaryPosition = null;
         let lastArrivalKind = null;
         const refineState = refineStateApi.createRefineState(options.refineStateOptions);
 
@@ -56,7 +66,12 @@
         }
 
         function mergeFinalTokens() {
-            lastMergedIndex = tokenStream.mergeFinalTokens(allFinalTokens, lastMergedIndex);
+            lastMergedIndex = tokenStream.mergeFinalTokens(allFinalTokens, lastMergedIndex, {
+                canMerge: (currentToken, nextToken) => (
+                    ordinaryDisplayPositions.get(currentToken._sequenceIndex)
+                    === ordinaryDisplayPositions.get(nextToken._sequenceIndex)
+                ),
+            });
             return allFinalTokens;
         }
 
@@ -65,9 +80,84 @@
             return displayPositionCounter;
         }
 
+        function tokenSpeakerKey(token) {
+            return renderModel.ensureSpeakerValue(token && token.speaker);
+        }
+
+        function tokenSentenceId(token) {
+            if (!token || token.llm_sentence_id === null || token.llm_sentence_id === undefined) {
+                return '';
+            }
+            return String(token.llm_sentence_id).trim();
+        }
+
+        function isTranslationToken(token) {
+            return !!token && (token.translation_status || 'original') === 'translation';
+        }
+
         function rememberOrdinaryDisplayPosition(token, position) {
-            if (!token || typeof token._sequenceIndex !== 'number') return;
+            if (!token || typeof token._sequenceIndex !== 'number' || typeof position !== 'number') {
+                return;
+            }
             ordinaryDisplayPositions.set(token._sequenceIndex, position);
+        }
+
+        function resolveTranslationDisplayPosition(token) {
+            const sid = tokenSentenceId(token);
+            if (sid && sentenceDisplayPositions.has(sid)) {
+                return sentenceDisplayPositions.get(sid);
+            }
+            const speaker = tokenSpeakerKey(token);
+            const open = openOrdinaryPositions.get(speaker);
+            if (open) return open.position;
+            if (lastSourcePositionBySpeaker.has(speaker)) {
+                return lastSourcePositionBySpeaker.get(speaker);
+            }
+            return nextDisplayPosition();
+        }
+
+        function allocateOriginalDisplayPosition(token, { isFinal }) {
+            const speaker = tokenSpeakerKey(token);
+            const sid = tokenSentenceId(token);
+            let open = openOrdinaryPositions.get(speaker) || null;
+            if (open && sid && open.sentenceId && open.sentenceId !== sid) {
+                open = null;
+            }
+            if (!open) {
+                const position = (sid && sentenceDisplayPositions.has(sid))
+                    ? sentenceDisplayPositions.get(sid)
+                    : nextDisplayPosition();
+                open = { position, sentenceId: sid, hasFinal: !!isFinal };
+                openOrdinaryPositions.set(speaker, open);
+            } else {
+                if (isFinal) open.hasFinal = true;
+                if (!open.sentenceId && sid) open.sentenceId = sid;
+            }
+            if (sid) sentenceDisplayPositions.set(sid, open.position);
+            lastSourcePositionBySpeaker.set(speaker, open.position);
+            lastOrdinaryOriginalSpeaker = speaker;
+            lastOrdinaryPosition = open.position;
+            return open.position;
+        }
+
+        function closeOrdinarySeparator(token) {
+            let position = null;
+            if (lastOrdinaryOriginalSpeaker !== null && openOrdinaryPositions.has(lastOrdinaryOriginalSpeaker)) {
+                position = openOrdinaryPositions.get(lastOrdinaryOriginalSpeaker).position;
+                openOrdinaryPositions.delete(lastOrdinaryOriginalSpeaker);
+            } else if (openOrdinaryPositions.size === 1) {
+                const [onlySpeaker, entry] = openOrdinaryPositions.entries().next().value;
+                position = entry.position;
+                openOrdinaryPositions.delete(onlySpeaker);
+            } else if (openOrdinaryPositions.size > 1) {
+                position = lastOrdinaryPosition;
+                openOrdinaryPositions.clear();
+            } else if (lastOrdinaryPosition !== null) {
+                position = lastOrdinaryPosition;
+            }
+            if (position !== null) {
+                rememberOrdinaryDisplayPosition(token, position);
+            }
         }
 
         function addOrdinaryBridge() {
@@ -86,49 +176,61 @@
             if (Array.isArray(data.final_tokens)) {
                 const finalTokens = data.final_tokens
                     .filter((token) => token && token.text !== '<end>');
-                if (finalTokens.length && lastArrivalKind === 'local') {
+                const hasFinalOriginal = finalTokens.some(
+                    (token) => !token.is_separator && !isTranslationToken(token),
+                );
+                if (hasFinalOriginal && lastArrivalKind === 'local') {
                     addOrdinaryBridge();
-                    openOrdinaryDisplayPosition = null;
+                    openOrdinaryPositions.clear();
                 }
                 for (const token of finalTokens) {
                     hasNewFinalContent = true;
                     insertFinalToken(token);
                     if (token.is_separator) {
-                        if (openOrdinaryDisplayPosition !== null) {
-                            rememberOrdinaryDisplayPosition(token, openOrdinaryDisplayPosition);
-                            openOrdinaryDisplayPosition = null;
-                        }
+                        closeOrdinarySeparator(token);
+                    } else if (isTranslationToken(token)) {
+                        // A delayed translation belongs to its source sentence
+                        // and must never open a new sentence position that a
+                        // later Listen sentence could inherit before Speak.
+                        const position = resolveTranslationDisplayPosition(token);
+                        rememberOrdinaryDisplayPosition(token, position);
+                        lastOrdinaryPosition = position;
                     } else {
-                        if (openOrdinaryDisplayPosition === null) {
-                            openOrdinaryDisplayPosition = nextDisplayPosition();
-                        }
-                        rememberOrdinaryDisplayPosition(token, openOrdinaryDisplayPosition);
+                        const position = allocateOriginalDisplayPosition(token, { isFinal: true });
+                        rememberOrdinaryDisplayPosition(token, position);
                     }
                 }
-                if (finalTokens.length) lastArrivalKind = 'ordinary';
+                if (hasFinalOriginal) lastArrivalKind = 'ordinary';
             }
             if (Object.prototype.hasOwnProperty.call(data, 'non_final_tokens')) {
                 currentNonFinalTokens = (data.non_final_tokens || [])
                     .filter((token) => token && token.text !== '<end>');
                 currentNonFinalTokens.forEach(assignSequenceIndex);
-                if (currentNonFinalTokens.length) {
-                    if (lastArrivalKind === 'local') {
-                        openOrdinaryDisplayPosition = null;
+                const hasLiveOriginal = currentNonFinalTokens.some(
+                    (token) => !token.is_separator && !isTranslationToken(token),
+                );
+                if (hasLiveOriginal && lastArrivalKind === 'local') {
+                    openOrdinaryPositions.clear();
+                }
+                const activeNonFinalSpeakers = new Set();
+                for (const token of currentNonFinalTokens) {
+                    if (token.is_separator) continue;
+                    if (isTranslationToken(token)) {
+                        const position = resolveTranslationDisplayPosition(token);
+                        rememberOrdinaryDisplayPosition(token, position);
+                    } else {
+                        activeNonFinalSpeakers.add(tokenSpeakerKey(token));
+                        const position = allocateOriginalDisplayPosition(token, { isFinal: false });
+                        rememberOrdinaryDisplayPosition(token, position);
                     }
-                    if (openOrdinaryDisplayPosition === null) {
-                        openOrdinaryDisplayPosition = nextDisplayPosition();
+                }
+                for (const [speaker, entry] of Array.from(openOrdinaryPositions.entries())) {
+                    if (!entry.hasFinal && !activeNonFinalSpeakers.has(speaker)) {
+                        openOrdinaryPositions.delete(speaker);
                     }
-                    currentNonFinalTokens.forEach((token) => {
-                        if (!token.is_separator) {
-                            rememberOrdinaryDisplayPosition(token, openOrdinaryDisplayPosition);
-                        }
-                    });
+                }
+                if (hasLiveOriginal) {
                     lastArrivalKind = 'ordinary';
-                } else {
-                    const lastFinal = allFinalTokens[allFinalTokens.length - 1];
-                    if (!lastFinal || lastFinal.is_separator) {
-                        openOrdinaryDisplayPosition = null;
-                    }
                 }
             }
             if (hasNewFinalContent) mergeFinalTokens();
@@ -138,7 +240,7 @@
                     allFinalTokens.length || currentNonFinalTokens.length ? 'ordinary' : null
                 );
                 if (lastArrivalKind === 'local') {
-                    openOrdinaryDisplayPosition = null;
+                    openOrdinaryPositions.clear();
                 }
             }
             return { changed: true, hasNewFinalContent };
@@ -219,8 +321,10 @@
                 && bySentenceId.has(String(token.llm_sentence_id))
             ));
 
-            const position = nextDisplayPosition();
             for (const [id, tokens] of bySentenceId.entries()) {
+                const position = sentenceDisplayPositions.has(id)
+                    ? sentenceDisplayPositions.get(id)
+                    : nextDisplayPosition();
                 for (const rawToken of tokens) {
                     const token = {
                         ...rawToken,
@@ -252,7 +356,7 @@
                 is_final: true,
                 separator_type: 'reconnect',
             });
-            openOrdinaryDisplayPosition = null;
+            openOrdinaryPositions.clear();
             currentNonFinalTokens = [];
             mergeFinalTokens();
             return { changed: true, invalidateRenderCache: true };
@@ -322,9 +426,15 @@
                         ? Number.MAX_SAFE_INTEGER : right.segment.order;
                     return leftOrder - rightOrder || left.index - right.index;
                 });
+            const newIds = new Set();
             for (const item of incoming) {
                 const { segment } = item;
                 if (!segment) continue;
+                if (segment.is_self) {
+                    const speakChanged = upsertSpeakSegment(segment);
+                    if (speakChanged) changed = true;
+                    continue;
+                }
                 if (localTombstones.has(segment.id)) continue;
                 const existing = localSegments.get(segment.id);
                 if (existing && segment.revision <= existing.revision) continue;
@@ -336,8 +446,8 @@
                         // The historical local provider and local IPC both
                         // render as speaker 0. Keep these row snapshots in
                         // that same block when the two protocols coexist.
-                        speaker: segment.is_self ? '__self__' : '0',
-                        is_self: !!segment.is_self,
+                        speaker: '0',
+                        is_self: false,
                         language: '',
                         source_language: '',
                         translation_status: 'original',
@@ -356,9 +466,7 @@
                     };
                     localSegments.set(segment.id, entry);
                     localSegmentOrder.push(segment.id);
-                    sortLocalSegmentOrder();
-                    entry.displayPosition = allocateLocalDisplayPosition(entry.id);
-                    arrived = arrived || entry.displayPosition >= displayPositionCounter;
+                    newIds.add(segment.id);
                     updateLocalSegmentTokens(entry);
                     changed = true;
                     continue;
@@ -366,10 +474,56 @@
 
                 Object.assign(existing, segment);
                 updateLocalSegmentTokens(existing);
-                sortLocalSegmentOrder();
                 changed = true;
             }
+
+            if (changed && localSegmentOrder.length > 0) {
+                sortLocalSegmentOrder();
+                for (const id of localSegmentOrder) {
+                    if (!newIds.has(id)) continue;
+                    const entry = localSegments.get(id);
+                    if (!entry) continue;
+                    entry.displayPosition = allocateLocalDisplayPosition(id);
+                    arrived = arrived || entry.displayPosition >= displayPositionCounter;
+                }
+            }
             return { changed, arrived };
+        }
+
+        function upsertSpeakSegment(segment) {
+            const existing = speakSegments.get(segment.id);
+            if (existing && segment.revision <= existing.revision) return false;
+            if (!existing) {
+                const originalToken = {
+                    text: '',
+                    is_final: false,
+                    speaker: '__self__',
+                    is_self: true,
+                    language: '',
+                    source_language: '',
+                    translation_status: 'original',
+                    llm_sentence_id: segment.id,
+                };
+                tokenSequenceCounter = tokenStream.assignSequenceIndex(
+                    originalToken,
+                    tokenSequenceCounter,
+                );
+                const entry = {
+                    ...segment,
+                    is_self: true,
+                    orderIndex: speakSegmentInsertCounter++,
+                    displayPosition: nextDisplayPosition(),
+                    originalToken,
+                    translationToken: null,
+                };
+                speakSegments.set(segment.id, entry);
+                speakSegmentOrder.push(segment.id);
+                updateLocalSegmentTokens(entry);
+                return true;
+            }
+            Object.assign(existing, segment, { is_self: true });
+            updateLocalSegmentTokens(existing);
+            return true;
         }
 
         function sortLocalSegmentOrder() {
@@ -384,13 +538,57 @@
             });
         }
 
+        function smallestDisplayPositionAfter(lowerBound) {
+            let best = Infinity;
+            for (const position of ordinaryDisplayPositions.values()) {
+                if (position > lowerBound && position < best) best = position;
+            }
+            for (const entry of localSegments.values()) {
+                if (
+                    typeof entry.displayPosition === 'number'
+                    && entry.displayPosition > lowerBound
+                    && entry.displayPosition < best
+                ) {
+                    best = entry.displayPosition;
+                }
+            }
+            for (const entry of speakSegments.values()) {
+                if (
+                    typeof entry.displayPosition === 'number'
+                    && entry.displayPosition > lowerBound
+                    && entry.displayPosition < best
+                ) {
+                    best = entry.displayPosition;
+                }
+            }
+            return best;
+        }
+
         function allocateLocalDisplayPosition(id) {
             const index = localSegmentOrder.indexOf(id);
-            const previous = index > 0 ? localSegments.get(localSegmentOrder[index - 1]) : null;
-            const next = index >= 0 && index + 1 < localSegmentOrder.length
-                ? localSegments.get(localSegmentOrder[index + 1])
-                : null;
-            if (previous && next) return (previous.displayPosition + next.displayPosition) / 2;
+            let previous = null;
+            for (let i = index - 1; i >= 0; i -= 1) {
+                const candidate = localSegments.get(localSegmentOrder[i]);
+                if (candidate && typeof candidate.displayPosition === 'number') {
+                    previous = candidate;
+                    break;
+                }
+            }
+            let next = null;
+            for (let i = index + 1; i < localSegmentOrder.length; i += 1) {
+                const candidate = localSegments.get(localSegmentOrder[i]);
+                if (candidate && typeof candidate.displayPosition === 'number') {
+                    next = candidate;
+                    break;
+                }
+            }
+            if (previous && next) {
+                const upper = Math.min(
+                    next.displayPosition,
+                    smallestDisplayPositionAfter(previous.displayPosition),
+                );
+                return (previous.displayPosition + upper) / 2;
+            }
             if (previous) return nextDisplayPosition();
             if (next) return next.displayPosition - 0.001;
             return nextDisplayPosition();
@@ -436,10 +634,10 @@
             }
         }
 
-        function buildLocalRenderGroups() {
+        function buildSegmentRenderGroups(orderList, segmentMap) {
             const groups = [];
-            for (const id of localSegmentOrder) {
-                const entry = localSegments.get(id);
+            for (const id of orderList) {
+                const entry = segmentMap.get(id);
                 if (!entry) continue;
                 const tokens = [entry.originalToken];
                 if (entry.translationToken) tokens.push(entry.translationToken);
@@ -457,6 +655,13 @@
                 });
             }
             return groups;
+        }
+
+        function buildLocalRenderGroups() {
+            return [
+                ...buildSegmentRenderGroups(localSegmentOrder, localSegments),
+                ...buildSegmentRenderGroups(speakSegmentOrder, speakSegments),
+            ];
         }
 
         function buildOrdinaryRenderGroups(tokens) {
@@ -525,7 +730,6 @@
             return result;
         }
 
-        const speakOrders = new Map();
         const speakRevisions = new Map();
         let speakOrderCounter = 0;
 
@@ -536,12 +740,18 @@
             localSegmentOrder = [];
             localTombstones.clear();
             localOrderCounter = 0;
-            speakOrders.clear();
+            speakSegments.clear();
+            speakSegmentOrder = [];
+            speakSegmentInsertCounter = 0;
             speakRevisions.clear();
             speakOrderCounter = 0;
             ordinaryDisplayPositions.clear();
+            openOrdinaryPositions.clear();
+            lastSourcePositionBySpeaker.clear();
+            sentenceDisplayPositions.clear();
             displayPositionCounter = 0;
-            openOrdinaryDisplayPosition = null;
+            lastOrdinaryOriginalSpeaker = null;
+            lastOrdinaryPosition = null;
             lastArrivalKind = null;
             lastMergedIndex = 0;
             tokenSequenceCounter = 0;
@@ -597,7 +807,7 @@
                 allFinalTokens,
                 currentNonFinalTokens,
             });
-            if (localSegments.size === 0) return ordinaryTokens;
+            if (localSegments.size === 0 && speakSegments.size === 0) return ordinaryTokens;
             return mergeRenderGroups(
                 buildOrdinaryRenderGroups(ordinaryTokens),
                 buildLocalRenderGroups(),
@@ -609,10 +819,6 @@
             const source = frame.source === null || frame.source === undefined ? '' : String(frame.source).trim();
             if (!source) return { changed: false, arrived: false };
             const uid = String(frame.utterance_id || '').trim() || `spk-${++speakOrderCounter}`;
-            if (!speakOrders.has(uid)) {
-                speakOrderCounter += 1;
-                speakOrders.set(uid, 1000000 + speakOrderCounter);
-            }
             const nextRev = (speakRevisions.get(uid) || 0) + 1;
             speakRevisions.set(uid, nextRev);
             const trParts = [];
@@ -623,31 +829,40 @@
                 trParts.push(String(frame.secondary_translation).trim());
             }
             const combinedTranslation = trParts.join(' · ');
-            const result = applyLocalSegments({
-                local_segments: [{
-                    id: uid,
-                    order: speakOrders.get(uid),
-                    revision: nextRev,
-                    source,
-                    source_language: String(frame.source_language || frame.source_lang || ''),
-                    translation: combinedTranslation,
-                    target_language: String(frame.target_language || frame.target_lang || ''),
-                    is_final: !!frame.is_final,
-                    is_self: true,
-                    requires_translation: combinedTranslation.length > 0,
-                }],
+            const isNew = !speakSegments.has(uid);
+            const changed = upsertSpeakSegment({
+                id: uid,
+                order: null,
+                revision: nextRev,
+                source,
+                source_language: String(frame.source_language || frame.source_lang || ''),
+                translation: combinedTranslation,
+                target_language: String(frame.target_language || frame.target_lang || ''),
+                is_final: !!frame.is_final,
+                is_self: true,
+                requires_translation: combinedTranslation.length > 0,
             });
             // Own concurrent speech (is_self) appears immediately below any
             // open Listen sentence without splitting it; the pushed-up Listen
             // sentence keeps growing in place until its own separator arrives.
-            return result;
+            return { changed, arrived: isNew && changed };
         }
 
         function getDebugState() {
+            const combinedSegments = [
+                ...localSegmentOrder.map((id) => localSegments.get(id)),
+                ...speakSegmentOrder.map((id) => speakSegments.get(id)),
+            ]
+                .filter(Boolean)
+                .sort((left, right) => (
+                    left.displayPosition - right.displayPosition
+                    || left.orderIndex - right.orderIndex
+                ));
             return {
                 allFinalTokens,
                 currentNonFinalTokens,
-                localSegments: localSegmentOrder.map((id) => localSegments.get(id)),
+                localSegments: combinedSegments,
+                speakSegments: speakSegmentOrder.map((id) => speakSegments.get(id)).filter(Boolean),
                 lastMergedIndex,
                 tokenSequenceCounter,
                 llmTranslateHideAfterSequence,
