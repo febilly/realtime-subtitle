@@ -58,6 +58,7 @@ describe('VRChat env warning toast and Other tab', () => {
             vrchat_other_settings: {
                 double_mute_clear_enabled: true,
                 enable_arabic_reshaper: true,
+                osc_udp_fallback_enabled: true,
                 env_check_vrchat_running: true,
                 env_check_udp_port_conflict: true,
                 env_check_vrchat_osc: true,
@@ -98,13 +99,17 @@ describe('VRChat env warning toast and Other tab', () => {
             expect(doc.getElementById('otherVrchatToolsCard').hidden).toBe(false);
             expect(doc.getElementById('otherEnvChecksCard').hidden).toBe(false);
             const accToggle = doc.getElementById('envCheckAcceleratorToggle');
+            const fbToggle = doc.getElementById('otherOscUdpFallbackToggle');
             expect(accToggle.checked).toBe(true);
+            expect(fbToggle.checked).toBe(true);
             accToggle.click();
+            fbToggle.click();
             doc.getElementById('unsavedConfirmBtn').click();
             await pageOn.flush(12);
             const post = pageOn.fetchCalls.find(([url, req]) => url === '/vrchat-other-settings' && req?.method === 'POST');
             expect(post).toBeTruthy();
             expect(JSON.parse(post[1].body).env_check_accelerator).toBe(false);
+            expect(JSON.parse(post[1].body).osc_udp_fallback_enabled).toBe(false);
         } finally {
             pageOn.close();
         }

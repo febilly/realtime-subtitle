@@ -1520,6 +1520,7 @@
             other: {
                 double_mute_clear_enabled: cfg.vrchat_other_settings?.double_mute_clear_enabled !== false,
                 enable_arabic_reshaper: cfg.vrchat_other_settings?.enable_arabic_reshaper !== false,
+                osc_udp_fallback_enabled: cfg.vrchat_other_settings?.osc_udp_fallback_enabled !== false,
                 env_check_vrchat_running: cfg.vrchat_other_settings?.env_check_vrchat_running !== false,
                 env_check_udp_port_conflict: cfg.vrchat_other_settings?.env_check_udp_port_conflict !== false,
                 env_check_vrchat_osc: cfg.vrchat_other_settings?.env_check_vrchat_osc !== false,
@@ -2681,6 +2682,8 @@
             otherDoubleMuteClearDesc: 'settings_double_mute_clear_desc',
             otherArabicReshaperLabel: 'settings_arabic_reshaper_label',
             otherArabicReshaperDesc: 'settings_arabic_reshaper_desc',
+            otherOscUdpFallbackLabel: 'settings_osc_udp_fallback_label',
+            otherOscUdpFallbackDesc: 'settings_osc_udp_fallback_desc',
             otherEnvChecksTitle: 'settings_card_env_checks',
             envCheckVrchatRunningLabel: 'env_check_vrchat_running_label',
             envCheckUdpPortConflictLabel: 'env_check_udp_port_conflict_label',
@@ -3874,6 +3877,7 @@
         const setChk = (id, val) => { const el = $(id); if (el) el.checked = val !== false; };
         setChk('otherDoubleMuteClearToggle', other.double_mute_clear_enabled);
         setChk('otherArabicReshaperToggle', other.enable_arabic_reshaper);
+        setChk('otherOscUdpFallbackToggle', other.osc_udp_fallback_enabled);
         setChk('envCheckVrchatRunningToggle', other.env_check_vrchat_running);
         setChk('envCheckUdpPortConflictToggle', other.env_check_udp_port_conflict);
         setChk('envCheckVrchatOscToggle', other.env_check_vrchat_osc);
@@ -4829,6 +4833,7 @@
         [
             ['otherDoubleMuteClearToggle', 'double_mute_clear_enabled'],
             ['otherArabicReshaperToggle', 'enable_arabic_reshaper'],
+            ['otherOscUdpFallbackToggle', 'osc_udp_fallback_enabled'],
             ['envCheckVrchatRunningToggle', 'env_check_vrchat_running'],
             ['envCheckUdpPortConflictToggle', 'env_check_udp_port_conflict'],
             ['envCheckVrchatOscToggle', 'env_check_vrchat_osc'],

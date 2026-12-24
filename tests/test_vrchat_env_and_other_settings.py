@@ -119,7 +119,9 @@ async def test_web_server_vrchat_other_settings_persist_and_apply(monkeypatch):
     saved_updates = {}
     monkeypatch.setattr(web_mod.local_store, "merge", lambda updates: saved_updates.update(updates))
     applied_dm = []
+    applied_fb = []
     monkeypatch.setattr(web_mod.osc_manager, "set_double_mute_clear_enabled", lambda v: applied_dm.append(bool(v)))
+    monkeypatch.setattr(web_mod.osc_manager, "set_osc_udp_fallback_enabled", lambda v: applied_fb.append(bool(v)))
     prev_reshaper = core_config.ENABLE_ARABIC_RESHAPER
     try:
         server = object.__new__(web_mod.WebServer)
@@ -136,17 +138,21 @@ async def test_web_server_vrchat_other_settings_persist_and_apply(monkeypatch):
         resp = await server.vrchat_other_settings_set_handler(_FakeReq({
             "double_mute_clear_enabled": False,
             "enable_arabic_reshaper": False,
+            "osc_udp_fallback_enabled": False,
             "env_check_accelerator": False,
         }))
         data = json.loads(resp.text)
         assert data["status"] == "ok"
         assert data["settings"]["double_mute_clear_enabled"] is False
         assert data["settings"]["enable_arabic_reshaper"] is False
+        assert data["settings"]["osc_udp_fallback_enabled"] is False
         assert data["settings"]["env_check_accelerator"] is False
         assert data["settings"]["env_check_vrchat_running"] is True
         assert applied_dm[-1] is False
+        assert applied_fb[-1] is False
         assert core_config.ENABLE_ARABIC_RESHAPER is False
         assert "vrchatOtherSettings.v1" in saved_updates
         assert json.loads(saved_updates["vrchatOtherSettings.v1"])["enable_arabic_reshaper"] is False
+        assert json.loads(saved_updates["vrchatOtherSettings.v1"])["osc_udp_fallback_enabled"] is False
     finally:
         core_config.ENABLE_ARABIC_RESHAPER = prev_reshaper

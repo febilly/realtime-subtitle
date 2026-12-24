@@ -3370,6 +3370,7 @@ class WebServer:
     _VRCHAT_OTHER_SETTING_KEYS = (
         "double_mute_clear_enabled",
         "enable_arabic_reshaper",
+        "osc_udp_fallback_enabled",
         "env_check_vrchat_running",
         "env_check_udp_port_conflict",
         "env_check_vrchat_osc",
@@ -3403,6 +3404,8 @@ class WebServer:
         settings = self._vrchat_other_settings
         if hasattr(osc_manager, "set_double_mute_clear_enabled"):
             osc_manager.set_double_mute_clear_enabled(bool(settings.get("double_mute_clear_enabled", True)))
+        if hasattr(osc_manager, "set_osc_udp_fallback_enabled"):
+            osc_manager.set_osc_udp_fallback_enabled(bool(settings.get("osc_udp_fallback_enabled", True)))
         config.ENABLE_ARABIC_RESHAPER = bool(settings.get("enable_arabic_reshaper", True))
 
     def get_vrchat_other_settings(self) -> dict:

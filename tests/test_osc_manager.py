@@ -713,3 +713,229 @@ async def test_start_server_when_already_running_with_unknown_mute_reprobes_with
     assert received == [True]
 
     await osc.stop_server()
+
+
+@pytest.mark.asyncio
+async def test_oscquery_start_failure_triggers_udp_fallback_and_stop_cleans_up():
+    osc = _fresh_osc_manager()
+    fake_server = MagicMock()
+    created = []
+
+    def fail_start():
+        raise RuntimeError("mdns bind failed")
+
+    osc._start_oscquery_service_blocking = fail_start
+    osc._get_udp_port_occupants = lambda port: []
+
+    def fake_create(host, port):
+        created.append((host, port))
+        return fake_server
+
+    osc._create_udp_fallback_server = fake_create
+
+    await osc.start_server("RealtimeSubtitle")
+    assert created == [("127.0.0.1", 9001)]
+    assert osc.is_udp_fallback_active() is True
+
+    await osc.stop_server()
+    assert osc.is_udp_fallback_active() is False
+    fake_server.shutdown.assert_called_once_with()
+    fake_server.server_close.assert_called_once_with()
+
+
+@pytest.mark.asyncio
+async def test_oscquery_timeout_while_vrchat_running_starts_udp_fallback():
+    import asyncio
+
+    osc = _fresh_osc_manager()
+    fake_httpd = MagicMock()
+    fake_server = MagicMock()
+    created = []
+
+    osc._osc_udp_fallback_timeout_seconds = 0.05
+    osc._osc_udp_fallback_retry_seconds = 0.05
+    osc._start_oscquery_service_blocking = lambda: fake_httpd
+    osc._probe_mute_state_blocking = lambda timeout: None
+    osc._is_vrchat_running = lambda: True
+    osc._get_udp_port_occupants = lambda port: []
+    osc._create_udp_fallback_server = lambda host, port: (created.append((host, port)), fake_server)[1]
+
+    await osc.start_server("RealtimeSubtitle")
+    task = osc._osc_udp_fallback_task
+    assert task is not None
+    await asyncio.wait_for(task, timeout=2.0)
+
+    assert created == [("127.0.0.1", 9001)]
+    assert osc.is_udp_fallback_active() is True
+
+    await osc.stop_server()
+    fake_server.shutdown.assert_called_once_with()
+
+
+@pytest.mark.asyncio
+async def test_udp_fallback_skips_when_port_occupied_or_disabled():
+    import asyncio
+
+    # 1. Occupied via occupant scan
+    osc = _fresh_osc_manager()
+    created = []
+    osc._start_oscquery_service_blocking = lambda: (_ for _ in ()).throw(RuntimeError("boom"))
+    osc._get_udp_port_occupants = lambda port: [{"pid": 999, "name": "OtherOsc"}]
+    osc._create_udp_fallback_server = lambda host, port: created.append((host, port))
+
+    await osc.start_server("RealtimeSubtitle")
+    assert created == []
+    assert osc.is_udp_fallback_active() is False
+
+    # 2. Occupied via OSError on bind
+    osc2 = _fresh_osc_manager()
+    osc2._start_oscquery_service_blocking = lambda: (_ for _ in ()).throw(RuntimeError("boom"))
+    osc2._get_udp_port_occupants = lambda port: []
+    osc2._create_udp_fallback_server = lambda host, port: (_ for _ in ()).throw(OSError("in use"))
+
+    await osc2.start_server("RealtimeSubtitle")
+    assert osc2.is_udp_fallback_active() is False
+
+    # 3. Disabled via toggle
+    osc3 = _fresh_osc_manager()
+    osc3.set_osc_udp_fallback_enabled(False)
+    osc3._start_oscquery_service_blocking = lambda: (_ for _ in ()).throw(RuntimeError("boom"))
+    osc3._get_udp_port_occupants = lambda port: []
+    osc3._create_udp_fallback_server = lambda host, port: created.append((host, port))
+
+    await osc3.start_server("RealtimeSubtitle")
+    assert created == []
+    assert osc3.is_udp_fallback_active() is False
+
+    # 4. Connected via OSCQuery before timeout -> never binds fallback
+    osc4 = _fresh_osc_manager()
+    osc4._osc_udp_fallback_timeout_seconds = 0.05
+    osc4._osc_udp_fallback_retry_seconds = 0.05
+    osc4._start_oscquery_service_blocking = lambda: MagicMock()
+    osc4._probe_mute_state_blocking = lambda timeout: True
+    osc4._is_vrchat_running = lambda: True
+    osc4._get_udp_port_occupants = lambda port: []
+    osc4._create_udp_fallback_server = lambda host, port: created.append((host, port))
+
+    await osc4.start_server("RealtimeSubtitle")
+    await asyncio.wait_for(osc4._mute_probe_task, timeout=2.0)
+    await asyncio.sleep(0.1)
+    assert created == []
+    assert osc4.is_udp_fallback_active() is False
+    await osc4.stop_server()
+
+
+@pytest.mark.asyncio
+async def test_disabling_udp_fallback_stops_active_server_and_reenabling_reschedules():
+    import asyncio
+
+    osc = _fresh_osc_manager()
+    fake_httpd = MagicMock()
+    fake_server = MagicMock()
+    osc._osc_udp_fallback_timeout_seconds = 0.05
+    osc._osc_udp_fallback_retry_seconds = 0.05
+    osc._start_oscquery_service_blocking = lambda: fake_httpd
+    osc._probe_mute_state_blocking = lambda timeout: None
+    osc._is_vrchat_running = lambda: True
+    osc._get_udp_port_occupants = lambda port: []
+    osc._create_udp_fallback_server = lambda host, port: fake_server
+
+    await osc.start_server("RealtimeSubtitle")
+    await asyncio.wait_for(osc._osc_udp_fallback_task, timeout=2.0)
+    assert osc.is_udp_fallback_active() is True
+
+    osc.set_osc_udp_fallback_enabled(False)
+    assert osc.is_udp_fallback_active() is False
+    await asyncio.sleep(0.05)
+    fake_server.shutdown.assert_called_once_with()
+
+    # Re-enabling while OSCQuery is still running and disconnected reschedules monitor.
+    fake_server2 = MagicMock()
+    osc._create_udp_fallback_server = lambda host, port: fake_server2
+    osc.set_osc_udp_fallback_enabled(True)
+    assert osc._osc_udp_fallback_task is not None
+    await asyncio.wait_for(osc._osc_udp_fallback_task, timeout=2.0)
+    assert osc.is_udp_fallback_active() is True
+
+    await osc.stop_server()
+
+
+def test_create_udp_fallback_server_receives_mute_self_and_is_exclusive():
+    import socket
+    from pythonosc.udp_client import SimpleUDPClient
+
+    osc = _fresh_osc_manager()
+    received = []
+    osc.set_mute_callback(received.append)
+
+    server = osc._create_udp_fallback_server("127.0.0.1", 0)
+    port = server.server_address[1]
+    try:
+        # Second bind on the same loopback port must fail (never steal).
+        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            with pytest.raises(OSError):
+                probe.bind(("127.0.0.1", port))
+        finally:
+            probe.close()
+
+        client = SimpleUDPClient("127.0.0.1", port)
+        client.send_message("/avatar/parameters/MuteSelf", True)
+        deadline = time.monotonic() + 2.0
+        while not received and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert received == [True]
+        assert osc.is_vrchat_connected() is True
+    finally:
+        osc._shutdown_udp_fallback_server(server)
+
+
+@pytest.mark.asyncio
+async def test_late_oscquery_connection_releases_active_udp_fallback():
+    import asyncio
+
+    # 1. Even if fallback already delivered MuteSelf=True, a subsequent duplicate
+    #    MuteSelf=True from OSCQuery releases port 9001 without re-notifying.
+    osc = _fresh_osc_manager()
+    received = []
+    osc.set_mute_callback(received.append)
+    fake_server = MagicMock()
+    osc._osc_udp_fallback_timeout_seconds = 0.05
+    osc._osc_udp_fallback_retry_seconds = 0.05
+    osc._start_oscquery_service_blocking = lambda: MagicMock()
+    osc._probe_mute_state_blocking = lambda timeout: None
+    osc._is_vrchat_running = lambda: True
+    osc._get_udp_port_occupants = lambda port: []
+    osc._create_udp_fallback_server = lambda host, port: fake_server
+
+    await osc.start_server("RealtimeSubtitle")
+    await asyncio.wait_for(osc._osc_udp_fallback_task, timeout=2.0)
+    assert osc.is_udp_fallback_active() is True
+
+    osc._handle_udp_fallback_mute_self("/avatar/parameters/MuteSelf", True)
+    assert received == [True]
+    assert osc.is_udp_fallback_active() is True
+
+    osc._handle_oscquery_mute_self("/avatar/parameters/MuteSelf", True)
+    assert received == [True]
+    assert osc.is_udp_fallback_active() is False
+    await asyncio.sleep(0.05)
+    fake_server.shutdown.assert_called_once_with()
+    fake_server.server_close.assert_called_once_with()
+    await osc.stop_server()
+
+    # 2. A successful OSCQuery initial probe also releases an active fallback server.
+    osc2 = _fresh_osc_manager()
+    received2 = []
+    osc2.set_mute_callback(received2.append)
+    fake_server2 = MagicMock()
+    osc2._osc_udp_fallback_server = fake_server2
+    osc2._probe_mute_state_blocking = lambda timeout: False
+
+    result = await osc2.probe_initial_mute_state(timeout=1.0)
+    assert result is False
+    assert received2 == [False]
+    assert osc2.is_udp_fallback_active() is False
+    await asyncio.sleep(0.05)
+    fake_server2.shutdown.assert_called_once_with()
+    fake_server2.server_close.assert_called_once_with()

@@ -8,6 +8,7 @@ import logging
 import time
 import threading
 import os
+import socket
 import urllib.request
 from typing import Callable, Optional
 from dataclasses import dataclass
@@ -52,6 +53,10 @@ PRIORITY_LOW = 2   # ongoing 消息
 VRCHAT_MUTE_PATH = "/avatar/parameters/MuteSelf"
 VRCHAT_OSCQUERY_SERVICE_TYPE = "_oscjson._tcp.local."
 VRCHAT_OSCQUERY_NAME_PREFIX = "VRChat-Client-"
+DEFAULT_OSC_UDP_FALLBACK_HOST = "127.0.0.1"
+DEFAULT_OSC_UDP_FALLBACK_PORT = 9001
+DEFAULT_OSC_UDP_FALLBACK_TIMEOUT_SECONDS = 6.0
+DEFAULT_OSC_UDP_FALLBACK_RETRY_SECONDS = 15.0
 
 @dataclass
 class QueuedMessage:
@@ -115,6 +120,16 @@ class OSCManager:
             self._oscquery_starting = False
             self._oscquery_start_generation = 0
             self._mute_probe_task: Optional[asyncio.Task] = None
+            self._osc_udp_fallback_enabled = str(
+                os.environ.get("OSC_UDP_FALLBACK_ENABLED", "1")
+            ).strip().lower() in ("1", "true", "yes", "on")
+            self._osc_udp_fallback_host = DEFAULT_OSC_UDP_FALLBACK_HOST
+            self._osc_udp_fallback_port = DEFAULT_OSC_UDP_FALLBACK_PORT
+            self._osc_udp_fallback_timeout_seconds = DEFAULT_OSC_UDP_FALLBACK_TIMEOUT_SECONDS
+            self._osc_udp_fallback_retry_seconds = DEFAULT_OSC_UDP_FALLBACK_RETRY_SECONDS
+            self._osc_udp_fallback_server = None
+            self._osc_udp_fallback_task: Optional[asyncio.Task] = None
+            self._osc_udp_fallback_occupied_logged = False
             self._vrchat_linked_logged = False
             self._vrchat_zc = None
             self._vrchat_browser = None
@@ -307,6 +322,236 @@ class OSCManager:
 
     def get_double_mute_clear_enabled(self) -> bool:
         return bool(self._double_mute_clear_enabled)
+
+    def _release_udp_fallback_locked(self):
+        task = self._osc_udp_fallback_task
+        self._osc_udp_fallback_task = None
+        server = self._osc_udp_fallback_server
+        self._osc_udp_fallback_server = None
+        self._osc_udp_fallback_occupied_logged = False
+        return task, server
+
+    def _finish_release_udp_fallback(self, task, server, reason: str) -> None:
+        if task is not None and not task.done():
+            task.cancel()
+        if server is not None:
+            threading.Thread(
+                target=self._shutdown_udp_fallback_server,
+                args=(server,),
+                daemon=True,
+            ).start()
+            self._emit(f"[OSC] Released UDP fallback port {self._osc_udp_fallback_host}:{self._osc_udp_fallback_port} ({reason})")
+
+    def set_osc_udp_fallback_enabled(self, enabled: bool) -> None:
+        enabled_bool = bool(enabled)
+        reschedule_gen: Optional[int] = None
+        with self._oscquery_lock:
+            self._osc_udp_fallback_enabled = enabled_bool
+            if enabled_bool:
+                self._osc_udp_fallback_occupied_logged = False
+                if (
+                    self._oscquery_httpd is not None
+                    and not self._oscquery_connected
+                    and self._osc_udp_fallback_server is None
+                ):
+                    reschedule_gen = self._oscquery_start_generation
+                task = None
+                server = None
+            else:
+                task, server = self._release_udp_fallback_locked()
+        if reschedule_gen is not None:
+            self._schedule_udp_fallback_monitor(reschedule_gen)
+            return
+        self._finish_release_udp_fallback(task, server, "disabled by setting")
+
+    def get_osc_udp_fallback_enabled(self) -> bool:
+        return bool(self._osc_udp_fallback_enabled)
+
+    def is_udp_fallback_active(self) -> bool:
+        return self._osc_udp_fallback_server is not None
+
+    @staticmethod
+    def _is_vrchat_running() -> bool:
+        if os.getenv("PYTEST_CURRENT_TEST"):
+            return False
+        from realtime_subtitle.outputs.vrchat_env_check import is_vrchat_running
+
+        return is_vrchat_running()
+
+    @staticmethod
+    def _get_udp_port_occupants(port: int) -> list[dict]:
+        if os.getenv("PYTEST_CURRENT_TEST"):
+            return []
+        from realtime_subtitle.outputs.vrchat_env_check import get_udp_port_occupants
+
+        return get_udp_port_occupants(port)
+
+    @staticmethod
+    def _shutdown_udp_fallback_server(server) -> None:
+        try:
+            server.shutdown()
+        except Exception:
+            pass
+        try:
+            server.server_close()
+        except Exception:
+            pass
+
+    def _create_udp_fallback_server(self, host: str, port: int):
+        from pythonosc.dispatcher import Dispatcher
+        from pythonosc.osc_server import ThreadingOSCUDPServer
+
+        dispatcher = Dispatcher()
+        dispatcher.map(VRCHAT_MUTE_PATH, self._handle_udp_fallback_mute_self)
+
+        class _ExclusiveThreadingOSCUDPServer(ThreadingOSCUDPServer):
+            allow_reuse_address = False
+
+            def server_bind(self):
+                if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                    self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                super().server_bind()
+
+        server = _ExclusiveThreadingOSCUDPServer((host, int(port)), dispatcher)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        return server
+
+    def _try_start_udp_fallback_blocking(
+        self,
+        generation: int,
+        reason: str,
+    ) -> bool:
+        """Bind 127.0.0.1:9001 for MuteSelf only when enabled, disconnected, and unoccupied."""
+        with self._oscquery_lock:
+            if not self._osc_udp_fallback_enabled:
+                return False
+            if self._oscquery_start_generation != generation:
+                return False
+            if self._oscquery_connected:
+                return False
+            if self._osc_udp_fallback_server is not None:
+                return True
+            host = self._osc_udp_fallback_host
+            port = int(self._osc_udp_fallback_port)
+
+        try:
+            occupants = self._get_udp_port_occupants(port)
+        except Exception:
+            occupants = []
+        if occupants:
+            should_log = False
+            with self._oscquery_lock:
+                if not self._osc_udp_fallback_occupied_logged:
+                    self._osc_udp_fallback_occupied_logged = True
+                    should_log = True
+            if should_log:
+                names = ", ".join(
+                    f"{e.get('name', '?')} (PID {e.get('pid', '?')})"
+                    for e in occupants[:4]
+                )
+                self._emit(
+                    f"[OSC] UDP fallback port {host}:{port} is already occupied by {names}; skipping",
+                    level="warning",
+                )
+            return False
+
+        try:
+            server = self._create_udp_fallback_server(host, port)
+        except OSError as error:
+            should_log = False
+            with self._oscquery_lock:
+                if not self._osc_udp_fallback_occupied_logged:
+                    self._osc_udp_fallback_occupied_logged = True
+                    should_log = True
+            if should_log:
+                self._emit(
+                    f"[OSC] UDP fallback port {host}:{port} unavailable: {error!r}",
+                    level="warning",
+                )
+            return False
+        except Exception as error:
+            self._emit(
+                f"[OSC] Failed to start UDP fallback server on {host}:{port}: {error!r}",
+                level="warning",
+            )
+            return False
+
+        stale = False
+        with self._oscquery_lock:
+            if (
+                not self._osc_udp_fallback_enabled
+                or self._oscquery_start_generation != generation
+                or self._oscquery_connected
+                or self._osc_udp_fallback_server is not None
+            ):
+                stale = True
+            else:
+                self._osc_udp_fallback_server = server
+                self._osc_udp_fallback_occupied_logged = False
+        if stale:
+            self._shutdown_udp_fallback_server(server)
+            return False
+
+        self._emit(f"[OSC] UDP fallback server listening on {host}:{port} (reason={reason})")
+        return True
+
+    async def _udp_fallback_monitor_loop(self, generation: int) -> None:
+        delay = max(0.05, float(self._osc_udp_fallback_timeout_seconds))
+        retry = max(0.05, float(self._osc_udp_fallback_retry_seconds))
+        while True:
+            await asyncio.sleep(delay)
+            with self._oscquery_lock:
+                if not self._osc_udp_fallback_enabled:
+                    return
+                if self._oscquery_start_generation != generation:
+                    return
+                if self._oscquery_connected:
+                    return
+                if self._osc_udp_fallback_server is not None:
+                    return
+            try:
+                running = await asyncio.to_thread(self._is_vrchat_running)
+            except Exception:
+                running = False
+            if running:
+                started = await asyncio.to_thread(
+                    self._try_start_udp_fallback_blocking,
+                    generation,
+                    "oscquery_timeout",
+                )
+                if started:
+                    return
+            delay = retry
+
+    def _schedule_udp_fallback_monitor(self, generation: int) -> None:
+        if not self._osc_udp_fallback_enabled:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        with self._oscquery_lock:
+            if self._oscquery_start_generation != generation:
+                return
+            if self._oscquery_connected or self._osc_udp_fallback_server is not None:
+                return
+            existing = self._osc_udp_fallback_task
+            if existing is not None and not existing.done():
+                return
+            task = loop.create_task(self._udp_fallback_monitor_loop(generation))
+            self._osc_udp_fallback_task = task
+
+        def _cleanup(done_task: asyncio.Task) -> None:
+            with self._oscquery_lock:
+                if self._osc_udp_fallback_task is done_task:
+                    self._osc_udp_fallback_task = None
+            if done_task.cancelled():
+                return
+            exc = done_task.exception()
+            if exc is not None:
+                logger.debug("[OSC] UDP fallback monitor task failed: %r", exc)
+
+        task.add_done_callback(_cleanup)
 
     def add_double_mute_clear_listener(self, callback) -> None:
         if not callable(callback):
@@ -564,7 +809,9 @@ class OSCManager:
             if not self._vrchat_linked_logged:
                 self._vrchat_linked_logged = True
                 self._oscquery_connected = True
+            fb_task, fb_server = self._release_udp_fallback_locked()
 
+        self._finish_release_udp_fallback(fb_task, fb_server, "OSCQuery connected via probe")
         self._emit(f"[OSCQuery] Applying probed initial MuteSelf={mute_value}")
         self._notify_mute_callback(mute_value)
         return mute_value
@@ -629,7 +876,13 @@ class OSCManager:
             break
         return result
 
-    def _handle_mute_self(self, address, *args):
+    def _handle_oscquery_mute_self(self, address, *args):
+        self._handle_mute_self(address, *args, _source="oscquery")
+
+    def _handle_udp_fallback_mute_self(self, address, *args):
+        self._handle_mute_self(address, *args, _source="udp_fallback")
+
+    def _handle_mute_self(self, address, *args, _source: str = "oscquery"):
         """处理来自OSC的MuteSelf消息"""
         if not args:
             return
@@ -642,29 +895,39 @@ class OSCManager:
             return
         should_clear_chatbox = False
         log_linked = False
+        fb_task = None
+        fb_server = None
+        duplicate = False
         with self._oscquery_lock:
+            if _source == "oscquery":
+                fb_task, fb_server = self._release_udp_fallback_locked()
             previous = self._last_mute_value
             self._last_mute_value = mute_value
             if previous == mute_value:
-                return
-            if mute_value and self._double_mute_clear_enabled:
-                now = time.monotonic()
-                window = self._double_mute_clear_window_seconds
-                last = self._last_mute_engaged_time
-                if last is not None and (now - last) <= window:
-                    self._last_mute_engaged_time = None
-                    should_clear_chatbox = True
-                else:
-                    self._last_mute_engaged_time = now
-            if not self._vrchat_linked_logged:
-                self._vrchat_linked_logged = True
-                self._oscquery_connected = True
-                log_linked = True
+                duplicate = True
+            else:
+                if mute_value and self._double_mute_clear_enabled:
+                    now = time.monotonic()
+                    window = self._double_mute_clear_window_seconds
+                    last = self._last_mute_engaged_time
+                    if last is not None and (now - last) <= window:
+                        self._last_mute_engaged_time = None
+                        should_clear_chatbox = True
+                    else:
+                        self._last_mute_engaged_time = now
+                if not self._vrchat_linked_logged:
+                    self._vrchat_linked_logged = True
+                    self._oscquery_connected = True
+                    log_linked = True
+        self._finish_release_udp_fallback(fb_task, fb_server, "OSCQuery connected")
+        if duplicate:
+            return
         if should_clear_chatbox:
             self._emit("[OSC] Double mute detected; clearing chatbox")
             self.clear_chatbox()
         if log_linked:
-            self._emit("[OSCQuery] Linked with VRChat (received first MuteSelf event)")
+            source_label = "OSCQuery" if _source == "oscquery" else "OSC UDP fallback"
+            self._emit(f"[{source_label}] Linked with VRChat (received first MuteSelf event)")
         self._notify_mute_callback(mute_value)
     
     async def start_server(self, app_name: Optional[str] = None):
@@ -694,16 +957,25 @@ class OSCManager:
             self._emit("[OSC] OSCQuery service is already running")
             if already_running_probe_gen is not None:
                 self._schedule_mute_probe(already_running_probe_gen)
+                self._schedule_udp_fallback_monitor(already_running_probe_gen)
             return None
 
         try:
             httpd = await asyncio.to_thread(self._start_oscquery_service_blocking)
         except Exception as error:
+            should_fallback = False
             with self._oscquery_lock:
                 if self._oscquery_start_generation == start_generation:
                     self._oscquery_starting = False
                     self._oscquery_httpd = None
+                    should_fallback = self._osc_udp_fallback_enabled
             self._emit(f"[OSCQuery] Failed to publish OSCQuery service: {error!r}", level="error")
+            if should_fallback:
+                await asyncio.to_thread(
+                    self._try_start_udp_fallback_blocking,
+                    start_generation,
+                    "oscquery_start_failed",
+                )
             return None
         except BaseException:
             with self._oscquery_lock:
@@ -736,6 +1008,7 @@ class OSCManager:
 
         self._emit(f"[OSCQuery] Service published as '{self._oscquery_app_name}'. Waiting for VRChat to connect...")
         self._schedule_mute_probe(start_generation)
+        self._schedule_udp_fallback_monitor(start_generation)
         return None
 
     @staticmethod
@@ -754,7 +1027,7 @@ class OSCManager:
             vrc_osc = _vrc_osc
             _oscquery_import_error = None
         vrchat_osc_common.APP_HOST = "127.0.0.1"
-        dispatcher = dict_to_dispatcher({VRCHAT_MUTE_PATH: self._handle_mute_self})
+        dispatcher = dict_to_dispatcher({VRCHAT_MUTE_PATH: self._handle_oscquery_mute_self})
         httpd = vrc_osc(self._oscquery_app_name, dispatcher, foreground=False)
         if getattr(vrc_osc, "__module__", "").startswith("vrchat_oscquery"):
             self._start_vrchat_presence_monitor()
@@ -777,8 +1050,18 @@ class OSCManager:
             self._oscquery_httpd = None
             probe_task = self._mute_probe_task
             self._mute_probe_task = None
+            fallback_task = self._osc_udp_fallback_task
+            self._osc_udp_fallback_task = None
+            fallback_server = self._osc_udp_fallback_server
+            self._osc_udp_fallback_server = None
+            self._osc_udp_fallback_occupied_logged = False
         if probe_task is not None and not probe_task.done():
             probe_task.cancel()
+        if fallback_task is not None and not fallback_task.done():
+            fallback_task.cancel()
+        if fallback_server is not None:
+            await asyncio.to_thread(self._shutdown_udp_fallback_server, fallback_server)
+            self._emit("[OSC] UDP fallback server stopped")
         if httpd is not None:
             try:
                 await asyncio.to_thread(self._shutdown_oscquery_httpd, httpd)

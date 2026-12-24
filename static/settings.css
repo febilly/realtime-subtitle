@@ -844,6 +844,10 @@ body.dark-theme .settings-nav-footer .custom-select .custom-select-button {
     gap: 8px;
 }
 
+#otherOscUdpFallbackTile {
+    grid-column: 1 / -1;
+}
+
 .sleep-range-tile.range-field,
 .sleep-range-full.range-field {
     display: flex;
