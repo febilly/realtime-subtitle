@@ -140,10 +140,18 @@ describe('FeaturePacks visibility, hooks, backend sync, and settings UI', () => 
             method: 'POST',
             body: JSON.stringify({
                 packs: { vrchat: false, learning: false, obs: false, transcript: false },
+                confirmed: false,
+                isUpgrade: false,
             }),
         }));
 
         fp.setEnabled('vrchat', true);
+        expect(fetchMock).toHaveBeenLastCalledWith('/feature-packs', expect.objectContaining({
+            method: 'POST',
+            body: JSON.stringify({
+                packs: { vrchat: true, learning: false, obs: false, transcript: false },
+            }),
+        }));
         expect(dom.window.document.getElementById('oscTranslationButton').hidden).toBe(false);
         expect(dom.window.document.getElementById('vrOverlaySection').hidden).toBe(false);
         expect(dom.window.document.getElementById('furiganaButton').hidden).toBe(true);

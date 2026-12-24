@@ -95,6 +95,83 @@ async def test_feature_packs_post_persists_to_local_store(monkeypatch, web_modul
 
 
 @pytest.mark.asyncio
+async def test_feature_packs_post_preserves_unconfirmed_startup_sync(monkeypatch, web_module):
+    stored = {}
+    merge_calls = []
+
+    def fake_merge(updates=None, removals=None):
+        merge_calls.append((updates, removals))
+        if updates:
+            stored.update(updates)
+        return dict(stored)
+
+    monkeypatch.setattr(web_module.local_store, "load", lambda: dict(stored))
+    monkeypatch.setattr(web_module.local_store, "merge", fake_merge)
+
+    ws_srv = web_module.WebServer(_make_dummy_session(), MagicMock())
+    ws_srv.broadcast_to_clients = AsyncMock()
+
+    app = ws_srv.create_app()
+    async with TestClient(TestServer(app)) as client:
+        resp = await client.post(
+            "/feature-packs",
+            json={
+                "packs": {"vrchat": False, "learning": False, "obs": False, "transcript": False},
+                "confirmed": False,
+                "isUpgrade": False,
+            },
+        )
+        assert resp.status == 200
+
+    persisted = json.loads(stored["featurePacks.v1"])
+    assert persisted == {
+        "version": 1,
+        "confirmed": False,
+        "isUpgrade": False,
+        "enabled": {"vrchat": False, "learning": False, "obs": False, "transcript": False},
+    }
+
+
+@pytest.mark.asyncio
+async def test_feature_packs_post_ignores_unconfirmed_sync_after_confirmed(monkeypatch, web_module):
+    original_packs = {"vrchat": True, "learning": False, "obs": True, "transcript": False}
+    stored = {
+        "featurePacks.v1": json.dumps({
+            "version": 1,
+            "confirmed": True,
+            "isUpgrade": False,
+            "enabled": original_packs,
+        }),
+    }
+    merge_mock = MagicMock()
+
+    monkeypatch.setattr(web_module.local_store, "load", lambda: dict(stored))
+    monkeypatch.setattr(web_module.local_store, "merge", merge_mock)
+
+    ws_srv = web_module.WebServer(_make_dummy_session(), MagicMock())
+    ws_srv.broadcast_to_clients = AsyncMock()
+
+    app = ws_srv.create_app()
+    async with TestClient(TestServer(app)) as client:
+        ws_srv.broadcast_to_clients.reset_mock()
+        resp = await client.post(
+            "/feature-packs",
+            json={
+                "packs": {"vrchat": False, "learning": False, "obs": False, "transcript": False},
+                "confirmed": False,
+                "isUpgrade": False,
+            },
+        )
+        assert resp.status == 200
+        body = await resp.json()
+        assert body == {"status": "ok", "packs": original_packs}
+
+    assert ws_srv.get_feature_packs_state() == original_packs
+    merge_mock.assert_not_called()
+    ws_srv.broadcast_to_clients.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "bad_payload",
     [

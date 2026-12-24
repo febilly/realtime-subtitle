@@ -234,10 +234,15 @@
         async function syncToBackend() {
             if (!fetchImpl) return false;
             try {
+                const payload = { packs: getEnabledMap() };
+                if (!state.confirmed) {
+                    payload.confirmed = false;
+                    payload.isUpgrade = !!state.isUpgrade;
+                }
                 const response = await fetchImpl('/feature-packs', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ packs: getEnabledMap() }),
+                    body: JSON.stringify(payload),
                 });
                 return !!response.ok;
             } catch (error) {

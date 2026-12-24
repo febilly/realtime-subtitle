@@ -4465,11 +4465,7 @@ class WebServer:
                 status=400,
             )
 
-        was_vrchat = self.is_pack_enabled("vrchat")
-        for pack_id, enabled in raw_packs.items():
-            self.feature_packs[pack_id] = enabled
-
-        packs_state = self.get_feature_packs_state()
+        explicit_confirmed = payload.get("confirmed")
         try:
             existing_raw = local_store.load().get("featurePacks.v1")
             stored_record = json.loads(existing_raw) if isinstance(existing_raw, str) else {}
@@ -4477,8 +4473,24 @@ class WebServer:
                 stored_record = {}
         except Exception:
             stored_record = {}
+
+        # A startup sync from an unconfirmed window must never mark the record
+        # confirmed or overwrite a choice already confirmed in another window.
+        if explicit_confirmed is False and stored_record.get("confirmed") is True:
+            return web.json_response({"status": "ok", "packs": self.get_feature_packs_state()})
+
+        was_vrchat = self.is_pack_enabled("vrchat")
+        for pack_id, enabled in raw_packs.items():
+            self.feature_packs[pack_id] = enabled
+
+        packs_state = self.get_feature_packs_state()
         stored_record["version"] = 1
-        stored_record["confirmed"] = True
+        if explicit_confirmed is False:
+            stored_record["confirmed"] = False
+            if isinstance(payload.get("isUpgrade"), bool) and "isUpgrade" not in stored_record:
+                stored_record["isUpgrade"] = payload["isUpgrade"]
+        else:
+            stored_record["confirmed"] = True
         stored_record["enabled"] = dict(packs_state)
         try:
             local_store.merge(updates={"featurePacks.v1": json.dumps(stored_record)})
