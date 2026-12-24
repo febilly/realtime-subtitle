@@ -82,12 +82,111 @@ def test_speak_groups_roll_together_and_previews_are_replaced(monkeypatch):
     assert send(["next", "下句"]) == "hello\n你好\nnext\n下句"
     for i in range(5):
         text = send([f"T{i}", f"S{i}"])
-    assert text.splitlines() == [f"{lang}{i}" for i in range(1, 5) for lang in "TS"]
+    assert text.splitlines() == ["S0"] + [f"{lang}{i}" for i in range(1, 5) for lang in "TS"]
     text = send(["a" * 120, "b" * 80])
-    assert len(text) <= 144
-    assert [line[:1] for line in text.splitlines()] == ["a", "b"]
+    assert len(text) == 144
+    assert text == "a" * 72 + "\n" + "b" * 71
+    # Internal history must keep the full untruncated utterance.
+    assert osc._message_history[-1].text == "a" * 120 + "\n" + "b" * 80
     osc._message_history[-1].timestamp -= 11
     assert send(["fresh"]) == "fresh"
+
+
+def test_over_144_drops_oldest_single_line_then_keeps_each_lines_tail(monkeypatch):
+    osc = _fresh_osc_manager()
+    monkeypatch.setattr(osc, "send_text_sync", lambda *_, **kwargs: None)
+    send = osc.add_speak_lines_and_send
+
+    # Older utterance has 2 lines (50 + 40 chars); newer utterance has 2 lines (40 + 40 chars).
+    # Total = 50 + 40 + 40 + 40 + 3 newlines = 173 > 144.
+    # Dropping only the oldest single line leaves 40 + 40 + 40 + 2 newlines = 122 <= 144.
+    old_t = "1" * 50
+    old_o = "2" * 40
+    new_t = "3" * 40
+    new_o = "4" * 40
+    send([old_t, old_o])
+    assert send([new_t, new_o]) == "\n".join([old_o, new_t, new_o])
+
+    # A long preview must not mutate confirmed history when it drops an older line.
+    confirmed_before = [m.text for m in osc._message_history]
+    preview = send(["5" * 100, "6" * 30], ongoing=True, record_history=False)
+    assert len(preview) <= 144
+    assert preview == "5" * 100 + "\n" + "6" * 30
+    assert [m.text for m in osc._message_history] == confirmed_before
+
+    # Older 2-line utterance must NOT be pre-truncated before its first line is dropped:
+    # dropping the first line lets the full second line (90 chars) fit alongside the new line.
+    osc.clear_history()
+    send(["X" * 80, "Y" * 90])
+    assert send(["Z" * 20]) == "Y" * 90 + "\n" + "Z" * 20
+
+    # Latest 3-line utterance over 144 chars allocates budget short-lines-first
+    # and keeps the tail of each truncated line without mutating internal history.
+    osc.clear_history()
+    l1 = "short line"  # 10 chars
+    l2 = "HEAD2." + "B" * 100
+    l3 = "HEAD3." + "C" * 100
+    result = send([l1, l2, l3])
+    # Budget = 144 - 2 newlines = 142.
+    # l1 gets 10 (<= 47); remaining 132 split evenly: l2 gets 66, l3 gets 66.
+    assert len(result) == 144
+    assert result.splitlines() == [l1, "B" * 66, "C" * 66]
+    assert osc._message_history[-1].text == f"{l1}\n{l2}\n{l3}"
+
+    # Single-line latest utterance over 144 chars keeps its last 144 chars,
+    # while internal history stays untruncated.
+    osc.clear_history()
+    single = "First sentence. " + "D" * 160
+    single_result = send([single])
+    assert single_result == "D" * 144
+    assert osc._message_history[-1].text == single
+
+
+def test_over_144_mixed_listen_and_speak_keeps_prefixes_and_tail(monkeypatch):
+    osc = _fresh_osc_manager()
+    sent = []
+    monkeypatch.setattr(osc, "send_text_sync", lambda text, ongoing, **kwargs: sent.append(text))
+
+    osc.add_speak_lines_and_send(["O" * 50, "P" * 40], combined_with_others=True)
+    # 2 older lines: ">>> O*50" (54) + "\n" + ">>> P*40" (44)
+    # New listen line: "S1：" + "L"*50 (53) -> total = 54+1+44+1+53 = 153 > 144.
+    # Drop only oldest single line (">>> O*50"), leaving ">>> P*40\nS1：L*50" (98 <= 144).
+    osc.add_message_and_send("L" * 50, speaker="1")
+    assert sent[-1] == f">>> {'P' * 40}\nS1：{'L' * 50}"
+
+    # Long mixed-mode Speak utterance truncates only on send; internal history stays full
+    # and switching out of mixed mode reclaims the ">>> " prefix budget.
+    osc.clear_history()
+    long_a = "A" * 100
+    long_b = "B" * 70
+    mixed_text = osc.add_speak_lines_and_send([long_a, long_b], combined_with_others=True)
+    assert len(mixed_text) == 144
+    # Prefix overhead = 2 * (4 + 1) - 1 = 9 -> budget 135 -> b gets 67, a gets 68.
+    assert mixed_text == f">>> {'A' * 68}\n>>> {'B' * 67}"
+    assert osc._message_history[-1].text == f"{long_a}\n{long_b}"
+
+    # Re-render without mixed mode reclaims 8 chars of arrow overhead.
+    solo_text = osc._build_combined_history_from_messages(
+        list(osc._message_history), combined_with_others=False
+    )
+    assert len(solo_text) == 144
+    assert solo_text == f"{'A' * 73}\n{'B' * 70}"
+
+    # Single-line own message over 144 chars preserves >...< and keeps the tail.
+    osc.clear_history()
+    own_text = "Hello. " + "Z" * 160
+    osc.add_message_and_send(own_text, ongoing=False, own=True)
+    assert len(sent[-1]) == 144
+    assert sent[-1] == f">{'Z' * 142}<"
+    assert osc._message_history[-1].text == own_text
+
+    # Single-line Listen message with speaker label keeps prefix and tail.
+    osc.clear_history()
+    listen_text = "Intro. " + "K" * 160
+    osc.add_message_and_send(listen_text, ongoing=False, speaker="2")
+    assert len(sent[-1]) == 144
+    assert sent[-1] == f"S2：{'K' * 141}"
+    assert osc._message_history[-1].text == listen_text
 
 
 def test_speak_arrows_follow_mixed_mode_for_history_and_drafts(monkeypatch):
@@ -425,7 +524,17 @@ def test_truncate_text():
     osc = _fresh_osc_manager()
     long_text = "A" * 200
     result = osc._truncate_text(long_text, max_length=144)
-    assert len(result) <= 144
+    assert result == "A" * 144
+
+    # Drops earlier sentences on punctuation and keeps the tail.
+    punctuated = "First sentence. " + "B" * 160
+    assert osc._truncate_text(punctuated, max_length=144) == "B" * 144
+
+    # Wrapped RTL text drops older lines and keeps the tail of the last line.
+    rtl_wrapped = f"{text_processor.RTL_RLI}{'1' * 90}{text_processor.RTL_PDI}\n{text_processor.RTL_RLI}start. {'2' * 160}{text_processor.RTL_PDI}"
+    rtl_result = osc._truncate_text(rtl_wrapped, max_length=144)
+    assert len(rtl_result) == 144
+    assert rtl_result == f"{text_processor.RTL_RLI}{'2' * 142}{text_processor.RTL_PDI}"
 
 
 def test_build_combined_history_respects_max_lines():

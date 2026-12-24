@@ -1072,7 +1072,7 @@ class OSCManager:
     
     def _truncate_text(self, text: str, max_length: int = 144) -> str:
         """
-        截断过长的文本，优先删除前面的句子
+        截断过长的文本，优先删除前面的句子，保留末尾的 max_length 个字符
         
         Args:
             text: 需要截断的文本
@@ -1092,7 +1092,7 @@ class OSCManager:
 
         if self._contains_only_wrapped_rtl_lines(text):
             return self._truncate_wrapped_rtl_lines(text, max_length)
-        
+
         # 句子结束标记
         SENTENCE_ENDERS = [
             '.', '?', '!', ',',           # Common
@@ -1102,7 +1102,7 @@ class OSCManager:
             '।', '॥', '።', '။', '།',    # Indic, Ethiopic, Myanmar, Tibetan
             '、', '‚', '٫'               # Japanese enumeration comma, low comma, Arabic decimal separator
         ]
-        
+
         # 当文本超长时，删除最前面的句子而不是截断末尾
         while len(text) > max_length:
             # 尝试找到第一个句子的结束位置
@@ -1111,7 +1111,7 @@ class OSCManager:
                 idx = text.find(ender)
                 if idx != -1 and (first_sentence_end == -1 or idx < first_sentence_end):
                     first_sentence_end = idx
-            
+
             if first_sentence_end != -1:
                 # 删除第一个句子（包括标点符号后的空格）
                 text = text[first_sentence_end + 1:].lstrip()
@@ -1119,7 +1119,7 @@ class OSCManager:
                 # 如果没有找到标点符号，删除前面的字符直到长度合适
                 text = text[len(text) - max_length:]
                 break
-        
+
         return text
 
     @staticmethod
@@ -1228,13 +1228,7 @@ class OSCManager:
     def _format_speak_group(self, text: str, prefix: str) -> str:
         # Format from raw language lines so switching modes also updates
         # previous sentences and reclaims the space used by arrows.
-        lines = text.split("\n")
-        budget = MAX_LENGTH - len(lines) * (len(prefix) + 1) + 1
-        order = sorted(range(len(lines)), key=lambda i: len(lines[i]))
-        for remaining, index in zip(range(len(lines), 0, -1), order):
-            lines[index] = self._truncate_text(lines[index], max_length=budget // remaining)
-            budget -= len(lines[index])
-        return "\n".join(prefix + line for line in lines)
+        return "\n".join(prefix + line for line in text.split("\n"))
 
     def _format_line(self, msg: HistoryMessage, *, combined_with_others: bool = True) -> str:
         """根据消息来源格式化单行文本。
@@ -1265,6 +1259,33 @@ class OSCManager:
             return len(f"S{speaker}：")
         return 0
 
+    def _truncate_multiline_with_budget(
+        self, raw_lines: list[str], prefix: str, budget: int
+    ) -> str:
+        """Allocate budget across multiple lines (short lines first) and keep each line's tail."""
+        lines = list(raw_lines)
+        line_overhead = len(lines) * (len(prefix) + 1) - 1
+        remaining_budget = max(0, budget - line_overhead)
+        order = sorted(range(len(lines)), key=lambda i: len(lines[i]))
+        for remaining, index in zip(range(len(lines), 0, -1), order):
+            lines[index] = self._truncate_text(lines[index], max_length=remaining_budget // remaining)
+            remaining_budget -= len(lines[index])
+        formatted = "\n".join(prefix + line for line in lines)
+        if len(formatted) > budget:
+            return self._truncate_text(formatted, max_length=budget)
+        return formatted
+
+    def _message_line_prefix(self, msg: HistoryMessage, *, combined_with_others: bool) -> str:
+        prefix = getattr(msg, "prefix", None)
+        if prefix is not None:
+            return prefix if combined_with_others else ""
+        if getattr(msg, "own", False):
+            return ""
+        speaker = (getattr(msg, "speaker", "") or "").strip()
+        if getattr(self, "_show_speaker_labels", True) and speaker and speaker != "?":
+            return f"S{speaker}："
+        return ""
+
     def _build_combined_history_from_messages(
         self, history: list[HistoryMessage], *, combined_with_others: bool = True,
     ) -> str:
@@ -1281,20 +1302,37 @@ class OSCManager:
         for msg in history:
             lines.append(self._format_line(msg, combined_with_others=combined_with_others))
 
-        # 限制行数（保留最新），头部算一行
-        while sum(1 + line.count("\n") for line in lines) > max_lines:
-            # 如果有头部，先尝试移除最早的消息行（不能移除头部）
-            if header_enabled and len(lines) == 1:
-                break
-            if header_enabled and len(lines) > 1:
-                # 删除 header 之后的第一条消息
-                lines.pop(1)
-                if history:
-                    history.pop(0)
+        def drop_oldest_line() -> bool:
+            if not history:
+                return False
+            drop_index = 1 if header_enabled else 0
+            if drop_index >= len(lines):
+                return False
+            oldest_msg = history[0]
+            raw_lines = (getattr(oldest_msg, "text", "") or "").split("\n")
+            if len(raw_lines) > 1:
+                # Replace with a new HistoryMessage so preview copies never mutate confirmed history.
+                updated_msg = HistoryMessage(
+                    text="\n".join(raw_lines[1:]),
+                    timestamp=oldest_msg.timestamp,
+                    speaker=getattr(oldest_msg, "speaker", "?"),
+                    own=getattr(oldest_msg, "own", False),
+                    msg_id=getattr(oldest_msg, "msg_id", None),
+                    prefix=getattr(oldest_msg, "prefix", None),
+                )
+                history[0] = updated_msg
+                lines[drop_index] = self._format_line(
+                    updated_msg, combined_with_others=combined_with_others
+                )
             else:
-                lines.pop(0)
-                if history:
-                    history.pop(0)
+                lines.pop(drop_index)
+                history.pop(0)
+            return True
+
+        # 限制行数（保留最新），按单行从最老开始丢弃，头部和最新一条消息保留
+        while len(history) > 1 and sum(1 + line.count("\n") for line in lines) > max_lines:
+            if not drop_oldest_line():
+                break
 
         def assemble(line_list):
             return "\n".join(line_list)
@@ -1303,18 +1341,15 @@ class OSCManager:
         if not combined:
             return ""
 
-        # 超长时优先删除旧的整条消息（不删除头部）
+        # 超长时按单行从最老开始丢弃（原文和译文算不同行），不删除头部和最新一条消息
         while len(combined) > MAX_LENGTH and len(history) > 1:
-            # 删除 header 后的第一条消息，如果没有 header 就删第一条
-            drop_index = 1 if header_enabled and len(lines) > 1 else 0
-            if drop_index < len(lines):
-                lines.pop(drop_index)
-            if history:
-                history.pop(0)
+            if not drop_oldest_line():
+                break
             combined = assemble(lines)
 
         if len(combined) > MAX_LENGTH and len(lines) >= 1 and history:
-            # 仅剩头部 + 最新一条或只有一条消息仍然超长，截断最新消息
+            # 仅剩头部 + 最新一条（单行或其原文+译文等多行）仍然超长：
+            # 仅在发送文本中按预算保留各行末尾，不修改内部保存的消息。
             latest_idx = len(lines) - 1
             budget = None
             if header_enabled and len(lines) > 1:
@@ -1323,20 +1358,32 @@ class OSCManager:
             elif not header_enabled:
                 budget = MAX_LENGTH
 
-            if budget is not None:
+            if budget is not None and getattr(self, "_truncate_enabled", True):
                 msg = history[-1]
-                decoration = self._line_decoration_len(msg)  # 前缀/包裹占用的字符数
-                inner_budget = max(0, budget - decoration)
-                truncated_inner = self._truncate_text(msg.text, max_length=inner_budget)
-                history[-1] = HistoryMessage(
-                    text=truncated_inner,
-                    timestamp=msg.timestamp,
-                    speaker=getattr(msg, "speaker", "?"),
-                    own=getattr(msg, "own", False),
-                    msg_id=getattr(msg, "msg_id", None),
-                    prefix=getattr(msg, "prefix", None),
+                raw_lines = (getattr(msg, "text", "") or "").split("\n")
+                msg_prefix = self._message_line_prefix(
+                    msg, combined_with_others=combined_with_others
                 )
-                lines[latest_idx] = self._format_line(history[-1])
+                if len(raw_lines) > 1:
+                    lines[latest_idx] = self._truncate_multiline_with_budget(
+                        raw_lines, msg_prefix, budget
+                    )
+                elif getattr(msg, "prefix", None) is None and getattr(msg, "own", False):
+                    if budget >= 2:
+                        truncated_inner = self._truncate_text(msg.text, max_length=budget - 2)
+                        lines[latest_idx] = f">{truncated_inner}<"
+                    else:
+                        lines[latest_idx] = self._truncate_text(lines[latest_idx], max_length=budget)
+                elif msg_prefix:
+                    if budget >= len(msg_prefix):
+                        truncated_inner = self._truncate_text(
+                            msg.text, max_length=budget - len(msg_prefix)
+                        )
+                        lines[latest_idx] = f"{msg_prefix}{truncated_inner}"
+                    else:
+                        lines[latest_idx] = self._truncate_text(lines[latest_idx], max_length=budget)
+                else:
+                    lines[latest_idx] = self._truncate_text(msg.text, max_length=budget)
                 combined = assemble(lines)
 
         return combined
