@@ -4951,6 +4951,17 @@
                         selectSection(frame.section, frame.focus ? { focus: frame.focus } : {});
                         return;
                     }
+                    if (frame.type === 'announcement_reads_updated' && typeof frame.key === 'string' && announcements) {
+                        const nextVal = String(frame.value ?? '');
+                        try {
+                            if (localStorage.getItem(frame.key) !== nextVal) {
+                                localStorage.setItem(frame.key, nextVal);
+                            }
+                        } catch (_) {}
+                        announcements.refreshRead();
+                        updateAnnouncementsUnreadDot();
+                        return;
+                    }
                     if (frame.type === 'feature_packs' && frame.packs && !saving) {
                         syncFeaturePacksFromExternal(frame.packs);
                         return;

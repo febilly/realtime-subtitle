@@ -107,12 +107,16 @@
         const getDocument = options.getDocument || (() => root.document);
         const getLanguage = options.getLanguage || (() => (root.I18N && root.I18N.lang) || 'en');
         const endpoint = options.endpoint || '/public/announcements';
+        const onUnreadChange = typeof options.onUnreadChange === 'function' ? options.onUnreadChange : null;
+        const onAutoPopup = typeof options.onAutoPopup === 'function' ? options.onAutoPopup : null;
         const docs = new Set();
         const bound = new WeakSet();
         let rows = [], read = {}, key = null, inFlight = null, lastCheck = 0, loaded = false;
         let dialog = null, failed = false, dialogLoading = false;
+        let lastNotifiedPending = null;
+        function refreshRead() { key = null; loadRead(); updateButtons(); }
         function onStorage(event) {
-            if (event.key === getKey()) { key = null; loadRead(); updateButtons(); }
+            if (event.key === getKey()) refreshRead();
         }
         if (root.addEventListener) root.addEventListener('storage', onStorage);
         function strings() { return labels[getLanguage()] || labels.en; }
@@ -141,6 +145,10 @@
                 let dot = button.querySelector('.announcement-unread-dot');
                 if (!dot) { dot = doc.createElement('span'); dot.className = 'announcement-unread-dot'; dot.setAttribute('aria-hidden', 'true'); button.append(dot); }
                 dot.hidden = !pending;
+            }
+            if (onUnreadChange && pending !== lastNotifiedPending) {
+                lastNotifiedPending = pending;
+                onUnreadChange(pending);
             }
         }
         function markShown() {
@@ -246,7 +254,10 @@
             }
             if (inFlight) { const pending = inFlight; await pending; if (inFlight === pending) inFlight = null; }
             if (dialog) renderDialog();
-            else if (!failed && autoPopup && rows.some(row => row.popup && unread(row))) show(doc);
+            else if (!failed && autoPopup && rows.some(row => row.popup && unread(row))) {
+                if (onAutoPopup) onAutoPopup(rows.filter(row => row.popup && unread(row)), doc);
+                else show(doc);
+            }
             return !failed;
         }
         async function open(doc = getDocument()) {
@@ -314,7 +325,7 @@
             if (markRead) markShown();
         }
         function destroy() { close(); docs.clear(); if (root.removeEventListener) root.removeEventListener('storage', onStorage); }
-        return { bind, check, open, close, destroy, renderInto, markShown, getRows: () => rows.slice(), hasUnread: () => { loadRead(); return rows.some(unread); }, getLabels: strings };
+        return { bind, check, open, close, destroy, refreshRead, renderInto, markShown, getRows: () => rows.slice(), hasUnread: () => { loadRead(); return rows.some(unread); }, getLabels: strings };
     }
     const api = { create, renderContent };
     root.SubtitleAnnouncements = api;

@@ -953,7 +953,25 @@ class WebServer:
                 return web.json_response({"status": "error", "message": "'set' must be an object"}, status=400)
             if removals is not None and not isinstance(removals, list):
                 return web.json_response({"status": "error", "message": "'remove' must be an array"}, status=400)
+            changed_announcement_reads = []
+            if updates:
+                tracked = [
+                    str(k) for k in updates.keys()
+                    if isinstance(k, str) and k.startswith("announcementReads:v1:")
+                ]
+                if tracked:
+                    before = local_store.load()
+                    for k in tracked:
+                        next_val = "" if updates[k] is None else str(updates[k])
+                        if before.get(k) != next_val:
+                            changed_announcement_reads.append((k, next_val))
             store = local_store.merge(updates=updates, removals=removals)
+            for k, next_val in changed_announcement_reads:
+                await self.broadcast_to_clients({
+                    "type": "announcement_reads_updated",
+                    "key": k,
+                    "value": next_val,
+                })
             return web.json_response({"status": "ok", "store": store})
         except Exception as e:
             logger.warning(f"Failed to update local store: {e}")

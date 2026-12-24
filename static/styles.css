@@ -185,6 +185,34 @@ body.chroma-theme .subtitle-container {
     flex-shrink: 0;
 }
 
+#settingsButton {
+    position: relative;
+}
+
+.settings-unread-dot {
+    position: absolute;
+    top: 2px;
+    right: 2px;
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    background: #ef4444;
+    box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.95);
+    pointer-events: none;
+}
+
+body.dark-theme .settings-unread-dot {
+    box-shadow: 0 0 0 2px #1e1e2e;
+}
+
+body.chroma-theme .settings-unread-dot {
+    box-shadow: 0 0 0 2px #00ff00;
+}
+
+.settings-unread-dot[hidden] {
+    display: none;
+}
+
 .control-icon {
     width: 19px;
     height: 19px;

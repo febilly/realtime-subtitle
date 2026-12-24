@@ -2045,6 +2045,16 @@ function handleMessageFrame(data) {
         void hostedAccount.maybeShowTicketUnreadReminder();
         return;
     }
+    if (data && data.type === 'announcement_reads_updated' && typeof data.key === 'string') {
+        const nextVal = String(data.value ?? '');
+        try {
+            if (localStorage.getItem(data.key) !== nextVal) {
+                localStorage.setItem(data.key, nextVal);
+            }
+        } catch (_) {}
+        announcements.refreshRead();
+        return;
+    }
     if (data && data.type === 'audio_source_changed') {
         if (!isRemoteClient) void audioSourceUi.syncFromBackend();
         return;
@@ -2196,8 +2206,41 @@ const clientUpdateNoUrl = document.getElementById('clientUpdateNoUrl');
 const clientUpdateDirectButton = document.getElementById('clientUpdateDirectButton');
 const clientUpdateLaterButton = document.getElementById('clientUpdateLaterButton');
 const clientUpdateButton = document.getElementById('clientUpdateButton');
+const settingsAnnouncementDot = document.getElementById('settingsAnnouncementDot');
+function shouldCheckAnnouncements() {
+    return !!relayAvailable
+        && settingsPorts.getConnectionMode() === 'relay'
+        && !offlineMode
+        && !isRemoteClient;
+}
+function updateSettingsAnnouncementDot(hasUnread) {
+    const show = !!hasUnread && shouldCheckAnnouncements() && !lockManualControls;
+    if (settingsAnnouncementDot) settingsAnnouncementDot.hidden = !show;
+    if (settingsButton) {
+        const baseTitle = t('settings');
+        const label = show
+            ? `${baseTitle} · ${announcements.getLabels().unread}`
+            : baseTitle;
+        settingsButton.title = label;
+        settingsButton.setAttribute('aria-label', label);
+    }
+}
+const announcements = SubtitleAnnouncements.create({
+    endpoint: '/account/announcements',
+    // Keyed by the official site so read state survives switching to a relay mirror.
+    getStorageKey: () => 'announcementReads:v1:' + (INITIAL_UI_CONFIG.server_official_url || relayServerUrl),
+    onUnreadChange: (hasUnread) => updateSettingsAnnouncementDot(hasUnread),
+    onAutoPopup: () => {
+        if (lockManualControls || isRemoteClient || offlineMode) return;
+        void openDedicatedSettingsWindow('announcements');
+    },
+});
+announcements.bind(document);
 const hostedUpdate = HostedUpdate.create({
     timedNotifications,
+    onChecked: () => {
+        if (shouldCheckAnnouncements()) return announcements.check({ autoPopup: true });
+    },
     // After "later" (or leaving for direct mode) the held-back reminders get their turn.
     onDismissed: () => {
         void timedNotifications.tick();
@@ -2616,6 +2659,7 @@ window.addEventListener('storage', (event) => {
         applyUiLanguagePreference(event.newValue, { persist: false });
     } else if (event.key === 'providerSettings.v1' || event.key === 'translationUiMode' || event.key === 'subtitleServer.v1') {
         void uiConfigController.fetch();
+        if (event.key === 'subtitleServer.v1') updateSettingsAnnouncementDot(announcements.hasUnread());
     } else if (event.key === 'featurePacks.v1' && featurePacks) {
         void fetch('/feature-packs').then((r) => r.json()).then((d) => {
             if (d && d.packs) featurePacks.applyBackendPacks(d.packs);

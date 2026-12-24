@@ -141,6 +141,52 @@ describe('announcement list, local unread state and rich text', () => {
         expect(page.client.hasUnread()).toBe(false);
         page.client.destroy(); page.dom.window.close();
     });
+    it('notifies onUnreadChange without requiring announcementsButton and refreshes on external read updates', async () => {
+        const dom = new JSDOM('<!doctype html><body><button id="settingsButton"></button></body>', { url: 'http://localhost/' });
+        const rows = [{ id: 'uuid-ext', title: 'Notice', content: 'Body', published_at: '2026-10-04T00:00:00Z', visible: true, popup: false, revision: 1 }];
+        const fetch = vi.fn(async () => ({ ok: true, json: async () => ({ announcements: rows }) }));
+        const states = [];
+        const client = Announcements.create({
+            fetch,
+            storage: dom.window.localStorage,
+            getStorageKey: () => 'announcementReads:v1:https://example.com',
+            getDocument: () => dom.window.document,
+            onUnreadChange: (pending) => states.push(pending),
+        });
+        await client.check({ autoPopup: true });
+        expect(states).toEqual([false, true]);
+        expect(dom.window.document.querySelector('[role=dialog]')).toBeNull();
+        dom.window.localStorage.setItem('announcementReads:v1:https://example.com', JSON.stringify({ 'uuid-ext': 1 }));
+        client.refreshRead();
+        expect(states).toEqual([false, true, false]);
+        client.destroy(); dom.window.close();
+    });
+    it('delegates unread popup announcements to onAutoPopup instead of opening the inline dialog', async () => {
+        const dom = new JSDOM('<!doctype html><body></body>', { url: 'http://localhost/' });
+        const rows = [
+            { id: 'uuid-p', title: 'Popup', content: 'Urgent', published_at: '2026-10-04T00:00:00Z', visible: true, popup: true, revision: 3 },
+            { id: 'uuid-n', title: 'Normal', content: 'Info', published_at: '2026-10-04T00:00:00Z', visible: true, popup: false, revision: 1 },
+        ];
+        const fetch = vi.fn(async () => ({ ok: true, json: async () => ({ announcements: rows }) }));
+        const onAutoPopup = vi.fn();
+        const client = Announcements.create({
+            fetch,
+            storage: dom.window.localStorage,
+            getDocument: () => dom.window.document,
+            onAutoPopup,
+        });
+        await client.check({ autoPopup: true });
+        expect(dom.window.document.querySelector('[role=dialog]')).toBeNull();
+        expect(onAutoPopup).toHaveBeenCalledTimes(1);
+        expect(onAutoPopup.mock.calls[0][0].map((r) => r.id)).toEqual(['uuid-p']);
+        client.destroy(); dom.window.close();
+    });
+    it('syncs announcementReads:v1:* keys across windows in local-store-sync.js', () => {
+        const fs = require('fs');
+        const path = require('path');
+        const src = fs.readFileSync(path.resolve(__dirname, '../../static/local-store-sync.js'), 'utf8');
+        expect(src).toContain("announcementReads:v1:");
+    });
 });
 
 function updateSetup(overrides = {}) {

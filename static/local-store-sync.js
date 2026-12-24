@@ -69,7 +69,9 @@
     };
 
     function isShared(key) {
-        return typeof key === 'string' && key in ALLOWLIST;
+        return typeof key === 'string' && (
+            key in ALLOWLIST || key.indexOf('announcementReads:v1:') === 0
+        );
     }
 
     // ---- 1. Hydrate from the shared file (synchronous, before app.js) ----
