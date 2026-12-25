@@ -1,5 +1,9 @@
+const fs = require('fs');
+const path = require('path');
 const { JSDOM } = require('jsdom');
 const RenderHtml = require('../../static/js/render-html');
+
+const STYLES_CSS_PATH = path.resolve(__dirname, '..', '..', 'static', 'styles.css');
 
 function createRenderer() {
     const dom = new JSDOM('<!doctype html><div id="subtitles"></div>');
@@ -184,5 +188,58 @@ describe('RenderHtml incremental DOM patching', () => {
         expect(container.querySelector('[data-sentence-id="sent-a"]')).toBe(nodeA);
         expect(container.querySelector('[data-sentence-id="sent-b"]')).toBe(nodeB);
         dom.window.close();
+    });
+});
+
+describe('language-tag float compatibility', () => {
+    it('avoids logical float values unsupported by WebView2 < 118 and handles LTR, RTL, and furigana tags', () => {
+        const css = fs.readFileSync(STYLES_CSS_PATH, 'utf8');
+        const cssWithoutComments = css.replace(/\/\*[\s\S]*?\*\//g, '');
+        expect(cssWithoutComments).not.toMatch(/\bfloat\s*:\s*inline-(?:start|end)\b/i);
+
+        const dom = new JSDOM(`<!doctype html><style>${css}</style><div id="subtitles"></div>`);
+        try {
+            const { window } = dom;
+            const { document } = window;
+            const renderer = RenderHtml.createRenderHtml({ document });
+            const container = document.getElementById('subtitles');
+            container.innerHTML = [
+                renderer.renderSubtitleLine({
+                    language: 'zh',
+                    bodyHtml: '<span class="subtitle-text">你好</span>',
+                    className: 'subtitle-line original-line',
+                }),
+                renderer.renderSubtitleLine({
+                    language: 'ar',
+                    bodyHtml: '<span class="subtitle-text">مرحبا</span>',
+                    className: 'subtitle-line original-line',
+                }),
+                renderer.renderSubtitleLine({
+                    language: 'ja',
+                    bodyHtml: '<span class="subtitle-text"><ruby>日本語<rt>にほんご</rt></ruby></span>',
+                    className: 'subtitle-line original-line subtitle-line--furigana',
+                    languageTagInsideBody: true,
+                }),
+            ].join('');
+
+            const [ltrLine, rtlLine, furiLine] = container.querySelectorAll('.subtitle-line');
+            const ltrStyle = window.getComputedStyle(ltrLine.querySelector('.language-tag'));
+            const rtlStyle = window.getComputedStyle(rtlLine.querySelector('.language-tag'));
+            const furiStyle = window.getComputedStyle(furiLine.querySelector('.language-tag'));
+
+            expect(ltrStyle.cssFloat || ltrStyle.float).toBe('left');
+            expect(ltrStyle.marginRight).toBe('6px');
+
+            expect(rtlStyle.cssFloat || rtlStyle.float).toBe('right');
+            expect(rtlStyle.marginRight).toBe('0px');
+            expect(rtlStyle.marginLeft).toBe('6px');
+
+            expect(furiStyle.cssFloat || furiStyle.float).toBe('none');
+            expect(furiStyle.display).toBe('inline-block');
+            expect(furiStyle.verticalAlign).toBe('baseline');
+            expect(furiStyle.marginRight).toBe('6px');
+        } finally {
+            dom.window.close();
+        }
     });
 });

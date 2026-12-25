@@ -524,21 +524,15 @@ body.use-bundled-cjk-fonts .subtitle-text[lang|="ko"] {
     font-family: var(--subtitle-font-kr);
 }
 
-/* 假名行：标签在正文行内（非 float），与 ruby 基线对齐；换行后后续行顶到 body 左缘，不留侧栏空列 */
-.subtitle-line--furigana .language-tag {
-    float: none;
-    display: inline-block;
-    vertical-align: baseline;
-}
-
 .sentence-block {
     margin-bottom: 4px;
 }
 
+/* 使用通用物理 float（而非仅 Chromium 118+ 支持的 float: inline-start），兼容旧版 WebView2 */
 .language-tag {
     display: inline-block;
-    float: inline-start;
-    margin-inline-end: 6px;
+    float: left;
+    margin-right: 6px;
     unicode-bidi: isolate;
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
     font-size: 0.6em;
@@ -548,6 +542,24 @@ body.use-bundled-cjk-fonts .subtitle-text[lang|="ko"] {
     text-transform: uppercase;
     background: #e5e7eb;
     color: #374151;
+}
+
+.subtitle-line[dir="rtl"] > .language-tag {
+    float: right;
+    margin-right: 0;
+    margin-left: 6px;
+}
+
+/* 假名行：标签在正文行内（非 float），与 ruby 基线对齐；换行后后续行顶到 body 左缘，不留侧栏空列 */
+.subtitle-line--furigana .language-tag {
+    float: none;
+    display: inline-block;
+    vertical-align: baseline;
+}
+
+.subtitle-line--furigana[dir="rtl"] .language-tag {
+    margin-right: 0;
+    margin-left: 6px;
 }
 
 .subtitle-text {
