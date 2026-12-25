@@ -156,3 +156,120 @@ async def test_web_server_vrchat_other_settings_persist_and_apply(monkeypatch):
         assert json.loads(saved_updates["vrchatOtherSettings.v1"])["osc_udp_fallback_enabled"] is False
     finally:
         core_config.ENABLE_ARABIC_RESHAPER = prev_reshaper
+
+
+def test_double_mute_clear_actually_sends_empty_osc_packet(monkeypatch):
+    mgr = object.__new__(OSCManager)
+    mgr.__init__()
+    udp = MagicMock()
+    mgr._client = udp
+    usage_hits = []
+    mgr.set_message_sent_callback(lambda: usage_hits.append(True))
+    now = [100.0]
+    monkeypatch.setattr("realtime_subtitle.outputs.osc_manager.time.monotonic", lambda: now[0])
+    monkeypatch.setattr(mgr, "_schedule_pending_send_locked", lambda: None)
+
+    # 1. Outside cooldown: double mute immediately sends empty /chatbox/input silently.
+    mgr._last_mute_value = False
+    mgr._last_send_time = 0.0
+    mgr._handle_mute_self("/avatar/parameters/MuteSelf", True)
+    now[0] = 100.2
+    mgr._handle_mute_self("/avatar/parameters/MuteSelf", False)
+    now[0] = 100.4
+    mgr._handle_mute_self("/avatar/parameters/MuteSelf", True)
+
+    assert udp.send_message.call_args_list == [
+        (("/chatbox/typing", False), {}),
+        (("/chatbox/input", ["", True, False]), {}),
+    ]
+    assert usage_hits == []
+
+    # 2. Inside cooldown (right after sending text): queues empty clear and flushes it after cooldown.
+    udp.reset_mock()
+    mgr._last_send_time = 0.0
+    mgr.add_message_and_send("刚发出去的一句话", ongoing=False)
+    assert len(usage_hits) == 1
+    udp.reset_mock()
+
+    now[0] = 105.0
+    mgr._handle_mute_self("/avatar/parameters/MuteSelf", False)
+    now[0] = 105.1
+    mgr._handle_mute_self("/avatar/parameters/MuteSelf", True)
+    now[0] = 105.2
+    mgr._handle_mute_self("/avatar/parameters/MuteSelf", False)
+    now[0] = 105.3
+    mgr._handle_mute_self("/avatar/parameters/MuteSelf", True)
+
+    assert mgr._pending_message is not None
+    assert mgr._pending_message.text == ""
+    assert mgr._pending_message.allow_empty is True
+    assert udp.send_message.call_count == 0
+
+    mgr._last_send_time = 0.0
+    mgr._flush_pending_message()
+    assert udp.send_message.call_args_list == [
+        (("/chatbox/typing", False), {}),
+        (("/chatbox/input", ["", True, False]), {}),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_speak_double_mute_clear_suppresses_mute_drain_finalize(monkeypatch):
+    import asyncio
+    from unittest.mock import AsyncMock
+    from realtime_subtitle.speak.speak_session import SpeakSession
+
+    mgr = object.__new__(OSCManager)
+    mgr.__init__()
+    udp = MagicMock()
+    mgr._client = udp
+    now = [200.0]
+    monkeypatch.setattr("realtime_subtitle.outputs.osc_manager.time.monotonic", lambda: now[0])
+
+    session = SpeakSession(AsyncMock(), osc_mgr=mgr)
+    session.loop = asyncio.get_running_loop()
+    session._running = True
+    session.config.follow_vrchat_mute = True
+    session.config.tail_protection_ms = 200
+
+    pause_calls = []
+
+    class _FakeAsr:
+        def pause(self, *, finalize: bool = False):
+            pause_calls.append(finalize)
+
+        def resume(self):
+            pass
+
+    class _FakeSink:
+        def __init__(self):
+            self.muted = False
+            self.vrchat_muted = False
+
+        def set_muted(self, muted: bool):
+            self.muted = muted
+
+        def set_vrchat_muted(self, muted: bool, stop_after_tail: bool = False):
+            self.vrchat_muted = muted
+
+    session._asr_client = _FakeAsr()
+    session._audio_sink = _FakeSink()
+    mgr.add_mute_listener(session._on_vrchat_mute_changed)
+    mgr.add_double_mute_clear_listener(session._on_double_mute_clear)
+
+    mgr._last_mute_value = False
+    mgr._last_send_time = 0.0
+    mgr._handle_mute_self("/avatar/parameters/MuteSelf", True)
+    await asyncio.sleep(0)
+    now[0] = 200.2
+    mgr._handle_mute_self("/avatar/parameters/MuteSelf", False)
+    await asyncio.sleep(0)
+    now[0] = 200.4
+    mgr._handle_mute_self("/avatar/parameters/MuteSelf", True)
+    await asyncio.sleep(0)
+
+    assert session._mute_tail_pending is False
+    assert session._mute_drain_generation is None
+    assert session._audio_sink.muted is True
+    assert pause_calls == [False]
+    assert udp.send_message.call_args_list[-1] == (("/chatbox/input", ["", True, False]), {})

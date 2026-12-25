@@ -67,6 +67,7 @@ class QueuedMessage:
     timestamp: float
     can_send: Optional[Callable[[], bool]] = None
     listen_only: str = ""
+    allow_empty: bool = False
 
 
 @dataclass
@@ -244,6 +245,7 @@ class OSCManager:
             self._oscquery_connected = False
             self._vrchat_linked_logged = False
             self._last_mute_value = None
+            self._last_mute_engaged_time = None
         if was_connected:
             self._emit("[OSCQuery] VRChat disconnected; clearing MuteSelf state")
             self._notify_mute_callback(False)
@@ -582,7 +584,7 @@ class OSCManager:
             self._speak_epoch += 1
             self._message_history.clear()
             self._cancel_pending_locked()
-        self.send_text_sync("", ongoing=False)
+        self.send_text_sync("", ongoing=False, allow_empty=True)
         self._notify_double_mute_clear_listeners()
         self._emit("[OSC] Chatbox cleared")
 
@@ -1646,9 +1648,11 @@ class OSCManager:
         self._deliver_queued(message)
 
     def _deliver_queued(self, message: QueuedMessage) -> None:
-        text = message.text if message.can_send is None or message.can_send() else message.listen_only
-        if text:
-            self._send_message_immediately(text, message.ongoing)
+        if message.can_send is None or message.can_send():
+            if message.text or message.allow_empty:
+                self._send_message_immediately(message.text, message.ongoing)
+        elif message.listen_only:
+            self._send_message_immediately(message.listen_only, message.ongoing)
     
     def _send_message_immediately(self, text: str, ongoing: bool):
         """
@@ -1661,10 +1665,11 @@ class OSCManager:
         try:
             client = self.get_udp_client()
             client.send_message("/chatbox/typing", ongoing)
-            client.send_message("/chatbox/input", [text, True, not ongoing])
+            notify_sfx = (not ongoing) and bool(text)
+            client.send_message("/chatbox/input", [text, True, notify_sfx])
             logger.info(f"[OSC] Sent chatbox message: '{text}' (ongoing={ongoing})")
             cb = getattr(self, "_on_message_sent_callback", None)
-            if callable(cb):
+            if text and callable(cb):
                 try:
                     cb()
                 except Exception:
@@ -1686,7 +1691,15 @@ class OSCManager:
         except Exception as e:
             logger.error(f"[OSC] Failed to set typing state: {e}")
     
-    def send_text_sync(self, text: str, ongoing: bool, *, can_send: Optional[Callable[[], bool]] = None, listen_only: str = ""):
+    def send_text_sync(
+        self,
+        text: str,
+        ongoing: bool,
+        *,
+        can_send: Optional[Callable[[], bool]] = None,
+        listen_only: str = "",
+        allow_empty: bool = False,
+    ):
         """发送文本到 VRChat（带冷却，最多保留一个待发消息）"""
         text = self._prepare_outgoing_text_for_osc(text)
         
@@ -1699,6 +1712,7 @@ class OSCManager:
             priority=priority,
             can_send=can_send,
             listen_only=self._prepare_outgoing_text_for_osc(listen_only) if listen_only else "",
+            allow_empty=bool(allow_empty),
             timestamp=time.time(),
         )
 

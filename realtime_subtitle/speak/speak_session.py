@@ -445,6 +445,7 @@ class SpeakSession:
         self._mute_tail_pending = False
         self._mute_tail_token = 0
         self._mute_tail_task: Optional[asyncio.Task] = None
+        self._suppress_next_mute_drain = False
         self._fallback_finalized: deque[Tuple[float, str, str]] = deque(maxlen=16)
         self._session_billing_by_id: Dict[str, Tuple[float, float]] = {}
         self._billing_run = 0
@@ -1328,7 +1329,10 @@ class SpeakSession:
 
             # Ensure OSCQuery is running (and probes VRChat's current MuteSelf)
             # even when Speak starts before Listen.
-            if self.config.follow_vrchat_mute and self.loop is not None and not self.loop.is_closed():
+            want_osc_mute = bool(self.config.follow_vrchat_mute) or bool(
+                getattr(self._osc_manager, "get_double_mute_clear_enabled", lambda: False)()
+            )
+            if want_osc_mute and self.loop is not None and not self.loop.is_closed():
                 start_osc = getattr(self._osc_manager, "start_server", None)
                 if callable(start_osc) and self._osc_manager.get_last_mute_value() is None:
                     task = self.loop.create_task(start_osc(app_name="RealtimeSubtitle"))
@@ -1382,6 +1386,7 @@ class SpeakSession:
         self._cancel_mute_tail()
         self._muted_by_vrchat = False
         self._mute_keep_alive = False
+        self._suppress_next_mute_drain = False
 
         if self._mute_listener_registered:
             self._osc_manager.remove_mute_listener(self._on_vrchat_mute_changed)
@@ -1423,6 +1428,8 @@ class SpeakSession:
         self._invalidate_mute_drain()
         self._session_generation += 1
         self._reset_utterance()
+        if self.config.follow_vrchat_mute:
+            self._suppress_next_mute_drain = True
 
     def _on_vrchat_mute_changed(self, muted: bool) -> None:
         if not self._running or not self.config.follow_vrchat_mute:
@@ -1538,6 +1545,8 @@ class SpeakSession:
         was_muted = self._muted_by_vrchat
         self._muted_by_vrchat = bool(muted)
         effective_mute = self._paused or self._muted_by_vrchat
+        suppress_drain = bool(effective_mute and self._suppress_next_mute_drain)
+        self._suppress_next_mute_drain = False
         if (
             effective_mute
             and not self._paused
@@ -1569,6 +1578,7 @@ class SpeakSession:
             effective_mute
             and not self._paused
             and not was_muted
+            and not suppress_drain
             and self._running
             and self._audio_sink is not None
             and self._asr_client is not None
@@ -1594,6 +1604,7 @@ class SpeakSession:
             effective_mute
             and not self._paused
             and not was_muted
+            and not suppress_drain
             and self._running
         )
         if should_drain:
