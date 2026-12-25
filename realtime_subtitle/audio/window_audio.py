@@ -1,7 +1,10 @@
 """Windows application loopback, using the system WASAPI API (no extra DLLs).
 
 Captures the selected window's process tree, not its pixels or other apps.
-Requires Windows build 20348+. See Microsoft's ApplicationLoopback sample:
+Requires an updated Windows 10 2004 (build 19041+) or Windows 11. Microsoft
+documents build 20348+, but the runtime implementation was backported to
+updated Windows 10 2004+ builds, so we verify support with a cached probe.
+See Microsoft's ApplicationLoopback sample:
 https://learn.microsoft.com/en-us/samples/microsoft/windows-classic-samples/applicationloopbackaudio-sample/
 """
 from __future__ import annotations
@@ -24,10 +27,82 @@ import numpy as np
 # alive until the final Release, including callbacks that arrive after timeout.
 _activations = {}
 
+_MIN_WINDOWS_BUILD = 19041  # Windows 10 2004 (earliest build with backported process loopback)
+_PROBE_TIMEOUT_SECONDS = 3.0
+_AUDCLNT_E_SERVICE_NOT_RUNNING = 0x8889001D
+
+_windows_support_lock = threading.Lock()
+_windows_support_cache: bool | None = None
+
+
+def _reset_support_cache() -> None:
+    """Clear the cached Windows capability probe result (for tests)."""
+    global _windows_support_cache
+    with _windows_support_lock:
+        _windows_support_cache = None
+
+
+def _probe_windows_process_loopback() -> tuple[bool, bool]:
+    """Probe WASAPI process loopback on a dedicated MTA thread.
+
+    Returns (supported, cacheable). Running on a fresh thread avoids COM
+    apartment conflicts (RPC_E_CHANGED_MODE) when callers run on an STA thread.
+    """
+    outcome = {"supported": False, "cacheable": True}
+
+    def worker():
+        ole = None
+        com_initialized = False
+        resources = None
+        try:
+            ole = C.WinDLL("ole32")
+            ole.CoInitializeEx.argtypes = [C.c_void_p, W.DWORD]
+            _check(ole.CoInitializeEx(None, 0))  # MTA
+            com_initialized = True
+            resources = _open_windows_loopback(
+                os.getpid(),
+                16000,
+                timeout=_PROBE_TIMEOUT_SECONDS,
+                start=False,
+            )
+            outcome["supported"] = True
+            outcome["cacheable"] = True
+        except OSError as error:
+            outcome["supported"] = False
+            hr = getattr(error, "hresult", None)
+            outcome["cacheable"] = hr != _AUDCLNT_E_SERVICE_NOT_RUNNING
+        except Exception:
+            outcome["supported"] = False
+            outcome["cacheable"] = True
+        finally:
+            if resources is not None:
+                _close_windows_loopback(resources, stop=False)
+            if com_initialized and ole is not None:
+                ole.CoUninitialize()
+
+    thread = threading.Thread(target=worker, name="WasapiProcessLoopbackProbe", daemon=True)
+    thread.start()
+    thread.join(timeout=_PROBE_TIMEOUT_SECONDS + 1.0)
+    if thread.is_alive():
+        return False, True
+    return outcome["supported"], outcome["cacheable"]
+
 
 def supported() -> bool:
     if sys.platform == "win32":
-        return sys.getwindowsversion().build >= 20348
+        if sys.getwindowsversion().build < _MIN_WINDOWS_BUILD:
+            return False
+        global _windows_support_cache
+        cached = _windows_support_cache
+        if cached is not None:
+            return cached
+        with _windows_support_lock:
+            if _windows_support_cache is not None:
+                return _windows_support_cache
+            ok, cacheable = _probe_windows_process_loopback()
+            if cacheable:
+                _windows_support_cache = ok
+            return ok
     if sys.platform.startswith("linux"):
         return bool(shutil.which("pactl") and shutil.which("parec"))
     return False
@@ -217,60 +292,57 @@ def _call(pointer, index, result_type, arg_types, *args):
 
 def _check(hr):
     if hr < 0:
-        raise OSError(f"WASAPI HRESULT 0x{hr & 0xffffffff:08X}")
+        code = hr & 0xffffffff
+        error = OSError(f"WASAPI HRESULT 0x{code:08X}")
+        error.hresult = code
+        raise error
 
 
-class ProcessRecorder:
-    """SoundCard-compatible context/record contract, 16 kHz mono float32.
-
-    All COM objects are created, polled and released on the capture thread.
-    Empty packets are paced silence. A lost process never falls back to the
-    full desktop mix.
-    """
-
-    def __init__(self, selection, sample_rate=16000, stop=None):
-        self.selection = selection
-        self.sample_rate = sample_rate
-        self.stop = stop or (lambda: False)
-        self.client = C.c_void_p()
-        self.capture = C.c_void_p()
-        self.operation = C.c_void_p()
-        self.pending = bytearray()
-        self.com_initialized = False
-        self._activation = None
-        self._linux_proc = None
-
-    def __enter__(self):
-        match = resolve_window(self.selection) if supported() else None
-        if not match:
-            raise RuntimeError("Selected audio window is unavailable")
-        if sys.platform.startswith("linux"):
-            self.selection = match
-            self._start_linux_stream(str(match["hwnd"]))
-            return self
-        self.ole = C.WinDLL("ole32")
-        self.ole.CoInitializeEx.argtypes = [C.c_void_p, W.DWORD]
-        _check(self.ole.CoInitializeEx(None, 0))  # MTA
-        self.com_initialized = True
+def _close_windows_loopback(resources: dict, *, stop: bool) -> None:
+    client = resources.get("client")
+    capture = resources.get("capture")
+    operation = resources.get("operation")
+    activation = resources.get("activation")
+    if stop and client and client.value:
         try:
-            self._activate()
-            return self
-        except BaseException:
-            self.__exit__(None, None, None)
-            raise
+            _call(client, 11, C.c_long, [])  # Stop
+        except Exception:
+            pass
+    for pointer in (capture, client, operation):
+        if pointer and pointer.value:
+            _call(pointer, 2, W.ULONG, [])
+            pointer.value = None
+    if activation is not None:
+        activation["callbacks"][2](None)  # release our handler reference
+        resources["activation"] = None
 
-    def _activate(self):
-        # PROPVARIANT VT_BLOB layout is pointer-aligned on both x86 and x64.
-        class Blob(C.Structure):
-            _fields_ = [("size", W.ULONG), ("data", C.c_void_p)]
 
-        class Variant(C.Structure):
-            _fields_ = [("vt", W.WORD), ("reserved", W.WORD * 3), ("blob", Blob)]
+def _open_windows_loopback(pid: int, sample_rate: int, *, timeout: float = 5.0, start: bool = True) -> dict:
+    # PROPVARIANT VT_BLOB layout is pointer-aligned on both x86 and x64.
+    class Blob(C.Structure):
+        _fields_ = [("size", W.ULONG), ("data", C.c_void_p)]
 
-        class Params(C.Structure):
-            _fields_ = [("type", W.DWORD), ("pid", W.DWORD), ("mode", W.DWORD)]
+    class Variant(C.Structure):
+        _fields_ = [("vt", W.WORD), ("reserved", W.WORD * 3), ("blob", Blob)]
 
-        params = Params(1, int(self.selection["pid"]), 0)  # include process tree
+    class Params(C.Structure):
+        _fields_ = [("type", W.DWORD), ("pid", W.DWORD), ("mode", W.DWORD)]
+
+    class WaveFormat(C.Structure):
+        _pack_ = 1
+        _fields_ = [("tag", W.WORD), ("channels", W.WORD), ("rate", W.DWORD),
+                    ("bytes_per_second", W.DWORD), ("align", W.WORD),
+                    ("bits", W.WORD), ("extra", W.WORD)]
+
+    resources = {
+        "client": C.c_void_p(),
+        "capture": C.c_void_p(),
+        "operation": C.c_void_p(),
+        "activation": None,
+    }
+    started = False
+    try:
+        params = Params(1, int(pid), 0)  # include process tree
         variant = Variant(65, (W.WORD * 3)(), Blob(C.sizeof(params), C.addressof(params)))
         completed = threading.Event()
         result = {"hr": -1}
@@ -321,7 +393,7 @@ class ProcessRecorder:
                         if client:
                             _call(client, 2, W.ULONG, [])
                     else:
-                        self.client = client
+                        resources["client"] = client
                     completed.set()
             finally:
                 completed.set()
@@ -331,32 +403,84 @@ class ProcessRecorder:
         handler = C.pointer(C.cast(table, C.POINTER(C.c_void_p)))
         holder.update(refs=1, callbacks=(query, add_ref, release, done), table=table,
                       handler=handler, params=params, variant=variant)
-        self._activation = holder
+        resources["activation"] = holder
         _activations[id(holder)] = holder
         activate = C.WinDLL("Mmdevapi").ActivateAudioInterfaceAsync
         activate.argtypes = [W.LPCWSTR, C.POINTER(GUID), C.c_void_p, C.c_void_p, C.POINTER(C.c_void_p)]
         _check(activate("VAD\\Process_Loopback", C.byref(GUID("1CB9AD4C-DBFA-4C32-B178-C2F568A703B2")),
-                        C.byref(variant), handler, C.byref(self.operation)))
-        if not completed.wait(5):
+                        C.byref(variant), handler, C.byref(resources["operation"])))
+        if not completed.wait(timeout):
             with completion_lock:
                 if not completed.is_set():
                     holder["abandoned"] = True
                     raise TimeoutError("Windows application audio activation timed out")
         _check(result["hr"])
 
-        class WaveFormat(C.Structure):
-            _pack_ = 1
-            _fields_ = [("tag", W.WORD), ("channels", W.WORD), ("rate", W.DWORD),
-                        ("bytes_per_second", W.DWORD), ("align", W.WORD),
-                        ("bits", W.WORD), ("extra", W.WORD)]
-
-        fmt = WaveFormat(1, 1, self.sample_rate, self.sample_rate * 2, 2, 16, 0)
-        _check(_call(self.client, 3, C.c_long,
+        fmt = WaveFormat(1, 1, sample_rate, sample_rate * 2, 2, 16, 0)
+        _check(_call(resources["client"], 3, C.c_long,
                      [C.c_int, W.DWORD, C.c_longlong, C.c_longlong, C.c_void_p, C.c_void_p],
                      0, 0x80020000, 0, 0, C.byref(fmt), None))  # AUTOCONVERTPCM | LOOPBACK
-        _check(_call(self.client, 14, C.c_long, [C.POINTER(GUID), C.POINTER(C.c_void_p)],
-                     C.byref(GUID("C8ADBD64-E71E-48A0-A4DE-185C395CD317")), C.byref(self.capture)))
-        _check(_call(self.client, 10, C.c_long, []))  # Start
+        _check(_call(resources["client"], 14, C.c_long, [C.POINTER(GUID), C.POINTER(C.c_void_p)],
+                     C.byref(GUID("C8ADBD64-E71E-48A0-A4DE-185C395CD317")), C.byref(resources["capture"])))
+        if start:
+            _check(_call(resources["client"], 10, C.c_long, []))  # Start
+            started = True
+        return resources
+    except BaseException:
+        _close_windows_loopback(resources, stop=started)
+        raise
+
+
+class ProcessRecorder:
+    """SoundCard-compatible context/record contract, 16 kHz mono float32.
+
+    All COM objects are created, polled and released on the capture thread.
+    Empty packets are paced silence. A lost process never falls back to the
+    full desktop mix.
+    """
+
+    def __init__(self, selection, sample_rate=16000, stop=None):
+        self.selection = selection
+        self.sample_rate = sample_rate
+        self.stop = stop or (lambda: False)
+        self.client = C.c_void_p()
+        self.capture = C.c_void_p()
+        self.operation = C.c_void_p()
+        self.pending = bytearray()
+        self.com_initialized = False
+        self._activation = None
+        self._linux_proc = None
+
+    def __enter__(self):
+        match = resolve_window(self.selection) if supported() else None
+        if not match:
+            raise RuntimeError("Selected audio window is unavailable")
+        if sys.platform.startswith("linux"):
+            self.selection = match
+            self._start_linux_stream(str(match["hwnd"]))
+            return self
+        self.ole = C.WinDLL("ole32")
+        self.ole.CoInitializeEx.argtypes = [C.c_void_p, W.DWORD]
+        _check(self.ole.CoInitializeEx(None, 0))  # MTA
+        self.com_initialized = True
+        try:
+            self._activate()
+            return self
+        except BaseException:
+            self.__exit__(None, None, None)
+            raise
+
+    def _activate(self):
+        resources = _open_windows_loopback(
+            int(self.selection["pid"]),
+            self.sample_rate,
+            timeout=5.0,
+            start=True,
+        )
+        self.client = resources["client"]
+        self.capture = resources["capture"]
+        self.operation = resources["operation"]
+        self._activation = resources["activation"]
 
     def _start_linux_stream(self, stream_index: str) -> None:
         self._stop_linux_stream()
@@ -467,14 +591,15 @@ class ProcessRecorder:
         if sys.platform.startswith("linux"):
             self._stop_linux_stream()
             return
-        if self.client:
-            _call(self.client, 11, C.c_long, [])  # Stop
-        for pointer in (self.capture, self.client, self.operation):
-            if pointer:
-                _call(pointer, 2, W.ULONG, [])
-                pointer.value = None
-        if self._activation:
-            self._activation["callbacks"][2](None)  # release our handler reference
+        _close_windows_loopback(
+            {
+                "client": self.client,
+                "capture": self.capture,
+                "operation": self.operation,
+                "activation": self._activation,
+            },
+            stop=True,
+        )
         self._activation = None
         if self.com_initialized:
             self.ole.CoUninitialize()

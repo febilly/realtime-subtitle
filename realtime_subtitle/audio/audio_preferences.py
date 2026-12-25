@@ -49,7 +49,7 @@ def normalize(value, *, validate_window=True):
         result["window"] = {key: target.get(key) for key in ("pid", "hwnd", "created", "executable", "title")}
     if result["desktop_enabled"] and mode == "window" and validate_window:
         if not window_audio.supported():
-            raise ValueError("Window audio capture requires Windows build 20348 or later")
+            raise ValueError("Window audio capture requires an updated Windows 10 2004 (build 19041) or later")
         result["window"] = window_audio.resolve_window(target)
         if result["window"] is None:
             raise ValueError("Selected audio window is unavailable")
