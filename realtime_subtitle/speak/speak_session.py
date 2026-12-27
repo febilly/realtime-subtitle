@@ -2195,6 +2195,29 @@ class SpeakSession:
                 best, longest = draft, len(prefix)
         return best
 
+    def _latest_draft(self, targets):
+        for draft in reversed(self._drafts):
+            if draft.targets == targets:
+                return draft
+        return None
+
+    def _translates_full_partial(self) -> bool:
+        """Local/remote MT (Hy-MT) is built for fast incremental revisions.
+
+        Unlike cloud LLM translation (which waits for a punctuation-bounded
+        clause via ``streaming_segment``), local/remote MT translates every
+        pause-triggered ASR partial immediately—matching Listen's
+        ``LocalSubtitlePipeline`` and bundled remote Speak.
+        """
+        return (
+            getattr(self._translator, "backend_name", None) in ("local_mt", "remote_mt")
+            or (
+                self._translator_backend in ("local", "remote")
+                and self._translator is not None
+                and not isinstance(self._translator, DeepSeekStreamingTranslator)
+            )
+        )
+
     def _active(self, generation):
         return (
             generation == self._session_generation
@@ -2303,9 +2326,11 @@ class SpeakSession:
             self._schedule_partial_flush(uid, generation)
         segment = source_text
         if not is_final and primary:
-            # A source update is cheap. Translation is only triggered by a new
-            # stable clause, or by a provider returning its own translated row.
-            segment = streaming_segment(source_text)
+            # A source update is cheap. Cloud LLM translation waits for a
+            # punctuation-bounded clause, whereas local/remote MT (Hy-MT) and
+            # native-translated rows translate every partial immediately.
+            full_partial = self._translates_full_partial()
+            segment = source_text if full_partial else streaming_segment(source_text)
             if native is not None:
                 segment = source_text if (native == primary or self._remote_bundled) and native_text else ""
             pending = (native_text if native is not None else segment, targets, detected) if segment else None
@@ -2315,16 +2340,17 @@ class SpeakSession:
                 self._pending_segment = pending
             revision = self._preview_revision
             previous = self._matching_draft(source_text, targets)
-            if previous is None and self._can_send_osc():
+            display_draft = previous or (self._latest_draft(targets) if full_partial else None)
+            if display_draft is None and self._can_send_osc():
                 try:
                     self._osc_manager.set_typing_sync(True)
                 except Exception:
                     pass
             await self._emit_update(
                 utterance_id=uid, source=source_text, source_language=detected,
-                translated_source=previous.source if previous else "",
-                translation=previous.translations[0] if previous else "",
-                secondary_translation=previous.translations[1] if previous else "",
+                translated_source=display_draft.source if display_draft else "",
+                translation=display_draft.translations[0] if display_draft else "",
+                secondary_translation=display_draft.translations[1] if display_draft else "",
                 target_language=primary, secondary_target_language=secondary or "",
                 is_final=False, expect_translation=True, send_osc=False,
             )

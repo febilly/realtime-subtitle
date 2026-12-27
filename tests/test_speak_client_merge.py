@@ -1114,3 +1114,106 @@ def test_mute_discards_pending_speak_but_preserves_listen(monkeypatch):
     mgr._last_send_time = 0
     mgr._flush_pending_message()
     assert "others" in sent[-1] and "secret" not in sent[-1]
+
+
+@pytest.mark.asyncio
+async def test_speak_local_mt_translates_partials_immediately_without_waiting_for_vad_final():
+    """Local/remote MT (Hy-MT) must translate every pause-triggered ASR partial
+    immediately—matching Listen—instead of waiting for streaming_segment or
+    VAD silence finalization, while cloud LLM keeps clause gating."""
+    from realtime_subtitle.speak.translator import DeepSeekStreamingTranslator
+
+    mgr = OSCManager()
+    sent_texts = []
+    orig_send = mgr.send_text_sync
+    orig_typing = mgr.set_typing_sync
+    mgr.send_text_sync = lambda text, ongoing, **kwargs: sent_texts.append((text, ongoing))
+    mgr.set_typing_sync = lambda _val: None
+
+    class _FakeLocalMT(SpeakTranslator):
+        backend_name = "local_mt"
+
+        def __init__(self):
+            self.calls = []
+
+        async def translate(self, text, *, target_language, is_partial, **kwargs):
+            self.calls.append((text, target_language, is_partial))
+            return SpeakTranslationResult(text=f"mt[{target_language}]:{text}", is_partial=is_partial, backend=self.backend_name)
+
+    class _FakeRemoteMT(_FakeLocalMT):
+        backend_name = "remote_mt"
+
+    class _FakeCloudLLM(DeepSeekStreamingTranslator):
+        def __init__(self):
+            self.calls = []
+
+        async def translate(self, text, *, target_language, is_partial, **kwargs):
+            self.calls.append((text, target_language, is_partial))
+            return SpeakTranslationResult(text=f"llm[{target_language}]:{text}", is_partial=is_partial, backend="deepseek")
+
+    try:
+        events = []
+
+        async def capture(payload):
+            events.append(payload)
+
+        # 1. Local MT translates an unpunctuated partial immediately (UI + Chatbox preview).
+        local_mt = _FakeLocalMT()
+        session = SpeakSession(capture, osc_mgr=mgr)
+        session.loop = asyncio.get_running_loop()
+        session._running = True
+        session.config.enabled = True
+        session.config.asr_provider = "local"
+        session.config.target_language = "ja"
+        session.config.show_original_in_chatbox = True
+        session.config.send_partial_to_chatbox = True
+        session._translator = local_mt
+        session._translator_backend = "local"
+
+        await session._process_utterance("今天天气不错", False, {"language": "zh"}, session._session_generation)
+        assert local_mt.calls == [("今天天气不错", "ja", True)]
+        speak_updates = [e for e in events if e.get("type") == "speak_update"]
+        assert speak_updates[-1]["translation"] == "mt[ja]:今天天气不错"
+        assert speak_updates[-1]["is_final"] is False
+        assert sent_texts[-1] == ("mt[ja]:今天天气不错\n今天天气不错", True)
+
+        # 2. Growing partial translates the full latest text (not truncated at comma).
+        events.clear()
+        await session._process_utterance("今天天气不错，我们去公园", False, {"language": "zh"}, session._session_generation)
+        assert local_mt.calls[-1] == ("今天天气不错，我们去公园", "ja", True)
+        speak_updates = [e for e in events if e.get("type") == "speak_update"]
+        # Interim source update keeps previous translation (no blank flash).
+        assert speak_updates[0]["source"] == "今天天气不错，我们去公园"
+        assert speak_updates[0]["translation"] == "mt[ja]:今天天气不错"
+        assert speak_updates[-1]["translation"] == "mt[ja]:今天天气不错，我们去公园"
+
+        # 3. Non-prefix ASR revision also keeps previous translation in interim frame.
+        events.clear()
+        await session._process_utterance("今天天晴了", False, {"language": "zh"}, session._session_generation)
+        assert local_mt.calls[-1] == ("今天天晴了", "ja", True)
+        speak_updates = [e for e in events if e.get("type") == "speak_update"]
+        assert speak_updates[0]["translation"] == "mt[ja]:今天天气不错，我们去公园"
+        assert speak_updates[-1]["translation"] == "mt[ja]:今天天晴了"
+
+        # 4. Non-bundled remote MT also translates full partials immediately.
+        remote_mt = _FakeRemoteMT()
+        session._reset_utterance()
+        session.config.asr_provider = "remote"
+        session._translator = remote_mt
+        session._translator_backend = "remote"
+        await session._process_utterance("测试一下。", False, {"language": "zh"}, session._session_generation)
+        assert remote_mt.calls == [("测试一下。", "ja", True)]
+
+        # 5. Accurate mode (cloud LLM) still gates partials through streaming_segment.
+        cloud_llm = _FakeCloudLLM()
+        session._reset_utterance()
+        session.config.asr_provider = "local"
+        session.config.local_translation_mode = "accurate"
+        session._translator = cloud_llm
+        session._translator_backend = "local"
+        await session._process_utterance("今天天气不错", False, {"language": "zh"}, session._session_generation)
+        assert cloud_llm.calls == []
+    finally:
+        mgr.send_text_sync = orig_send
+        mgr.set_typing_sync = orig_typing
+        mgr.clear_history()
