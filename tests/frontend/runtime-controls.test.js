@@ -135,10 +135,20 @@ describe('RuntimeControls', () => {
     });
 
     it.each([['system', 'volume-2'], ['microphone', 'mic'], ['mix', 'blend']])(
-        'keeps the existing %s toolbar icon', (audioSource, icon) => {
-            const page = setup({ state: { audioSource } });
+        'keeps the existing %s toolbar icon when VRChat pack is off', (audioSource, icon) => {
+            const page = setup({ state: { audioSource, vrchatPackEnabled: false } });
             page.controller.updateAudioSourceButton();
             expect(page.setControlIcon).toHaveBeenLastCalledWith(page.document.getElementById('audioIcon'), icon);
+            page.dom.window.close();
+        },
+    );
+
+    it.each(['system', 'microphone', 'mix'])(
+        'always shows the speaker icon for %s when VRChat pack is enabled', (audioSource) => {
+            const page = setup({ state: { audioSource, vrchatPackEnabled: true, listenEnabled: true } });
+            page.controller.updateAudioSourceButton();
+            expect(page.setControlIcon).toHaveBeenLastCalledWith(page.document.getElementById('audioIcon'), 'volume-2');
+            expect(page.document.getElementById('audio').title).toContain('audio_source_system');
             page.dom.window.close();
         },
     );

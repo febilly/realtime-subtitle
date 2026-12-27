@@ -285,6 +285,8 @@ class WebServer:
         self.transcript_recorder.set_pack_enabled(self.is_pack_enabled("transcript"))
         if session is not None and hasattr(session, "set_vrchat_pack_enabled"):
             session.set_vrchat_pack_enabled(self.is_pack_enabled("vrchat"))
+        if self.is_pack_enabled("vrchat"):
+            self._coerce_listen_audio_source_system_for_vrchat()
         if session is not None and hasattr(session, "set_transcript_recorder"):
             session.set_transcript_recorder(self.transcript_recorder)
         if session is not None and hasattr(session, "set_feature_usage_reporter"):
@@ -465,23 +467,74 @@ class WebServer:
             except Exception as exc:
                 logger.warning("[IPC] Failed to broadcast OSC state: %s", exc)
 
+    def _coerce_listen_audio_source_system_for_vrchat(self) -> bool:
+        """In VRChat split mode, Speak owns the microphone; keep Listen on system audio.
+
+        Updates both the live session settings and persisted audio preferences
+        (when ``remember`` is enabled) so legacy or non-VRChat ``mix``/``microphone``
+        selections do not linger across launches or feature-pack toggles.
+        """
+        session = self.session
+        if session is None:
+            return False
+        current_source = None
+        if hasattr(session, "get_audio_source"):
+            try:
+                current_source = session.get_audio_source()
+            except Exception:
+                current_source = None
+
+        changed = False
+        if (
+            hasattr(session, "get_audio_capture_settings")
+            and hasattr(session, "set_audio_capture_settings")
+        ):
+            try:
+                current_settings = session.get_audio_capture_settings()
+            except Exception:
+                current_settings = None
+            if isinstance(current_settings, dict):
+                needs_coerce = (
+                    current_settings.get("microphone_enabled") is True
+                    or current_settings.get("desktop_enabled") is False
+                    or current_source in ("microphone", "mix")
+                )
+                if not needs_coerce:
+                    return False
+                updated = dict(current_settings)
+                updated["desktop_enabled"] = True
+                updated["microphone_enabled"] = False
+                ok, _msg = session.set_audio_capture_settings(
+                    updated,
+                    persist=bool(updated.get("remember")),
+                    validate_window=False,
+                )
+                changed = bool(ok)
+                if (
+                    hasattr(session, "get_audio_source")
+                    and hasattr(session, "set_audio_source")
+                    and session.get_audio_source() in ("microphone", "mix")
+                ):
+                    ok_src, _msg_src = session.set_audio_source("system")
+                    changed = changed or bool(ok_src)
+            elif current_source in ("microphone", "mix") and hasattr(session, "set_audio_source"):
+                ok, _msg = session.set_audio_source("system")
+                changed = bool(ok)
+        elif current_source in ("microphone", "mix") and hasattr(session, "set_audio_source"):
+            ok, _msg = session.set_audio_source("system")
+            changed = bool(ok)
+
+        if changed and self.provider_manager is not None:
+            if hasattr(self.provider_manager, "_capture_audio_preferences"):
+                self.provider_manager._capture_audio_preferences(session)
+            else:
+                self.provider_manager.audio_source = "system"
+        return changed
+
     async def _ensure_listen_audio_source_system_for_vrchat(self) -> None:
         """In VRChat split mode, Speak owns the microphone; keep Listen on system audio."""
-        if self.session is None or not hasattr(self.session, "get_audio_source"):
-            return
-        try:
-            current_source = self.session.get_audio_source()
-        except Exception:
-            return
-        if current_source in ("microphone", "mix") and hasattr(self.session, "set_audio_source"):
-            ok, _msg = self.session.set_audio_source("system")
-            if ok:
-                if self.provider_manager is not None:
-                    if hasattr(self.provider_manager, "_capture_audio_preferences"):
-                        self.provider_manager._capture_audio_preferences(self.session)
-                    else:
-                        self.provider_manager.audio_source = "system"
-                await self.broadcast_to_clients({"type": "audio_source_changed"})
+        if self._coerce_listen_audio_source_system_for_vrchat():
+            await self.broadcast_to_clients({"type": "audio_source_changed"})
 
     def set_open_settings_callback(self, callback):
         self.open_settings_callback = callback
@@ -3725,6 +3778,8 @@ class WebServer:
         enabled = bool(payload.get("enabled")) if isinstance(payload, dict) and "enabled" in payload else (not self.listen_enabled)
         if not enabled and not self.is_pack_enabled("vrchat"):
             return self._vrchat_disabled_response()
+        if enabled and self.is_pack_enabled("vrchat"):
+            await self._ensure_listen_audio_source_system_for_vrchat()
         async with self._session_lifecycle_lock():
             if not enabled:
                 await asyncio.to_thread(self.session.pause)
@@ -3813,7 +3868,14 @@ class WebServer:
             return web.json_response({"status": "error", "message": "Invalid JSON payload"}, status=400)
 
         if isinstance(payload, dict) and "settings" in payload:
-            success, message = self.session.set_audio_capture_settings(payload["settings"], persist=True)
+            incoming_settings = payload["settings"]
+            if self.is_pack_enabled("vrchat") and isinstance(incoming_settings, dict):
+                incoming_settings = {
+                    **incoming_settings,
+                    "desktop_enabled": True,
+                    "microphone_enabled": False,
+                }
+            success, message = self.session.set_audio_capture_settings(incoming_settings, persist=True)
             if success and self.provider_manager is not None:
                 self.provider_manager._capture_audio_preferences(self.session)
             if success:
@@ -3834,6 +3896,9 @@ class WebServer:
         source = source.strip().lower()
         if source not in ("system", "microphone", "mix"):
             return web.json_response({"status": "error", "message": "Invalid audio source"}, status=400)
+
+        if self.is_pack_enabled("vrchat") and source in ("microphone", "mix"):
+            source = "system"
 
         success, message = self.session.set_audio_source(source)
         if success and self.provider_manager is not None:
@@ -4531,21 +4596,22 @@ class WebServer:
                             await self.provider_manager._sync_ipc(True)
                     except Exception as err:
                         logger.warning("Could not auto-resume unified stream on VRChat pack off: %s", err)
-        elif not was_vrchat and now_vrchat:
-            # Re-entering VRChat split mode: keep Listen off microphone so Speak owns mic,
-            # and restore saved Listen & Speak states.
+        elif now_vrchat:
+            # In VRChat split mode: keep Listen off microphone so Speak owns mic,
+            # and restore saved Listen & Speak states when re-entering split mode.
             await self._ensure_listen_audio_source_system_for_vrchat()
-            if (
-                not self.listen_enabled
-                and self.session is not None
-                and not getattr(self.session, "is_paused", True)
-            ):
-                async with self._session_lifecycle_lock():
-                    await asyncio.to_thread(self.session.pause)
-                    if self.provider_manager is not None:
-                        await self.provider_manager._sync_ipc(False)
-            if self._saved_vrchat_speak_enabled:
-                await self._restore_speak()
+            if not was_vrchat:
+                if (
+                    not self.listen_enabled
+                    and self.session is not None
+                    and not getattr(self.session, "is_paused", True)
+                ):
+                    async with self._session_lifecycle_lock():
+                        await asyncio.to_thread(self.session.pause)
+                        if self.provider_manager is not None:
+                            await self.provider_manager._sync_ipc(False)
+                if self._saved_vrchat_speak_enabled:
+                    await self._restore_speak()
         elif not now_vrchat and speak is not None and speak.config.enabled:
             await speak.toggle(False)
         self.transcript_recorder.set_pack_enabled(packs_state.get("transcript", False))

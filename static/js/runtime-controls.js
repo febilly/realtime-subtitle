@@ -104,13 +104,15 @@
 
         function updateAudioSourceButton() {
             if (!audioSourceButton || !audioSourceIcon) return;
-            const audioSource = normalizeAudioSource(state().audioSource);
+            const current = state();
+            const audioSource = normalizeAudioSource(current.audioSource);
             updateState({ audioSource });
+            const effectiveSource = current.vrchatPackEnabled ? 'system' : audioSource;
             let currentKey;
-            if (audioSource === 'microphone') {
+            if (effectiveSource === 'microphone') {
                 setControlIcon(audioSourceIcon, 'mic');
                 currentKey = 'audio_source_microphone';
-            } else if (audioSource === 'mix') {
+            } else if (effectiveSource === 'mix') {
                 setControlIcon(audioSourceIcon, 'blend');
                 currentKey = 'audio_source_mix';
             } else {
@@ -118,7 +120,6 @@
                 currentKey = 'audio_source_system';
             }
             const currentName = t(currentKey);
-            const current = state();
             if (current.vrchatPackEnabled) {
                 const translating = current.listenTranslationEnabled !== false;
                 if (current.listenEnabled === false) {

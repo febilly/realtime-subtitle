@@ -458,6 +458,92 @@ async def test_9b_vrchat_on_resets_listen_mix_source_to_system():
     assert session.get_audio_source() == "system"
 
 
+@pytest.mark.asyncio
+async def test_9b2_vrchat_startup_and_toggle_persists_system_audio_over_legacy_mix(monkeypatch):
+    """Upgrading or launching with VRChat pack enabled must coerce saved mix/mic
+    audioCapturePreferences back to desktop-only system audio and persist it,
+    and POST /audio-source must not re-enable mic while VRChat pack is on."""
+    import realtime_subtitle.audio.audio_preferences as audio_preferences
+
+    legacy_prefs = {
+        "desktop_enabled": True,
+        "microphone_enabled": True,
+        "desktop_mode": "output",
+        "output_device_id": "out-1",
+        "microphone_device_id": "mic-1",
+        "follow_vrchat_mic_mute": False,
+        "window": None,
+        "remember": True,
+    }
+    store = {
+        "featurePacks.v1": json.dumps({"version": 1, "confirmed": True, "enabled": {"vrchat": True}}),
+        audio_preferences.STORE_KEY: json.dumps(legacy_prefs),
+    }
+
+    def fake_load():
+        return dict(store)
+
+    def fake_merge(updates=None, removals=None):
+        if isinstance(updates, dict):
+            for k, v in updates.items():
+                store[str(k)] = "" if v is None else str(v)
+        for k in (removals or []):
+            store.pop(str(k), None)
+        return dict(store)
+
+    monkeypatch.setattr("realtime_subtitle.core.local_store.load", fake_load)
+    monkeypatch.setattr("realtime_subtitle.core.local_store.merge", fake_merge)
+
+    # 1. Startup with VRChat pack ON and legacy mix prefs immediately coerces to system and persists.
+    session = RealtimeSessionBase(logger=MagicMock(), broadcast_callback=AsyncMock())
+    assert session.get_audio_source() == "mix"
+    ws = WebServer(session=session, logger=MagicMock())
+    ws.broadcast_to_clients = AsyncMock()
+    assert session.get_audio_source() == "system"
+    settings = session.get_audio_capture_settings()
+    assert settings["desktop_enabled"] is True
+    assert settings["microphone_enabled"] is False
+    assert settings["output_device_id"] == "out-1"
+    persisted = json.loads(store[audio_preferences.STORE_KEY])
+    assert persisted["desktop_enabled"] is True
+    assert persisted["microphone_enabled"] is False
+
+    # 2. POST /audio-source cannot re-enable mic/mix while VRChat pack is ON.
+    req = MagicMock()
+    req.remote = "127.0.0.1"
+    req.path = "/audio-source"
+    req.json = AsyncMock(return_value={"settings": dict(legacy_prefs)})
+    resp = await ws.set_audio_source_handler(req)
+    assert resp.status == 200
+    assert session.get_audio_source() == "system"
+    assert json.loads(store[audio_preferences.STORE_KEY])["microphone_enabled"] is False
+
+    # 3. Turn VRChat pack OFF -> allow mix -> turn VRChat pack ON -> resets & persists system.
+    req_off = MagicMock()
+    req_off.remote = "127.0.0.1"
+    req_off.path = "/feature-packs"
+    req_off.json = AsyncMock(return_value={"packs": {"vrchat": False}})
+    assert (await ws.feature_packs_post_handler(req_off)).status == 200
+
+    req_mix = MagicMock()
+    req_mix.remote = "127.0.0.1"
+    req_mix.path = "/audio-source"
+    req_mix.json = AsyncMock(return_value={"settings": dict(legacy_prefs)})
+    assert (await ws.set_audio_source_handler(req_mix)).status == 200
+    assert session.get_audio_source() == "mix"
+    assert json.loads(store[audio_preferences.STORE_KEY])["microphone_enabled"] is True
+
+    ws.broadcast_to_clients.reset_mock()
+    req_on = MagicMock()
+    req_on.remote = "127.0.0.1"
+    req_on.path = "/feature-packs"
+    req_on.json = AsyncMock(return_value={"packs": {"vrchat": True}})
+    assert (await ws.feature_packs_post_handler(req_on)).status == 200
+    assert session.get_audio_source() == "system"
+    assert json.loads(store[audio_preferences.STORE_KEY])["microphone_enabled"] is False
+    ws.broadcast_to_clients.assert_any_await({"type": "audio_source_changed"})
+
+
 def test_9c_provider_manager_syncs_ui_translation_mode_when_rejected():
     # Verify server.py syncs ui_translation_mode when set_translation_mode returns (False, ...)
     import server as server_mod
