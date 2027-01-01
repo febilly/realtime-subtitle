@@ -23,7 +23,7 @@ Realtime Subtitle 可以采集桌面音频、单个应用窗口、麦克风，�
 **流式翻译**
 
 - 原文和译文都逐词实时更新，而不是每句说完才出现。
-- 本地模式默认使用 [Hy-MT3 1.8B (StreamRevise)](https://huggingface.co/febilly/Hy-MT3-1.8B-StreamRevise-GGUF) 翻译，这是我们在 Hy-MT3 基础上微调的模型，能翻译还没说完的句子，并随着句子变长修正自己之前的译文。
+- 本地模式默认使用 [Hy-MT3 1.8B (StreamRevise)](https://huggingface.co/febilly/Hy-MT3-1.8B-StreamRevise-GGUF) 翻译，这是在 Hy-MT3 基础上微调的模型，能翻译还没说完的句子，并随着句子变长修正自己之前的译文。
 - 混合模式下先立即显示流式译文，整句说完后再换成 LLM 润色过的版本。
 
 **语音识别与翻译**
