@@ -15,6 +15,12 @@
         const onReadingAnnotationRendered = typeof options.onReadingAnnotationRendered === 'function'
             ? options.onReadingAnnotationRendered
             : null;
+        const onOpenListen = typeof options.onOpenListen === 'function'
+            ? options.onOpenListen
+            : null;
+        const onOpenSpeak = typeof options.onOpenSpeak === 'function'
+            ? options.onOpenSpeak
+            : null;
         const translationDiff = options.TranslationDiff
             || (root.TranslationDiff ? root.TranslationDiff.create({ escapeHtml }) : null);
         const getViewState = typeof options.getViewState === 'function'
@@ -60,11 +66,60 @@
             return value && typeof value === 'object' ? value : {};
         }
 
-        function emptyStateText() {
+        function renderEmptyStateHtml() {
             const view = state();
-            if (view.bothSwitchesOff) return t('both_switches_off_hint');
-            return t(view.translationProvider === 'local' && view.isPaused
+            if (view.bothSwitchesOff) {
+                const template = String(t('both_switches_off_hint') || '');
+                const listenLabel = t(view.listenTranslationEnabled === false
+                    ? 'listen_popover_title_asr'
+                    : 'listen_popover_title');
+                const speakLabel = t(view.speakTranslationEnabled === false
+                    ? 'speak_popover_title_asr'
+                    : 'speak_popover_title');
+                const interactive = !view.controlsLocked;
+                const body = template.split(/([「"«]?\{listen\}[」"»]?|[「"«]?\{speak\}[」"»]?)/g).map((part) => {
+                    const match = part.match(/^([「"«]?)\{(listen|speak)\}([」"»]?)$/);
+                    if (!match) return escapeHtml(part);
+                    const [, openQuote, kind, closeQuote] = match;
+                    const label = kind === 'listen' ? listenLabel : speakLabel;
+                    const action = kind === 'listen' ? onOpenListen : onOpenSpeak;
+                    const escapedLabel = escapeHtml(label);
+                    if (interactive && action) {
+                        return `<span class="empty-state-action-wrap">${escapeHtml(openQuote)}<button type="button" class="empty-state-action" data-empty-action="${kind}">${escapedLabel}</button>${escapeHtml(closeQuote)}</span>`;
+                    }
+                    return `${escapeHtml(openQuote)}${escapedLabel}${escapeHtml(closeQuote)}`;
+                }).join('');
+                return `<div class="empty-state">${body}</div>`;
+            }
+            const text = t(view.translationProvider === 'local' && view.isPaused
                 ? 'local_start_hint' : 'empty_state');
+            return `<div class="empty-state">${escapeHtml(text)}</div>`;
+        }
+
+        function renderEmptyState() {
+            const html = renderEmptyStateHtml();
+            if (container.innerHTML !== html) {
+                container.innerHTML = html;
+            }
+        }
+
+        function handleEmptyStateClick(event) {
+            const target = event && event.target;
+            const button = target && typeof target.closest === 'function'
+                ? target.closest('button[data-empty-action]')
+                : null;
+            if (!button || !container.contains(button)) return;
+            if (state().controlsLocked) return;
+            const action = button.getAttribute('data-empty-action');
+            if (action === 'listen' && onOpenListen) {
+                onOpenListen();
+            } else if (action === 'speak' && onOpenSpeak) {
+                onOpenSpeak();
+            }
+        }
+
+        if (typeof container.addEventListener === 'function') {
+            container.addEventListener('click', handleEmptyStateClick);
         }
 
         function isSelfSentence(sentence) {
@@ -331,7 +386,7 @@
             const tokens = session.buildRenderTokens();
             session.assignRenderTokenSequences(tokens);
             if (tokens.length === 0) {
-                container.innerHTML = `<div class="empty-state">${escapeHtml(emptyStateText())}</div>`;
+                renderEmptyState();
                 scroll.reset();
                 return { rendered: false, empty: true, blocked: false };
             }
@@ -347,7 +402,7 @@
                 if (container.querySelector('.speak-timeline-entry')) {
                     container.querySelectorAll('.subtitle-block, .empty-state').forEach((el) => el.remove());
                 } else {
-                    container.innerHTML = `<div class="empty-state">${escapeHtml(emptyStateText())}</div>`;
+                    renderEmptyState();
                 }
                 scroll.restoreAfterEmpty(scrollState);
                 return { rendered: false, empty: true, blocked: false };
@@ -424,7 +479,7 @@
                 if (container.querySelector('.speak-timeline-entry')) {
                     container.querySelectorAll('.subtitle-block, .empty-state').forEach((el) => el.remove());
                 } else {
-                    container.innerHTML = `<div class="empty-state">${escapeHtml(emptyStateText())}</div>`;
+                    renderEmptyState();
                 }
                 scroll.restoreAfterEmpty(scrollState);
                 return { rendered: false, empty: true, blocked: false };

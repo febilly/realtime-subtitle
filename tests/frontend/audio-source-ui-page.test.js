@@ -136,4 +136,51 @@ describe('full-page audio window startup recovery', () => {
             page.close();
         }
     });
+
+    it('opens the corresponding Listen or Speak popover when clicking links in the both-switches-off empty state', async () => {
+        const page = await createPageHarness({
+            localStorage: {
+                listenEnabled: 'false',
+                'subtitleServer.v1': JSON.stringify({ mode: 'direct', modeChosen: true }),
+                'featurePacks.v1': JSON.stringify({
+                    version: 1,
+                    confirmed: true,
+                    isUpgrade: false,
+                    enabled: { vrchat: true, learning: false, obs: false, transcript: false },
+                }),
+            },
+            uiConfig: { listen_enabled: false, speak_enabled: false },
+            fetch: async (url, options = {}) => {
+                if (url === '/audio-source') return { ok: true, json: async () => ({
+                    source: 'system',
+                    settings: {
+                        desktop_enabled: true, microphone_enabled: false, desktop_mode: 'output',
+                        output_device_id: '', microphone_device_id: '', follow_vrchat_mic_mute: false,
+                        window: null, remember: false,
+                    },
+                }) };
+                if (url === '/audio-windows') return { ok: true, json: async () => ({ available: true, windows: [] }) };
+                return defaultFetchResponse(url, options);
+            },
+        });
+        try {
+            const doc = page.document;
+            const listenLink = doc.querySelector('.empty-state button[data-empty-action="listen"]');
+            const speakLink = doc.querySelector('.empty-state button[data-empty-action="speak"]');
+            expect(listenLink).not.toBeNull();
+            expect(speakLink).not.toBeNull();
+
+            listenLink.click();
+            await page.flush(6);
+            expect(doc.querySelector('.audio-source-popover')).not.toBeNull();
+            expect(doc.querySelector('.speak-popover')).toBeNull();
+
+            speakLink.click();
+            await page.flush(6);
+            expect(doc.querySelector('.audio-source-popover')).toBeNull();
+            expect(doc.querySelector('.speak-popover')).not.toBeNull();
+        } finally {
+            page.close();
+        }
+    });
 });

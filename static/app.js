@@ -783,6 +783,22 @@ const subtitleRenderer = SubtitleRenderer.create({
     escapeHtml,
     TranslationDiff: translationDiff,
     onReadingAnnotationRendered: reportReadingAnnotationRendered,
+    onOpenListen: () => {
+        if (typeof speakUi !== 'undefined' && speakUi && speakUi.isOpen()) {
+            speakUi.hidePopover();
+        }
+        if (typeof audioSourceUi !== 'undefined' && audioSourceUi) {
+            void audioSourceUi.show();
+        }
+    },
+    onOpenSpeak: () => {
+        if (typeof audioSourceUi !== 'undefined' && audioSourceUi && audioSourceUi.isOpen()) {
+            audioSourceUi.hide();
+        }
+        if (typeof speakUi !== 'undefined' && speakUi) {
+            void speakUi.showPopover();
+        }
+    },
     getViewState: () => ({
         translationProvider,
         isPaused,
@@ -798,6 +814,10 @@ const subtitleRenderer = SubtitleRenderer.create({
         hideSpeakerLabels: speakerLabelController.isHidden(),
         flowDirection: subtitleFlowDirection,
         bothSwitchesOff: isBothSwitchesOff(),
+        listenTranslationEnabled: isListenTranslationEnabled(),
+        speakTranslationEnabled: !(typeof speakUi !== 'undefined' && speakUi && speakUi.getConfig().mode === 'asr_only')
+            && !(offlineMode && offlineModels && offlineModels.translation === false),
+        controlsLocked: lockManualControls || isRemoteClient,
     }),
 });
 const subtitleRuntimeController = SubtitleRuntimeController.create({

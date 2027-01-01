@@ -114,11 +114,13 @@ function createHarness(options = {}) {
         escapeHtml,
         TranslationDiff: options.TranslationDiff,
         onReadingAnnotationRendered: options.onReadingAnnotationRendered,
-        t: (key, vars = {}) => {
+        onOpenListen: options.onOpenListen,
+        onOpenSpeak: options.onOpenSpeak,
+        t: options.t || ((key, vars = {}) => {
             if (key === 'empty_state') return 'Nothing to show';
             if (key === 'speaker_label') return `Speaker ${vars.speaker}`;
             return key;
-        },
+        }),
         getViewState,
     });
 
@@ -655,5 +657,87 @@ describe('SubtitleRenderer multi-language learning annotations', () => {
         page.setTokens([original('한국어', { language: 'ko', llm_sentence_id: 's5', _sequenceIndex: 5 })]);
         page.renderer.render();
         expect(rendered).toEqual(['ja', 'zh', 'ko']);
+    });
+});
+
+describe('SubtitleRenderer both-switches-off clickable hint', () => {
+    const zhT = (key) => ({
+        both_switches_off_hint: '请启用「{listen}」或「{speak}」',
+        listen_popover_title: '翻译他人声音',
+        listen_popover_title_asr: '识别他人声音',
+        speak_popover_title: '翻译自己声音',
+        speak_popover_title_asr: '识别自己声音',
+        empty_state: '等待字幕…',
+    }[key] || key);
+
+    it('renders clickable buttons for listen and speak popovers and dispatches callbacks', () => {
+        const onOpenListen = vi.fn();
+        const onOpenSpeak = vi.fn();
+        const page = createHarness({
+            t: zhT,
+            onOpenListen,
+            onOpenSpeak,
+            view: {
+                bothSwitchesOff: true,
+                listenTranslationEnabled: true,
+                speakTranslationEnabled: true,
+                controlsLocked: false,
+            },
+        });
+
+        page.renderer.render();
+        const emptyEl = page.container.querySelector('.empty-state');
+        expect(emptyEl.textContent).toBe('请启用「翻译他人声音」或「翻译自己声音」');
+
+        const listenBtn = emptyEl.querySelector('button[data-empty-action="listen"]');
+        const speakBtn = emptyEl.querySelector('button[data-empty-action="speak"]');
+        expect(listenBtn).not.toBeNull();
+        expect(speakBtn).not.toBeNull();
+        expect(listenBtn.textContent).toBe('翻译他人声音');
+        expect(speakBtn.textContent).toBe('翻译自己声音');
+
+        listenBtn.click();
+        speakBtn.click();
+        expect(onOpenListen).toHaveBeenCalledOnce();
+        expect(onOpenSpeak).toHaveBeenCalledOnce();
+    });
+
+    it('uses ASR-only labels when translation is disabled', () => {
+        const page = createHarness({
+            t: zhT,
+            onOpenListen: vi.fn(),
+            onOpenSpeak: vi.fn(),
+            view: {
+                bothSwitchesOff: true,
+                listenTranslationEnabled: false,
+                speakTranslationEnabled: false,
+                controlsLocked: false,
+            },
+        });
+
+        page.renderer.render();
+        expect(page.container.querySelector('button[data-empty-action="listen"]').textContent)
+            .toBe('识别他人声音');
+        expect(page.container.querySelector('button[data-empty-action="speak"]').textContent)
+            .toBe('识别自己声音');
+    });
+
+    it('renders plain non-interactive text when controls are locked', () => {
+        const onOpenListen = vi.fn();
+        const onOpenSpeak = vi.fn();
+        const page = createHarness({
+            t: zhT,
+            onOpenListen,
+            onOpenSpeak,
+            view: {
+                bothSwitchesOff: true,
+                controlsLocked: true,
+            },
+        });
+
+        page.renderer.render();
+        const emptyEl = page.container.querySelector('.empty-state');
+        expect(emptyEl.textContent).toBe('请启用「翻译他人声音」或「翻译自己声音」');
+        expect(emptyEl.querySelectorAll('button')).toHaveLength(0);
     });
 });
