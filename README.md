@@ -23,7 +23,7 @@ Subtitles can be shown in the main window, a desktop overlay, or a SteamVR overl
 **Streaming translation**
 
 - Original text and translation both update live, word by word, instead of appearing only after each sentence ends.
-- The default local translation model is [Hy-MT3 1.8B (StreamRevise)](https://huggingface.co/febilly/Hy-MT3-1.8B-StreamRevise-GGUF), our fine-tune of Hy-MT3 trained to translate unfinished sentences and revise its own output as the sentence grows.
+- The default local translation model is [Hy-MT3 1.8B (StreamRevise)](https://huggingface.co/febilly/Hy-MT3-1.8B-StreamRevise-GGUF), a fine-tune of Hy-MT3 trained to translate unfinished sentences and revise its own output as the sentence grows.
 - In Hybrid mode, the streaming translation is shown immediately and an LLM's polished version replaces it once the sentence is complete.
 
 **Speech recognition and translation**
