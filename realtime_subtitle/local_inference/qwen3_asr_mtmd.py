@@ -22,10 +22,14 @@ _GGML_TYPE_Q8_0 = 8
 class MtmdQwenASR:
     def __init__(self, decoder_path: str, mmproj_path: str, *, n_ctx: int = 2048,
                  n_gpu_layers: int = 99, main_gpu: int = 0, encoder_on_gpu: bool = True,
-                 kv_q8: bool = False) -> None:
+                 kv_q8: bool = False, n_threads: int | None = None,
+                 n_threads_batch: int | None = None,
+                 encoder_n_threads: int | None = None) -> None:
         self.llama_mod = llama
         self._n_ctx = n_ctx
         self._kv_type = _GGML_TYPE_Q8_0 if kv_q8 else None
+        self._n_threads = n_threads
+        self._n_threads_batch = n_threads_batch
         self.model = llama.LlamaModel(decoder_path, n_gpu_layers=n_gpu_layers, main_gpu=main_gpu)
         self.embedding_table = llama.get_token_embeddings_gguf(decoder_path)
         self.ctx = llama.LlamaContext(
@@ -33,6 +37,8 @@ class MtmdQwenASR:
             type_kv=self._kv_type,
             # prefill keeps only the last row; a draft pass needs one per drafted token
             n_outputs_max=MAX_DRAFT_CHUNK + 1,
+            n_threads=n_threads,
+            n_threads_batch=n_threads_batch,
         )
         self.encoder = MtmdAudioEncoder(
             mmproj_path,
@@ -41,6 +47,7 @@ class MtmdQwenASR:
             lib_dir=llama._resolve_llama_lib_dir(),
             use_gpu=encoder_on_gpu,
             main_gpu=main_gpu,
+            n_threads=encoder_n_threads,
         )
 
         self.ID_IM_START = self.model.token_to_id("<|im_start|>")
@@ -56,6 +63,7 @@ class MtmdQwenASR:
         worker.ctx = llama.LlamaContext(
             self.model, n_ctx=self._n_ctx, n_batch=4096, embeddings=False,
             type_kv=self._kv_type, n_outputs_max=MAX_DRAFT_CHUNK + 1,
+            n_threads=self._n_threads, n_threads_batch=self._n_threads_batch,
         )
         worker._shared_owner = self
         return worker

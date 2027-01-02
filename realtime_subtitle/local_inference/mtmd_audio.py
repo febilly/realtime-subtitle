@@ -174,7 +174,12 @@ class MtmdAudioEncoder:
         params = self._lib.f_params_default()
         params.use_gpu = bool(use_gpu)
         params.print_timings = False
-        params.n_threads = int(n_threads or max(1, (os.cpu_count() or 4) // 2))
+        if n_threads and int(n_threads) > 0:
+            params.n_threads = int(n_threads)
+        else:
+            from .cpu_threads import compute_cpu_thread_budget, physical_cpu_count
+
+            params.n_threads = compute_cpu_thread_budget(physical_cpu_count())[0]
         # mtmd's own warmup sizes the compute buffer for 30 s of mel frames (~550 MB),
         # but a forward pass never sees more than one 8 s window; warm up with that instead.
         params.warmup = False

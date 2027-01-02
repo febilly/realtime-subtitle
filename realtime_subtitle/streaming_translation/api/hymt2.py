@@ -507,6 +507,17 @@ class HyMT2LocalEngine:
             if self.is_index
             else MAX_DRAFT_CHUNK + 1
         )
+        from realtime_subtitle.local_inference.cpu_threads import resolve_cpu_threads
+
+        asr_peer_device = (
+            getattr(_config, "LOCAL_INFERENCE_DEVICE", "auto")
+            if getattr(_config, "LOCAL_INFERENCE_BACKEND", "local") == "local"
+            else None
+        )
+        n_threads, n_threads_batch = resolve_cpu_threads(
+            this_device=self.device,
+            peer_device=asr_peer_device,
+        )
         self.ctx = LlamaContext(
             self.model,
             n_ctx=self._n_ctx,
@@ -514,6 +525,8 @@ class HyMT2LocalEngine:
             # 只有草稿验证需要逐 token 的 logits，上限就是一段草稿的长度
             n_outputs_max=n_outputs_max,
             n_rs_seq=self._rs_seq,
+            n_threads=n_threads,
+            n_threads_batch=n_threads_batch,
         )
         self.eos_token = self.model.token_eos()
         self.stop_ids = set()

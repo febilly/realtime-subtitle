@@ -94,6 +94,8 @@ class Qwen3ASREngine:
             raise RuntimeError("Qwen3-ASR model files are not downloaded")
         decoder_path, mmproj_path = files
 
+        from .cpu_threads import resolve_cpu_threads
+
         # 解码器和音频编码器都跑在 llama.cpp 上（同一个 ggml 后端）
         requested_device = getattr(config, "LOCAL_INFERENCE_DEVICE", "auto")
         n_gpu_layers, main_gpu, effective_device = resolve_device(requested_device)
@@ -101,6 +103,19 @@ class Qwen3ASREngine:
         if use_gpu_encoder is None:
             use_gpu_encoder = self._want_encoder_on_gpu(effective_device)
         n_ctx = int(getattr(config, "LOCAL_QWEN_ASR_N_CTX", 2048))
+        mt_peer_device = (
+            getattr(config, "LOCAL_TRANSLATION_DEVICE", "auto")
+            if getattr(config, "LOCAL_INFERENCE_BACKEND", "local") == "local"
+            else None
+        )
+        n_threads, n_threads_batch = resolve_cpu_threads(
+            this_device=effective_device,
+            peer_device=mt_peer_device,
+        )
+        encoder_n_threads, _ = resolve_cpu_threads(
+            this_device="cpu" if not use_gpu_encoder else effective_device,
+            peer_device=mt_peer_device,
+        )
 
         def load():
             return MtmdQwenASR(
@@ -111,6 +126,9 @@ class Qwen3ASREngine:
                 main_gpu=main_gpu,
                 encoder_on_gpu=use_gpu_encoder,
                 kv_q8=bool(getattr(config, "LOCAL_QWEN_ASR_KV_Q8", False)),
+                n_threads=n_threads,
+                n_threads_batch=n_threads_batch,
+                encoder_n_threads=encoder_n_threads,
             )
 
         if n_gpu_layers > 0:

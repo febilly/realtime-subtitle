@@ -205,21 +205,36 @@ class CohereTranscribe2ASREngine:
         self._stderr_lines: deque[str] = deque(maxlen=40)
         self._stderr_thread: threading.Thread | None = None
 
+        from .cpu_threads import device_runs_on_cpu, resolve_cpu_threads
+
         requested_device = getattr(config, "LOCAL_INFERENCE_DEVICE", "auto")
         n_gpu_layers, main_gpu, effective_device = resolve_device(requested_device)
         self.device = effective_device
 
+        cohere_n_threads = 0
+        if device_runs_on_cpu(effective_device):
+            mt_peer_device = (
+                getattr(config, "LOCAL_TRANSLATION_DEVICE", "auto")
+                if getattr(config, "LOCAL_INFERENCE_BACKEND", "local") == "local"
+                else None
+            )
+            cohere_n_threads, _ = resolve_cpu_threads(
+                this_device=effective_device,
+                peer_device=mt_peer_device,
+            )
+
         def start_and_init() -> dict[str, Any]:
             self._spawn_worker()
-            return self._request(
-                {
-                    "cmd": "init",
-                    "runtime_dir": self.runtime_dir,
-                    "model_path": self.model_path,
-                    "device": "cpu" if n_gpu_layers == 0 else effective_device,
-                    "main_gpu": None if n_gpu_layers == 0 else main_gpu,
-                }
-            )
+            init_payload: dict[str, Any] = {
+                "cmd": "init",
+                "runtime_dir": self.runtime_dir,
+                "model_path": self.model_path,
+                "device": "cpu" if n_gpu_layers == 0 else effective_device,
+                "main_gpu": None if n_gpu_layers == 0 else main_gpu,
+            }
+            if cohere_n_threads > 0:
+                init_payload["n_threads"] = cohere_n_threads
+            return self._request(init_payload)
 
         try:
             if n_gpu_layers > 0:

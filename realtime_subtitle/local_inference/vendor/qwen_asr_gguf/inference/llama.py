@@ -479,6 +479,19 @@ def load_model(model_path: str, n_gpu_layers: int = 99, main_gpu: int = 0):
         logger.error(f"Model load failed: {model_path}")
         return None
 
+def _default_cpu_threads() -> tuple[int, int]:
+    """Default (n_threads, n_threads_batch) capped at physical cores (no SMT)."""
+    try:
+        from realtime_subtitle.local_inference.cpu_threads import (
+            compute_cpu_thread_budget,
+            physical_cpu_count,
+        )
+        return compute_cpu_thread_budget(physical_cpu_count())
+    except Exception:
+        half = max(1, (os.cpu_count() or 4) // 2)
+        return half, half
+
+
 def create_context(model, n_ctx=2048, n_batch=2048, n_ubatch=512, n_seq_max=1, 
                    embeddings=False, pooling_type=0, flash_attn=True, 
                    offload_kqv=True, no_perf=True, n_threads=None):
@@ -498,8 +511,9 @@ def create_context(model, n_ctx=2048, n_batch=2048, n_ubatch=512, n_seq_max=1,
         params.n_threads = n_threads
         params.n_threads_batch = n_threads
     else:
-        params.n_threads = os.cpu_count() // 2
-        params.n_threads_batch = os.cpu_count()
+        default_t, default_tb = _default_cpu_threads()
+        params.n_threads = default_t
+        params.n_threads_batch = default_tb
 
     return llama_init_from_model(model, params)
 
@@ -580,17 +594,17 @@ class LlamaContext:
             params.offload_kqv = False
             params.op_offload = False
         
-        # 线程配置
-        cpu_count = os.cpu_count() or 4
+        # 线程配置（默认不超过物理核心数，避免超线程拖慢批处理/投机解码）
+        default_t, default_tb = _default_cpu_threads()
         if n_threads:
             params.n_threads = n_threads
         else:
-            params.n_threads = cpu_count // 2
+            params.n_threads = default_t
 
         if n_threads_batch:
             params.n_threads_batch = n_threads_batch
         else:
-            params.n_threads_batch = n_threads if n_threads else cpu_count
+            params.n_threads_batch = n_threads if n_threads else default_tb
 
         self.ptr = llama_init_from_model(model.ptr, params)
         if not self.ptr:
